@@ -306,6 +306,8 @@ mod e2e_v190_dlpack_training_feeder;
 mod e2e_v190_flight_recorder;
 #[path = "e2e_v190_http_mcp_sdk_integration.rs"]
 mod e2e_v190_http_mcp_sdk_integration;
+#[path = "e2e_mcp_2026_07_28.rs"]
+mod e2e_mcp_2026_07_28;
 #[path = "e2e_v190_post_quantum_proofs.rs"]
 mod e2e_v190_post_quantum_proofs;
 #[path = "e2e_v190_robotics_voice_mcap.rs"]
