@@ -21589,13 +21589,20 @@ pub(crate) fn expr_to_sql(expr: &Expr) -> String {
                 BinOp::Ge => ">=",
                 BinOp::And => "AND",
                 BinOp::Or => "OR",
+                BinOp::Like => "LIKE",
+                BinOp::ILike => "ILIKE",
+                BinOp::NotLike => "NOT LIKE",
+                BinOp::NotILike => "NOT ILIKE",
+                BinOp::Regex => "~",
+                BinOp::IRegex => "~*",
+                BinOp::NotRegex => "!~",
+                BinOp::NotIRegex => "!~*",
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Mod => "%",
                 BinOp::Concat => "||",
-                _ => "=",
             };
             format!("({} {sym} {})", expr_to_sql(left), expr_to_sql(right))
         }
@@ -23710,26 +23717,35 @@ fn mv_expr_lit_f64(expr: &Expr) -> Option<f64> {
     }
 }
 
-fn expr_to_mv_filter(expr: &Expr) -> Result<MvFilter> {
+fn expr_to_mv_filter(expr: &Expr, eval_check: bool, ctx: &str) -> Result<MvFilter> {
+    let check_operand = |operand: &Expr| -> Result<()> {
+        if eval_check && let Some(part) = mv_operand_unsupported(operand) {
+            return Err(mv_eval_error(&part, ctx));
+        }
+        Ok(())
+    };
     match expr {
         Expr::Binary {
             left,
             op: BinOp::And,
             right,
         } => Ok(MvFilter::And(vec![
-            expr_to_mv_filter(left)?,
-            expr_to_mv_filter(right)?,
+            expr_to_mv_filter(left, eval_check, ctx)?,
+            expr_to_mv_filter(right, eval_check, ctx)?,
         ])),
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
         } => Ok(MvFilter::Or(vec![
-            expr_to_mv_filter(left)?,
-            expr_to_mv_filter(right)?,
+            expr_to_mv_filter(left, eval_check, ctx)?,
+            expr_to_mv_filter(right, eval_check, ctx)?,
         ])),
-        Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter(inner)?))),
+        Expr::Not(inner) => Ok(MvFilter::Not(Box::new(expr_to_mv_filter(
+            inner, eval_check, ctx,
+        )?))),
         Expr::IsNull { expr: inner, negated } => {
+            check_operand(inner)?;
             let field = mv_expr_col_name(inner);
             if *negated {
                 Ok(MvFilter::IsNotNull(field))
@@ -23739,15 +23755,25 @@ fn expr_to_mv_filter(expr: &Expr) -> Result<MvFilter> {
         }
         Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
             "NOTEMPTY" | "ISNOTEMPTY" if args.len() == 1 => {
+                check_operand(&args[0])?;
                 Ok(MvFilter::IsNotEmpty(mv_expr_col_name(&args[0])))
             }
-            "EMPTY" | "ISEMPTY" if args.len() == 1 => Ok(MvFilter::Not(Box::new(
-                MvFilter::IsNotEmpty(mv_expr_col_name(&args[0])),
-            ))),
-            "ISNOTNULL" if args.len() == 1 => Ok(MvFilter::IsNotNull(mv_expr_col_name(&args[0]))),
-            "ISNULL" if args.len() == 1 => Ok(MvFilter::Not(Box::new(MvFilter::IsNotNull(
-                mv_expr_col_name(&args[0]),
-            )))),
+            "EMPTY" | "ISEMPTY" if args.len() == 1 => {
+                check_operand(&args[0])?;
+                Ok(MvFilter::Not(Box::new(MvFilter::IsNotEmpty(
+                    mv_expr_col_name(&args[0]),
+                ))))
+            }
+            "ISNOTNULL" if args.len() == 1 => {
+                check_operand(&args[0])?;
+                Ok(MvFilter::IsNotNull(mv_expr_col_name(&args[0])))
+            }
+            "ISNULL" if args.len() == 1 => {
+                check_operand(&args[0])?;
+                Ok(MvFilter::Not(Box::new(MvFilter::IsNotNull(
+                    mv_expr_col_name(&args[0]),
+                ))))
+            }
             _ => Err(DbError::QueryParse(format!(
                 "unsupported function '{name}' in Materialized View filter"
             ))),
@@ -23773,6 +23799,7 @@ fn expr_to_mv_filter(expr: &Expr) -> Result<MvFilter> {
                     "Materialized View filter requires expression-to-literal comparison".into(),
                 ));
             };
+            check_operand(col_expr)?;
             let field = mv_expr_col_name(col_expr);
             match eff_op {
                 BinOp::Eq => {
@@ -23826,7 +23853,12 @@ fn expr_to_mv_filter(expr: &Expr) -> Result<MvFilter> {
     }
 }
 
-fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggregateSpec>> {
+fn try_parse_mv_aggregate_spec(
+    expr: &Expr,
+    alias: &str,
+    eval_check: bool,
+) -> Result<Option<MvAggregateSpec>> {
+    const IF_CTX: &str = "aggregate -If condition";
     let Expr::Function { name, args } = expr else {
         if let Expr::CountDistinct(inner) = expr {
             return Ok(Some(MvAggregateSpec::new(
@@ -23858,7 +23890,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 String::new()
             };
             MvAggregateSpec::new(alias, MvAggregateFunc::Count, col)
-                .with_condition(expr_to_mv_filter(cond)?)
+                .with_condition(expr_to_mv_filter(cond, eval_check, IF_CTX)?)
         }
         "SUMSTATE" | "SUM" => {
             let col = args
@@ -23874,7 +23906,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 ));
             }
             MvAggregateSpec::new(alias, MvAggregateFunc::Sum, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1])?)
+                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
         }
         "AVGSTATE" | "AVG" => {
             let col = args
@@ -23890,7 +23922,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 ));
             }
             MvAggregateSpec::new(alias, MvAggregateFunc::Avg, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1])?)
+                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
         }
         "MINSTATE" | "MIN" => {
             let col = args
@@ -23906,7 +23938,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 ));
             }
             MvAggregateSpec::new(alias, MvAggregateFunc::Min, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1])?)
+                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
         }
         "MAXSTATE" | "MAX" => {
             let col = args
@@ -23922,7 +23954,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 ));
             }
             MvAggregateSpec::new(alias, MvAggregateFunc::Max, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1])?)
+                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
         }
         "UNIQSTATE" | "UNIQEXACTSTATE" | "UNIQ" | "UNIQEXACT" | "UNIQ_EXACT" => {
             let col = args
@@ -23939,7 +23971,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 ));
             }
             MvAggregateSpec::new(alias, MvAggregateFunc::Uniq, mv_expr_col_name(&args[0]))
-                .with_condition(expr_to_mv_filter(&args[1])?)
+                .with_condition(expr_to_mv_filter(&args[1], eval_check, IF_CTX)?)
         }
         "QUANTILEEXACTSTATE" | "QUANTILEEXACT" | "QUANTILEEXACTSTATEIF" | "QUANTILESEXACT"
         | "QUANTILESEXACTSTATE" => {
@@ -23974,7 +24006,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
             let q = mv_expr_lit_f64(&args[0]).unwrap_or(0.5).clamp(0.0, 1.0);
             let col = mv_expr_col_name(&args[1]);
             MvAggregateSpec::new(alias, MvAggregateFunc::Quantile(q), col)
-                .with_condition(expr_to_mv_filter(&args[2])?)
+                .with_condition(expr_to_mv_filter(&args[2], eval_check, IF_CTX)?)
         }
         "QUANTILESTDIGESTSTATE" | "QUANTILESSTATE" | "QUANTILESTDIGEST" | "QUANTILES" => {
             if args.len() < 2 {
@@ -24004,7 +24036,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                     "quantilesTDigestIfState requires (q1, ...)(col, cond)".into(),
                 ));
             }
-            let cond = expr_to_mv_filter(args.last().unwrap())?;
+            let cond = expr_to_mv_filter(args.last().unwrap(), eval_check, IF_CTX)?;
             let col = mv_expr_col_name(&args[args.len() - 2]);
             let mut qs: Vec<f64> = args[..args.len() - 2]
                 .iter()
@@ -24043,7 +24075,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 },
                 mv_expr_col_name(&args[0]),
             )
-            .with_condition(expr_to_mv_filter(&args[2])?)
+            .with_condition(expr_to_mv_filter(&args[2], eval_check, IF_CTX)?)
         }
         "ARGMINSTATE" | "ARGMIN" | "ARG_MIN" => {
             if args.len() < 2 {
@@ -24072,7 +24104,7 @@ fn try_parse_mv_aggregate_spec(expr: &Expr, alias: &str) -> Result<Option<MvAggr
                 },
                 mv_expr_col_name(&args[0]),
             )
-            .with_condition(expr_to_mv_filter(&args[2])?)
+            .with_condition(expr_to_mv_filter(&args[2], eval_check, IF_CTX)?)
         }
         _ => return Ok(None),
     };
@@ -24546,9 +24578,9 @@ fn mv_group_key_unsupported(expr: &Expr) -> Option<String> {
     }
 }
 
-/// The arguments of an aggregate that the view evaluates per row (its value and, for
-/// `argMin`/`argMax`, its ordering argument). `-If` conditions and quantile levels are not
-/// evaluated this way and keep the wider WHERE-style check.
+/// The value arguments of an aggregate that the view evaluates per row (its value and, for
+/// `argMin`/`argMax`, its ordering argument). `-If` conditions are checked directly by
+/// `expr_to_mv_filter`, and quantile levels are literal constants.
 fn mv_aggregate_args_unsupported(expr: &Expr, spec: &MvAggregateSpec) -> Option<String> {
     let args: &[Expr] = match expr {
         Expr::Function { args, .. } => args,
@@ -24701,10 +24733,11 @@ fn build_mv_def_from_select(
         "scores" | "eval_scores" => MvSourceTable::Scores,
         _ => MvSourceTable::parse(&source_name),
     };
+    let eval_check = !mv_body_eval_check_skipped();
     let where_filter = match &select.where_clause {
         Some(w) => {
             validate_mv_select_expr(w, &allowed_qualifiers, "WHERE clause")?;
-            Some(expr_to_mv_filter(w)?)
+            Some(expr_to_mv_filter(w, eval_check, "WHERE clause")?)
         }
         None => None,
     };
@@ -24713,14 +24746,13 @@ fn build_mv_def_from_select(
     let mut seen_group_names: HashSet<String> = HashSet::new();
     let mut seen_group_exprs: HashSet<String> = HashSet::new();
     let mut aggregates: Vec<MvAggregateSpec> = Vec::new();
-    let eval_check = !mv_body_eval_check_skipped();
 
     for proj in &select.projections {
         let SelectItem::Expr { expr, alias } = proj else {
             continue;
         };
         let out_name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name)? {
+        if let Some(agg) = try_parse_mv_aggregate_spec(expr, &out_name, eval_check)? {
             match expr {
                 Expr::Function { args, .. } => {
                     for a in args {

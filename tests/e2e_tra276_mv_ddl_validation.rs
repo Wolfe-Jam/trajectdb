@@ -897,3 +897,107 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
     db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `not` TO not_renamed")
         .expect("renaming unreferenced `not` column must not be blocked by IS NOT NULL");
 }
+
+#[test]
+fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
+    let dir = TempDirGuard::new("tdb_mv_where_if_validation");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).expect("open db");
+
+    let mut spans = Vec::new();
+    for i in 1..=10u64 {
+        let mut s = make_span(i, "gpt-4", "core", 1_700_000_000_000_000_000 + i);
+        s.input_tokens = i;
+        s.cost_usd = i as f64;
+        s.provider = "openai".to_string();
+        s.step_index = i as u32;
+        s.attributes.insert(
+            "http_status".to_string(),
+            JsonValue::String(if i > 5 { "503" } else { "200" }.into()),
+        );
+        s.attributes
+            .insert("score".to_string(), JsonValue::String("0.9".into()));
+        spans.push(s);
+    }
+    db.ingest_spans(spans).expect("ingest spans");
+
+    // Positive controls: evaluable WHERE and -If conditions succeed and match base SELECT.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_where TO mv_ok_where_t POPULATE AS \
+         SELECT model, countState() AS c, countIfState(input_tokens > 7) AS hi \
+         FROM spans WHERE input_tokens > 5 GROUP BY model",
+    )
+    .expect("evaluable WHERE and countIfState must succeed");
+    let ok_rows = db
+        .query("SELECT model, countMerge(c), countMerge(hi) FROM mv_ok_where_t GROUP BY model")
+        .expect("query mv_ok_where_t")
+        .rows;
+    assert_eq!(
+        ok_rows,
+        vec![vec![
+            JsonValue::String("gpt-4".into()),
+            JsonValue::Int(5),
+            JsonValue::Int(3),
+        ]]
+    );
+
+    // Every unevaluable WHERE or -If condition must be rejected at CREATE time.
+    let bad_views = [
+        (
+            "mv_bad_mod_eq",
+            "SELECT model, countState() AS c FROM spans WHERE input_tokens % 2 = 0 GROUP BY model",
+        ),
+        (
+            "mv_bad_mod_neq",
+            "SELECT model, countState() AS c FROM spans WHERE input_tokens % 2 != 0 GROUP BY model",
+        ),
+        (
+            "mv_bad_toint64ornull",
+            "SELECT model, countState() AS c FROM spans WHERE toInt64OrNull(http_status) >= 500 GROUP BY model",
+        ),
+        (
+            "mv_bad_cast",
+            "SELECT model, countState() AS c FROM spans WHERE CAST(input_tokens AS Int64) > 5 GROUP BY model",
+        ),
+        (
+            "mv_bad_if_like",
+            "SELECT model, countState() AS c FROM spans WHERE if(model LIKE 'gpt%', 1, 0) = 1 GROUP BY model",
+        ),
+        (
+            "mv_bad_concat",
+            "SELECT model, countState() AS c FROM spans WHERE model || provider = 'gpt-4openai' GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_mod",
+            "SELECT model, countIfState(input_tokens % 2 = 0) AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_sumif_mod",
+            "SELECT model, sumIfState(input_tokens, input_tokens % 2 = 0) AS s FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_toint64ornull",
+            "SELECT model, countIfState(toInt64OrNull(http_status) >= 500) AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_nested_attr_fn",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_cast_attr",
+            "SELECT model, countState() AS c FROM spans WHERE CAST(http_status AS Int64) >= 500 GROUP BY model",
+        ),
+        (
+            "mv_bad_step_mod",
+            "SELECT model, countState() AS c FROM spans WHERE step_index % 10 = 0 GROUP BY model",
+        ),
+    ];
+
+    for (name, body) in bad_views {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} TO {name}_t POPULATE AS {body}");
+        let res = db.query(&sql);
+        assert!(
+            res.is_err(),
+            "{name} must be rejected at CREATE time, got Ok({res:?}) for: {sql}"
+        );
+    }
+}
