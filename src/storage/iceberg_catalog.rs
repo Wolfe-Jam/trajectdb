@@ -569,6 +569,12 @@ const MAX_ICEBERG_STATS_DEPTH: usize = 32;
 const MAX_ICEBERG_STATS_NODES: usize = 16_384;
 const MAX_ICEBERG_STATS_BYTES: usize = 256 * 1024;
 const MAX_ICEBERG_METADATA_DEPTH: usize = 96;
+/// Maximum total JSON container depth permitted inside `catalog_state.json` (strictly below the
+/// 128 container limit enforced by `json::parse` on reopen).
+const MAX_ICEBERG_CATALOG_JSON_DEPTH: usize = 120;
+/// Enclosing JSON containers wrapping top-level schema fields in `catalog_state.json`:
+/// root -> namespaces -> ns -> tables -> table -> metadata -> schemas -> schema -> fields -> field.
+const CATALOG_STATE_TOP_FIELD_JSON_DEPTH: usize = 10;
 
 /// Iteratively verify that a user-supplied JSON value stays within bounded nesting depth,
 /// total node count, and estimated serialized byte size so catalog state always stays parseable.
@@ -713,8 +719,9 @@ fn normalize_iceberg_type_json(
     next_auto_id: &mut i32,
     max_id: &mut i32,
     depth: usize,
+    json_depth: usize,
 ) -> Result<JsonValue> {
-    if depth > MAX_ICEBERG_SCHEMA_DEPTH {
+    if depth > MAX_ICEBERG_SCHEMA_DEPTH || json_depth >= MAX_ICEBERG_CATALOG_JSON_DEPTH {
         return Err(DbError::InvalidArgument(
             "Iceberg schema nesting depth exceeds safety limit".into(),
         ));
@@ -759,6 +766,7 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
+                        json_depth.saturating_add(1),
                     )?;
                     let mut out = BTreeMap::new();
                     out.insert("type".into(), JsonValue::String("list".into()));
@@ -803,6 +811,7 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
+                        json_depth.saturating_add(1),
                     )?;
                     let value = normalize_iceberg_type_json(
                         value_raw,
@@ -811,6 +820,7 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
+                        json_depth.saturating_add(1),
                     )?;
                     let mut out = BTreeMap::new();
                     out.insert("type".into(), JsonValue::String("map".into()));
@@ -830,6 +840,8 @@ fn normalize_iceberg_type_json(
                                 "Iceberg struct type missing required 'fields' array".into(),
                             )
                         })?;
+                    // Nested struct adds 3 JSON containers around its child field:
+                    // `type` object -> `fields` array -> child field object.
                     let norm_fields = normalize_iceberg_struct_fields(
                         fields_arr,
                         seen_ids,
@@ -837,6 +849,7 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
+                        json_depth.saturating_add(3),
                     )?;
                     let mut out = BTreeMap::new();
                     out.insert("type".into(), JsonValue::String("struct".into()));
@@ -861,12 +874,16 @@ fn normalize_iceberg_struct_fields(
     next_auto_id: &mut i32,
     max_id: &mut i32,
     depth: usize,
+    json_depth: usize,
 ) -> Result<Vec<JsonValue>> {
-    if depth > MAX_ICEBERG_SCHEMA_DEPTH {
+    if depth > MAX_ICEBERG_SCHEMA_DEPTH || json_depth >= MAX_ICEBERG_CATALOG_JSON_DEPTH {
         return Err(DbError::InvalidArgument(
             "Iceberg schema nesting depth exceeds safety limit".into(),
         ));
     }
+    let remaining_default_depth = MAX_ICEBERG_CATALOG_JSON_DEPTH
+        .saturating_sub(json_depth)
+        .min(MAX_ICEBERG_DEFAULT_DEPTH);
     let mut normalized = Vec::with_capacity(fields.len());
     let mut seen_names = HashSet::with_capacity(fields.len());
     for f in fields {
@@ -909,6 +926,7 @@ fn normalize_iceberg_struct_fields(
             next_auto_id,
             max_id,
             depth + 1,
+            json_depth,
         )?;
         let mut out = BTreeMap::new();
         out.insert("id".into(), JsonValue::Int(id as i64));
@@ -923,7 +941,7 @@ fn normalize_iceberg_struct_fields(
             validate_bounded_json_value(
                 init_def,
                 "field initial-default",
-                MAX_ICEBERG_DEFAULT_DEPTH,
+                remaining_default_depth,
                 MAX_ICEBERG_DEFAULT_NODES,
                 MAX_ICEBERG_DEFAULT_BYTES,
             )?;
@@ -933,7 +951,7 @@ fn normalize_iceberg_struct_fields(
             validate_bounded_json_value(
                 write_def,
                 "field write-default",
-                MAX_ICEBERG_DEFAULT_DEPTH,
+                remaining_default_depth,
                 MAX_ICEBERG_DEFAULT_NODES,
                 MAX_ICEBERG_DEFAULT_BYTES,
             )?;
@@ -986,6 +1004,7 @@ fn normalize_iceberg_schema_json_with_reservation(
         &mut next_auto_id,
         &mut max_id,
         0,
+        CATALOG_STATE_TOP_FIELD_JSON_DEPTH,
     )?;
     let schema_id = schema_id_override
         .or_else(|| sobj.get("schema-id").and_then(|v| v.as_i64()))
@@ -10381,8 +10400,60 @@ mod tests {
             st_pstats, 400,
             "deeply nested partition-statistics payload must be rejected with 400"
         );
+        // 5. Deeply nested struct combined with a nested default must be rejected cleanly with 400
+        //    (never 500 from persist_state) when total catalog_state.json depth would exceed budget.
+        let mut nested_struct = format!(
+            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{}{}}}]}}"#,
+            "[".repeat(30),
+            "]".repeat(30)
+        );
+        for lvl in (1..=15).rev() {
+            nested_struct = format!(
+                r#"{{"type":"struct","fields":[{{"id":{lvl},"name":"s{lvl}","type":{nested_struct}}}]}}"#
+            );
+        }
+        let deep_struct_schema = json::parse(&nested_struct).unwrap();
+        let (st_combo, _) = cat.create_table_from_spec(
+            "acme",
+            "deep_combo_tbl",
+            Some(&deep_struct_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        // 15 nested structs sit at json_depth = 10 + 15*3 = 55; remaining budget = min(32, 120 - 55) = 32 -> 30 arrays fit cleanly.
+        assert_eq!(
+            st_combo, 200,
+            "nested struct + default within combined budget must succeed"
+        );
+        // Pushing 33 arrays inside the nested struct exceeds the budget and returns clean 400.
+        let mut over_budget = format!(
+            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{}{}}}]}}"#,
+            "[".repeat(33),
+            "]".repeat(33)
+        );
+        for lvl in (1..=15).rev() {
+            over_budget = format!(
+                r#"{{"type":"struct","fields":[{{"id":{lvl},"name":"s{lvl}","type":{over_budget}}}]}}"#
+            );
+        }
+        let over_schema = json::parse(&over_budget).unwrap();
+        let (st_over, _) = cat.create_table_from_spec(
+            "acme",
+            "deep_over_tbl",
+            Some(&over_schema),
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(
+            st_over, 400,
+            "nested struct + default exceeding combined depth budget must return 400 before persist_state"
+        );
         IcebergRestCatalog::open(&dir, "file:///tmp/wh")
-            .expect("catalog must remain reopenable after rejected statistics updates");
+            .expect("catalog must remain reopenable after rejected statistics and nested struct updates");
 
         let _ = fs::remove_dir_all(&dir);
     }

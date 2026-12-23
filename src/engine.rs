@@ -26443,58 +26443,83 @@ impl TrajectDb {
 
             if !finalized.is_empty() {
                 let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
-                let mut last_idx_by_table: HashMap<String, usize> = HashMap::new();
-                for (i, op) in finalized.iter().enumerate() {
-                    if let Some(tname) = op.table_name() {
-                        last_idx_by_table.insert(tname.to_ascii_lowercase(), i);
+                if let Some(step) = raft_step {
+                    let mut already_applied_tables: HashSet<String> = HashSet::new();
+                    for op in &finalized {
+                        if let Some(tname) = op.table_name() {
+                            let low = tname.to_ascii_lowercase();
+                            if !already_applied_tables.contains(&low)
+                                && let Some(live) = db.eval_lsm.ensure_user_table_cached(&low)?
+                                && live.table.raft_step_already_applied(step)
+                            {
+                                already_applied_tables.insert(low);
+                            }
+                        }
+                    }
+                    if !already_applied_tables.is_empty() {
+                        finalized.retain(|op| {
+                            op.table_name().is_none_or(|t| {
+                                !already_applied_tables.contains(&t.to_ascii_lowercase())
+                            })
+                        });
                     }
                 }
-                let mut table_vers: HashMap<String, u64> = HashMap::new();
-                let mut ops_with_vers = Vec::with_capacity(finalized.len());
-                let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(finalized.len() + 1);
-                let mut max_ver = now_unix_nanos();
-                for (i, op) in finalized.into_iter().enumerate() {
-                    let op_raft_step = op.table_name().and_then(|tname| {
-                        let low = tname.to_ascii_lowercase();
-                        (last_idx_by_table.get(&low) == Some(&i)).then_some(raft_step).flatten()
-                    });
-                    let ver = if let Some(tname) = op.table_name() {
-                        let base = if let Some(&prev) = table_vers.get(tname) {
-                            now_unix_nanos().max(prev.saturating_add(1))
+                if !finalized.is_empty() {
+                    let mut last_idx_by_table: HashMap<String, usize> = HashMap::new();
+                    for (i, op) in finalized.iter().enumerate() {
+                        if let Some(tname) = op.table_name() {
+                            last_idx_by_table.insert(tname.to_ascii_lowercase(), i);
+                        }
+                    }
+                    let mut table_vers: HashMap<String, u64> = HashMap::new();
+                    let mut ops_with_vers = Vec::with_capacity(finalized.len());
+                    let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(finalized.len() + 1);
+                    let mut max_ver = now_unix_nanos();
+                    for (i, op) in finalized.into_iter().enumerate() {
+                        let op_raft_step = op.table_name().and_then(|tname| {
+                            let low = tname.to_ascii_lowercase();
+                            (last_idx_by_table.get(&low) == Some(&i))
+                                .then_some(raft_step)
+                                .flatten()
+                        });
+                        let ver = if let Some(tname) = op.table_name() {
+                            let base = if let Some(&prev) = table_vers.get(tname) {
+                                now_unix_nanos().max(prev.saturating_add(1))
+                            } else {
+                                db.eval_lsm.next_user_table_version(tname)?
+                            };
+                            table_vers.insert(tname.to_string(), base);
+                            base
                         } else {
-                            db.eval_lsm.next_user_table_version(tname)?
+                            now_unix_nanos().max(max_ver.saturating_add(1))
                         };
-                        table_vers.insert(tname.to_string(), base);
-                        base
-                    } else {
-                        now_unix_nanos().max(max_ver.saturating_add(1))
-                    };
-                    max_ver = max_ver.max(ver);
+                        max_ver = max_ver.max(ver);
+                        payloads.push(
+                            UserTableWalRecord::new(tx.tx_id, ver, op.clone())
+                                .with_raft_step(op_raft_step)
+                                .encode_bin(),
+                        );
+                        ops_with_vers.push((op, ver, op_raft_step));
+                    }
+                    let commit_ver = now_unix_nanos().max(max_ver.saturating_add(1));
                     payloads.push(
-                        UserTableWalRecord::new(tx.tx_id, ver, op.clone())
-                            .with_raft_step(op_raft_step)
+                        UserTableWalRecord::new(tx.tx_id, commit_ver, UserTableDeltaOp::CommitTx)
                             .encode_bin(),
                     );
-                    ops_with_vers.push((op, ver, op_raft_step));
+                    let (min_lsn, _max_lsn) =
+                        db.wal.append_batch(WalRecordType::UserTableDelta, &payloads)?;
+                    db.wal.sync()?;
+                    for (idx, (op, ver, op_raft_step)) in ops_with_vers.into_iter().enumerate() {
+                        db.eval_lsm.apply_user_table_delta_with_raft(
+                            &op,
+                            ver,
+                            min_lsn + idx as u64,
+                            false,
+                            op_raft_step,
+                        )?;
+                    }
+                    committed = touched_tables.len();
                 }
-                let commit_ver = now_unix_nanos().max(max_ver.saturating_add(1));
-                payloads.push(
-                    UserTableWalRecord::new(tx.tx_id, commit_ver, UserTableDeltaOp::CommitTx)
-                        .encode_bin(),
-                );
-                let (min_lsn, _max_lsn) =
-                    db.wal.append_batch(WalRecordType::UserTableDelta, &payloads)?;
-                db.wal.sync()?;
-                for (idx, (op, ver, op_raft_step)) in ops_with_vers.into_iter().enumerate() {
-                    db.eval_lsm.apply_user_table_delta_with_raft(
-                        &op,
-                        ver,
-                        min_lsn + idx as u64,
-                        false,
-                        op_raft_step,
-                    )?;
-                }
-                committed = touched_tables.len();
             }
         }
         if and_chain {

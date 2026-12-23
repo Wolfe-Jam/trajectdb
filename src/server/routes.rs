@@ -4271,25 +4271,16 @@ fn authorize_existing_media_track(
 }
 
 /// Leader-side pre-check for `POST /api/v1/media/tracks/<track_id>/chunks` before proposing to Raft.
+/// Refuses missing tracks with 404 on the leader for every principal (including superuser) so an
+/// unknown track never enters the Raft log and halts followers on an untagged 404; cross-tenant
+/// 403 denials on existing tracks are already classified as deterministic at apply time.
 pub(crate) fn precheck_media_track_chunk_append(
     db: &TrajectDb,
     track_id: &str,
-    principal: &AuthenticatedPrincipal,
+    _principal: &AuthenticatedPrincipal,
 ) -> crate::error::Result<()> {
-    let preds = resolve_ingest_rls_predicates(db, principal, "media_tracks").map_err(|(st, msg)| {
-        match st {
-            403 => crate::error::DbError::PermissionDenied(msg),
-            404 => crate::error::DbError::NotFound(msg),
-            _ => crate::error::DbError::InvalidArgument(msg),
-        }
-    })?;
-    authorize_existing_media_track(db, principal, &preds, track_id, "media_tracks", true)
-        .map(|_| ())
-        .map_err(|(st, msg)| match st {
-            403 => crate::error::DbError::PermissionDenied(msg),
-            404 => crate::error::DbError::NotFound(msg),
-            _ => crate::error::DbError::InvalidArgument(msg),
-        })
+    let _ = db.get_media_track_meta(track_id)?;
+    Ok(())
 }
 
 /// Leader-side pre-check for `POST /api/v1/robotics/mcap` before proposing to Raft:

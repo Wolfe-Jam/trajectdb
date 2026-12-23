@@ -1323,6 +1323,13 @@ pub struct CoordinatorState {
     /// concurrent queries wait for one lookup instead of each probing the replicas.
     reader_commit_index_probes: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
     broadcast_dimension_tables: HashSet<String>,
+    /// Bounded TTL cache of registered lake external table names refreshed from healthy shards
+    /// and invalidated/updated on lake external-table registration/removal.
+    external_lake_tables_cache: Mutex<Option<(HashSet<String>, Instant)>>,
+    /// Locally observed lake external table names registered through this coordinator so
+    /// RBAC-scoped readers always resolve them as single-shard reference sources even if they
+    /// lack permission on `GET /api/v1/lake/external-tables`.
+    known_external_lake_tables: RwLock<HashSet<String>>,
     rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     automatic_split: Option<Arc<AutomaticSplit>>,
     oidc_settings_apply: Option<CoordinatorOidcApply>,
@@ -1505,6 +1512,9 @@ impl CoordinatorState {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut c) = self.query_cache.write() {
             c.clear();
+        }
+        if let Ok(mut lc) = self.external_lake_tables_cache.lock() {
+            *lc = None;
         }
     }
 
@@ -3681,6 +3691,8 @@ pub fn spawn_coordinator_with_config(
         reader_commit_index_cache: Mutex::new(HashMap::new()),
         reader_commit_index_probes: Mutex::new(HashMap::new()),
         broadcast_dimension_tables: cfg.broadcast_dimension_tables,
+        external_lake_tables_cache: Mutex::new(None),
+        known_external_lake_tables: RwLock::new(HashSet::new()),
         rebalancer_metrics: cfg.rebalancer_metrics,
         automatic_split: cfg.automatic_split,
         oidc_settings_apply: cfg.oidc_settings_apply,
@@ -5051,41 +5063,111 @@ fn select_mentions_named_table(sel: &crate::query::ast::SelectStmt, depth: usize
         .any(|(_, s)| select_mentions_named_table(s, depth + 1))
 }
 
+const EXTERNAL_LAKE_TABLES_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn note_external_lake_table_mutation(
+    state: &CoordinatorState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) {
+    let norm = path.trim_end_matches('/');
+    if method.eq_ignore_ascii_case("POST") && norm == "/api/v1/lake/external-tables" {
+        if let Ok(s) = std::str::from_utf8(body)
+            && let Ok(v) = json::parse(s)
+            && let Some(name) = v.get("name").and_then(|n| n.as_str())
+        {
+            let low = name.trim().to_ascii_lowercase();
+            if !low.is_empty()
+                && let Ok(mut g) = state.known_external_lake_tables.write()
+            {
+                g.insert(low);
+            }
+        }
+        if let Ok(mut c) = state.external_lake_tables_cache.lock() {
+            *c = None;
+        }
+    } else if method.eq_ignore_ascii_case("DELETE")
+        && let Some(raw_name) = norm.strip_prefix("/api/v1/lake/external-tables/")
+    {
+        let low = crate::server::routes::url_decode_path_segment(raw_name)
+            .trim()
+            .to_ascii_lowercase();
+        if !low.is_empty()
+            && let Ok(mut g) = state.known_external_lake_tables.write()
+        {
+            g.remove(&low);
+        }
+        if let Ok(mut c) = state.external_lake_tables_cache.lock() {
+            *c = None;
+        }
+    }
+}
+
 fn fetch_registered_lake_external_tables(
     state: &CoordinatorState,
-    shard_id: u32,
-    shard_eps: &[String],
+    shards: &[(u32, Vec<String>)],
     fwd_hdrs: &[(String, String)],
     route_policy: ShardReadRoutePolicy,
 ) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if let Ok((200, resp_bytes)) = dispatch_shard_read_with_policy(
-        state,
-        shard_id,
-        shard_eps,
-        "GET",
-        "/api/v1/lake/external-tables",
-        &[],
-        fwd_hdrs,
-        "lake_external_tables",
-        route_policy.use_readers,
-        route_policy.allow_writer_fallback,
-        route_policy.reader_staleness_bound_ms,
-        1024 * 1024,
-        None,
-        None,
-        None,
-    ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
-        && let Ok(v) = json::parse(resp_str)
-        && let Some(arr) = v.get("tables").and_then(|t| t.as_array())
+    let mut out: HashSet<String> = state
+        .known_external_lake_tables
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    if let Ok(guard) = state.external_lake_tables_cache.lock()
+        && let Some((ref cached, fetched_at)) = *guard
+        && fetched_at.elapsed() < EXTERNAL_LAKE_TABLES_CACHE_TTL
     {
-        for item in arr {
-            if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                let low = name.trim().to_ascii_lowercase();
-                if !low.is_empty() {
-                    out.insert(low);
+        out.extend(cached.iter().cloned());
+        return out;
+    }
+
+    // Probe healthy shards in order so a down shard 0 or caller 403 does not drop known tables.
+    let mut fetched_set: Option<HashSet<String>> = None;
+    for (shard_id, shard_eps) in shards {
+        if let Ok((200, resp_bytes)) = dispatch_shard_read_with_policy(
+            state,
+            *shard_id,
+            shard_eps,
+            "GET",
+            "/api/v1/lake/external-tables",
+            &[],
+            fwd_hdrs,
+            "lake_external_tables",
+            route_policy.use_readers,
+            route_policy.allow_writer_fallback,
+            route_policy.reader_staleness_bound_ms,
+            1024 * 1024,
+            None,
+            None,
+            None,
+        ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+            && let Ok(v) = json::parse(resp_str)
+            && let Some(arr) = v.get("tables").and_then(|t| t.as_array())
+        {
+            let mut set = HashSet::with_capacity(arr.len());
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                    let low = name.trim().to_ascii_lowercase();
+                    if !low.is_empty() {
+                        set.insert(low);
+                    }
                 }
             }
+            fetched_set = Some(set);
+            break;
+        }
+    }
+
+    if let Some(fresh) = fetched_set {
+        if let Ok(mut g) = state.known_external_lake_tables.write() {
+            g.extend(fresh.iter().cloned());
+        }
+        out.extend(fresh.iter().cloned());
+        if let Ok(mut guard) = state.external_lake_tables_cache.lock() {
+            *guard = Some((fresh, Instant::now()));
         }
     }
     out
@@ -5145,9 +5227,13 @@ fn select_reads_only_reference_sources(
                     .trim_matches(|c| c == '`' || c == '"')
                     .trim()
                     .to_ascii_lowercase();
-                bare == "__dual__"
-                    || n.to_ascii_lowercase().starts_with("system.")
-                    || ctes.contains(&bare)
+                // Do NOT treat `__dual__` or `system.*` as reference tables here; tableless and
+                // `system.*` queries (including CTEs over `system.*`) are governed exclusively by
+                // `is_single_shard_metadata_sql` and the node-metadata refusal guard.
+                if bare == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
+                    return false;
+                }
+                ctes.contains(&bare)
                     || broadcast_dims.contains(&bare)
                     || external_lake_tables.contains(&bare)
                     || bare_raw
@@ -12490,6 +12576,7 @@ fn broadcast_write_all_shards(
         }
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
+    note_external_lake_table_mutation(state, &req.method, &req.path, &req.body);
     if let Some((status, resp_body)) = first_ok {
         HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
     } else {
@@ -15346,11 +15433,15 @@ fn select_is_tableless_source(sel: &crate::query::ast::SelectStmt) -> bool {
         && sel.set_ops.is_empty()
 }
 
-/// A SELECT that reads a node-local `system.*` table.
+/// A SELECT that reads a node-local `system.*` table (directly or inside a CTE).
 fn select_is_system_table_source(sel: &crate::query::ast::SelectStmt) -> bool {
     sel.from_raw_name
         .as_deref()
         .is_some_and(|raw| raw.to_ascii_lowercase().starts_with("system."))
+        || sel
+            .ctes
+            .iter()
+            .any(|cte| select_is_system_table_source(&cte.query))
 }
 
 /// A subquery that reads only node-local metadata: the tableless `__dual__` row, or one
@@ -17286,13 +17377,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             .as_ref()
             .is_some_and(|sel| select_mentions_named_table(sel, 0))
     {
-        fetch_registered_lake_external_tables(
-            state,
-            shards[0].0,
-            &shards[0].1,
-            fwd_hdrs,
-            route_policy,
-        )
+        fetch_registered_lake_external_tables(state, &shards, fwd_hdrs, route_policy)
     } else {
         HashSet::new()
     };

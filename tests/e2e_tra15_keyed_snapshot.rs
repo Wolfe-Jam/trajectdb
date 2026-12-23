@@ -441,7 +441,77 @@ fn test_relational_table_insert_update_raft_replay_and_snapshot_convergence() {
         "snapshot follower must converge to exact 11 no-PK rows after replaying post-target_idx log entries"
     );
 
+    // Case C: Multi-op-per-table transaction (`BEGIN` -> 2x UPDATE -> 2x INSERT -> `COMMIT`)
+    // applied via Raft must execute all ops on first apply and skip the entire tx on crash/WAL replay.
+    let pre_tx_idx = post_snap_idx;
+    let _ = run_ddl("BEGIN");
+    let _ = run_ddl("UPDATE counters SET n = n + 1 WHERE id = 1");
+    let _ = run_ddl("UPDATE counters SET n = n + 1 WHERE id = 1");
+    let _ = run_ddl("INSERT INTO events_nopk (val) VALUES (100)");
+    let _ = run_ddl("INSERT INTO events_nopk (val) VALUES (101)");
+    let tx_idx = run_ddl("COMMIT");
+    wait_until(
+        Duration::from_secs(10),
+        "snapshot follower applies multi-op transaction",
+        || {
+            f_snap
+                .shard_status(0)
+                .is_ok_and(|s| s.last_applied >= tx_idx)
+        },
+    );
+    assert_eq!(
+        read_int(&snap_db, "SELECT n FROM counters WHERE id = 1"),
+        13,
+        "multi-op tx must apply both UPDATE n = n + 1 increments (11 -> 13)"
+    );
+    assert_eq!(
+        read_int(&snap_db, "SELECT count(*) FROM events_nopk"),
+        13,
+        "multi-op tx must apply both no-PK INSERTs (11 -> 13)"
+    );
+
+    // Rewind applied_index.state to pre_tx_idx and restart follower to force Raft replay of the tx.
+    let tx_peers = peer_map_for(&nodes, snap_node_id);
     f_snap.stop();
+    drop(snap_db);
+    fs::write(&state_file, format!("applied_index={pre_tx_idx}\n"))
+        .expect("rewind applied_index before multi-op tx");
+
+    let mut restarted3 = None;
+    for _ in 0..40 {
+        match MultiRaftClusterNode::spawn(node_config(snap_node_id, &f_addr, &dir)) {
+            Ok(n) => {
+                restarted3 = Some(n);
+                break;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    let f_tx = restarted3.expect("restart follower for multi-op tx replay");
+    let tx_db = open_db(&dir, snap_node_id);
+    f_tx.add_shard(0, tx_peers, tx_db.clone(), None)
+        .expect("re-attach shard 0 for multi-op tx replay");
+    let after_tx_idx = run_ddl("UPDATE counters SET n = n + 1 WHERE id = 1");
+    wait_until(
+        Duration::from_secs(10),
+        "follower catches up after replaying multi-op tx",
+        || {
+            f_tx.shard_status(0)
+                .is_ok_and(|s| s.last_applied >= after_tx_idx)
+        },
+    );
+    assert_eq!(
+        read_int(&tx_db, "SELECT n FROM counters WHERE id = 1"),
+        14,
+        "replaying multi-op tx must not double-apply UPDATEs (expected 13 + 1 = 14)"
+    );
+    assert_eq!(
+        read_int(&tx_db, "SELECT count(*) FROM events_nopk"),
+        13,
+        "replaying multi-op tx must not duplicate no-PK INSERT rows (expected 13)"
+    );
+
+    f_tx.stop();
     for (i, n) in nodes.iter().enumerate() {
         if i != f_idx {
             n.stop();
