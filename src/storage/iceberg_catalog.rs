@@ -8364,7 +8364,19 @@ pub fn read_iceberg_table_at_target_bounded(
     }
 
     // Decode every DELETE manifest (`content == 1`) and load active Position Delete (`content == 1`)
-    // and Equality Delete (`content == 2`) Parquet files ONCE for the entire scan!
+    // and Equality Delete (`content == 2`) Parquet files that can apply to the surviving data files!
+    let data_norm_paths: Vec<String> = data_files
+        .iter()
+        .map(|df| source.canonical_delete_match_key(&df.file_path))
+        .collect();
+    let data_norm_set: HashSet<&str> = data_norm_paths.iter().map(String::as_str).collect();
+    let min_data_seq = data_files
+        .iter()
+        .map(|df| df.data_sequence_number)
+        .min()
+        .unwrap_or(0);
+    let mut norm_path_cache: HashMap<String, String> = HashMap::new();
+
     let mut cell_bytes_acc = 0usize;
     let mut pos_deletes: Vec<LoadedPositionDeleteFile> = Vec::new();
     let mut eq_deletes: Vec<LoadedEqualityDeleteFile> = Vec::new();
@@ -8383,6 +8395,15 @@ pub fn read_iceberg_table_at_target_bounded(
             };
             let content = del_file.get("content").and_then(|v| v.as_i64()).unwrap_or(0);
             if content != 1 && content != 2 {
+                continue;
+            }
+            let delete_seq = entry
+                .get("sequence_number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(*manifest_seq);
+            if (content == 1 && delete_seq < min_data_seq)
+                || (content == 2 && delete_seq <= min_data_seq)
+            {
                 continue;
             }
             if pos_deletes.len().saturating_add(eq_deletes.len()) >= max_delete_files {
@@ -8408,10 +8429,6 @@ pub fn read_iceberg_table_at_target_bounded(
                         "Iceberg delete manifest entry missing data_file.file_path".into(),
                     )
                 })?;
-            let delete_seq = entry
-                .get("sequence_number")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(*manifest_seq);
 
             if content == 1 {
                 // Position Delete File (`file_path: Utf8` field_id=2147483546, `pos: Int64` field_id=2147483545)
@@ -8440,8 +8457,25 @@ pub fn read_iceberg_table_at_target_bounded(
                     let Some(pos) = r.get("pos").and_then(|v| v.as_i64()) else {
                         continue;
                     };
-                    let norm = source.canonical_delete_match_key(fp);
-                    by_file.entry(norm).or_default().insert(pos);
+                    let norm = if let Some(cached) = norm_path_cache.get(fp) {
+                        cached.as_str()
+                    } else {
+                        let computed = source.canonical_delete_match_key(fp);
+                        norm_path_cache
+                            .entry(fp.to_string())
+                            .or_insert(computed)
+                            .as_str()
+                    };
+                    if !data_norm_set.contains(norm) {
+                        continue;
+                    }
+                    if let Some(set) = by_file.get_mut(norm) {
+                        set.insert(pos);
+                    } else {
+                        let mut set = HashSet::new();
+                        set.insert(pos);
+                        by_file.insert(norm.to_string(), set);
+                    }
                 }
                 pos_deletes.push(LoadedPositionDeleteFile {
                     delete_sequence_number: delete_seq,
@@ -8516,8 +8550,8 @@ pub fn read_iceberg_table_at_target_bounded(
     let mut result_columns: Vec<String> = Vec::new();
     let mut all_rows: Vec<BTreeMap<String, JsonValue>> = Vec::new();
 
-    for df in &data_files {
-        let df_norm_path = source.canonical_delete_match_key(&df.file_path);
+    for (df_idx, df) in data_files.iter().enumerate() {
+        let df_norm_path = &data_norm_paths[df_idx];
 
         // Iceberg v2 spec:
         // - Position deletes apply when `data_sequence_number <= delete_sequence_number`.
@@ -8526,7 +8560,7 @@ pub fn read_iceberg_table_at_target_bounded(
         let applicable_pos: Vec<&HashSet<i64>> = pos_deletes
             .iter()
             .filter(|pd| df.data_sequence_number <= pd.delete_sequence_number)
-            .filter_map(|pd| pd.positions_by_file.get(&df_norm_path))
+            .filter_map(|pd| pd.positions_by_file.get(df_norm_path))
             .collect();
 
         let applicable_eq: Vec<&LoadedEqualityDeleteFile> = eq_deletes

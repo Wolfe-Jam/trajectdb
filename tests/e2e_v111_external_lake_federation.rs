@@ -2175,3 +2175,288 @@ fn test_lake_parquet_and_iceberg_case_distinct_columns() {
         .unwrap();
     assert_eq!(filter_lower.rows, vec![vec![JsonValue::Int(2), JsonValue::Int(20)]]);
 }
+
+#[test]
+fn test_lake_iceberg_many_equality_deletes_and_partition_pruned_deletes() {
+    let tmp = TempDirGuard::new("many_eq_del");
+    let root = tmp.path();
+
+    // Part 1: 100,000-row table keyed by 36-char UUID string + 80 equality-delete files.
+    // Positive control at 5 delete files, then full 80 delete files under default 256 MiB budget.
+    let tbl = root.join("stream_upsert");
+    fs::create_dir_all(tbl.join("data")).unwrap();
+    fs::create_dir_all(tbl.join("metadata")).unwrap();
+
+    let mk_field = |id: i32, name: &str, dt: DataType, nullable: bool| {
+        let mut meta = HashMap::new();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        Field::new(name, dt, nullable).with_metadata(meta)
+    };
+    let n_rows: usize = 100_000;
+    let data_schema = Arc::new(Schema::new(vec![
+        mk_field(1, "uuid_key", DataType::Utf8, false),
+        mk_field(2, "v", DataType::Int64, false),
+    ]));
+    let mut kb = StringBuilder::with_capacity(n_rows, n_rows * 36);
+    let mut vb = Int64Builder::with_capacity(n_rows);
+    for i in 0..n_rows {
+        kb.append_value(format!("00000000-0000-4000-8000-{i:012}"));
+        vb.append_value(i as i64);
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&data_schema),
+        vec![Arc::new(kb.finish()), Arc::new(vb.finish())],
+    )
+    .unwrap();
+    let data_file = tbl.join("data/part-0.parquet");
+    fs::write(&data_file, write_arrow_parquet_bytes(data_schema, &batch)).unwrap();
+
+    let eq_schema = Arc::new(Schema::new(vec![mk_field(1, "uuid_key", DataType::Utf8, false)]));
+    let mf_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"},{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}]}}]}"#;
+    let encode_entry = |seq: i64, content: i32, path: &Path, count: i64, eq_ids: Option<&[i32]>| {
+        let mut d = Vec::new();
+        lake_avro_int(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(100, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(seq, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_str(&format!("file://{}", path.display()), &mut d);
+        lake_avro_str("PARQUET", &mut d);
+        lake_avro_long(count, &mut d);
+        lake_avro_long(fs::metadata(path).unwrap().len() as i64, &mut d);
+        if let Some(ids) = eq_ids {
+            lake_avro_long(1, &mut d);
+            lake_avro_long(ids.len() as i64, &mut d);
+            for &id in ids {
+                lake_avro_int(id, &mut d);
+            }
+            lake_avro_long(0, &mut d);
+        } else {
+            lake_avro_long(0, &mut d);
+        }
+        d
+    };
+
+    let data_mf = tbl.join("metadata/data-m0.avro");
+    fs::write(
+        &data_mf,
+        lake_avro_ocf(mf_schema, &[encode_entry(1, 0, &data_file, n_rows as i64, None)]),
+    )
+    .unwrap();
+
+    let mut del_entries_5 = Vec::new();
+    let mut del_entries_80 = Vec::new();
+    for d_idx in 0..80usize {
+        let mut sb = StringBuilder::new();
+        sb.append_value(format!("00000000-0000-4000-8000-{d_idx:012}"));
+        let b = RecordBatch::try_new(Arc::clone(&eq_schema), vec![Arc::new(sb.finish())]).unwrap();
+        let dp = tbl.join(format!("data/eq-del-{d_idx:03}.parquet"));
+        fs::write(&dp, write_arrow_parquet_bytes(Arc::clone(&eq_schema), &b)).unwrap();
+        let enc = encode_entry((d_idx + 2) as i64, 2, &dp, 1, Some(&[1]));
+        if d_idx < 5 {
+            del_entries_5.push(enc.clone());
+        }
+        del_entries_80.push(enc);
+    }
+
+    let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let encode_ml = |p: &Path, content: i32, seq: i64| {
+        let mut d = Vec::new();
+        lake_avro_str(&format!("file://{}", p.display()), &mut d);
+        lake_avro_long(fs::metadata(p).unwrap().len() as i64, &mut d);
+        lake_avro_int(0, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_long(seq, &mut d);
+        d
+    };
+
+    let del_mf_5 = tbl.join("metadata/del-m5.avro");
+    fs::write(&del_mf_5, lake_avro_ocf(mf_schema, &del_entries_5)).unwrap();
+    let ml_5 = tbl.join("metadata/snap-5.avro");
+    fs::write(
+        &ml_5,
+        lake_avro_ocf(ml_schema, &[encode_ml(&data_mf, 0, 1), encode_ml(&del_mf_5, 1, 6)]),
+    )
+    .unwrap();
+
+    let del_mf_80 = tbl.join("metadata/del-m80.avro");
+    fs::write(&del_mf_80, lake_avro_ocf(mf_schema, &del_entries_80)).unwrap();
+    let ml_80 = tbl.join("metadata/snap-80.avro");
+    fs::write(
+        &ml_80,
+        lake_avro_ocf(ml_schema, &[encode_ml(&data_mf, 0, 1), encode_ml(&del_mf_80, 1, 81)]),
+    )
+    .unwrap();
+
+    let meta_json = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "many-eq-deletes",
+  "location": "file://{}",
+  "last-sequence-number": 81,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"uuid_key","required":true,"type":"string"}},
+    {{"id":2,"name":"v","required":true,"type":"long"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 80,
+  "snapshots": [
+    {{"snapshot-id":5,"sequence-number":6,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}},
+    {{"snapshot-id":80,"sequence-number":81,"timestamp-ms":1750000001000,"manifest-list":"file://{}","schema-id":0}}
+  ]
+}}"#,
+        tbl.display(),
+        ml_5.display(),
+        ml_80.display()
+    );
+    fs::write(tbl.join("metadata/v1.metadata.json"), &meta_json).unwrap();
+    fs::write(tbl.join("metadata/version-hint.text"), "1").unwrap();
+
+    let scanner = ExternalIcebergScanner::new(ExternalAccessPolicy::with_local_root(root));
+    let loc = tbl.to_string_lossy().to_string();
+
+    // Positive control: 5 equality-delete files succeeds with 99,995 rows.
+    let res_5 = scanner
+        .scan(
+            &loc,
+            &ExternalTimeTravel::SnapshotId(5),
+            &ExternalScanOptions::full().with_projection(["v"]),
+        )
+        .expect("5 equality-delete files must succeed");
+    assert_eq!(res_5.rows.len(), n_rows - 5);
+    assert_eq!(res_5.stats.rows_deleted, 5);
+
+    // 80 equality-delete files must also succeed within default 256 MiB cell budget.
+    let res_80 = scanner
+        .scan_latest(&loc, &ExternalScanOptions::full().with_projection(["v"]))
+        .expect("80 equality-delete files must not exhaust cell budget");
+    assert_eq!(res_80.rows.len(), n_rows - 80);
+    assert_eq!(res_80.stats.rows_deleted, 80);
+
+    // Part 2: Partition-pruned delete skipping — deletes in pruned partition must not be loaded.
+    let ptbl = root.join("part_prune_del");
+    fs::create_dir_all(ptbl.join("data")).unwrap();
+    fs::create_dir_all(ptbl.join("metadata")).unwrap();
+    let pschema = Arc::new(Schema::new(vec![
+        mk_field(1, "id", DataType::Int64, false),
+        mk_field(2, "day", DataType::Utf8, false),
+    ]));
+    let mk_part_batch = |day: &str| {
+        RecordBatch::try_new(
+            Arc::clone(&pschema),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1i64, 2])),
+                Arc::new(arrow_array::StringArray::from(vec![day, day])),
+            ],
+        )
+        .unwrap()
+    };
+    let d_old = ptbl.join("data/old.parquet");
+    let d_new = ptbl.join("data/new.parquet");
+    fs::write(&d_old, write_arrow_parquet_bytes(Arc::clone(&pschema), &mk_part_batch("2026-12-01"))).unwrap();
+    fs::write(&d_new, write_arrow_parquet_bytes(Arc::clone(&pschema), &mk_part_batch("2026-12-02"))).unwrap();
+
+    let eq_id_schema = Arc::new(Schema::new(vec![mk_field(1, "id", DataType::Int64, false)]));
+    let eq_old = ptbl.join("data/eq_old.parquet");
+    fs::write(
+        &eq_old,
+        write_arrow_parquet_bytes(
+            Arc::clone(&eq_id_schema),
+            &RecordBatch::try_new(eq_id_schema, vec![Arc::new(arrow_array::Int64Array::from(vec![1i64]))]).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let pmf_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"partition","type":{"type":"record","name":"r102","fields":[{"name":"day","type":["null","string"]}]}},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"},{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}]}}]}"#;
+    let enc_p = |seq: i64, content: i32, path: &Path, day: &str, eq_ids: Option<&[i32]>| {
+        let mut d = Vec::new();
+        lake_avro_int(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(seq, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_str(&format!("file://{}", path.display()), &mut d);
+        lake_avro_str("PARQUET", &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_str(day, &mut d);
+        lake_avro_long(2, &mut d);
+        lake_avro_long(fs::metadata(path).unwrap().len() as i64, &mut d);
+        if let Some(ids) = eq_ids {
+            lake_avro_long(1, &mut d);
+            lake_avro_long(ids.len() as i64, &mut d);
+            for &id in ids {
+                lake_avro_int(id, &mut d);
+            }
+            lake_avro_long(0, &mut d);
+        } else {
+            lake_avro_long(0, &mut d);
+        }
+        d
+    };
+    let p_data_mf = ptbl.join("metadata/p-data.avro");
+    fs::write(
+        &p_data_mf,
+        lake_avro_ocf(
+            pmf_schema,
+            &[
+                enc_p(1, 0, &d_old, "2026-12-01", None),
+                enc_p(1, 0, &d_new, "2026-12-02", None),
+            ],
+        ),
+    )
+    .unwrap();
+    let p_del_mf = ptbl.join("metadata/p-del.avro");
+    fs::write(&p_del_mf, lake_avro_ocf(pmf_schema, &[enc_p(2, 2, &eq_old, "2026-12-01", Some(&[1]))])).unwrap();
+    let p_ml = ptbl.join("metadata/p-snap.avro");
+    fs::write(&p_ml, lake_avro_ocf(ml_schema, &[encode_ml(&p_data_mf, 0, 1), encode_ml(&p_del_mf, 1, 2)])).unwrap();
+    let p_meta = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "part-prune-del",
+  "location": "file://{}",
+  "last-sequence-number": 2,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"day","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[
+    {{"name":"day","transform":"identity","source-id":2,"field-id":1000}}
+  ]}}],
+  "current-snapshot-id": 1,
+  "snapshots": [{{"snapshot-id":1,"sequence-number":2,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        ptbl.display(),
+        p_ml.display()
+    );
+    fs::write(ptbl.join("metadata/v1.metadata.json"), p_meta).unwrap();
+    fs::write(ptbl.join("metadata/version-hint.text"), "1").unwrap();
+
+    let only_new = scanner
+        .scan_latest(
+            ptbl.to_str().unwrap(),
+            &ExternalScanOptions::full()
+                .with_predicate(ExternalPredicate::Eq("day".into(), JsonValue::String("2026-12-02".into()))),
+        )
+        .unwrap();
+    assert_eq!(only_new.rows.len(), 2);
+    assert_eq!(
+        only_new.stats.delete_files_applied, 0,
+        "delete files from pruned partitions must be skipped before loading"
+    );
+
+    let only_old = scanner
+        .scan_latest(
+            ptbl.to_str().unwrap(),
+            &ExternalScanOptions::full()
+                .with_predicate(ExternalPredicate::Eq("day".into(), JsonValue::String("2026-12-01".into()))),
+        )
+        .unwrap();
+    assert_eq!(only_old.rows.len(), 1);
+    assert_eq!(only_old.stats.delete_files_applied, 1);
+}

@@ -5290,43 +5290,48 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         })
         .collect();
 
-    // Pre-plan equality delete column lookups.
-    struct EqDeleteEvalPlan<'a> {
+    // Pre-plan equality delete column lookups, grouped by distinct key-column signature so each
+    // surviving row extracts each key tuple at most once even across dozens of delete files.
+    struct EqDeleteKeyGroup<'a> {
         col_indices: Vec<Option<usize>>,
-        fallbacks: Vec<JsonValue>,
-        del_set: &'a HashSet<Vec<CanonicalScalarKey>>,
+        fallbacks: Vec<CanonicalScalarKey>,
+        del_sets: Vec<&'a HashSet<Vec<CanonicalScalarKey>>>,
     }
-    let eq_plans: Vec<EqDeleteEvalPlan<'_>> = applicable_eq_deletes
-        .iter()
-        .map(|ed| {
-            let mut col_indices = Vec::with_capacity(ed.key_columns.len());
-            let mut fallback_vals = Vec::with_capacity(ed.key_columns.len());
-            for kc in &ed.key_columns {
-                if let Some(bci) = batch_col_lookup.get(kc) {
-                    col_indices.push(Some(bci));
-                    fallback_vals.push(JsonValue::Null);
-                } else {
-                    col_indices.push(None);
-                    let pv = partitions
-                        .get(kc)
-                        .or_else(|| {
-                            partitions
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(kc))
-                                .map(|(_, v)| v)
-                        })
-                        .cloned()
-                        .unwrap_or(JsonValue::Null);
-                    fallback_vals.push(pv);
-                }
+    let mut eq_groups: Vec<EqDeleteKeyGroup<'_>> = Vec::new();
+    for ed in applicable_eq_deletes {
+        let mut col_indices = Vec::with_capacity(ed.key_columns.len());
+        let mut fallback_keys = Vec::with_capacity(ed.key_columns.len());
+        for kc in &ed.key_columns {
+            if let Some(bci) = batch_col_lookup.get(kc) {
+                col_indices.push(Some(bci));
+                fallback_keys.push(CanonicalScalarKey::Null);
+            } else {
+                col_indices.push(None);
+                let pv = partitions
+                    .get(kc)
+                    .or_else(|| {
+                        partitions
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(kc))
+                            .map(|(_, v)| v)
+                    })
+                    .unwrap_or(&JsonValue::Null);
+                fallback_keys.push(CanonicalScalarKey::from_json(pv));
             }
-            EqDeleteEvalPlan {
+        }
+        if let Some(group) = eq_groups
+            .iter_mut()
+            .find(|g| g.col_indices == col_indices && g.fallbacks == fallback_keys)
+        {
+            group.del_sets.push(&ed.deleted_keys);
+        } else {
+            eq_groups.push(EqDeleteKeyGroup {
                 col_indices,
-                fallbacks: fallback_vals,
-                del_set: &ed.deleted_keys,
-            }
-        })
-        .collect();
+                fallbacks: fallback_keys,
+                del_sets: vec![&ed.deleted_keys],
+            });
+        }
+    }
 
     // RT4-P1-9: Check projected column-chunk `uncompressed_size()` against `policy.max_cell_bytes`
     // BEFORE building the batch reader (blocks Parquet zip-bombs prior to decompression!), and
@@ -5510,23 +5515,27 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 continue;
             }
 
-            if !eq_plans.is_empty() {
+            if !eq_groups.is_empty() {
+                // Lookup keys live only in `eq_key_scratch` for this row; the batch's Arrow memory
+                // was already charged to `cell_bytes_acc` above, so bound each temporary lookup
+                // key per row instead of accumulating across all rows and delete files.
                 let mut eq_deleted = false;
-                for plan in &eq_plans {
+                for group in &eq_groups {
                     eq_key_scratch.clear();
-                    for (ci, bci_opt) in plan.col_indices.iter().enumerate() {
+                    let mut eq_row_bytes = 0usize;
+                    for (ci, bci_opt) in group.col_indices.iter().enumerate() {
                         let key = match bci_opt {
                             Some(bci) => CanonicalScalarKey::from_arrow_cell(
                                 batch.column(*bci).as_ref(),
                                 r,
-                                cell_bytes_acc,
+                                &mut eq_row_bytes,
                                 policy.max_cell_bytes,
                             )?,
-                            None => CanonicalScalarKey::from_json(&plan.fallbacks[ci]),
+                            None => group.fallbacks[ci].clone(),
                         };
                         eq_key_scratch.push(key);
                     }
-                    if plan.del_set.contains(&eq_key_scratch) {
+                    if group.del_sets.iter().any(|s| s.contains(&eq_key_scratch)) {
                         eq_deleted = true;
                         break;
                     }
@@ -5862,7 +5871,9 @@ impl ExternalIcebergScanner {
             });
         }
 
-        // 3. Load active Position Delete (`content = 1`) and Equality Delete (`content = 2`) files!
+        // 3. Load active Position Delete (`content = 1`) and Equality Delete (`content = 2`) files
+        //    that can apply to at least one surviving data file (sequence number, partition tuple,
+        //    and single-file path bounds), caching normalized position-delete paths per distinct string!
         struct LoadedPosDeletes {
             delete_seq: i64,
             positions_by_file: HashMap<String, HashSet<i64>>,
@@ -5874,6 +5885,13 @@ impl ExternalIcebergScanner {
             is_unpartitioned: bool,
             delete_set: ActiveEqualityDeleteSet,
         }
+
+        let active_norm_paths: Vec<String> = active_data_files
+            .iter()
+            .map(|df| domain.canonical_delete_match_key(&df.file_path))
+            .collect();
+        let active_norm_set: HashSet<&str> = active_norm_paths.iter().map(String::as_str).collect();
+        let mut norm_path_cache: HashMap<String, String> = HashMap::new();
 
         let mut pos_deletes: Vec<LoadedPosDeletes> = Vec::new();
         let mut eq_deletes: Vec<LoadedEqDeletes> = Vec::new();
@@ -5897,6 +5915,54 @@ impl ExternalIcebergScanner {
                 {
                     continue;
                 }
+                let delete_seq = entry
+                    .get("sequence_number")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(*manifest_seq);
+                let del_spec_id = del_file
+                    .get("spec_id")
+                    .or_else(|| entry.get("partition_spec_id"))
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32)
+                    .unwrap_or(*manifest_spec_id);
+                let del_partition_tuple = extract_canonical_partition_tuple(del_file);
+                let is_unpartitioned = partition_specs
+                    .get(&del_spec_id)
+                    .map(|s| s.is_unpartitioned)
+                    .unwrap_or_else(|| del_partition_tuple.is_empty());
+
+                // Skip delete files that cannot apply to any surviving data file before I/O or decoding.
+                if content == ICEBERG_CONTENT_EQUALITY_DELETES {
+                    let applies_any = active_data_files.iter().any(|df| {
+                        df.data_sequence_number < delete_seq
+                            && (is_unpartitioned
+                                || (df.partition_spec_id == del_spec_id
+                                    && df.partition_tuple == del_partition_tuple))
+                    });
+                    if !applies_any {
+                        continue;
+                    }
+                } else {
+                    let applies_any = active_data_files.iter().any(|df| {
+                        df.data_sequence_number <= delete_seq
+                            && (is_unpartitioned
+                                || del_partition_tuple.is_empty()
+                                || (df.partition_spec_id == del_spec_id
+                                    && df.partition_tuple == del_partition_tuple))
+                    });
+                    if !applies_any {
+                        continue;
+                    }
+                    if let Some(single_target) = extract_single_pos_delete_target_path(del_file) {
+                        let norm = norm_path_cache
+                            .entry(single_target)
+                            .or_insert_with_key(|k| domain.canonical_delete_match_key(k));
+                        if !active_norm_set.contains(norm.as_str()) {
+                            continue;
+                        }
+                    }
+                }
+
                 if pos_deletes.len().saturating_add(eq_deletes.len()) >= max_delete_files {
                     return Err(DbError::PayloadTooLarge(format!(
                         "Iceberg snapshot exceeds {max_delete_files} delete file cap"
@@ -5918,22 +5984,12 @@ impl ExternalIcebergScanner {
                     .ok_or_else(|| {
                         DbError::Corruption("Iceberg delete entry missing file_path".into())
                     })?;
-                let delete_seq = entry
-                    .get("sequence_number")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(*manifest_seq);
                 let del_size = del_file
                     .get("file_size_in_bytes")
                     .and_then(|v| v.as_i64())
                     .filter(|&n| n > 0)
                     .map(|n| n as u64)
                     .unwrap_or(0);
-                let del_spec_id = del_file
-                    .get("spec_id")
-                    .or_else(|| entry.get("partition_spec_id"))
-                    .and_then(|v| v.as_i64())
-                    .map(|x| x as i32)
-                    .unwrap_or(*manifest_spec_id);
 
                 if content == ICEBERG_CONTENT_POSITION_DELETES {
                     let mut pos_id_map = HashMap::with_capacity(2);
@@ -5977,8 +6033,25 @@ impl ExternalIcebergScanner {
                         let Some(pos) = row.get(pos_idx).and_then(|v| v.as_i64()) else {
                             continue;
                         };
-                        let norm = domain.canonical_delete_match_key(fp);
-                        by_file.entry(norm).or_default().insert(pos);
+                        let norm = if let Some(cached) = norm_path_cache.get(fp) {
+                            cached.as_str()
+                        } else {
+                            let computed = domain.canonical_delete_match_key(fp);
+                            norm_path_cache
+                                .entry(fp.to_string())
+                                .or_insert(computed)
+                                .as_str()
+                        };
+                        if !active_norm_set.contains(norm) {
+                            continue;
+                        }
+                        if let Some(set) = by_file.get_mut(norm) {
+                            set.insert(pos);
+                        } else {
+                            let mut set = HashSet::new();
+                            set.insert(pos);
+                            by_file.insert(norm.to_string(), set);
+                        }
                     }
                     stats.delete_files_applied += 1;
                     pos_deletes.push(LoadedPosDeletes {
@@ -6053,12 +6126,6 @@ impl ExternalIcebergScanner {
                         deleted_keys.insert(tuple);
                     }
 
-                    let del_partition_tuple = extract_canonical_partition_tuple(del_file);
-                    let is_unpartitioned = partition_specs
-                        .get(&del_spec_id)
-                        .map(|s| s.is_unpartitioned)
-                        .unwrap_or_else(|| del_partition_tuple.is_empty());
-
                     stats.delete_files_applied += 1;
                     eq_deletes.push(LoadedEqDeletes {
                         delete_seq,
@@ -6097,18 +6164,18 @@ impl ExternalIcebergScanner {
         };
         let mut all_rows: Vec<Vec<JsonValue>> = Vec::new();
 
-        for df in &active_data_files {
+        for (df_idx, df) in active_data_files.iter().enumerate() {
             if let Some(lim) = options.limit
                 && all_rows.len() >= lim
             {
                 break;
             }
-            let norm_path = domain.canonical_delete_match_key(&df.file_path);
+            let norm_path = &active_norm_paths[df_idx];
 
             let applicable_pos: Vec<&HashSet<i64>> = pos_deletes
                 .iter()
                 .filter(|pd| df.data_sequence_number <= pd.delete_seq)
-                .filter_map(|pd| pd.positions_by_file.get(&norm_path))
+                .filter_map(|pd| pd.positions_by_file.get(norm_path))
                 .collect();
 
             // Strict `<` ordering AND partition tuple scoping per Apache Iceberg v2 spec (RT4-P0-11)!
@@ -7017,6 +7084,31 @@ fn extract_canonical_partition_tuple(df: &JsonValue) -> Vec<(String, CanonicalSc
     obj.iter()
         .map(|(k, v)| (k.clone(), CanonicalScalarKey::from_json(v)))
         .collect()
+}
+
+/// If a position-delete manifest entry carries identical UTF-8 `lower_bounds` and `upper_bounds`
+/// for the `file_path` field (`2147483546`), return that single target path so deletes targeting
+/// only pruned data files can be skipped before opening the delete Parquet file.
+fn extract_single_pos_delete_target_path(del_file: &JsonValue) -> Option<String> {
+    fn bound_str(bounds: &JsonValue, field_id: i64) -> Option<&str> {
+        if let Some(arr) = bounds.as_array() {
+            for entry in arr {
+                if entry.get("key").and_then(|v| v.as_i64()) == Some(field_id) {
+                    return entry.get("value").and_then(|v| v.as_str());
+                }
+            }
+        } else if let Some(obj) = bounds.as_object() {
+            return obj.get(&field_id.to_string()).and_then(|v| v.as_str());
+        }
+        None
+    }
+    let lo = bound_str(del_file.get("lower_bounds")?, i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID))?;
+    let hi = bound_str(del_file.get("upper_bounds")?, i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID))?;
+    if !lo.is_empty() && lo == hi {
+        Some(lo.to_string())
+    } else {
+        None
+    }
 }
 
 /// RT4-P0-14 & RT4-P0-11: Parse Iceberg `partition-specs` from `metadata.json` so partition
