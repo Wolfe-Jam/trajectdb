@@ -1,0 +1,339 @@
+name: Publish Public Packages (Docker Hub, PyPI, npm)
+
+# Manual public registry distribution for already-released TrajectDB tags:
+# - Docker Hub: mirrors the verified multi-arch (linux/amd64, linux/arm64) GHCR image manifest
+#   to docker.io/futureagi/trajectdb:<tag> and :latest via `docker buildx imagetools create`.
+# - PyPI: builds sdk/python wheel & sdist from the exact release tag and publishes `trajectdb`
+#   via OIDC Trusted Publishing (or optional PYPI_API_TOKEN fallback).
+# - npm: builds `@future-agi/trajectdb` from the release tag and repackages the verified
+#   `trajectdb-wasm-<tag>.tar.gz` release asset for `@future-agi/trajectdb-edge`, publishing
+#   both to https://registry.npmjs.org with `--access public --provenance` via OIDC Trusted
+#   Publishing (or optional NPM_TOKEN fallback).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish (e.g. v1.13.0)"
+        required: true
+        type: string
+      targets:
+        description: "Target public registries to publish"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - dockerhub
+          - pypi
+          - npm
+      dry_run:
+        description: "Validate, pack, and preview without pushing to public registries"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-packages-${{ inputs.tag }}-${{ inputs.targets }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Validate semver tag format and existence on origin
+        id: check
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: tag must match ^v[0-9]+\\.[0-9]+\\.[0-9]+$ (got: '$TAG')" >&2
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+            echo "ERROR: release tag '${TAG}' does not exist on origin" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verified release tag ${TAG} (version ${VERSION})"
+
+  publish-dockerhub:
+    name: Docker Hub Mirror (futureagi/trajectdb)
+    needs: [validate]
+    if: ${{ inputs.targets == 'all' || inputs.targets == 'dockerhub' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      SOURCE_REGISTRY: "ghcr.io"
+      SOURCE_IMAGE: "future-agi/trajectdb"
+      DOCKERHUB_REPO: "docker.io/futureagi/trajectdb"
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Check Docker Hub credentials availability
+        id: creds
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "has_creds=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_creds=false" >> "$GITHUB_OUTPUT"
+            if [ "${DRY_RUN}" != "true" ]; then
+              echo "ERROR: DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets are not available to this repository." >&2
+              echo "Grant the future-agi org secrets visibility to future-agi/trajectdb in GitHub Org Settings -> Secrets and variables -> Actions." >&2
+              exit 1
+            fi
+            echo "NOTICE: DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not set; continuing in dry_run mode."
+          fi
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        if: ${{ steps.creds.outputs.has_creds == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Verify multi-arch source manifest and mirror to Docker Hub
+        run: |
+          set -euo pipefail
+          SOURCE_REF="${SOURCE_REGISTRY}/${SOURCE_IMAGE}:${TAG}"
+          echo "==> Inspecting source manifest: ${SOURCE_REF}"
+          MANIFEST="$(docker buildx imagetools inspect "$SOURCE_REF")"
+          printf '%s\n' "$MANIFEST"
+          for plat in "linux/amd64" "linux/arm64"; do
+            if ! printf '%s\n' "$MANIFEST" | grep -q "$plat"; then
+              echo "ERROR: source manifest ${SOURCE_REF} is missing required platform ${plat}" >&2
+              exit 1
+            fi
+          done
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "==> [DRY-RUN] Previewing Docker Hub multi-arch mirror:"
+            docker buildx imagetools create --dry-run \
+              -t "${DOCKERHUB_REPO}:${TAG}" \
+              -t "${DOCKERHUB_REPO}:latest" \
+              "$SOURCE_REF"
+          else
+            echo "==> Publishing multi-arch manifest to ${DOCKERHUB_REPO}:${TAG} and :latest"
+            docker buildx imagetools create \
+              -t "${DOCKERHUB_REPO}:${TAG}" \
+              -t "${DOCKERHUB_REPO}:latest" \
+              "$SOURCE_REF"
+            echo "==> Verifying published Docker Hub manifest:"
+            docker buildx imagetools inspect "${DOCKERHUB_REPO}:${TAG}"
+          fi
+
+  publish-pypi:
+    name: PyPI Package (trajectdb)
+    needs: [validate]
+    if: ${{ inputs.targets == 'all' || inputs.targets == 'pypi' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install build & twine
+        run: python3 -m pip install --upgrade pip build twine
+
+      - name: Build & verify Python SDK wheel and sdist
+        working-directory: sdk/python
+        run: |
+          set -euo pipefail
+          rm -rf dist build *.egg-info
+          python3 -m build
+          twine check dist/*
+          ls -lh dist/
+          test -f "dist/trajectdb-${EXPECTED_VERSION}-py3-none-any.whl"
+          test -f "dist/trajectdb-${EXPECTED_VERSION}.tar.gz"
+
+      - name: Upload Python SDK build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: publish-pypi-${{ needs.validate.outputs.tag }}
+          if-no-files-found: error
+          path: sdk/python/dist/*
+          retention-days: 14
+
+      - name: Publish trajectdb to PyPI (OIDC Trusted Publishing or PYPI_API_TOKEN)
+        if: ${{ !inputs.dry_run }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: sdk/python/dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: false
+
+  publish-npm:
+    name: npm Packages (@future-agi/trajectdb & @future-agi/trajectdb-edge)
+    needs: [validate]
+    if: ${{ inputs.targets == 'all' || inputs.targets == 'npm' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Upgrade npm CLI for OIDC Trusted Publishing support
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Build & pack @future-agi/trajectdb (TypeScript SDK)
+        working-directory: sdk/typescript
+        run: |
+          set -euo pipefail
+          npm install --no-save typescript@5.8.2 @types/node@22
+          npx tsc --project tsconfig.json
+
+          TS_STAGE="${RUNNER_TEMP}/npm-ts-pkg"
+          TARBALL_DIR="${RUNNER_TEMP}/npm-tarballs"
+          rm -rf "$TS_STAGE"
+          mkdir -p "$TS_STAGE" "$TARBALL_DIR"
+          cp -R package.json trajectdb.ts README.md dist scripts "$TS_STAGE/"
+          if [ -f ../../LICENSE ] && [ ! -f "$TS_STAGE/LICENSE" ]; then
+            cp ../../LICENSE "$TS_STAGE/LICENSE"
+          fi
+
+          # Normalize publishConfig to public npmjs.org so tags cut before this PR publish cleanly.
+          node - "$TS_STAGE/package.json" "$EXPECTED_VERSION" <<'JS'
+          const fs = require("node:fs");
+          const [pkgPath, expectedVersion] = process.argv.slice(2);
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+          if (pkg.name !== "@future-agi/trajectdb") {
+            throw new Error(`Expected package name @future-agi/trajectdb, got ${pkg.name}`);
+          }
+          if (pkg.version !== expectedVersion) {
+            throw new Error(`Expected version ${expectedVersion}, got ${pkg.version}`);
+          }
+          pkg.publishConfig = { access: "public" };
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+          JS
+
+          (cd "$TS_STAGE" && npm pack --pack-destination "$TARBALL_DIR")
+
+      - name: Download, checksum-verify & pack @future-agi/trajectdb-edge (WASM SDK)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          WASM_DL="${RUNNER_TEMP}/wasm-dl"
+          WASM_STAGE="${RUNNER_TEMP}/npm-wasm-pkg"
+          TARBALL_DIR="${RUNNER_TEMP}/npm-tarballs"
+          WASM_ARCHIVE="trajectdb-wasm-${TAG}.tar.gz"
+
+          rm -rf "$WASM_DL" "$WASM_STAGE"
+          mkdir -p "$WASM_DL" "$WASM_STAGE" "$TARBALL_DIR"
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$WASM_ARCHIVE" \
+            --pattern "SHA256SUMS.txt" \
+            --dir "$WASM_DL"
+
+          (
+            cd "$WASM_DL"
+            grep " ${WASM_ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -
+          )
+
+          tar -xzf "${WASM_DL}/${WASM_ARCHIVE}" -C "$WASM_STAGE"
+
+          for req in trajectdb.wasm trajectdb_wasm.mjs trajectdb_wasm.d.ts package.json README.md LICENSE; do
+            if [ ! -f "${WASM_STAGE}/${req}" ]; then
+              echo "ERROR: ${WASM_ARCHIVE} is missing required file '${req}'" >&2
+              exit 1
+            fi
+          done
+
+          node - "$WASM_STAGE/package.json" "$EXPECTED_VERSION" <<'JS'
+          const fs = require("node:fs");
+          const [pkgPath, expectedVersion] = process.argv.slice(2);
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+          if (pkg.name !== "@future-agi/trajectdb-edge") {
+            throw new Error(`Expected package name @future-agi/trajectdb-edge, got ${pkg.name}`);
+          }
+          if (pkg.version !== expectedVersion) {
+            throw new Error(`Expected version ${expectedVersion}, got ${pkg.version}`);
+          }
+          if (pkg.publishConfig?.access !== "public") {
+            throw new Error(`Expected publishConfig.access=public, got ${pkg.publishConfig?.access}`);
+          }
+          JS
+
+          (cd "$WASM_STAGE" && npm pack --pack-destination "$TARBALL_DIR")
+
+      - name: Inspect packed npm tarballs
+        run: |
+          set -euo pipefail
+          ls -lh "${RUNNER_TEMP}/npm-tarballs/"
+          for tgz in "${RUNNER_TEMP}/npm-tarballs/"*.tgz; do
+            echo "=== Contents of $(basename "$tgz") ==="
+            tar -tzf "$tgz"
+          done
+
+      - name: Publish both npm tarballs to registry.npmjs.org
+        if: ${{ !inputs.dry_run }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN_PRESENT: ${{ secrets.NPM_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${NPM_TOKEN_PRESENT}" != "true" ]; then
+            # Remove empty token entry written by setup-node so npm OIDC Trusted Publishing activates cleanly.
+            npm config delete //registry.npmjs.org/:_authToken || true
+            unset NODE_AUTH_TOKEN
+          fi
+          for tgz in "${RUNNER_TEMP}/npm-tarballs/"*.tgz; do
+            echo "==> Publishing $(basename "$tgz") to https://registry.npmjs.org (--access public --provenance)"
+            npm publish "$tgz" --registry https://registry.npmjs.org --access public --provenance
+          done
