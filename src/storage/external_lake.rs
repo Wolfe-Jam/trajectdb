@@ -785,9 +785,12 @@ fn validate_raw_uri_chars(s: &str, label: &str) -> Result<()> {
             "{label} cannot contain backslashes"
         )));
     }
-    // Block percent-encoded traversal / null-byte smuggling (%2e, %2f, %5c, %00).
+    // Paths and object keys are used literally (never percent-decoded before filesystem or
+    // object-store access), and `..` segments are rejected separately; keep rejecting `%00`
+    // and `%2e` while permitting literal `%2f`/`%5c` sequences emitted by Iceberg/Hive writers
+    // for partition values containing slashes or backslashes.
     let lower = trimmed.to_ascii_lowercase();
-    for bad in ["%00", "%2e", "%2f", "%5c"] {
+    for bad in ["%00", "%2e"] {
         if lower.contains(bad) {
             return Err(DbError::InvalidArgument(format!(
                 "{label} contains forbidden percent-encoded sequence '{bad}'"

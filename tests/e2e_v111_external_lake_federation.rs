@@ -2460,3 +2460,181 @@ fn test_lake_iceberg_many_equality_deletes_and_partition_pruned_deletes() {
     assert_eq!(only_old.rows.len(), 1);
     assert_eq!(only_old.stats.delete_files_applied, 1);
 }
+
+#[test]
+fn test_lake_iceberg_and_parquet_percent_encoded_slash_paths() {
+    let tmp = TempDirGuard::new("pct_encoded_paths");
+    let root = tmp.path();
+
+    // Local Iceberg table with `%2F` and `%5C` in partition directory paths.
+    let tbl = root.join("runs");
+    let dir_slash = tbl.join("data/model=openai%2Fgpt-4o");
+    let dir_bslash = tbl.join("data/model=win%5Cmodel");
+    fs::create_dir_all(&dir_slash).unwrap();
+    fs::create_dir_all(&dir_bslash).unwrap();
+    fs::create_dir_all(tbl.join("metadata")).unwrap();
+
+    let mk_field = |id: i32, name: &str, dt: DataType| {
+        let mut meta = HashMap::new();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        Field::new(name, dt, false).with_metadata(meta)
+    };
+    let schema = Arc::new(Schema::new(vec![
+        mk_field(1, "id", DataType::Int64),
+        mk_field(2, "model", DataType::Utf8),
+    ]));
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1i64, 2])),
+            Arc::new(arrow_array::StringArray::from(vec!["openai/gpt-4o", "openai/gpt-4o"])),
+        ],
+    )
+    .unwrap();
+    let b2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![3i64])),
+            Arc::new(arrow_array::StringArray::from(vec![r"win\model"])),
+        ],
+    )
+    .unwrap();
+    let p1 = dir_slash.join("00000-0.parquet");
+    let p2 = dir_bslash.join("00001-0.parquet");
+    let p1_bytes = write_arrow_parquet_bytes(Arc::clone(&schema), &b1);
+    let p2_bytes = write_arrow_parquet_bytes(schema, &b2);
+    fs::write(&p1, &p1_bytes).unwrap();
+    fs::write(&p2, &p2_bytes).unwrap();
+
+    let mf_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"}]}}]}"#;
+    let enc = |uri: &str, cnt: i64, sz: i64| {
+        let mut d = Vec::new();
+        lake_avro_int(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_int(0, &mut d);
+        lake_avro_str(uri, &mut d);
+        lake_avro_str("PARQUET", &mut d);
+        lake_avro_long(cnt, &mut d);
+        lake_avro_long(sz, &mut d);
+        d
+    };
+    let mf_path = tbl.join("metadata/m0.avro");
+    fs::write(
+        &mf_path,
+        lake_avro_ocf(
+            mf_schema,
+            &[
+                enc(&format!("file://{}", p1.display()), 2, p1_bytes.len() as i64),
+                enc(&format!("file://{}", p2.display()), 1, p2_bytes.len() as i64),
+            ],
+        ),
+    )
+    .unwrap();
+    let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let mut ml_e = Vec::new();
+    lake_avro_str(&format!("file://{}", mf_path.display()), &mut ml_e);
+    lake_avro_long(fs::metadata(&mf_path).unwrap().len() as i64, &mut ml_e);
+    lake_avro_int(0, &mut ml_e);
+    lake_avro_int(0, &mut ml_e);
+    lake_avro_long(1, &mut ml_e);
+    let ml_path = tbl.join("metadata/snap-1.avro");
+    fs::write(&ml_path, lake_avro_ocf(ml_schema, &[ml_e])).unwrap();
+    let meta = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "pct-encoded-local",
+  "location": "file://{}",
+  "last-sequence-number": 1,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"model","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 1,
+  "snapshots": [{{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        tbl.display(),
+        ml_path.display()
+    );
+    fs::write(tbl.join("metadata/v1.metadata.json"), &meta).unwrap();
+
+    // Remote S3 Iceberg + direct parquet() location with `%2F` and `%5C`.
+    let mem_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    mem_store
+        .put("runs/data/model=openai%2Fgpt-4o/00000-0.parquet", &p1_bytes)
+        .unwrap();
+    mem_store
+        .put("runs/data/model=win%5Cmodel/00001-0.parquet", &p2_bytes)
+        .unwrap();
+    let r_mf = lake_avro_ocf(
+        mf_schema,
+        &[
+            enc("s3://lake/runs/data/model=openai%2Fgpt-4o/00000-0.parquet", 2, p1_bytes.len() as i64),
+            enc("s3://lake/runs/data/model=win%5Cmodel/00001-0.parquet", 1, p2_bytes.len() as i64),
+        ],
+    );
+    mem_store.put("runs/metadata/m0.avro", &r_mf).unwrap();
+    let mut r_ml_e = Vec::new();
+    lake_avro_str("s3://lake/runs/metadata/m0.avro", &mut r_ml_e);
+    lake_avro_long(r_mf.len() as i64, &mut r_ml_e);
+    lake_avro_int(0, &mut r_ml_e);
+    lake_avro_int(0, &mut r_ml_e);
+    lake_avro_long(1, &mut r_ml_e);
+    let r_ml = lake_avro_ocf(ml_schema, &[r_ml_e]);
+    mem_store.put("runs/metadata/snap-1.avro", &r_ml).unwrap();
+    let r_meta = r#"{
+  "format-version": 2,
+  "table-uuid": "pct-encoded-remote",
+  "location": "s3://lake/runs",
+  "last-sequence-number": 1,
+  "current-schema-id": 0,
+  "schemas": [{"type":"struct","schema-id":0,"fields":[
+    {"id":1,"name":"id","required":true,"type":"long"},
+    {"id":2,"name":"model","required":true,"type":"string"}
+  ]}],
+  "default-spec-id": 0,
+  "partition-specs": [{"spec-id":0,"fields":[]}],
+  "current-snapshot-id": 1,
+  "snapshots": [{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1750000000000,"manifest-list":"s3://lake/runs/metadata/snap-1.avro","schema-id":0}]
+}"#;
+    mem_store
+        .put("runs/metadata/v1.metadata.json", r_meta.as_bytes())
+        .unwrap();
+
+    let policy = ExternalAccessPolicy::with_local_root(root)
+        .mount_s3_bucket("lake", Arc::clone(&mem_store));
+
+    // Positive control: `..`, `%2e%2e`, and `%00` remain strictly rejected.
+    for bad in [
+        "s3://lake/%2e%2e/secret.parquet",
+        "s3://lake/../../secret.parquet",
+        "s3://lake/runs/a%00b.parquet",
+    ] {
+        assert!(policy.resolve_location(bad).is_err(), "must still reject {bad}");
+    }
+
+    let ice_scanner = ExternalIcebergScanner::new(policy.clone());
+    let local_res = ice_scanner
+        .scan_latest(tbl.to_str().unwrap(), &ExternalScanOptions::full())
+        .expect("local Iceberg with %2F and %5C data paths must scan");
+    assert_eq!(local_res.rows.len(), 3);
+
+    let remote_res = ice_scanner
+        .scan_latest("s3://lake/runs", &ExternalScanOptions::full())
+        .expect("remote Iceberg with %2F and %5C data paths must scan");
+    assert_eq!(remote_res.rows.len(), 3);
+
+    let pq_scanner = ExternalParquetScanner::new(policy);
+    let pq_direct = pq_scanner
+        .scan(
+            "s3://lake/runs/data/model=openai%2Fgpt-4o/*.parquet",
+            &ExternalScanOptions::full(),
+        )
+        .expect("parquet() URI containing %2F must scan");
+    assert_eq!(pq_direct.rows.len(), 2);
+}
