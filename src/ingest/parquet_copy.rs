@@ -45,7 +45,10 @@ enum TargetColKind {
     Float64,
     Bool,
     DateStr,
-    DateTimeNs,
+    /// Declared `DateTime` / `DateTime64(p)` column with stored tick precision `prec`
+    /// (`0` for `DateTime`/`DateTime64(0)`, `p` for `DateTime64(1..=6)`, and `9` for
+    /// `DateTime64(7..=9)` matching `CtTemporalKind`).
+    DateTime { prec: u8 },
     Str,
 }
 
@@ -56,8 +59,6 @@ struct ColPlan {
     kind: TargetColKind,
     /// Exact integer clamp bounds matching `CustomColType::coerce_value` for narrow integer types.
     int_clamp: Option<(i64, i64)>,
-    /// Declared timestamp nanosecond scale for raw integer inputs (`10^(9 - precision)`).
-    ts_scale_ns: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -67,46 +68,38 @@ struct LoadTask {
     expected_rows: usize,
 }
 
-fn target_kind_and_bounds_for_col_type(
-    ct: &CustomColType,
-) -> (TargetColKind, Option<(i64, i64)>, i64) {
+fn target_kind_and_bounds_for_col_type(ct: &CustomColType) -> (TargetColKind, Option<(i64, i64)>) {
     match ct {
         CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
             target_kind_and_bounds_for_col_type(inner)
         }
-        CustomColType::Date | CustomColType::Date32 => (TargetColKind::DateStr, None, 1),
-        CustomColType::DateTime(_) => (TargetColKind::DateTimeNs, None, 1_000_000_000),
+        CustomColType::Date | CustomColType::Date32 => (TargetColKind::DateStr, None),
+        CustomColType::DateTime(_) => (TargetColKind::DateTime { prec: 0 }, None),
         CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
-            let exp = 9u32.saturating_sub(u32::from(*p));
-            (TargetColKind::DateTimeNs, None, 10i64.pow(exp))
+            let stored_prec = if *p >= 7 { 9 } else { *p };
+            (TargetColKind::DateTime { prec: stored_prec }, None)
         }
-        CustomColType::Int8 => (
-            TargetColKind::Int64,
-            Some((i8::MIN as i64, i8::MAX as i64)),
-            1,
-        ),
+        CustomColType::Int8 => (TargetColKind::Int64, Some((i8::MIN as i64, i8::MAX as i64))),
         CustomColType::Int16 => (
             TargetColKind::Int64,
             Some((i16::MIN as i64, i16::MAX as i64)),
-            1,
         ),
         CustomColType::Int32 => (
             TargetColKind::Int64,
             Some((i32::MIN as i64, i32::MAX as i64)),
-            1,
         ),
-        CustomColType::Int64 | CustomColType::Int128 => (TargetColKind::Int64, None, 1),
-        CustomColType::UInt8 => (TargetColKind::Int64, Some((0, u8::MAX as i64)), 1),
-        CustomColType::UInt16 => (TargetColKind::Int64, Some((0, u16::MAX as i64)), 1),
-        CustomColType::UInt32 => (TargetColKind::Int64, Some((0, u32::MAX as i64)), 1),
+        CustomColType::Int64 | CustomColType::Int128 => (TargetColKind::Int64, None),
+        CustomColType::UInt8 => (TargetColKind::Int64, Some((0, u8::MAX as i64))),
+        CustomColType::UInt16 => (TargetColKind::Int64, Some((0, u16::MAX as i64))),
+        CustomColType::UInt32 => (TargetColKind::Int64, Some((0, u32::MAX as i64))),
         CustomColType::UInt64 | CustomColType::UInt128 => {
-            (TargetColKind::Int64, Some((0, i64::MAX)), 1)
+            (TargetColKind::Int64, Some((0, i64::MAX)))
         }
         CustomColType::Float32 | CustomColType::Float64 | CustomColType::Decimal { .. } => {
-            (TargetColKind::Float64, None, 1)
+            (TargetColKind::Float64, None)
         }
-        CustomColType::Bool => (TargetColKind::Bool, None, 1),
-        _ => (TargetColKind::Str, None, 1),
+        CustomColType::Bool => (TargetColKind::Bool, None),
+        _ => (TargetColKind::Str, None),
     }
 }
 
@@ -115,12 +108,11 @@ fn build_col_plans(schema: &CustomTableSchema) -> Vec<ColPlan> {
         .columns
         .iter()
         .map(|col| {
-            let (kind, int_clamp, ts_scale_ns) = target_kind_and_bounds_for_col_type(&col.col_type);
+            let (kind, int_clamp) = target_kind_and_bounds_for_col_type(&col.col_type);
             ColPlan {
                 table_col: col.name.clone(),
                 kind,
                 int_clamp,
-                ts_scale_ns,
             }
         })
         .collect()
@@ -347,12 +339,31 @@ fn push_days_cached(
 }
 
 #[inline]
-fn scale_ts_checked(col_name: &str, v: i64, factor: i64) -> Result<i64> {
-    v.checked_mul(factor).ok_or_else(|| {
+fn convert_ts_prec(col_name: &str, v: i64, src_prec: u8, dst_prec: u8) -> Result<i64> {
+    if dst_prec == src_prec {
+        return Ok(v);
+    }
+    if dst_prec > src_prec {
+        let factor = 10i64.pow(u32::from(dst_prec - src_prec));
+        v.checked_mul(factor).ok_or_else(|| {
+            DbError::InvalidArgument(format!(
+                "column '{col_name}' timestamp value {v} overflows int64 at precision {dst_prec}"
+            ))
+        })
+    } else {
+        let divisor = 10i64.pow(u32::from(src_prec - dst_prec));
+        Ok(v.div_euclid(divisor))
+    }
+}
+
+#[inline]
+fn parse_ts_str_to_prec(col_name: &str, raw: &str, dst_prec: u8) -> Result<i64> {
+    let ns = crate::query::executor::parse_iso_str_to_unix_ns_signed_v2(raw).ok_or_else(|| {
         DbError::InvalidArgument(format!(
-            "column '{col_name}' timestamp value {v} overflows int64 nanoseconds"
+            "column '{col_name}' contains invalid timestamp string '{raw}'"
         ))
-    })
+    })?;
+    convert_ts_prec(col_name, ns, 9, dst_prec)
 }
 
 #[inline]
@@ -390,7 +401,7 @@ impl ColAccumulator {
         // bounded batch size so crafted footers cannot trigger OOM/capacity aborts.
         let bounded = cap.min(PARQUET_READ_BATCH_ROWS);
         match kind {
-            TargetColKind::Int64 | TargetColKind::DateTimeNs => Self::Int64 {
+            TargetColKind::Int64 | TargetColKind::DateTime { .. } => Self::Int64 {
                 values: Vec::with_capacity(bounded),
                 null_bm: None,
             },
@@ -1132,92 +1143,101 @@ fn append_column_batch(
                 )));
             }
         },
-        (TargetColKind::DateTimeNs, ColAccumulator::Int64 { values, null_bm }) => {
+        (TargetColKind::DateTime { prec }, ColAccumulator::Int64 { values, null_bm }) => {
             mark_nulls(null_bm, base_row, arr);
             match arr.data_type() {
-                DataType::Timestamp(TimeUnit::Second, _) => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .ok_or_else(|| {
-                            DbError::Codec(format!("'{col_name}' TimestampSecondArray downcast"))
-                        })?;
-                    values.reserve(a.len());
-                    for i in 0..a.len() {
-                        values.push(if a.is_null(i) {
-                            0
-                        } else {
-                            scale_ts_checked(col_name, a.value(i), 1_000_000_000)?
-                        });
+                DataType::Timestamp(unit, _) => {
+                    let src_prec = match unit {
+                        TimeUnit::Second => 0u8,
+                        TimeUnit::Millisecond => 3u8,
+                        TimeUnit::Microsecond => 6u8,
+                        TimeUnit::Nanosecond => 9u8,
+                    };
+                    let slice: &[i64] = match unit {
+                        TimeUnit::Second => arr
+                            .as_any()
+                            .downcast_ref::<TimestampSecondArray>()
+                            .ok_or_else(|| {
+                                DbError::Codec(format!("'{col_name}' TimestampSecondArray downcast"))
+                            })?
+                            .values(),
+                        TimeUnit::Millisecond => arr
+                            .as_any()
+                            .downcast_ref::<TimestampMillisecondArray>()
+                            .ok_or_else(|| {
+                                DbError::Codec(format!(
+                                    "'{col_name}' TimestampMillisecondArray downcast"
+                                ))
+                            })?
+                            .values(),
+                        TimeUnit::Microsecond => arr
+                            .as_any()
+                            .downcast_ref::<TimestampMicrosecondArray>()
+                            .ok_or_else(|| {
+                                DbError::Codec(format!(
+                                    "'{col_name}' TimestampMicrosecondArray downcast"
+                                ))
+                            })?
+                            .values(),
+                        TimeUnit::Nanosecond => arr
+                            .as_any()
+                            .downcast_ref::<TimestampNanosecondArray>()
+                            .ok_or_else(|| {
+                                DbError::Codec(format!(
+                                    "'{col_name}' TimestampNanosecondArray downcast"
+                                ))
+                            })?
+                            .values(),
+                    };
+                    if prec == src_prec {
+                        values.extend_from_slice(slice);
+                    } else {
+                        values.reserve(arr.len());
+                        for (i, &v) in slice.iter().enumerate() {
+                            values.push(if arr.is_null(i) {
+                                0
+                            } else {
+                                convert_ts_prec(col_name, v, src_prec, prec)?
+                            });
+                        }
                     }
-                }
-                DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .ok_or_else(|| {
-                            DbError::Codec(format!(
-                                "'{col_name}' TimestampMillisecondArray downcast"
-                            ))
-                        })?;
-                    values.reserve(a.len());
-                    for i in 0..a.len() {
-                        values.push(if a.is_null(i) {
-                            0
-                        } else {
-                            scale_ts_checked(col_name, a.value(i), 1_000_000)?
-                        });
-                    }
-                }
-                DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .ok_or_else(|| {
-                            DbError::Codec(format!(
-                                "'{col_name}' TimestampMicrosecondArray downcast"
-                            ))
-                        })?;
-                    values.reserve(a.len());
-                    for i in 0..a.len() {
-                        values.push(if a.is_null(i) {
-                            0
-                        } else {
-                            scale_ts_checked(col_name, a.value(i), 1_000)?
-                        });
-                    }
-                }
-                DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .ok_or_else(|| {
-                            DbError::Codec(format!(
-                                "'{col_name}' TimestampNanosecondArray downcast"
-                            ))
-                        })?;
-                    values.extend_from_slice(a.values());
                 }
                 DataType::Date32 => {
-                    let a = arr.as_any().downcast_ref::<Date32Array>().unwrap();
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<Date32Array>()
+                        .ok_or_else(|| DbError::Codec(format!("'{col_name}' Date32Array downcast")))?;
                     values.reserve(a.len());
                     for i in 0..a.len() {
                         values.push(if a.is_null(i) {
                             0
                         } else {
-                            scale_ts_checked(col_name, a.value(i) as i64, 86_400_000_000_000)?
+                            let secs = (a.value(i) as i64).checked_mul(86_400).ok_or_else(|| {
+                                DbError::InvalidArgument(format!(
+                                    "column '{col_name}' Date32 value {} overflows int64 seconds",
+                                    a.value(i)
+                                ))
+                            })?;
+                            convert_ts_prec(col_name, secs, 0, prec)?
                         });
                     }
                 }
                 DataType::Date64 => {
-                    let a = arr.as_any().downcast_ref::<Date64Array>().unwrap();
-                    values.reserve(a.len());
-                    for i in 0..a.len() {
-                        values.push(if a.is_null(i) {
-                            0
-                        } else {
-                            scale_ts_checked(col_name, a.value(i), 1_000_000)?
-                        });
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<Date64Array>()
+                        .ok_or_else(|| DbError::Codec(format!("'{col_name}' Date64Array downcast")))?;
+                    if prec == 3 {
+                        values.extend_from_slice(a.values());
+                    } else {
+                        values.reserve(a.len());
+                        for i in 0..a.len() {
+                            values.push(if a.is_null(i) {
+                                0
+                            } else {
+                                convert_ts_prec(col_name, a.value(i), 3, prec)?
+                            });
+                        }
                     }
                 }
                 DataType::Int64 => {
@@ -1225,13 +1245,17 @@ fn append_column_batch(
                         .as_any()
                         .downcast_ref::<Int64Array>()
                         .ok_or_else(|| DbError::Codec(format!("'{col_name}' Int64Array downcast")))?;
-                    values.reserve(a.len());
-                    for i in 0..a.len() {
-                        values.push(if a.is_null(i) {
-                            0
-                        } else {
-                            scale_ts_checked(col_name, a.value(i), plan.ts_scale_ns)?
-                        });
+                    if prec == 0 {
+                        values.extend_from_slice(a.values());
+                    } else {
+                        values.reserve(a.len());
+                        for i in 0..a.len() {
+                            values.push(if a.is_null(i) {
+                                0
+                            } else {
+                                convert_ts_prec(col_name, a.value(i), 0, prec)?
+                            });
+                        }
                     }
                 }
                 DataType::Int32 => {
@@ -1244,7 +1268,7 @@ fn append_column_batch(
                         values.push(if a.is_null(i) {
                             0
                         } else {
-                            scale_ts_checked(col_name, a.value(i) as i64, plan.ts_scale_ns)?
+                            convert_ts_prec(col_name, a.value(i) as i64, 0, prec)?
                         });
                     }
                 }
@@ -1260,7 +1284,7 @@ fn append_column_batch(
                         values.push(if a.is_null(i) {
                             0
                         } else {
-                            scale_ts_checked(col_name, a.value(i) as i64, plan.ts_scale_ns)?
+                            convert_ts_prec(col_name, a.value(i) as i64, 0, prec)?
                         });
                     }
                 }
@@ -1282,8 +1306,54 @@ fn append_column_batch(
                                     a.value(i)
                                 ))
                             })?;
-                            values.push(scale_ts_checked(col_name, raw, plan.ts_scale_ns)?);
+                            values.push(convert_ts_prec(col_name, raw, 0, prec)?);
                         }
+                    }
+                }
+                DataType::Utf8 => {
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| DbError::Codec(format!("'{col_name}' StringArray downcast")))?;
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            parse_ts_str_to_prec(col_name, a.value(i), prec)?
+                        });
+                    }
+                }
+                DataType::LargeUtf8 => {
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec(format!("'{col_name}' LargeStringArray downcast"))
+                        })?;
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            parse_ts_str_to_prec(col_name, a.value(i), prec)?
+                        });
+                    }
+                }
+                DataType::Utf8View => {
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .ok_or_else(|| {
+                            DbError::Codec(format!("'{col_name}' StringViewArray downcast"))
+                        })?;
+                    values.reserve(a.len());
+                    for i in 0..a.len() {
+                        values.push(if a.is_null(i) {
+                            0
+                        } else {
+                            parse_ts_str_to_prec(col_name, a.value(i), prec)?
+                        });
                     }
                 }
                 other => {
@@ -2801,6 +2871,453 @@ mod tests {
                 .rows[0][0],
             JsonValue::Int(0),
             "geo-residency late-batch violation must commit 0 rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_parquet_datetime_precisions_and_arrow_sources_exact_parity() {
+        use arrow_array::{
+            Date64Array, LargeStringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, UInt32Array, UInt64Array,
+        };
+
+        let root = unique_temp_dir("datetime_precisions");
+        let data_dir = root.join("data");
+        let copy_dir = root.join("imports");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+
+        // 2013-07-01 20:01:09 UTC = 1_372_708_869 s (ClickBench hits.parquet EventTime)
+        // 2013-07-01 21:02:09 UTC = 1_372_712_529 s
+        let t1_s: i64 = 1_372_708_869;
+        let t2_s: i64 = 1_372_712_529;
+        let t1_min_ns: i64 = 1_372_708_860 * 1_000_000_000;
+        let t2_min_ns: i64 = 1_372_712_520 * 1_000_000_000;
+
+        // 1. Verify BOTH `Int64` (Unix seconds, ClickBench `hits.parquet` wire type) AND
+        //    `Timestamp(Second)` loaded into `DateTime`, `DateTime64(3)`, `TIMESTAMP`
+        //    (`DateTime64(6)`), `DateTime64(7)`, `DateTime64(8)`, and `DateTime64(9)`.
+        let write_two_row_pq = |name: &str, col_field: Field, col_arr: Arc<dyn arrow_array::Array>| {
+            let p = copy_dir.join(name);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                col_field,
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![2i64, 1i64])), col_arr],
+            )
+            .unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            let mut w = ArrowWriter::try_new(f, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+            p
+        };
+
+        let int64_pq = write_two_row_pq(
+            "hits_int64.parquet",
+            Field::new("EventTime", DataType::Int64, false),
+            Arc::new(Int64Array::from(vec![t2_s, t1_s])),
+        );
+        let ts_sec_pq = write_two_row_pq(
+            "hits_ts_sec.parquet",
+            Field::new(
+                "EventTime",
+                DataType::Timestamp(TimeUnit::Second, None),
+                false,
+            ),
+            Arc::new(TimestampSecondArray::from(vec![t2_s, t1_s])),
+        );
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.copy_allowed_dir = Some(copy_dir.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let ddl_cases: [(&str, &str, i64); 6] = [
+            ("dt0", "DateTime", 1),
+            ("dt3", "DateTime64(3)", 1_000),
+            ("dt6", "TIMESTAMP", 1_000_000),
+            ("dt7", "DateTime64(7)", 1_000_000_000),
+            ("dt8", "DateTime64(8)", 1_000_000_000),
+            ("dt9", "DateTime64(9)", 1_000_000_000),
+        ];
+
+        for (src_tag, pq_path) in [("int64", &int64_pq), ("ts_sec", &ts_sec_pq)] {
+            for (suffix, sql_ty, tick_mult) in ddl_cases {
+                let tbl = format!("ev_{src_tag}_{suffix}");
+                db.query(&format!(
+                    "CREATE TABLE {tbl} (id Int64, EventTime {sql_ty} NOT NULL) \
+                     ENGINE = MergeTree ORDER BY (id)"
+                ))
+                .unwrap();
+                db.query(&format!(
+                    "COPY {tbl} FROM '{}' FORMAT PARQUET",
+                    pq_path.display()
+                ))
+                .unwrap();
+
+                let exp1 = t1_s * tick_mult;
+                let exp2 = t2_s * tick_mult;
+
+                // SELECT EventTime + CAST(EventTime AS BIGINT) + ORDER BY EventTime LIMIT 10
+                let rows = db
+                    .query(&format!(
+                        "SELECT EventTime, CAST(EventTime AS BIGINT), \
+                                EXTRACT(YEAR FROM EventTime), EXTRACT(MINUTE FROM EventTime), \
+                                DATE_TRUNC('minute', EventTime) \
+                         FROM {tbl} ORDER BY EventTime LIMIT 10"
+                    ))
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 2, "{tbl}: expected 2 rows");
+                assert_eq!(
+                    rows[0],
+                    vec![
+                        JsonValue::Int(exp1),
+                        JsonValue::Int(exp1),
+                        JsonValue::Int(2013),
+                        JsonValue::Int(1),
+                        JsonValue::Int(t1_min_ns),
+                    ],
+                    "{tbl}: row 0 mismatch"
+                );
+                assert_eq!(
+                    rows[1],
+                    vec![
+                        JsonValue::Int(exp2),
+                        JsonValue::Int(exp2),
+                        JsonValue::Int(2013),
+                        JsonValue::Int(2),
+                        JsonValue::Int(t2_min_ns),
+                    ],
+                    "{tbl}: row 1 mismatch"
+                );
+
+                // ISO string range predicates (both full day and sub-hour cutoff)
+                let all_day = db
+                    .query(&format!(
+                        "SELECT COUNT(*) FROM {tbl} WHERE EventTime >= '2013-07-01 00:00:00'"
+                    ))
+                    .unwrap();
+                assert_eq!(all_day.rows[0][0], JsonValue::Int(2), "{tbl}: full-day range");
+
+                let after_half = db
+                    .query(&format!(
+                        "SELECT id FROM {tbl} WHERE EventTime >= '2013-07-01 20:30:00' ORDER BY EventTime"
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    after_half.rows,
+                    vec![vec![JsonValue::Int(2)]],
+                    "{tbl}: cutoff range"
+                );
+
+                // GROUP BY DATE_TRUNC('minute', EventTime) fast-path vs CTE parity
+                let fast_gb = db
+                    .query(&format!(
+                        "SELECT DATE_TRUNC('minute', EventTime) AS m, COUNT(*) AS c \
+                         FROM {tbl} GROUP BY m ORDER BY m ASC"
+                    ))
+                    .unwrap()
+                    .rows;
+                let cte_gb = db
+                    .query(&format!(
+                        "WITH x AS (SELECT * FROM {tbl}) \
+                         SELECT DATE_TRUNC('minute', EventTime) AS m, COUNT(*) AS c \
+                         FROM x GROUP BY m ORDER BY m ASC"
+                    ))
+                    .unwrap()
+                    .rows;
+                assert_eq!(fast_gb, cte_gb, "{tbl}: DATE_TRUNC GROUP BY fast vs CTE parity");
+                assert_eq!(
+                    fast_gb,
+                    vec![
+                        vec![JsonValue::Int(t1_min_ns), JsonValue::Int(1)],
+                        vec![JsonValue::Int(t2_min_ns), JsonValue::Int(1)],
+                    ],
+                    "{tbl}: DATE_TRUNC GROUP BY values"
+                );
+
+                // GROUP BY EXTRACT(MINUTE FROM EventTime) & EXTRACT(HOUR FROM EventTime) fast vs CTE parity
+                let fast_min_gb = db
+                    .query(&format!(
+                        "SELECT EXTRACT(MINUTE FROM EventTime) AS m, COUNT(*) AS c \
+                         FROM {tbl} GROUP BY m ORDER BY m ASC"
+                    ))
+                    .unwrap()
+                    .rows;
+                let cte_min_gb = db
+                    .query(&format!(
+                        "WITH x AS (SELECT * FROM {tbl}) \
+                         SELECT EXTRACT(MINUTE FROM EventTime) AS m, COUNT(*) AS c \
+                         FROM x GROUP BY m ORDER BY m ASC"
+                    ))
+                    .unwrap()
+                    .rows;
+                assert_eq!(fast_min_gb, cte_min_gb, "{tbl}: EXTRACT(MINUTE) GROUP BY parity");
+                assert_eq!(
+                    fast_min_gb,
+                    vec![
+                        vec![JsonValue::Int(1), JsonValue::Int(1)],
+                        vec![JsonValue::Int(2), JsonValue::Int(1)],
+                    ],
+                    "{tbl}: EXTRACT(MINUTE) GROUP BY values"
+                );
+
+                let fast_hr_gb = db
+                    .query(&format!(
+                        "SELECT EXTRACT(HOUR FROM EventTime) AS h, COUNT(*) AS c \
+                         FROM {tbl} GROUP BY h ORDER BY h ASC"
+                    ))
+                    .unwrap()
+                    .rows;
+                let cte_hr_gb = db
+                    .query(&format!(
+                        "WITH x AS (SELECT * FROM {tbl}) \
+                         SELECT EXTRACT(HOUR FROM EventTime) AS h, COUNT(*) AS c \
+                         FROM x GROUP BY h ORDER BY h ASC"
+                    ))
+                    .unwrap()
+                    .rows;
+                assert_eq!(fast_hr_gb, cte_hr_gb, "{tbl}: EXTRACT(HOUR) GROUP BY parity");
+                assert_eq!(
+                    fast_hr_gb,
+                    vec![
+                        vec![JsonValue::Int(20), JsonValue::Int(1)],
+                        vec![JsonValue::Int(21), JsonValue::Int(1)],
+                    ],
+                    "{tbl}: EXTRACT(HOUR) GROUP BY values"
+                );
+            }
+        }
+
+        // 2. Verify ALL remaining Arrow temporal sources (`Timestamp(s/ms/us/ns)`, `Date32`,
+        //    `Date64`, `Int32`, `UInt32`, `UInt64`, `Utf8`, `LargeUtf8`) across precisions 0, 3, 6, 9,
+        //    plus NULL preservation and pre-1970 negative `div_euclid` floor truncation!
+        let all_src_pq = copy_dir.join("all_temporal_sources.parquet");
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("ts_s", DataType::Timestamp(TimeUnit::Second, None), true),
+                Field::new("ts_ms", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                Field::new("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+                Field::new("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+                Field::new("d32", DataType::Date32, true),
+                Field::new("d64", DataType::Date64, true),
+                Field::new("i32_s", DataType::Int32, true),
+                Field::new("u32_s", DataType::UInt32, true),
+                Field::new("u64_s", DataType::UInt64, true),
+                Field::new("iso_utf8", DataType::Utf8, true),
+                Field::new("iso_large", DataType::LargeUtf8, true),
+            ]));
+            // Row 0: 2013-07-01 20:01:09.123456789 (Date32/Date64 = 2013-07-01 00:00:00 = 15887d)
+            // Row 1: pre-1970 negative timestamp (-500 ms = 1969-12-31 23:59:59.500) / NULLs
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64, 2i64])),
+                    Arc::new(TimestampSecondArray::from(vec![Some(t1_s), None])),
+                    Arc::new(TimestampMillisecondArray::from(vec![
+                        Some(t1_s * 1_000 + 123),
+                        Some(-500),
+                    ])),
+                    Arc::new(TimestampMicrosecondArray::from(vec![
+                        Some(t1_s * 1_000_000 + 123_456),
+                        Some(-500_000),
+                    ])),
+                    Arc::new(TimestampNanosecondArray::from(vec![
+                        Some(t1_s * 1_000_000_000 + 123_456_789),
+                        Some(-500_000_000),
+                    ])),
+                    Arc::new(Date32Array::from(vec![Some(15_887), None])),
+                    Arc::new(Date64Array::from(vec![Some(1_372_636_800_000), Some(-500)])),
+                    Arc::new(Int32Array::from(vec![Some(t1_s as i32), Some(-1)])),
+                    Arc::new(UInt32Array::from(vec![Some(t1_s as u32), None])),
+                    Arc::new(UInt64Array::from(vec![Some(t1_s as u64), None])),
+                    Arc::new(StringArray::from(vec![
+                        Some("2013-07-01 20:01:09.123456"),
+                        None,
+                    ])),
+                    Arc::new(LargeStringArray::from(vec![
+                        Some("2013-07-01T20:01:09.123456789Z"),
+                        None,
+                    ])),
+                ],
+            )
+            .unwrap();
+            let f = std::fs::File::create(&all_src_pq).unwrap();
+            let mut w = ArrowWriter::try_new(f, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+
+        let day_s: i64 = 1_372_636_800; // 2013-07-01 00:00:00 UTC
+        for (tag, sql_ty, exp_r0, exp_r1_neg) in [
+            (
+                "p0",
+                "Nullable(DateTime)",
+                (t1_s, t1_s, t1_s, t1_s, day_s, day_s, t1_s, t1_s, t1_s, t1_s, t1_s),
+                // -500ms / -500_000us / -500_000_000ns floored to seconds = -1 (1969-12-31 23:59:59)
+                (-1i64, -1i64, -1i64, -1i64, -1i64),
+            ),
+            (
+                "p3",
+                "Nullable(DateTime64(3))",
+                (
+                    t1_s * 1_000,
+                    t1_s * 1_000 + 123,
+                    t1_s * 1_000 + 123,
+                    t1_s * 1_000 + 123,
+                    day_s * 1_000,
+                    day_s * 1_000,
+                    t1_s * 1_000,
+                    t1_s * 1_000,
+                    t1_s * 1_000,
+                    t1_s * 1_000 + 123,
+                    t1_s * 1_000 + 123,
+                ),
+                (-500, -500, -500, -500, -1_000),
+            ),
+            (
+                "p6",
+                "Nullable(DateTime64(6))",
+                (
+                    t1_s * 1_000_000,
+                    t1_s * 1_000_000 + 123_000,
+                    t1_s * 1_000_000 + 123_456,
+                    t1_s * 1_000_000 + 123_456,
+                    day_s * 1_000_000,
+                    day_s * 1_000_000,
+                    t1_s * 1_000_000,
+                    t1_s * 1_000_000,
+                    t1_s * 1_000_000,
+                    t1_s * 1_000_000 + 123_456,
+                    t1_s * 1_000_000 + 123_456,
+                ),
+                (-500_000, -500_000, -500_000, -500_000, -1_000_000),
+            ),
+            (
+                "p9",
+                "Nullable(DateTime64(9))",
+                (
+                    t1_s * 1_000_000_000,
+                    t1_s * 1_000_000_000 + 123_000_000,
+                    t1_s * 1_000_000_000 + 123_456_000,
+                    t1_s * 1_000_000_000 + 123_456_789,
+                    day_s * 1_000_000_000,
+                    day_s * 1_000_000_000,
+                    t1_s * 1_000_000_000,
+                    t1_s * 1_000_000_000,
+                    t1_s * 1_000_000_000,
+                    t1_s * 1_000_000_000 + 123_456_000,
+                    t1_s * 1_000_000_000 + 123_456_789,
+                ),
+                (
+                    -500_000_000,
+                    -500_000_000,
+                    -500_000_000,
+                    -500_000_000,
+                    -1_000_000_000,
+                ),
+            ),
+        ] {
+            let tbl = format!("all_src_{tag}");
+            db.query(&format!(
+                "CREATE TABLE {tbl} ( \
+                    id Int64, \
+                    ts_s {sql_ty}, ts_ms {sql_ty}, ts_us {sql_ty}, ts_ns {sql_ty}, \
+                    d32 {sql_ty}, d64 {sql_ty}, \
+                    i32_s {sql_ty}, u32_s {sql_ty}, u64_s {sql_ty}, \
+                    iso_utf8 {sql_ty}, iso_large {sql_ty} \
+                ) ENGINE = MergeTree ORDER BY (id)"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "COPY {tbl} FROM '{}' FORMAT PARQUET",
+                all_src_pq.display()
+            ))
+            .unwrap();
+
+            let rows = db
+                .query(&format!(
+                    "SELECT ts_s, ts_ms, ts_us, ts_ns, d32, d64, i32_s, u32_s, u64_s, \
+                            iso_utf8, iso_large \
+                     FROM {tbl} ORDER BY id ASC"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0],
+                vec![
+                    JsonValue::Int(exp_r0.0),
+                    JsonValue::Int(exp_r0.1),
+                    JsonValue::Int(exp_r0.2),
+                    JsonValue::Int(exp_r0.3),
+                    JsonValue::Int(exp_r0.4),
+                    JsonValue::Int(exp_r0.5),
+                    JsonValue::Int(exp_r0.6),
+                    JsonValue::Int(exp_r0.7),
+                    JsonValue::Int(exp_r0.8),
+                    JsonValue::Int(exp_r0.9),
+                    JsonValue::Int(exp_r0.10),
+                ],
+                "{tbl}: row 0 precision conversion mismatch"
+            );
+            assert_eq!(
+                rows[1],
+                vec![
+                    JsonValue::Null,
+                    JsonValue::Int(exp_r1_neg.0),
+                    JsonValue::Int(exp_r1_neg.1),
+                    JsonValue::Int(exp_r1_neg.2),
+                    JsonValue::Null,
+                    JsonValue::Int(exp_r1_neg.3),
+                    JsonValue::Int(exp_r1_neg.4),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ],
+                "{tbl}: row 1 negative/NULL mismatch"
+            );
+        }
+
+        // 3. Overflow and malformed ISO timestamp strings must fail closed cleanly.
+        let overflow_pq = write_two_row_pq(
+            "ts_overflow.parquet",
+            Field::new("EventTime", DataType::Int64, false),
+            Arc::new(Int64Array::from(vec![t1_s, i64::MAX / 10])),
+        );
+        let bad_iso_pq = write_two_row_pq(
+            "ts_bad_iso.parquet",
+            Field::new("EventTime", DataType::Utf8, false),
+            Arc::new(StringArray::from(vec!["2013-07-01 20:01:09", "not-a-timestamp"])),
+        );
+        db.query("CREATE TABLE ev_err (id Int64, EventTime TIMESTAMP NOT NULL) ENGINE = MergeTree ORDER BY (id)")
+            .unwrap();
+        assert!(
+            db.query(&format!(
+                "COPY ev_err FROM '{}' FORMAT PARQUET",
+                overflow_pq.display()
+            ))
+            .is_err(),
+            "overflowing Int64 timestamp into TIMESTAMP must fail closed"
+        );
+        assert!(
+            db.query(&format!(
+                "COPY ev_err FROM '{}' FORMAT PARQUET",
+                bad_iso_pq.display()
+            ))
+            .is_err(),
+            "malformed UTF-8 timestamp string into TIMESTAMP must fail closed"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM ev_err").unwrap().rows[0][0],
+            JsonValue::Int(0),
+            "failed COPY must commit 0 rows"
         );
 
         let _ = std::fs::remove_dir_all(&root);
