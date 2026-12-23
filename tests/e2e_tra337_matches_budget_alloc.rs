@@ -129,3 +129,90 @@ fn matches_exact_fallback_stays_within_4mib_budget_at_200k_matching_spans() {
     drop(db);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn matches_complete_index_dedups_and_bounds_repeated_and_many_operands() {
+    use std::time::Instant;
+    use trajectdb::codec::json::JsonValue;
+
+    let root = std::env::temp_dir().join(format!(
+        "matches_complete_bounds_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut cfg = base_cfg(&root);
+    cfg.max_query_memory_bytes = BUDGET;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 5,000 small spans with attribute status=ok; do NOT reopen so in-memory index stays complete.
+    let n_spans = 5_000usize;
+    let spans: Vec<Span> = (0..n_spans)
+        .map(|n| {
+            let mut sp = Span {
+                trace_id: TraceId(((n + 1) as u128).to_be_bytes()),
+                span_id: SpanId(((n + 1) as u64).to_be_bytes()),
+                name: "ok_span".into(),
+                start_ns: 1_760_000_000_000_000_000 + n as u64,
+                end_ns: 1_760_000_000_000_001_000 + n as u64,
+                output_text: format!("entry_{n}"),
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("status".into(), JsonValue::String("ok".into()));
+            sp
+        })
+        .collect();
+    db.ingest_spans(spans).unwrap();
+
+    // Positive control: normal MATCHES with a couple of repeated operands returns exact count.
+    let ctrl = db
+        .query("SELECT count() FROM spans WHERE MATCHES 'status=ok status=ok'")
+        .unwrap();
+    assert_eq!(ctrl.rows[0][0].as_i64(), Some(n_spans as i64));
+
+    // Case 1: 5,000 repeated `status=ok` operands must stay bounded (either rejected by operand cap
+    // or budgeted well under 4 MiB, never allocating hundreds of MiB of duplicate HashSets).
+    let repeated = std::iter::repeat_n("status=ok", 5_000)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let q_rep = format!("SELECT count() FROM spans WHERE MATCHES '{repeated}'");
+    let base = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let t0 = Instant::now();
+    let res_rep = db.query(&q_rep);
+    let elapsed_rep = t0.elapsed();
+    let peak_rep = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    assert!(
+        peak_rep < BUDGET * 2,
+        "repeated MATCHES operands used {peak_rep} B peak heap (budget {BUDGET} B, ok={})",
+        res_rep.is_ok()
+    );
+    if let Ok(r) = res_rep {
+        assert_eq!(r.rows[0][0].as_i64(), Some(n_spans as i64));
+    }
+    assert!(
+        elapsed_rep.as_secs() < 5,
+        "repeated MATCHES took too long: {elapsed_rep:?}"
+    );
+
+    // Case 2: 20,000 distinct 8-char words must not trigger quadratic parsing delay.
+    let many_words = (0..20_000usize)
+        .map(|i| format!("w{i:07}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let q_many = format!("SELECT count() FROM spans WHERE MATCHES '{many_words}'");
+    let t1 = Instant::now();
+    let res_many = db.query(&q_many);
+    let elapsed_many = t1.elapsed();
+    assert!(
+        res_many.is_err(),
+        "20,000-operand MATCHES query must be rejected by operand cap"
+    );
+    assert!(
+        elapsed_many.as_millis() < 500,
+        "20,000-operand MATCHES parsing took {elapsed_many:?} (expected linear-time rejection < 500ms)"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+}
+

@@ -515,125 +515,124 @@ impl FullTextIndex {
         let b = 0.75;
 
         let parsed = ParsedBm25Query::parse(query);
+        if parsed.is_empty() {
+            return Vec::new();
+        }
         let mut scores: HashMap<u32, f64> = HashMap::new();
         let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
-        let mut must_match_sets: Vec<HashSet<u32>> = Vec::new();
+        let mut required: Option<HashSet<u32>> = None;
 
-        for raw_part in query.split_whitespace() {
-            if raw_part.starts_with('-') {
-                continue;
-            }
-
-            if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
-                let mut matched = HashSet::new();
-                if let Some(list) = self.postings.get(&exact) {
-                    let live_df = self.live_df(list);
-                    if live_df > 0 {
-                        let df = live_df as f64;
-                        let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                            .max(1e-12)
-                            .ln()
-                            .max(0.0);
-                        for &(doc_id, tf) in list {
-                            if self.deleted_docs.contains(&doc_id) {
-                                continue;
-                            }
-                            let dl = self.doc_lengths[doc_id as usize] as f64;
-                            let tf_f = tf as f64;
-                            let s = idf * (tf_f * (k1 + 1.0))
-                                / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                            *scores.entry(doc_id).or_insert(0.0) += s * 1.5;
-                            matched.insert(doc_id);
+        for (p, v, mult) in &parsed.exact_jps {
+            let exact = format!("jp:{p}={v}");
+            let mut matched = Vec::new();
+            if let Some(list) = self.postings.get(&exact) {
+                let live_df = self.live_df(list);
+                if live_df > 0 {
+                    let df = live_df as f64;
+                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                        .max(1e-12)
+                        .ln()
+                        .max(0.0);
+                    let w = 1.5 * (*mult as f64);
+                    for &(doc_id, tf) in list {
+                        if self.deleted_docs.contains(&doc_id) {
+                            continue;
                         }
+                        let dl = self.doc_lengths[doc_id as usize] as f64;
+                        let tf_f = tf as f64;
+                        let s = idf * (tf_f * (k1 + 1.0))
+                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                        *scores.entry(doc_id).or_insert(0.0) += s * w;
+                        matched.push(doc_id);
                     }
                 }
-                must_match_sets.push(matched);
-                continue;
             }
+            intersect_required_ids(&mut required, matched);
+            if required.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
 
-            if let Some(prefix) = raw_part.strip_suffix('*') {
-                let Some((toks, p)) = split_prefix_operand(prefix) else {
+        for (req_idxs, pfx) in &parsed.compound_prefixes {
+            for &idx in req_idxs {
+                let lead = &parsed.unique_pos_terms[idx].0;
+                let docs = self
+                    .postings
+                    .get(lead)
+                    .into_iter()
+                    .flat_map(|list| list.iter().map(|&(id, _)| id))
+                    .filter(|id| !self.deleted_docs.contains(id));
+                intersect_required_ids(&mut required, docs);
+                if required.as_ref().is_some_and(HashSet::is_empty) {
+                    return Vec::new();
+                }
+            }
+            let mut pfx_docs = Vec::new();
+            for (term, list) in self.postings.range(pfx.clone()..) {
+                if !term.starts_with(pfx.as_str()) {
+                    break;
+                }
+                for &(doc_id, _) in list {
+                    if !self.deleted_docs.contains(&doc_id) {
+                        pfx_docs.push(doc_id);
+                    }
+                }
+            }
+            intersect_required_ids(&mut required, pfx_docs);
+            if required.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
+
+        for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
+            let w = mult as f64;
+            for (term, list) in self.postings.range(pfx.to_string()..) {
+                if !term.starts_with(pfx) {
+                    break;
+                }
+                let live_df = self.live_df(list);
+                if live_df == 0 {
                     continue;
-                };
-                for lead in &toks {
-                    let mut lead_set = HashSet::new();
-                    if let Some(list) = self.postings.get(lead) {
-                        let live_df = self.live_df(list);
-                        if live_df > 0 {
-                            let df = live_df as f64;
-                            let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                                .max(1e-12)
-                                .ln()
-                                .max(0.0);
-                            for &(doc_id, tf) in list {
-                                if self.deleted_docs.contains(&doc_id) {
-                                    continue;
-                                }
-                                let dl = self.doc_lengths[doc_id as usize] as f64;
-                                let tf_f = tf as f64;
-                                let s = idf * (tf_f * (k1 + 1.0))
-                                    / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                                *scores.entry(doc_id).or_insert(0.0) += s;
-                                lead_set.insert(doc_id);
-                            }
-                        }
-                    }
-                    must_match_sets.push(lead_set);
                 }
-                let mut pfx_set = HashSet::new();
-                for (term, list) in self.postings.range(p.clone()..) {
-                    if !term.starts_with(&p) {
-                        break;
-                    }
-                    let live_df = self.live_df(list);
-                    if live_df == 0 {
+                let df = live_df as f64;
+                let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                    .max(1e-12)
+                    .ln()
+                    .max(0.0);
+                for &(doc_id, tf) in list {
+                    if self.deleted_docs.contains(&doc_id) {
                         continue;
                     }
-                    let df = live_df as f64;
-                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                        .max(1e-12)
-                        .ln()
-                        .max(0.0);
-                    for &(doc_id, tf) in list {
-                        if self.deleted_docs.contains(&doc_id) {
-                            continue;
-                        }
-                        let dl = self.doc_lengths[doc_id as usize] as f64;
-                        let tf_f = tf as f64;
-                        let s = idf * (tf_f * (k1 + 1.0))
-                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                        *scores.entry(doc_id).or_insert(0.0) += s;
-                        pfx_set.insert(doc_id);
-                    }
+                    let dl = self.doc_lengths[doc_id as usize] as f64;
+                    let tf_f = tf as f64;
+                    let s = idf * (tf_f * (k1 + 1.0))
+                        / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    *scores.entry(doc_id).or_insert(0.0) += s * w;
                 }
-                if !toks.is_empty() {
-                    must_match_sets.push(pfx_set);
-                }
-                continue;
             }
+        }
 
-            for tok in tokenize(raw_part) {
-                if let Some(list) = self.postings.get(&tok) {
-                    let live_df = self.live_df(list);
-                    if live_df == 0 {
+        for (tok, mult) in &parsed.unique_pos_terms {
+            if let Some(list) = self.postings.get(tok) {
+                let live_df = self.live_df(list);
+                if live_df == 0 {
+                    continue;
+                }
+                let df = live_df as f64;
+                let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                    .max(1e-12)
+                    .ln()
+                    .max(0.0);
+                let w = *mult as f64;
+                for &(doc_id, tf) in list {
+                    if self.deleted_docs.contains(&doc_id) {
                         continue;
                     }
-                    let df = live_df as f64;
-                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                        .max(1e-12)
-                        .ln()
-                        .max(0.0);
-                    for &(doc_id, tf) in list {
-                        if self.deleted_docs.contains(&doc_id) {
-                            continue;
-                        }
-                        let dl = self.doc_lengths[doc_id as usize] as f64;
-                        let tf_f = tf as f64;
-                        let s = idf * (tf_f * (k1 + 1.0))
-                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                        *scores.entry(doc_id).or_insert(0.0) += s;
-                    }
+                    let dl = self.doc_lengths[doc_id as usize] as f64;
+                    let tf_f = tf as f64;
+                    let s = idf * (tf_f * (k1 + 1.0))
+                        / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    *scores.entry(doc_id).or_insert(0.0) += s * w;
                 }
             }
         }
@@ -643,7 +642,7 @@ impl FullTextIndex {
             .filter(|(doc_id, _)| {
                 !self.deleted_docs.contains(doc_id)
                     && !excluded.contains(doc_id)
-                    && must_match_sets.iter().all(|set| set.contains(doc_id))
+                    && required.as_ref().is_none_or(|req| req.contains(doc_id))
             })
             .map(|(doc_id, score)| SearchHit {
                 doc_id,
@@ -726,123 +725,122 @@ impl FullTextIndex {
         let parsed = ParsedBm25Query::parse(query);
         let mut scores: HashMap<u32, f64> = HashMap::new();
         let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
-        let mut must_match_sets: Vec<HashSet<u32>> = Vec::new();
+        let mut required: Option<HashSet<u32>> = None;
+        if parsed.is_empty() {
+            return Vec::new();
+        }
 
-        for raw_part in query.split_whitespace() {
-            if raw_part.starts_with('-') {
-                continue;
-            }
-
-            if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
-                let mut matched = HashSet::new();
-                if let Some(list) = self.postings.get(&exact) {
-                    let live_df = self.live_df(list);
-                    if live_df > 0 {
-                        let df = live_df as f64;
-                        let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                            .max(1e-12)
-                            .ln()
-                            .max(0.0);
-                        for &(doc_id, tf) in list {
-                            if !doc_is_allowed(doc_id) {
-                                continue;
-                            }
-                            let dl = self.doc_lengths[doc_id as usize] as f64;
-                            let tf_f = tf as f64;
-                            let s = idf * (tf_f * (k1 + 1.0))
-                                / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                            *scores.entry(doc_id).or_insert(0.0) += s * 1.5;
-                            matched.insert(doc_id);
+        for (p, v, mult) in &parsed.exact_jps {
+            let exact = format!("jp:{p}={v}");
+            let mut matched = Vec::new();
+            if let Some(list) = self.postings.get(&exact) {
+                let live_df = self.live_df(list);
+                if live_df > 0 {
+                    let df = live_df as f64;
+                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                        .max(1e-12)
+                        .ln()
+                        .max(0.0);
+                    let w = 1.5 * (*mult as f64);
+                    for &(doc_id, tf) in list {
+                        if !doc_is_allowed(doc_id) {
+                            continue;
                         }
+                        let dl = self.doc_lengths[doc_id as usize] as f64;
+                        let tf_f = tf as f64;
+                        let s = idf * (tf_f * (k1 + 1.0))
+                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                        *scores.entry(doc_id).or_insert(0.0) += s * w;
+                        matched.push(doc_id);
                     }
                 }
-                must_match_sets.push(matched);
-                continue;
             }
+            intersect_required_ids(&mut required, matched);
+            if required.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
 
-            if let Some(prefix) = raw_part.strip_suffix('*') {
-                let Some((toks, p)) = split_prefix_operand(prefix) else {
+        for (req_idxs, pfx) in &parsed.compound_prefixes {
+            for &idx in req_idxs {
+                let lead = &parsed.unique_pos_terms[idx].0;
+                let docs = self
+                    .postings
+                    .get(lead)
+                    .into_iter()
+                    .flat_map(|list| list.iter().map(|&(id, _)| id))
+                    .filter(|&id| doc_is_allowed(id));
+                intersect_required_ids(&mut required, docs);
+                if required.as_ref().is_some_and(HashSet::is_empty) {
+                    return Vec::new();
+                }
+            }
+            let mut pfx_docs = Vec::new();
+            for (term, list) in self.postings.range(pfx.clone()..) {
+                if !term.starts_with(pfx.as_str()) {
+                    break;
+                }
+                for &(doc_id, _) in list {
+                    if doc_is_allowed(doc_id) {
+                        pfx_docs.push(doc_id);
+                    }
+                }
+            }
+            intersect_required_ids(&mut required, pfx_docs);
+            if required.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
+
+        for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
+            let w = mult as f64;
+            for (term, list) in self.postings.range(pfx.to_string()..) {
+                if !term.starts_with(pfx) {
+                    break;
+                }
+                let live_df = self.live_df(list);
+                if live_df == 0 {
                     continue;
-                };
-                for lead in &toks {
-                    let mut lead_set = HashSet::new();
-                    if let Some(list) = self.postings.get(lead) {
-                        let live_df = self.live_df(list);
-                        if live_df > 0 {
-                            let df = live_df as f64;
-                            let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                                .max(1e-12)
-                                .ln()
-                                .max(0.0);
-                            for &(doc_id, tf) in list {
-                                if !doc_is_allowed(doc_id) {
-                                    continue;
-                                }
-                                let dl = self.doc_lengths[doc_id as usize] as f64;
-                                let tf_f = tf as f64;
-                                let s = idf * (tf_f * (k1 + 1.0))
-                                    / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                                *scores.entry(doc_id).or_insert(0.0) += s;
-                                lead_set.insert(doc_id);
-                            }
-                        }
-                    }
-                    must_match_sets.push(lead_set);
                 }
-                let mut pfx_set = HashSet::new();
-                for (term, list) in self.postings.range(p.clone()..) {
-                    if !term.starts_with(&p) {
-                        break;
-                    }
-                    let live_df = self.live_df(list);
-                    if live_df == 0 {
+                let df = live_df as f64;
+                let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                    .max(1e-12)
+                    .ln()
+                    .max(0.0);
+                for &(doc_id, tf) in list {
+                    if !doc_is_allowed(doc_id) {
                         continue;
                     }
-                    let df = live_df as f64;
-                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                        .max(1e-12)
-                        .ln()
-                        .max(0.0);
-                    for &(doc_id, tf) in list {
-                        if !doc_is_allowed(doc_id) {
-                            continue;
-                        }
-                        let dl = self.doc_lengths[doc_id as usize] as f64;
-                        let tf_f = tf as f64;
-                        let s = idf * (tf_f * (k1 + 1.0))
-                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                        *scores.entry(doc_id).or_insert(0.0) += s;
-                        pfx_set.insert(doc_id);
-                    }
+                    let dl = self.doc_lengths[doc_id as usize] as f64;
+                    let tf_f = tf as f64;
+                    let s = idf * (tf_f * (k1 + 1.0))
+                        / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    *scores.entry(doc_id).or_insert(0.0) += s * w;
                 }
-                if !toks.is_empty() {
-                    must_match_sets.push(pfx_set);
-                }
-                continue;
             }
+        }
 
-            for tok in tokenize(raw_part) {
-                if let Some(list) = self.postings.get(&tok) {
-                    let live_df = self.live_df(list);
-                    if live_df == 0 {
+        for (tok, mult) in &parsed.unique_pos_terms {
+            if let Some(list) = self.postings.get(tok) {
+                let live_df = self.live_df(list);
+                if live_df == 0 {
+                    continue;
+                }
+                let df = live_df as f64;
+                let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                    .max(1e-12)
+                    .ln()
+                    .max(0.0);
+                let w = *mult as f64;
+                for &(doc_id, tf) in list {
+                    if !doc_is_allowed(doc_id) {
                         continue;
                     }
-                    let df = live_df as f64;
-                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                        .max(1e-12)
-                        .ln()
-                        .max(0.0);
-                    for &(doc_id, tf) in list {
-                        if !doc_is_allowed(doc_id) {
-                            continue;
-                        }
-                        let dl = self.doc_lengths[doc_id as usize] as f64;
-                        let tf_f = tf as f64;
-                        let s = idf * (tf_f * (k1 + 1.0))
-                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                        *scores.entry(doc_id).or_insert(0.0) += s;
-                    }
+                    let dl = self.doc_lengths[doc_id as usize] as f64;
+                    let tf_f = tf as f64;
+                    let s = idf * (tf_f * (k1 + 1.0))
+                        / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    *scores.entry(doc_id).or_insert(0.0) += s * w;
                 }
             }
         }
@@ -852,7 +850,7 @@ impl FullTextIndex {
             .filter(|(doc_id, score)| {
                 score.is_finite()
                     && !excluded.contains(doc_id)
-                    && must_match_sets.iter().all(|set| set.contains(doc_id))
+                    && required.as_ref().is_none_or(|req| req.contains(doc_id))
             })
             .collect();
 
@@ -951,88 +949,233 @@ impl FullTextIndex {
     }
 
     pub fn matching_docs(&self, query: &str) -> Vec<(TraceId, SpanId)> {
+        self.matching_docs_budgeted(query, None).unwrap_or_default()
+    }
+
+    pub(crate) fn matching_docs_budgeted(
+        &self,
+        query: &str,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> crate::error::Result<Vec<(TraceId, SpanId)>> {
         if self.doc_count() == 0 || query.trim().is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        if let Some(ctx) = qctx {
+            ctx.check()?;
         }
         let parsed = ParsedBm25Query::parse(query);
-        let mut matched: HashSet<u32> = HashSet::new();
+        if parsed.is_empty() {
+            return Ok(Vec::new());
+        }
         let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
-        let mut must_match_sets: Vec<HashSet<u32>> = Vec::new();
+        let excluded_bytes = excluded.capacity().saturating_mul(8);
+        if let Some(ctx) = qctx {
+            ctx.reserve_memory(excluded_bytes)?;
+        }
 
-        for raw_part in query.split_whitespace() {
-            if raw_part.starts_with('-') {
-                continue;
-            }
-            if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
-                let mut jp_set = HashSet::new();
-                if let Some(list) = self.postings.get(&exact) {
-                    for &(doc_id, _) in list {
-                        if !self.deleted_docs.contains(&doc_id) {
-                            matched.insert(doc_id);
-                            jp_set.insert(doc_id);
+        let res = (|| -> crate::error::Result<Vec<(TraceId, SpanId)>> {
+            let mut required: Option<HashSet<u32>> = None;
+            let mut required_reserved = 0usize;
+            let mut update_required = |cur_req: &mut Option<HashSet<u32>>,
+                                       docs: Vec<u32>|
+             -> crate::error::Result<bool> {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
+                match cur_req {
+                    None => {
+                        let mut set = HashSet::with_capacity(docs.len());
+                        let new_bytes = set.capacity().saturating_mul(8);
+                        if let Some(ctx) = qctx {
+                            ctx.reserve_memory(new_bytes)?;
                         }
+                        required_reserved = new_bytes;
+                        for id in docs {
+                            set.insert(id);
+                        }
+                        let is_empty = set.is_empty();
+                        *cur_req = Some(set);
+                        Ok(!is_empty)
+                    }
+                    Some(prev) => {
+                        if prev.is_empty() {
+                            return Ok(false);
+                        }
+                        let mut next = HashSet::new();
+                        for id in docs {
+                            if prev.contains(&id) {
+                                next.insert(id);
+                            }
+                        }
+                        let new_bytes = next.capacity().saturating_mul(8);
+                        if let Some(ctx) = qctx {
+                            if new_bytes > required_reserved {
+                                ctx.reserve_memory(new_bytes - required_reserved)?;
+                            } else {
+                                ctx.release_memory(required_reserved - new_bytes);
+                            }
+                        }
+                        required_reserved = new_bytes;
+                        let is_empty = next.is_empty();
+                        *prev = next;
+                        Ok(!is_empty)
                     }
                 }
-                must_match_sets.push(jp_set);
-                continue;
-            }
-            if let Some(prefix) = raw_part.strip_suffix('*') {
-                let Some((toks, p)) = split_prefix_operand(prefix) else {
-                    continue;
-                };
-                for lead in &toks {
-                    let mut lead_set = HashSet::new();
-                    if let Some(list) = self.postings.get(lead) {
-                        for &(doc_id, _) in list {
-                            if !self.deleted_docs.contains(&doc_id) {
-                                matched.insert(doc_id);
-                                lead_set.insert(doc_id);
+            };
+
+            let result_ids: HashSet<u32> = 'eval: {
+                for (p, v, _) in &parsed.exact_jps {
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    let exact = format!("jp:{p}={v}");
+                    let mut docs = Vec::new();
+                    if let Some(list) = self.postings.get(&exact) {
+                        for (i, &(doc_id, _)) in list.iter().enumerate() {
+                            if (i & 1023) == 0
+                                && let Some(ctx) = qctx
+                            {
+                                ctx.check()?;
+                            }
+                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
+                                docs.push(doc_id);
                             }
                         }
                     }
-                    must_match_sets.push(lead_set);
-                }
-                let mut pfx_set = HashSet::new();
-                for (term, list) in self.postings.range(p.clone()..) {
-                    if !term.starts_with(&p) {
-                        break;
-                    }
-                    for &(doc_id, _) in list {
-                        if !self.deleted_docs.contains(&doc_id) {
-                            matched.insert(doc_id);
-                            pfx_set.insert(doc_id);
-                        }
+                    if !update_required(&mut required, docs)? {
+                        break 'eval HashSet::new();
                     }
                 }
-                if !toks.is_empty() {
-                    must_match_sets.push(pfx_set);
-                }
-                continue;
-            }
-            for tok in tokenize(raw_part) {
-                if let Some(list) = self.postings.get(&tok) {
-                    for &(doc_id, _) in list {
-                        if !self.deleted_docs.contains(&doc_id) {
-                            matched.insert(doc_id);
-                        }
-                    }
-                }
-            }
-        }
 
-        matched
-            .into_iter()
-            .filter(|doc_id| {
-                !self.deleted_docs.contains(doc_id)
-                    && !excluded.contains(doc_id)
-                    && must_match_sets.iter().all(|set| set.contains(doc_id))
-            })
-            .map(|doc_id| {
-                let d = &self.docs[doc_id as usize];
-                (d.trace_id, d.span_id)
-            })
-            .collect()
+                for (req_idxs, pfx) in &parsed.compound_prefixes {
+                    for &idx in req_idxs {
+                        if let Some(ctx) = qctx {
+                            ctx.check()?;
+                        }
+                        let lead = &parsed.unique_pos_terms[idx].0;
+                        let mut docs = Vec::new();
+                        if let Some(list) = self.postings.get(lead) {
+                            for (i, &(doc_id, _)) in list.iter().enumerate() {
+                                if (i & 1023) == 0
+                                    && let Some(ctx) = qctx
+                                {
+                                    ctx.check()?;
+                                }
+                                if !self.deleted_docs.contains(&doc_id)
+                                    && !excluded.contains(&doc_id)
+                                {
+                                    docs.push(doc_id);
+                                }
+                            }
+                        }
+                        if !update_required(&mut required, docs)? {
+                            break 'eval HashSet::new();
+                        }
+                    }
+                    let mut pfx_docs = Vec::new();
+                    for (term, list) in self.postings.range(pfx.clone()..) {
+                        if !term.starts_with(pfx.as_str()) {
+                            break;
+                        }
+                        if let Some(ctx) = qctx {
+                            ctx.check()?;
+                        }
+                        for &(doc_id, _) in list {
+                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
+                                pfx_docs.push(doc_id);
+                            }
+                        }
+                    }
+                    if !update_required(&mut required, pfx_docs)? {
+                        break 'eval HashSet::new();
+                    }
+                }
+
+                if let Some(req) = required.take() {
+                    break 'eval req;
+                }
+
+                let mut matched: HashSet<u32> = HashSet::new();
+                let mut matched_reserved = 0usize;
+                let mut sync_matched_charge = |set: &HashSet<u32>| -> crate::error::Result<()> {
+                    let want = set.capacity().saturating_mul(8);
+                    if want > matched_reserved {
+                        if let Some(ctx) = qctx {
+                            ctx.reserve_memory(want - matched_reserved)?;
+                        }
+                        matched_reserved = want;
+                    }
+                    Ok(())
+                };
+
+                for (pfx, _) in dedup_prefixes_with_weights(&parsed.prefixes) {
+                    for (term, list) in self.postings.range(pfx.to_string()..) {
+                        if !term.starts_with(pfx) {
+                            break;
+                        }
+                        if let Some(ctx) = qctx {
+                            ctx.check()?;
+                        }
+                        for (i, &(doc_id, _)) in list.iter().enumerate() {
+                            if (i & 1023) == 0
+                                && let Some(ctx) = qctx
+                            {
+                                ctx.check()?;
+                            }
+                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
+                                matched.insert(doc_id);
+                                if (matched.len() & 255) == 0 {
+                                    sync_matched_charge(&matched)?;
+                                }
+                            }
+                        }
+                    }
+                    sync_matched_charge(&matched)?;
+                }
+
+                for (tok, _) in &parsed.unique_pos_terms {
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    if let Some(list) = self.postings.get(tok) {
+                        for (i, &(doc_id, _)) in list.iter().enumerate() {
+                            if (i & 1023) == 0
+                                && let Some(ctx) = qctx
+                            {
+                                ctx.check()?;
+                            }
+                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
+                                matched.insert(doc_id);
+                                if (matched.len() & 255) == 0 {
+                                    sync_matched_charge(&matched)?;
+                                }
+                            }
+                        }
+                    }
+                    sync_matched_charge(&matched)?;
+                }
+                if let Some(ctx) = qctx {
+                    ctx.release_memory(matched_reserved);
+                }
+                matched
+            };
+
+            if let Some(ctx) = qctx {
+                ctx.release_memory(required_reserved);
+            }
+            Ok(result_ids
+                .into_iter()
+                .map(|doc_id| {
+                    let d = &self.docs[doc_id as usize];
+                    (d.trace_id, d.span_id)
+                })
+                .collect())
+        })();
+
+        if let Some(ctx) = qctx {
+            ctx.release_memory(excluded_bytes);
+        }
+        res
     }
 
     /// Execute Okapi BM25 strictly scoped to `allowed_scoped_ids` (`(tenant_scope, TraceId, SpanId)`),
@@ -1070,136 +1213,132 @@ impl FullTextIndex {
 
         let mut scores: HashMap<u32, f64> = HashMap::new();
         let parsed = ParsedBm25Query::parse(query);
+        if parsed.is_empty() {
+            return Vec::new();
+        }
         let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
-        let mut must_match_sets: Vec<HashSet<u32>> = Vec::new();
+        let mut required: Option<HashSet<u32>> = None;
 
-        for raw_part in query.split_whitespace() {
-            if raw_part.starts_with('-') {
-                continue;
-            }
-
-            if raw_part.contains('=') && !raw_part.starts_with('=') {
-                let exact = format!("jp:{}", raw_part.to_lowercase());
-                let mut matched = HashSet::new();
-                if let Some(list) = self.postings.get(&exact) {
-                    let scoped_df = list
-                        .iter()
-                        .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
-                        .count();
-                    if scoped_df > 0 {
-                        let df = scoped_df as f64;
-                        let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                            .max(1e-12)
-                            .ln()
-                            .max(0.0);
-                        for &(doc_id, tf) in list {
-                            if !scoped_doc_ids.contains(&doc_id) {
-                                continue;
-                            }
-                            let dl = self.doc_lengths[doc_id as usize] as f64;
-                            let tf_f = tf as f64;
-                            let s = idf * (tf_f * (k1 + 1.0))
-                                / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                            *scores.entry(doc_id).or_insert(0.0) += s * 1.5;
-                            matched.insert(doc_id);
+        for (p, v, mult) in &parsed.exact_jps {
+            let exact = format!("jp:{p}={v}");
+            let mut matched = Vec::new();
+            if let Some(list) = self.postings.get(&exact) {
+                let scoped_df = list
+                    .iter()
+                    .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
+                    .count();
+                if scoped_df > 0 {
+                    let df = scoped_df as f64;
+                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                        .max(1e-12)
+                        .ln()
+                        .max(0.0);
+                    let w = 1.5 * (*mult as f64);
+                    for &(doc_id, tf) in list {
+                        if !scoped_doc_ids.contains(&doc_id) {
+                            continue;
                         }
+                        let dl = self.doc_lengths[doc_id as usize] as f64;
+                        let tf_f = tf as f64;
+                        let s = idf * (tf_f * (k1 + 1.0))
+                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                        *scores.entry(doc_id).or_insert(0.0) += s * w;
+                        matched.push(doc_id);
                     }
                 }
-                must_match_sets.push(matched);
-                continue;
             }
+            intersect_required_ids(&mut required, matched);
+            if required.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
 
-            if let Some(prefix) = raw_part.strip_suffix('*') {
-                let Some((toks, p)) = split_prefix_operand(prefix) else {
+        for (req_idxs, pfx) in &parsed.compound_prefixes {
+            for &idx in req_idxs {
+                let lead = &parsed.unique_pos_terms[idx].0;
+                let docs = self
+                    .postings
+                    .get(lead)
+                    .into_iter()
+                    .flat_map(|list| list.iter().map(|&(id, _)| id))
+                    .filter(|id| scoped_doc_ids.contains(id));
+                intersect_required_ids(&mut required, docs);
+                if required.as_ref().is_some_and(HashSet::is_empty) {
+                    return Vec::new();
+                }
+            }
+            let mut pfx_docs = Vec::new();
+            for (term, list) in self.postings.range(pfx.clone()..) {
+                if !term.starts_with(pfx.as_str()) {
+                    break;
+                }
+                for &(doc_id, _) in list {
+                    if scoped_doc_ids.contains(&doc_id) {
+                        pfx_docs.push(doc_id);
+                    }
+                }
+            }
+            intersect_required_ids(&mut required, pfx_docs);
+            if required.as_ref().is_some_and(HashSet::is_empty) {
+                return Vec::new();
+            }
+        }
+
+        for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
+            let w = mult as f64;
+            for (term, list) in self.postings.range(pfx.to_string()..) {
+                if !term.starts_with(pfx) {
+                    break;
+                }
+                let scoped_df = list
+                    .iter()
+                    .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
+                    .count();
+                if scoped_df == 0 {
                     continue;
-                };
-                for lead in &toks {
-                    let mut lead_set = HashSet::new();
-                    if let Some(list) = self.postings.get(lead) {
-                        let scoped_df = list
-                            .iter()
-                            .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
-                            .count();
-                        if scoped_df > 0 {
-                            let df = scoped_df as f64;
-                            let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                                .max(1e-12)
-                                .ln()
-                                .max(0.0);
-                            for &(doc_id, tf) in list {
-                                if !scoped_doc_ids.contains(&doc_id) {
-                                    continue;
-                                }
-                                let dl = self.doc_lengths[doc_id as usize] as f64;
-                                let tf_f = tf as f64;
-                                let s = idf * (tf_f * (k1 + 1.0))
-                                    / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                                *scores.entry(doc_id).or_insert(0.0) += s;
-                                lead_set.insert(doc_id);
-                            }
-                        }
-                    }
-                    must_match_sets.push(lead_set);
                 }
-                let mut pfx_set = HashSet::new();
-                for (term, list) in self.postings.range(p.clone()..) {
-                    if !term.starts_with(&p) {
-                        break;
-                    }
-                    let scoped_df = list
-                        .iter()
-                        .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
-                        .count();
-                    if scoped_df == 0 {
+                let df = scoped_df as f64;
+                let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                    .max(1e-12)
+                    .ln()
+                    .max(0.0);
+                for &(doc_id, tf) in list {
+                    if !scoped_doc_ids.contains(&doc_id) {
                         continue;
                     }
-                    let df = scoped_df as f64;
-                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                        .max(1e-12)
-                        .ln()
-                        .max(0.0);
-                    for &(doc_id, tf) in list {
-                        if !scoped_doc_ids.contains(&doc_id) {
-                            continue;
-                        }
-                        let dl = self.doc_lengths[doc_id as usize] as f64;
-                        let tf_f = tf as f64;
-                        let s = idf * (tf_f * (k1 + 1.0))
-                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                        *scores.entry(doc_id).or_insert(0.0) += s;
-                        pfx_set.insert(doc_id);
-                    }
+                    let dl = self.doc_lengths[doc_id as usize] as f64;
+                    let tf_f = tf as f64;
+                    let s = idf * (tf_f * (k1 + 1.0))
+                        / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    *scores.entry(doc_id).or_insert(0.0) += s * w;
                 }
-                if !toks.is_empty() {
-                    must_match_sets.push(pfx_set);
-                }
-                continue;
             }
+        }
 
-            for tok in tokenize(raw_part) {
-                if let Some(list) = self.postings.get(&tok) {
-                    let scoped_df = list
-                        .iter()
-                        .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
-                        .count();
-                    if scoped_df == 0 {
+        for (tok, mult) in &parsed.unique_pos_terms {
+            if let Some(list) = self.postings.get(tok) {
+                let scoped_df = list
+                    .iter()
+                    .filter(|&&(doc_id, _)| scoped_doc_ids.contains(&doc_id))
+                    .count();
+                if scoped_df == 0 {
+                    continue;
+                }
+                let df = scoped_df as f64;
+                let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                    .max(1e-12)
+                    .ln()
+                    .max(0.0);
+                let w = *mult as f64;
+                for &(doc_id, tf) in list {
+                    if !scoped_doc_ids.contains(&doc_id) {
                         continue;
                     }
-                    let df = scoped_df as f64;
-                    let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
-                        .max(1e-12)
-                        .ln()
-                        .max(0.0);
-                    for &(doc_id, tf) in list {
-                        if !scoped_doc_ids.contains(&doc_id) {
-                            continue;
-                        }
-                        let dl = self.doc_lengths[doc_id as usize] as f64;
-                        let tf_f = tf as f64;
-                        let s = idf * (tf_f * (k1 + 1.0))
-                            / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
-                        *scores.entry(doc_id).or_insert(0.0) += s;
-                    }
+                    let dl = self.doc_lengths[doc_id as usize] as f64;
+                    let tf_f = tf as f64;
+                    let s = idf * (tf_f * (k1 + 1.0))
+                        / (tf_f + k1 * (1.0 - b + b * dl / avgdl));
+                    *scores.entry(doc_id).or_insert(0.0) += s * w;
                 }
             }
         }
@@ -1209,7 +1348,7 @@ impl FullTextIndex {
             .filter(|(doc_id, score)| {
                 score.is_finite()
                     && !excluded.contains(doc_id)
-                    && must_match_sets.iter().all(|set| set.contains(doc_id))
+                    && required.as_ref().is_none_or(|req| req.contains(doc_id))
             })
             .collect();
 
@@ -1740,6 +1879,49 @@ pub fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
     }
 }
 
+/// Maximum byte length and whitespace-separated operand count accepted for a `MATCHES` or
+/// `BM25_SCORE` query string. Matches the existing 65,536-byte cap on `SEARCH MERKLE_BM25`.
+pub const MAX_FULLTEXT_QUERY_BYTES: usize = 65_536;
+pub const MAX_FULLTEXT_QUERY_OPERANDS: usize = 512;
+
+fn intersect_required_ids(
+    required: &mut Option<HashSet<u32>>,
+    docs: impl IntoIterator<Item = u32>,
+) {
+    match required {
+        None => {
+            *required = Some(docs.into_iter().collect());
+        }
+        Some(prev) => {
+            if prev.is_empty() {
+                return;
+            }
+            let mut next = HashSet::new();
+            for id in docs {
+                if prev.contains(&id) {
+                    next.insert(id);
+                }
+            }
+            *prev = next;
+        }
+    }
+}
+
+fn dedup_prefixes_with_weights(prefixes: &[String]) -> Vec<(&str, u32)> {
+    let mut out: Vec<(&str, u32)> = Vec::new();
+    let mut idx_map: HashMap<&str, usize> = HashMap::new();
+    for p in prefixes {
+        if let Some(&idx) = idx_map.get(p.as_str()) {
+            out[idx].1 = out[idx].1.saturating_add(1);
+        } else {
+            let idx = out.len();
+            idx_map.insert(p.as_str(), idx);
+            out.push((p.as_str(), 1));
+        }
+    }
+    out
+}
+
 /// Pre-parsed Okapi BM25 / `MATCHES` query matching [`FullTextIndex::search`] semantics exactly.
 #[derive(Debug, Clone)]
 pub struct ParsedBm25Query {
@@ -1801,21 +1983,60 @@ impl ParsedBm25Query {
 
     fn parse_collecting_errors(query: &str) -> (Self, Option<String>) {
         let mut neg_groups: Vec<Vec<String>> = Vec::new();
+        let mut neg_group_set: HashSet<Vec<String>> = HashSet::new();
         let mut neg_jps: Vec<(String, String)> = Vec::new();
+        let mut neg_jp_set: HashSet<(String, String)> = HashSet::new();
         let mut neg_prefixes: Vec<(Vec<String>, String)> = Vec::new();
+        let mut neg_prefix_set: HashSet<(Vec<String>, String)> = HashSet::new();
         let mut exact_jps: Vec<(String, String, u32)> = Vec::new();
+        let mut exact_jp_idx: HashMap<(String, String), usize> = HashMap::new();
         let mut prefixes = Vec::new();
         let mut compound_prefixes: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut compound_prefix_set: HashSet<(Vec<usize>, String)> = HashSet::new();
         let mut unique_pos_terms: Vec<(String, u32)> = Vec::new();
+        let mut pos_term_idx: HashMap<String, usize> = HashMap::new();
         let mut has_jp_prefixed_term = false;
         let mut first_error: Option<String> = None;
 
+        if query.len() > MAX_FULLTEXT_QUERY_BYTES {
+            note_first_operand_error(&mut first_error, || {
+                format!(
+                    "query length {} bytes exceeds maximum {} bytes",
+                    query.len(),
+                    MAX_FULLTEXT_QUERY_BYTES
+                )
+            });
+            return (
+                Self {
+                    neg_groups,
+                    neg_jps,
+                    neg_prefixes,
+                    exact_jps,
+                    prefixes,
+                    compound_prefixes,
+                    unique_pos_terms,
+                    has_jp_prefixed_term,
+                },
+                first_error,
+            );
+        }
+
+        let mut operand_count = 0usize;
         for raw_part in query.split_whitespace() {
+            operand_count += 1;
+            if operand_count > MAX_FULLTEXT_QUERY_OPERANDS {
+                note_first_operand_error(&mut first_error, || {
+                    format!(
+                        "query exceeds maximum of {MAX_FULLTEXT_QUERY_OPERANDS} operands"
+                    )
+                });
+                break;
+            }
             if let Some(neg) = raw_part.strip_prefix('-') {
                 if neg.contains('=') && !neg.starts_with('=') {
                     if let Some((p, v)) = neg.split_once('=') {
                         let pair = (p.to_lowercase(), v.to_lowercase());
-                        if !neg_jps.contains(&pair) {
+                        if neg_jp_set.insert(pair.clone()) {
                             neg_jps.push(pair);
                         }
                     }
@@ -1824,7 +2045,7 @@ impl ParsedBm25Query {
                     // exclusion of the exact token `time`.
                     match split_prefix_operand(neg_prefix) {
                         Some(clause) => {
-                            if !neg_prefixes.contains(&clause) {
+                            if neg_prefix_set.insert(clause.clone()) {
                                 neg_prefixes.push(clause);
                             }
                         }
@@ -1836,11 +2057,12 @@ impl ParsedBm25Query {
                     }
                 } else {
                     let mut group = Vec::new();
+                    let mut group_seen = HashSet::new();
                     for tok in tokenize(neg) {
                         if tok.starts_with("jp:") {
                             has_jp_prefixed_term = true;
                         }
-                        if !group.contains(&tok) {
+                        if group_seen.insert(tok.clone()) {
                             group.push(tok);
                         }
                     }
@@ -1850,7 +2072,7 @@ impl ParsedBm25Query {
                                 "negated operand '{raw_part}' has no letters, digits or '_' to exclude"
                             )
                         });
-                    } else if !neg_groups.contains(&group) {
+                    } else if neg_group_set.insert(group.clone()) {
                         neg_groups.push(group);
                     }
                 }
@@ -1858,13 +2080,13 @@ impl ParsedBm25Query {
             }
             if raw_part.contains('=') && !raw_part.starts_with('=') {
                 if let Some((p, v)) = raw_part.split_once('=') {
-                    let pl = p.to_lowercase();
-                    let vl = v.to_lowercase();
-                    if let Some(slot) = exact_jps.iter_mut().find(|(ep, ev, _)| *ep == pl && *ev == vl)
-                    {
-                        slot.2 = slot.2.saturating_add(1);
+                    let pair = (p.to_lowercase(), v.to_lowercase());
+                    if let Some(&idx) = exact_jp_idx.get(&pair) {
+                        exact_jps[idx].2 = exact_jps[idx].2.saturating_add(1);
                     } else {
-                        exact_jps.push((pl, vl, 1));
+                        let idx = exact_jps.len();
+                        exact_jp_idx.insert(pair.clone(), idx);
+                        exact_jps.push((pair.0, pair.1, 1));
                     }
                 }
                 continue;
@@ -1885,20 +2107,22 @@ impl ParsedBm25Query {
                         if lead.starts_with("jp:") {
                             has_jp_prefixed_term = true;
                         }
-                        let idx = if let Some(pos) =
-                            unique_pos_terms.iter().position(|(t, _)| *t == lead)
-                        {
+                        let idx = if let Some(&pos) = pos_term_idx.get(&lead) {
                             unique_pos_terms[pos].1 = unique_pos_terms[pos].1.saturating_add(1);
                             pos
                         } else {
                             let idx = unique_pos_terms.len();
+                            pos_term_idx.insert(lead.clone(), idx);
                             unique_pos_terms.push((lead, 1));
                             idx
                         };
                         req_idxs.push(idx);
                     }
                     if !req_idxs.is_empty() {
-                        compound_prefixes.push((req_idxs, p.clone()));
+                        let key = (req_idxs.clone(), p.clone());
+                        if compound_prefix_set.insert(key) {
+                            compound_prefixes.push((req_idxs, p.clone()));
+                        }
                     }
                     prefixes.push(p);
                 }
@@ -1910,9 +2134,11 @@ impl ParsedBm25Query {
                 if tok.starts_with("jp:") {
                     has_jp_prefixed_term = true;
                 }
-                if let Some(slot) = unique_pos_terms.iter_mut().find(|(t, _)| *t == tok) {
-                    slot.1 = slot.1.saturating_add(1);
+                if let Some(&pos) = pos_term_idx.get(&tok) {
+                    unique_pos_terms[pos].1 = unique_pos_terms[pos].1.saturating_add(1);
                 } else {
+                    let idx = unique_pos_terms.len();
+                    pos_term_idx.insert(tok.clone(), idx);
                     unique_pos_terms.push((tok, 1));
                 }
             }

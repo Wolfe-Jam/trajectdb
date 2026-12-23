@@ -40477,8 +40477,8 @@ fn execute_select_leaf_inner(
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows_ft;
             for q in &all_hints.fulltext_queries {
                 if ft_is_complete {
-                    // Unbounded exact match from complete in-memory index (no 50k cap — `TRA-11`).
-                    let hits = idx.fulltext.matching_docs(q);
+                    // Unbounded exact match from complete in-memory index, bounded by qctx.
+                    let hits = idx.fulltext.matching_docs_budgeted(q, Some(qctx))?;
                     // Charge the retained hit sets like the exact fallback does (`TRA-337`).
                     qctx.reserve_memory(hits.len().saturating_mul(64))?;
                     let mut sp_set = HashSet::with_capacity(hits.len());
