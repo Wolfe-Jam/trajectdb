@@ -22,13 +22,14 @@
 //!   unresolved Merkle-DAG blob refs during compaction) are recorded in `RoaringBitmap32` overflow
 //!   sets and ALWAYS unioned into candidate results (zero false negatives!).
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::codec::json::JsonValue;
 use crate::codec::varint;
@@ -193,15 +194,59 @@ const DICT_BLOCK_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 static TIDX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-// ── Fast Non-Cryptographic Hasher for In-Memory Index Build (Zero External Crates) ───────────────
+// ── Fast Seeded Non-Cryptographic Hasher for In-Memory Index Build (Zero External Crates) ───────
 
-#[derive(Default)]
+#[inline]
+fn next_fx_seed() -> u64 {
+    static PROCESS_SEED: OnceLock<u64> = OnceLock::new();
+    static MAP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let base = *PROCESS_SEED.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        h.finish()
+    });
+    let c = MAP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut z = base ^ c.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[derive(Clone, Copy)]
+struct FxBuildHasher {
+    seed: u64,
+}
+
+impl Default for FxBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seed: next_fx_seed(),
+        }
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(self.seed)
+    }
+}
+
 struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^= h >> 33;
+        h
     }
 
     #[inline]
@@ -229,10 +274,16 @@ impl Hasher for FxHasher {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
     }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
 // ── Public Sidecar Path & Scope Helpers ──────────────────────────────────────────────────────────
 
@@ -5622,5 +5673,110 @@ mod tests {
         assert!(byte_cache.blocks.len() <= DICT_BLOCK_CACHE_MAX_BLOCKS);
         assert!(byte_cache.total_bytes <= DICT_BLOCK_CACHE_MAX_BYTES);
         assert_eq!(byte_cache.blocks.len(), 8); // 8 * 512 KiB = 4 MiB exact ceiling
+    }
+
+    #[test]
+    fn test_tidx_word_map_shared_prefix_scaling() {
+        use crate::model::ids::{SpanId, TraceId};
+        use std::time::{Duration, Instant};
+
+        let make_spans = |shared_prefix: bool| -> Vec<Span> {
+            let mut spans = Vec::with_capacity(8);
+            let mut word_id = 0u32;
+            for row in 0..8usize {
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"s_{row}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{}}}"#,
+                    TraceId::new_random().to_hex(),
+                    SpanId::new_random().to_hex(),
+                    1_000_000 + (row as u64) * 1_000,
+                    1_000_500 + (row as u64) * 1_000,
+                );
+                let mut sp = Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap();
+                let mut text = String::with_capacity(4096 * 9);
+                for j in 0..4096usize {
+                    if j > 0 {
+                        text.push(' ');
+                    }
+                    if shared_prefix {
+                        text.push_str(&format!("aaa{:05x}", word_id));
+                    } else {
+                        text.push_str(&format!("{:05x}aaa", word_id));
+                    }
+                    word_id += 1;
+                }
+                sp.output_text = text;
+                spans.push(sp);
+            }
+            spans
+        };
+
+        // Positive control: 32,768 distinct 8-byte words with varied leading bytes.
+        let varied_spans = make_spans(false);
+        let varied_refs: Vec<&Span> = varied_spans.iter().collect();
+        let t0 = Instant::now();
+        let varied_bytes = SegmentFstIndex::build_bytes(101, &varied_refs, None).unwrap();
+        let varied_elapsed = t0.elapsed();
+        let varied_idx = SegmentFstIndex::from_bytes(varied_bytes).unwrap();
+        assert_eq!(
+            varied_idx
+                .search_exact_word_rows("00000aaa", FstQueryScope::AllText)
+                .unwrap()
+                .0,
+            Some(vec![0])
+        );
+        assert_eq!(
+            varied_idx
+                .search_exact_word_rows("07fffaaa", FstQueryScope::AllText)
+                .unwrap()
+                .0,
+            Some(vec![7])
+        );
+
+        // Shared 3-byte prefix: 32,768 distinct 8-byte words ("aaa00000".."aaa07fff").
+        let map: FxHashMap<Vec<u8>, Vec<u32>> = FxHashMap::default();
+        let map2: FxHashMap<Vec<u8>, Vec<u32>> = FxHashMap::default();
+        assert_ne!(
+            map.hasher().hash_one(b"aaa00000"),
+            map2.hasher().hash_one(b"aaa00000"),
+            "independent word maps should receive distinct per-map seeds"
+        );
+        let bh = map.hasher();
+        let mut low16_buckets = std::collections::HashSet::new();
+        for i in 0..1024u32 {
+            let w = format!("aaa{:05x}", i);
+            let h = bh.hash_one(w.as_bytes());
+            low16_buckets.insert(h & 0xFFFF);
+        }
+        assert!(
+            low16_buckets.len() >= 512,
+            "8-byte words sharing a 3-byte prefix must spread across low hash bits (got {} unique 16-bit buckets out of 1024)",
+            low16_buckets.len()
+        );
+
+        let prefixed_spans = make_spans(true);
+        let prefixed_refs: Vec<&Span> = prefixed_spans.iter().collect();
+        let t1 = Instant::now();
+        let prefixed_bytes = SegmentFstIndex::build_bytes(102, &prefixed_refs, None).unwrap();
+        let prefixed_elapsed = t1.elapsed();
+        let prefixed_idx = SegmentFstIndex::from_bytes(prefixed_bytes).unwrap();
+        assert_eq!(
+            prefixed_idx
+                .search_exact_word_rows("aaa00000", FstQueryScope::AllText)
+                .unwrap()
+                .0,
+            Some(vec![0])
+        );
+        assert_eq!(
+            prefixed_idx
+                .search_exact_word_rows("aaa07fff", FstQueryScope::AllText)
+                .unwrap()
+                .0,
+            Some(vec![7])
+        );
+
+        assert!(
+            prefixed_elapsed <= varied_elapsed.saturating_mul(4) + Duration::from_millis(200),
+            "shared-prefix 8-byte words should index near linear parity with varied-prefix words (prefixed={prefixed_elapsed:?}, varied={varied_elapsed:?})"
+        );
     }
 }
