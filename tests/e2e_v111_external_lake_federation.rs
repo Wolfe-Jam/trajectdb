@@ -2724,3 +2724,75 @@ fn test_lake_hive_partition_percent_decoding_and_pruning() {
     assert_eq!(pruned.rows.len(), 0);
     assert_eq!(pruned.stats.files_pruned_by_partition, 2);
 }
+
+#[test]
+fn test_lake_iceberg_export_appends_to_uuid_named_metadata_table() {
+    use trajectdb::storage::iceberg_catalog::read_iceberg_table_to_rows;
+
+    let tmp = TempDirGuard::new("uuid_meta_export");
+    let root = tmp.path();
+    let tbl = root.join("events");
+    let cols = vec!["id".to_string(), "msg".to_string()];
+    let initial_rows = vec![
+        vec![JsonValue::Int(1), JsonValue::String("first".into())],
+        vec![JsonValue::Int(2), JsonValue::String("second".into())],
+    ];
+
+    // 1. Local table: rename v1.metadata.json -> 00000-<uuid>.metadata.json and remove version-hint.text.
+    let rep1 = export_iceberg_v2_local(&tbl, "events", &cols, &initial_rows).unwrap();
+    assert_eq!(rep1.sequence_number, 1);
+    let meta_dir = tbl.join("metadata");
+    let uuid_meta = meta_dir.join("00000-11111111-2222-3333-4444-555555555555.metadata.json");
+    fs::rename(meta_dir.join("v1.metadata.json"), &uuid_meta).unwrap();
+    fs::remove_file(meta_dir.join("version-hint.text")).unwrap();
+
+    // Positive control: readers see the original 2 rows before export.
+    let scanner = ExternalIcebergScanner::new(ExternalAccessPolicy::with_local_root(root));
+    let before = scanner
+        .scan_latest(tbl.to_str().unwrap(), &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(before.rows.len(), 2);
+
+    // Export one more row: MUST append as sequence 2 and preserve the original 2 rows.
+    let new_rows = vec![vec![JsonValue::Int(3), JsonValue::String("third".into())]];
+    let rep2 = export_iceberg_v2_local(&tbl, "events", &cols, &new_rows).unwrap();
+    assert_eq!(
+        rep2.sequence_number, 2,
+        "export into NNNNN-<uuid>.metadata.json table must append (sequence 2), not restart at 1"
+    );
+
+    let after = scanner
+        .scan_latest(tbl.to_str().unwrap(), &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(after.rows.len(), 3, "all 3 rows must be readable after append");
+    let (_, eng_rows) = read_iceberg_table_to_rows(tbl.to_str().unwrap(), root, None, None).unwrap();
+    assert_eq!(eng_rows.len(), 3);
+
+    // 2. Sibling object-store path: rename v1.metadata.json -> 00000-<uuid>.metadata.json and remove hint.
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let orep1 = export_iceberg_v2_object_store(&store, "pfx", "events", &cols, &initial_rows).unwrap();
+    assert_eq!(orep1.sequence_number, 1);
+    let v1_bytes = store.get("pfx/iceberg/events/metadata/v1.metadata.json").unwrap();
+    store
+        .put(
+            "pfx/iceberg/events/metadata/00000-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.metadata.json",
+            &v1_bytes,
+        )
+        .unwrap();
+    store.delete("pfx/iceberg/events/metadata/v1.metadata.json").unwrap();
+    store.delete("pfx/iceberg/events/metadata/version-hint.text").unwrap();
+
+    let orep2 = export_iceberg_v2_object_store(&store, "pfx", "events", &cols, &new_rows).unwrap();
+    assert_eq!(
+        orep2.sequence_number, 2,
+        "object-store export into NNNNN-<uuid>.metadata.json table must append as sequence 2"
+    );
+    let (_, remote_rows) = read_iceberg_table_to_rows(
+        &orep2.table_location,
+        root,
+        Some(&store),
+        None,
+    )
+    .unwrap();
+    assert_eq!(remote_rows.len(), 3);
+}

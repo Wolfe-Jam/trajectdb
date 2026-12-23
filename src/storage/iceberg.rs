@@ -1048,6 +1048,9 @@ fn create_iceberg_v2_local(
     rows: &[Vec<JsonValue>],
 ) -> Result<IcebergSnapshotReport> {
     let meta_dir = dir.join("metadata");
+    if let Some(existing) = list_local_latest_metadata_name(&meta_dir)? {
+        return Err(commit_conflict(&meta_dir.join(existing).to_string_lossy()));
+    }
     let (schema, last_column_id) = new_data_schema(columns, rows)?;
     let pq_bytes = encode_iceberg_data(&schema, columns, rows)?;
 
@@ -1118,6 +1121,10 @@ fn create_iceberg_v2_object_store(
     columns: &[String],
     rows: &[Vec<JsonValue>],
 ) -> Result<IcebergSnapshotReport> {
+    let meta_dir = format!("{table_prefix}/metadata");
+    if let Some(existing) = list_object_store_latest_metadata_name(store, &meta_dir)? {
+        return Err(commit_conflict(&format!("{meta_dir}/{existing}")));
+    }
     let (schema, last_column_id) = new_data_schema(columns, rows)?;
     let pq_bytes = encode_iceberg_data(&schema, columns, rows)?;
     let now_ns = now_unix_nanos();
@@ -1209,17 +1216,111 @@ pub(crate) fn metadata_file_version(name: &str) -> Option<i64> {
     numeric.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
+fn parse_uuid_metadata_version(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".metadata.json")?;
+    let (prefix, _) = stem.split_once('-')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse::<i64>().ok().filter(|v| *v >= 0)
+}
+
+fn pick_latest_metadata_filename(names: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut best_v_num: Option<(i64, String)> = None;
+    let mut best_uuid_num: Option<(i64, String)> = None;
+    let mut best_lex: Option<String> = None;
+
+    for fname in names {
+        if fname.is_empty() || fname.starts_with('.') || !fname.ends_with(".metadata.json") {
+            continue;
+        }
+        if let Some(num) = metadata_file_version(&fname) {
+            if best_v_num
+                .as_ref()
+                .is_none_or(|(b, bname)| num > *b || (num == *b && fname > *bname))
+            {
+                best_v_num = Some((num, fname));
+            }
+        } else if let Some(num) = parse_uuid_metadata_version(&fname) {
+            if best_uuid_num
+                .as_ref()
+                .is_none_or(|(b, bname)| num > *b || (num == *b && fname > *bname))
+            {
+                best_uuid_num = Some((num, fname));
+            }
+        } else if best_lex.as_ref().is_none_or(|b| fname > *b) {
+            best_lex = Some(fname);
+        }
+    }
+
+    best_v_num
+        .map(|(_, n)| n)
+        .or_else(|| best_uuid_num.map(|(_, n)| n))
+        .or(best_lex)
+}
+
+fn list_local_latest_metadata_name(meta_dir: &Path) -> Result<Option<String>> {
+    if !meta_dir.try_exists()? {
+        return Ok(None);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(meta_dir).map_err(DbError::Io)? {
+        let entry = entry.map_err(DbError::Io)?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
+            continue;
+        }
+        let md = fs::symlink_metadata(entry.path()).map_err(DbError::Io)?;
+        if md.file_type().is_symlink() {
+            return Err(DbError::PermissionDenied(format!(
+                "refusing symlinked Iceberg metadata file '{}'",
+                entry.path().display()
+            )));
+        }
+        if md.is_file() {
+            names.push(fname);
+        }
+    }
+    Ok(pick_latest_metadata_filename(names))
+}
+
+fn list_object_store_latest_metadata_name(
+    store: &Arc<dyn ObjectStore>,
+    meta_dir: &str,
+) -> Result<Option<String>> {
+    let trimmed_dir = meta_dir.trim_matches('/');
+    let prefix = format!("{trimmed_dir}/");
+    let keys = store.list(&prefix)?;
+    let mut names = Vec::new();
+    for k in keys {
+        let clean = k.trim_start_matches('/');
+        let Some(fname) = clean.strip_prefix(&prefix) else {
+            continue;
+        };
+        if fname.is_empty() || fname.contains('/') || !fname.ends_with(".metadata.json") {
+            continue;
+        }
+        names.push(fname.to_string());
+    }
+    Ok(pick_latest_metadata_filename(names))
+}
+
 fn next_metadata_version(name: &Path, sequence: i64) -> Result<i64> {
-    let Some(previous) = name
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(metadata_file_version)
-    else {
+    let Some(fname) = name.file_name().and_then(|n| n.to_str()) else {
         return Ok(sequence);
     };
-    previous
-        .checked_add(1)
-        .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()))
+    if let Some(previous) = metadata_file_version(fname) {
+        return previous
+            .checked_add(1)
+            .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()));
+    }
+    if let Some(previous) = parse_uuid_metadata_version(fname) {
+        let next = previous
+            .checked_add(1)
+            .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()))?;
+        return Ok(sequence.max(next));
+    }
+    Ok(sequence)
 }
 
 /// The version hint is advisory. An immutable numbered file commits a version
@@ -1280,7 +1381,10 @@ fn resolve_local_latest_metadata_path(meta_dir: &Path) -> Result<Option<PathBuf>
     let file = resolve_writer_metadata(hint.as_deref(), |name| {
         Ok(meta_dir.join(name).try_exists()?)
     })?;
-    Ok(file.map(|name| meta_dir.join(name)))
+    if let Some(name) = file {
+        return Ok(Some(meta_dir.join(name)));
+    }
+    Ok(list_local_latest_metadata_name(meta_dir)?.map(|name| meta_dir.join(name)))
 }
 
 fn resolve_object_store_latest_metadata_key(
@@ -1297,7 +1401,10 @@ fn resolve_object_store_latest_metadata_key(
     let file = resolve_writer_metadata(hint.as_deref(), |name| {
         store.exists(&format!("{dir}/{name}"))
     })?;
-    Ok(file.map(|name| format!("{dir}/{name}")))
+    if let Some(name) = file {
+        return Ok(Some(format!("{dir}/{name}")));
+    }
+    Ok(list_object_store_latest_metadata_name(store, &dir)?.map(|name| format!("{dir}/{name}")))
 }
 
 fn resolve_writer_metadata(
