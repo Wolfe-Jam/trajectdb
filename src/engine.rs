@@ -2037,6 +2037,53 @@ impl DbInner {
         }
         Ok(by_name.into_values().collect())
     }
+
+    /// O(1) lookup of effective RLS policies belonging to `role_name` (case-insensitive),
+    /// combining durable `eval_lsm` per-role index and any in-memory `ephemeral_policies`.
+    /// Reads strictly through `&self` without re-acquiring `TrajectDb::inner`.
+    pub(crate) fn policies_for_role_effective(&self, role_name: &str) -> Result<Vec<RlsPolicy>> {
+        let mut pols = self.eval_lsm.policies_for_role(role_name)?;
+        if self.ephemeral_policies.is_empty() {
+            return Ok(pols);
+        }
+        let durable_names: HashSet<String> = pols
+            .iter()
+            .map(|p| p.policy_name.to_ascii_lowercase())
+            .collect();
+        for (k, p) in &self.ephemeral_policies {
+            if p.role_name.eq_ignore_ascii_case(role_name) && !durable_names.contains(k) {
+                pols.push(p.clone());
+            }
+        }
+        Ok(pols)
+    }
+
+    /// O(1) lookup of effective RLS policies matching `role_name` with exact case sensitivity,
+    /// preserving legacy replicated-apply semantics where required.
+    pub(crate) fn policies_for_role_exact_effective(
+        &self,
+        role_name: &str,
+    ) -> Result<Vec<RlsPolicy>> {
+        let mut pols = self.policies_for_role_effective(role_name)?;
+        pols.retain(|p| p.role_name == role_name);
+        Ok(pols)
+    }
+
+    /// O(1) check whether `role_name` (case-insensitive) has any effective RLS policy.
+    pub(crate) fn has_policy_for_role_effective(&self, role_name: &str) -> Result<bool> {
+        if self.eval_lsm.has_policy_for_role(role_name)? {
+            return Ok(true);
+        }
+        Ok(self
+            .ephemeral_policies
+            .values()
+            .any(|p| p.role_name.eq_ignore_ascii_case(role_name)))
+    }
+
+    /// O(1) check whether any effective RLS policy exists in the store.
+    pub(crate) fn has_any_policy_effective(&self) -> Result<bool> {
+        Ok(!self.ephemeral_policies.is_empty() || self.eval_lsm.has_any_policy()?)
+    }
     /// Atomically snapshot all live memtable spans (both in-flight immutable flushing memtable
     /// and active striped memtable) for 100% read-your-own-writes consistency with zero gaps.
     #[inline]
@@ -3046,6 +3093,47 @@ impl AuthLookupCache {
         self.policy_names.insert(policy_name);
         self.roles_by_name
             .insert(name, CachedRoleInfo::from_role(role, own, true));
+        true
+    }
+
+    /// Incrementally update a single role's cached policy list when a policy is created,
+    /// avoiding an O(roles + policies) full auth cache rebuild on SQL `CREATE POLICY`.
+    fn upsert_policy_incremental(&mut self, policy: &RlsPolicy, role_def: Option<&GrantedRole>, role_policies: Vec<RlsPolicy>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let policy_name = policy.policy_name.to_ascii_lowercase();
+        let role_low = policy.role_name.to_ascii_lowercase();
+        // If replacing an existing policy name, it might have belonged to a different role.
+        if self.policy_names.contains(&policy_name) {
+            return false;
+        }
+        let was_empty = self.policy_names.is_empty();
+        self.policy_names.insert(policy_name);
+        if was_empty {
+            for info in self
+                .roles_by_name
+                .values_mut()
+                .chain(self.key_to_role.values_mut())
+            {
+                if info.unscoped_single_tenant {
+                    info.tenant_scopes.retain(|scope| scope != "*");
+                    info.unscoped_single_tenant = false;
+                }
+            }
+        }
+        if let Some(r) = role_def {
+            let info = CachedRoleInfo::from_role(r, role_policies, true);
+            if let Some(hash) = info.api_key_hash {
+                self.key_to_role.insert(hash, info.clone());
+            }
+            self.roles_by_name.insert(role_low, info);
+        } else {
+            self.pending_policies
+                .entry(role_low)
+                .or_default()
+                .push(policy.clone());
+        }
         true
     }
 
@@ -22423,10 +22511,7 @@ impl TrajectDb {
             let r = db.eval_lsm.get_role(rname)?.ok_or_else(|| {
                 DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
             })?;
-            let bound = db
-                .all_policies_effective()?
-                .iter()
-                .any(|p| p.role_name.eq_ignore_ascii_case(&r.role_name));
+            let bound = db.has_policy_for_role_effective(&r.role_name)?;
             (r, bound)
         };
         let unscoped_admin = r.is_superuser || (r.can_admin && !rls_bound);
@@ -27524,26 +27609,47 @@ impl TrajectDb {
         // Fail-closed: reject duplicate API keys mapped to a different role so authentication
         // can NEVER be ambiguous or hijack another role's privileges!
         if let Some(kh) = new_key_hash {
-            for existing in db.eval_lsm.all_roles()? {
-                if !existing.role_name.eq_ignore_ascii_case(&role_name)
-                    && existing
-                        .api_key_b3_bytes()
-                        .is_some_and(|eh| ct_bytes_eq(&eh, &kh))
-                {
-                    let conflict = existing.definition.role_name;
-                    drop(db);
-                    let _ = self.audit_logger.log_event(
-                        actor,
-                        actor,
-                        "*",
-                        "rbac.change",
-                        format!("create_role:{role_name}:duplicate_api_key:{conflict}"),
-                        "deny",
-                    );
-                    return Err(DbError::InvalidArgument(format!(
-                        "API key is already bound to another role '{conflict}'"
-                    )));
+            let cached_conflict = self.auth_cache.read().ok().and_then(|cache| {
+                if !cache.valid {
+                    return None;
                 }
+                let conflict = cache
+                    .key_to_role
+                    .get(&kh)
+                    .filter(|existing| !existing.role_name.eq_ignore_ascii_case(&role_name))
+                    .map(|existing| existing.role_name.clone());
+                Some(conflict)
+            });
+            let conflict_name = match cached_conflict {
+                Some(conflict) => conflict,
+                None => {
+                    let mut found = None;
+                    for existing in db.eval_lsm.all_roles()? {
+                        if !existing.role_name.eq_ignore_ascii_case(&role_name)
+                            && existing
+                                .api_key_b3_bytes()
+                                .is_some_and(|eh| ct_bytes_eq(&eh, &kh))
+                        {
+                            found = Some(existing.definition.role_name);
+                            break;
+                        }
+                    }
+                    found
+                }
+            };
+            if let Some(conflict) = conflict_name {
+                drop(db);
+                let _ = self.audit_logger.log_event(
+                    actor,
+                    actor,
+                    "*",
+                    "rbac.change",
+                    format!("create_role:{role_name}:duplicate_api_key:{conflict}"),
+                    "deny",
+                );
+                return Err(DbError::InvalidArgument(format!(
+                    "API key is already bound to another role '{conflict}'"
+                )));
             }
         }
         db.wal
@@ -27865,7 +27971,16 @@ impl TrajectDb {
         db.wal.append(WalRecordType::PolicyPut, &policy.encode_bin())?;
         db.eval_lsm.put_policy(&policy)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        self.rebuild_auth_cache_locked(&db);
+        let role_def = db.eval_lsm.get_role(&policy.role_name)?;
+        let role_pols = db.policies_for_role_effective(&policy.role_name)?;
+        let updated = self
+            .auth_cache
+            .write()
+            .ok()
+            .is_some_and(|mut cache| cache.upsert_policy_incremental(&policy, role_def.as_ref(), role_pols));
+        if !updated {
+            self.rebuild_auth_cache_locked(&db);
+        }
         drop(db);
         self.sync_stateless_rbac_state()?;
         let _ = self
@@ -54328,7 +54443,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if db.all_policies_effective()?.is_empty() {
+            if !db.has_any_policy_effective()? {
                 return Ok(None);
             }
         }

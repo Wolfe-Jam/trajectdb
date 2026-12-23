@@ -4275,10 +4275,9 @@ fn role_has_any_rls_policy(db: &TrajectDb, active_role: Option<&str>) -> bool {
     if role.is_superuser {
         return false;
     }
-    guard.all_policies_effective().is_ok_and(|pols| {
-        pols.iter()
-            .any(|p| p.role_name.eq_ignore_ascii_case(role_name))
-    })
+    guard
+        .has_policy_for_role_effective(role_name)
+        .unwrap_or(false)
 }
 
 /// Push exact `String`-column RLS equality policies into `ct_preds` so invisible rows are
@@ -5902,19 +5901,19 @@ fn check_table_and_rls(
     let case_insensitive_role = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
     );
-    for p in guard.all_policies_effective()? {
-        let role_matches = if case_insensitive_role {
-            p.role_name.eq_ignore_ascii_case(role_name)
-        } else {
-            p.role_name == role_name
-        };
+    let role_pols = if case_insensitive_role {
+        guard.policies_for_role_effective(role_name)?
+    } else {
+        guard.policies_for_role_exact_effective(role_name)?
+    };
+    for p in role_pols {
         let table_matches = p.table_name == table_lower
             || p.table_name == "*"
             || (is_builtin_span_table_alias(&table_lower)
                 && is_builtin_span_table_alias(&p.table_name))
             || (is_builtin_score_table_alias(&table_lower)
                 && is_builtin_score_table_alias(&p.table_name));
-        if role_matches && table_matches {
+        if table_matches {
             pols.push(p);
         }
     }
@@ -7740,10 +7739,7 @@ fn enforce_explain_table_access(
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             )
-            && guard
-                .all_policies_effective()?
-                .iter()
-                .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+            && guard.has_policy_for_role_effective(&role.role_name)?
         {
             return Err(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -7835,10 +7831,7 @@ fn enforce_explain_table_access(
                 table_lower.as_str(),
                 "query_log" | "system.query_log" | "system.processes"
             ))
-        && guard
-            .all_policies_effective()?
-            .iter()
-            .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+        && guard.has_policy_for_role_effective(&role.role_name)?
     {
         return Err(DbError::PermissionDenied(format!(
             "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -7881,10 +7874,8 @@ fn enforce_explain_table_access(
     // Enforce custom `.ctseg` table & incremental MV owner/tenant access checks BEFORE planning
     // or `EXPLAIN ESTIMATE` (closes cross-tenant custom-table row-count leaks!).
     let mut caller_tenant: Option<String> = None;
-    for p in guard.all_policies_effective()? {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "*" || p.table_name == effective_lower || p.table_name == table_lower)
-        {
+    for p in guard.policies_for_role_effective(role_name)? {
+        if p.table_name == "*" || p.table_name == effective_lower || p.table_name == table_lower {
             caller_tenant = Some(p.filter_value);
             break;
         }
@@ -13849,7 +13840,7 @@ fn execute_statement_inner_body(
                             .inner
                             .read()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                        !g.all_policies_effective()?.is_empty()
+                        g.has_any_policy_effective()?
                     };
                     if db_has_rls {
                         return Err(DbError::PermissionDenied(format!(
@@ -14658,11 +14649,10 @@ fn execute_statement_inner_body(
                         .read()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     guard
-                        .all_policies_effective()?
+                        .policies_for_role_effective(rn)?
                         .into_iter()
                         .filter(|p| {
-                            p.role_name.eq_ignore_ascii_case(rn)
-                                && matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces")
+                            matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces")
                         })
                         .collect()
                 };
@@ -20700,10 +20690,8 @@ fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<
             .config_snapshot()
             .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        for p in guard.all_policies_effective()? {
-            if p.role_name.eq_ignore_ascii_case(role_name)
-                && (p.table_name == "spans" || p.table_name == "*")
-            {
+        for p in guard.policies_for_role_effective(role_name)? {
+            if p.table_name == "spans" || p.table_name == "*" {
                 let col_low = p.filter_column.trim().to_ascii_lowercase();
                 let prio = match col_low.as_str() {
                     "tenant_id" => 0,
@@ -20778,7 +20766,7 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         )));
     }
 
-    let all_policies = guard.all_policies_effective()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -20787,10 +20775,8 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
 
     let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
     let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in &all_policies {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "spans" || p.table_name == "*")
-        {
+    for p in &role_policies {
+        if p.table_name == "spans" || p.table_name == "*" {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
             if val.is_empty() {
@@ -20845,7 +20831,7 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
 
     // RT2-06 / RT4-P0-3: Fail closed for non-superuser/non-admin roles lacking a tenant RLS scope
     // whenever RLS policies exist in the deployment (multi-tenant mode)!
-    if !role.can_admin && !all_policies.is_empty() {
+    if !role.can_admin && guard.has_any_policy_effective()? {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -20900,7 +20886,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
         )));
     }
 
-    let all_policies = guard.all_policies_effective()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -20908,7 +20894,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
         .filter(|s| !s.is_empty());
 
     let mut policy_pairs: Vec<(&str, &str)> = Vec::new();
-    for p in &all_policies {
+    for p in &role_policies {
         let table_matches = matches!(
             p.table_name.as_str(),
             "*" | "spans"
@@ -20916,7 +20902,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
                 | "tracer_observation_span"
                 | "tracer_observation_span_v2"
         );
-        if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
+        if table_matches {
             let col = p.filter_column.trim();
             let val = p.filter_value.trim();
             if !val.is_empty() {
@@ -20950,7 +20936,7 @@ pub(crate) fn resolve_alert_tenant_scope_candidates(
     // to a tenant scope (including non-superuser `can_admin` roles), matching
     // `span_alert_tenant_id` skipping alert evaluation for stamped spans whose scope resolves to
     // no tenant.
-    if has_role_alert_policies || (!role.can_admin && !all_policies.is_empty()) {
+    if has_role_alert_policies || (!role.can_admin && guard.has_any_policy_effective()?) {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -21149,13 +21135,10 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         )));
     }
 
-    let all_policies = guard.all_policies_effective()?;
-    let durable_policies = guard.eval_lsm.all_policies()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for p in &all_policies {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "spans" || p.table_name == "*")
-        {
+    for p in &role_policies {
+        if p.table_name == "spans" || p.table_name == "*" {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
             if !val.is_empty() {
@@ -21188,6 +21171,7 @@ pub(crate) fn resolve_branch_tenant_scope_full(
                 )));
             }
         }
+        let durable_policies = guard.eval_lsm.all_policies()?;
         let legacy_bare = legacy_bare_branch_tenant_if_unambiguous(
             &durable_policies,
             &raw_canonical,
@@ -21201,7 +21185,7 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         }));
     }
 
-    if !role.can_admin && !all_policies.is_empty() {
+    if !role.can_admin && guard.has_any_policy_effective()? {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -21290,7 +21274,7 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
         }
     }
 
-    let all_policies = guard.all_policies_effective()?;
+    let role_policies = guard.policies_for_role_effective(role_name)?;
     let oidc_col = db
         .oidc_verifier()
         .config_snapshot()
@@ -21299,11 +21283,11 @@ pub(crate) fn resolve_lake_tenant_scope_locked(
 
     let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
     let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in &all_policies {
+    for p in &role_policies {
         let table_matches = p.table_name == "*"
             || p.table_name == "spans"
             || target_table.is_some_and(|t| p.table_name.eq_ignore_ascii_case(t));
-        if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
+        if table_matches {
             let col_low = p.filter_column.trim().to_ascii_lowercase();
             let val = p.filter_value.trim().to_string();
             if val.is_empty() {
@@ -30160,7 +30144,7 @@ fn caller_masks_media_track_stats_locked(
         return Ok(true);
     }
     Ok(guard
-        .all_policies_effective()?
+        .policies_for_role_effective(role_name)?
         .iter()
         .any(|p| policy_scopes_media_track_stats(p, role_name)))
 }
@@ -40074,10 +40058,7 @@ fn execute_select_leaf_inner(
                 && !crate::cluster::apply_level::replicated_apply_below(
                     crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
                 )
-                && guard
-                    .all_policies_effective()?
-                    .iter()
-                    .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+                && guard.has_policy_for_role_effective(&role.role_name)?
             {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -40148,10 +40129,7 @@ fn execute_select_leaf_inner(
                     table_name_lower.as_str(),
                     "query_log" | "system.query_log" | "system.processes"
                 ))
-            && guard
-                .all_policies_effective()?
-                .iter()
-                .any(|p| p.role_name.eq_ignore_ascii_case(&role.role_name))
+            && guard.has_policy_for_role_effective(&role.role_name)?
         {
             return Err(DbError::PermissionDenied(format!(
                 "permission denied for role '{}' on table '{}': table is not filtered by row-level security",
@@ -40164,28 +40142,26 @@ fn execute_select_leaf_inner(
                 .config_snapshot()
                 .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            for p in guard.all_policies_effective()? {
-                if p.role_name.eq_ignore_ascii_case(role_name) {
-                    if p.table_name == table_name_lower || p.table_name == "*" {
-                        let col_low = p.filter_column.trim().to_ascii_lowercase();
-                        if caller_tenant_scope.is_none()
-                            && (matches!(
-                                col_low.as_str(),
-                                "project_id"
-                                    | "tenant_id"
-                                    | "org_id"
-                                    | "workspace_id"
-                                    | "customer_id"
-                                    | "user_id"
-                            ) || oidc_col.as_deref() == Some(col_low.as_str()))
-                        {
-                            caller_tenant_scope = Some(p.filter_value.clone());
-                        }
-                        rls_policies.push(p.clone());
+            for p in guard.policies_for_role_effective(role_name)? {
+                if p.table_name == table_name_lower || p.table_name == "*" {
+                    let col_low = p.filter_column.trim().to_ascii_lowercase();
+                    if caller_tenant_scope.is_none()
+                        && (matches!(
+                            col_low.as_str(),
+                            "project_id"
+                                | "tenant_id"
+                                | "org_id"
+                                | "workspace_id"
+                                | "customer_id"
+                                | "user_id"
+                        ) || oidc_col.as_deref() == Some(col_low.as_str()))
+                    {
+                        caller_tenant_scope = Some(p.filter_value.clone());
                     }
-                    if p.table_name == "spans" || p.table_name == "*" {
-                        span_rls_policies.push(p);
-                    }
+                    rls_policies.push(p.clone());
+                }
+                if p.table_name == "spans" || p.table_name == "*" {
+                    span_rls_policies.push(p);
                 }
             }
             if !rls_policies.is_empty() || !span_rls_policies.is_empty() {
@@ -45297,10 +45273,8 @@ fn execute_select_leaf_inner(
                             if mv_def.source_table == MvSourceTable::Scores
                                 && let Some(role_name) = active_role
                             {
-                                for p in guard.all_policies_effective()? {
-                                    if p.role_name.eq_ignore_ascii_case(role_name)
-                                        && p.table_name == "scores"
-                                    {
+                                for p in guard.policies_for_role_effective(role_name)? {
+                                    if p.table_name == "scores" {
                                         required_mv_policies.push(p);
                                     }
                                 }
@@ -45308,10 +45282,9 @@ fn execute_select_leaf_inner(
                         }
                         MvSourceTable::Custom(src_tbl) => {
                             if let Some(role_name) = active_role {
-                                for p in guard.all_policies_effective()? {
-                                    if p.role_name.eq_ignore_ascii_case(role_name)
-                                        && (p.table_name.eq_ignore_ascii_case(src_tbl)
-                                            || p.table_name == "*")
+                                for p in guard.policies_for_role_effective(role_name)? {
+                                    if p.table_name.eq_ignore_ascii_case(src_tbl)
+                                        || p.table_name == "*"
                                     {
                                         required_mv_policies.push(p);
                                     }
@@ -46969,11 +46942,8 @@ fn execute_select_leaf_inner(
                         )
                         && let Some(role_name) = active_role
                     {
-                        let role_policies: Vec<RlsPolicy> = guard
-                            .all_policies_effective()?
-                            .into_iter()
-                            .filter(|p| p.role_name.eq_ignore_ascii_case(role_name))
-                            .collect();
+                        let role_policies: Vec<RlsPolicy> =
+                            guard.policies_for_role_effective(role_name)?;
                         enforce_snapshot_mv_rls(
                             db,
                             guard,
@@ -47802,10 +47772,8 @@ fn execute_select_leaf_inner(
                     )));
                 }
                 if !role.is_superuser {
-                    for p in r_guard.all_policies_effective()? {
-                        if p.role_name == role_name
-                            && (p.table_name == r_actual_low || p.table_name == "*")
-                        {
+                    for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                        if p.table_name == r_actual_low || p.table_name == "*" {
                             r_rls_policies.push(p);
                         }
                     }
@@ -87479,10 +87447,8 @@ fn try_execute_ctseg_distinct_join_count(
             )));
         }
         if !role.is_superuser {
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name == role_name
-                    && (p.table_name == b_actual_low || p.table_name == "*")
-                {
+            for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                if p.table_name == b_actual_low || p.table_name == "*" {
                     b_rls_policies.push(p);
                 }
             }
@@ -88005,8 +87971,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 "permission denied: unknown role '{role_name}'"
             )));
         };
-        let all_pols = if !role.is_superuser {
-            r_guard.all_policies_effective()?
+        let role_pols = if !role.is_superuser {
+            r_guard.policies_for_role_exact_effective(role_name)?
         } else {
             Vec::new()
         };
@@ -88019,10 +87985,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 )));
             }
             if !role.is_superuser {
-                for p in &all_pols {
-                    if p.role_name == role_name
-                        && (p.table_name == actual_low || p.table_name == "*")
-                    {
+                for p in &role_pols {
+                    if p.table_name == actual_low || p.table_name == "*" {
                         per_rel_rls[idx].push(p.clone());
                     }
                 }
@@ -92662,17 +92626,15 @@ fn compute_ctseg_left_join_key_counts(
             }
             let l_low = left_actual.to_ascii_lowercase();
             let r_low = right_actual.to_ascii_lowercase();
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name.eq_ignore_ascii_case(role_name) {
-                    if p.table_name == l_low || p.table_name == "*" {
-                        left_rls.push(p.clone());
-                    }
-                    if p.table_name == r_low || p.table_name == "*" {
-                        right_rls.push(p.clone());
-                    }
-                    if p.table_name == "spans" {
-                        span_rls.push(p);
-                    }
+            for p in r_guard.policies_for_role_effective(role_name)? {
+                if p.table_name == l_low || p.table_name == "*" {
+                    left_rls.push(p.clone());
+                }
+                if p.table_name == r_low || p.table_name == "*" {
+                    right_rls.push(p.clone());
+                }
+                if p.table_name == "spans" {
+                    span_rls.push(p);
                 }
             }
         }
@@ -93881,10 +93843,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             )));
         }
         if !role.is_superuser {
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name == role_name
-                    && (p.table_name == right_low || p.table_name == "*")
-                {
+            for p in r_guard.policies_for_role_exact_effective(role_name)? {
+                if p.table_name == right_low || p.table_name == "*" {
                     right_rls_policies.push(p);
                 }
             }
@@ -96054,13 +96014,11 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     role.role_name, tbl_low
                 )));
             }
-            for p in r_guard.all_policies_effective()? {
-                if p.role_name.eq_ignore_ascii_case(role_name) {
-                    if p.table_name == tbl_low || p.table_name == "*" {
-                        table_rls.push(p);
-                    } else if p.table_name == "spans" {
-                        span_rls.push(p);
-                    }
+            for p in r_guard.policies_for_role_effective(role_name)? {
+                if p.table_name == tbl_low || p.table_name == "*" {
+                    table_rls.push(p);
+                } else if p.table_name == "spans" {
+                    span_rls.push(p);
                 }
             }
         }
@@ -123838,16 +123796,14 @@ pub fn extract_entity_shuffle_accumulators_with_exclude(
                     )));
                 }
                 allow_scores_lookup = rdef.allows_table("scores");
-                for p in g.all_policies_effective()? {
-                    if p.role_name.eq_ignore_ascii_case(rn) {
-                        if p.table_name == "spans" || p.table_name == "*" {
-                            s_rls.push(p.clone());
-                        }
-                        if p.table_name == table_name
-                            || (!is_users && p.table_name == "sessions")
-                        {
-                            e_rls.push(p);
-                        }
+                for p in g.policies_for_role_effective(rn)? {
+                    if p.table_name == "spans" || p.table_name == "*" {
+                        s_rls.push(p.clone());
+                    }
+                    if p.table_name == table_name
+                        || (!is_users && p.table_name == "sessions")
+                    {
+                        e_rls.push(p);
                     }
                 }
             }
@@ -124456,16 +124412,14 @@ pub fn extract_trace_entity_lookup(
                         rdef.role_name
                     )));
                 }
-                for p in g.all_policies_effective()? {
-                    if p.role_name.eq_ignore_ascii_case(rn) {
-                        if p.table_name == "spans" || p.table_name == "*" {
-                            s_pols.push(p.clone());
-                        } else if matches!(
-                            p.table_name.as_str(),
-                            "traces" | "users" | "conversations" | "sessions"
-                        ) {
-                            e_pols.push(p);
-                        }
+                for p in g.policies_for_role_effective(rn)? {
+                    if p.table_name == "spans" || p.table_name == "*" {
+                        s_pols.push(p.clone());
+                    } else if matches!(
+                        p.table_name.as_str(),
+                        "traces" | "users" | "conversations" | "sessions"
+                    ) {
+                        e_pols.push(p);
                     }
                 }
             }
@@ -127344,10 +127298,8 @@ fn load_rls_policies_for_table_locked(
         return Ok(Vec::new());
     }
     let mut pols = Vec::new();
-    for p in guard.all_policies_effective()? {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == table_lower || p.table_name == "*")
-        {
+    for p in guard.policies_for_role_effective(role_name)? {
+        if p.table_name == table_lower || p.table_name == "*" {
             pols.push(p);
         }
     }
