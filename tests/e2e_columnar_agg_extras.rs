@@ -492,3 +492,194 @@ fn test_colagg_dict_local_preagg_q10_q11_q12_q14() {
         );
     }
 }
+
+#[test]
+fn topk_wide_integers_order_by_limit_memtable_segments_optimize() {
+    let dir = TempDirGuard::new("tdb_topk_wide_ints");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).unwrap();
+
+    // 1. UInt64 sort-key and non-sort-key columns across memtable, single flush, multi-segment, and OPTIMIZE.
+    db.query(
+        "CREATE TABLE wide_u64 (id UInt64, grp Int64, hash_id UInt64) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO wide_u64 VALUES \
+         (9223372036854775808, 1, 9223372036854775808), \
+         (18446744073709551615, 1, 18446744073709551615), \
+         (50, 2, 50)",
+    )
+    .unwrap();
+
+    let assert_u64_stage = |stage: &str| {
+        let full_desc = db
+            .query("SELECT id FROM wide_u64 ORDER BY id DESC")
+            .unwrap()
+            .rows;
+        let lim1_desc = db
+            .query("SELECT id FROM wide_u64 ORDER BY id DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            lim1_desc,
+            vec![full_desc[0].clone()],
+            "{stage}: UInt64 sort-key DESC LIMIT 1 must match full ORDER BY"
+        );
+        assert_eq!(
+            lim1_desc[0][0].to_canonical_string(),
+            "18446744073709551615",
+            "{stage}: UInt64 DESC LIMIT 1 must pick u64::MAX, got {:?}",
+            lim1_desc
+        );
+
+        let full_asc = db
+            .query("SELECT id FROM wide_u64 ORDER BY id ASC")
+            .unwrap()
+            .rows;
+        let lim1_asc = db
+            .query("SELECT id FROM wide_u64 ORDER BY id ASC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            lim1_asc,
+            vec![full_asc[0].clone()],
+            "{stage}: UInt64 sort-key ASC LIMIT 1 must match full ORDER BY"
+        );
+
+        // Non-sort-key UInt64 column
+        let hash_desc = db
+            .query("SELECT hash_id FROM wide_u64 ORDER BY hash_id DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            hash_desc[0][0].to_canonical_string(),
+            "18446744073709551615",
+            "{stage}: non-sort-key UInt64 DESC LIMIT 1 must pick u64::MAX, got {:?}",
+            hash_desc
+        );
+
+        // Multi-column ORDER BY with UInt64 tie-breaker
+        let multi_desc = db
+            .query("SELECT grp, hash_id FROM wide_u64 ORDER BY grp ASC, hash_id DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            multi_desc[0][1].to_canonical_string(),
+            "18446744073709551615",
+            "{stage}: multi-column UInt64 DESC LIMIT 1 must pick u64::MAX, got {:?}",
+            multi_desc
+        );
+    };
+
+    assert_u64_stage("memtable");
+    db.custom_tables().flush_table("wide_u64").unwrap();
+    assert_u64_stage("single_segment");
+
+    // Create a second segment with an even smaller and larger boundary mix to exercise segment pruning.
+    db.query("INSERT INTO wide_u64 VALUES (10000000000000000000, 1, 10000000000000000000)")
+        .unwrap();
+    db.custom_tables().flush_table("wide_u64").unwrap();
+    assert_u64_stage("multi_segment");
+
+    // Multi-segment where seg0 has 9223372036854775808 and seg1 has 18446744073709551615.
+    db.query("CREATE TABLE wide_u64_split (id UInt64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO wide_u64_split VALUES (9223372036854775808)")
+        .unwrap();
+    db.custom_tables().flush_table("wide_u64_split").unwrap();
+    db.query("INSERT INTO wide_u64_split VALUES (18446744073709551615)")
+        .unwrap();
+    db.custom_tables().flush_table("wide_u64_split").unwrap();
+    let split_desc = db
+        .query("SELECT id FROM wide_u64_split ORDER BY id DESC LIMIT 1")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        split_desc[0][0].to_canonical_string(),
+        "18446744073709551615",
+        "split multi-segment UInt64 DESC LIMIT 1 must not prune segment holding u64::MAX"
+    );
+
+    db.query("OPTIMIZE TABLE wide_u64 FINAL").unwrap();
+    assert_u64_stage("after_optimize");
+
+    // 2. Int128 column (negative wide value vs small positive vs large positive)
+    db.query("CREATE TABLE wide_i128 (id Int64, v Int128) ENGINE = MergeTree ORDER BY v")
+        .unwrap();
+    db.query(
+        "INSERT INTO wide_i128 VALUES \
+         (1, '-99999999999999999999'), \
+         (2, 1), \
+         (3, '99999999999999999999')",
+    )
+    .unwrap();
+    for stage in ["memtable", "flushed", "multi_segment", "optimized"] {
+        if stage == "flushed" {
+            db.custom_tables().flush_table("wide_i128").unwrap();
+        } else if stage == "multi_segment" {
+            db.query("INSERT INTO wide_i128 VALUES (4, '-50000000000000000000')")
+                .unwrap();
+            db.custom_tables().flush_table("wide_i128").unwrap();
+        } else if stage == "optimized" {
+            db.query("OPTIMIZE TABLE wide_i128 FINAL").unwrap();
+        }
+        let asc1 = db
+            .query("SELECT v FROM wide_i128 ORDER BY v ASC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            asc1[0][0],
+            JsonValue::String("-99999999999999999999".into()),
+            "{stage}: Int128 ASC LIMIT 1 must pick most-negative value, got {:?}",
+            asc1
+        );
+        let desc1 = db
+            .query("SELECT v FROM wide_i128 ORDER BY v DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            desc1[0][0],
+            JsonValue::String("99999999999999999999".into()),
+            "{stage}: Int128 DESC LIMIT 1 must pick largest positive value, got {:?}",
+            desc1
+        );
+    }
+
+    // 3. UInt128 column
+    db.query("CREATE TABLE wide_u128 (id Int64, u UInt128) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "INSERT INTO wide_u128 VALUES \
+         (1, '90000000000000000000000000000000000000'), \
+         (2, '340282366920938463463374607431768211455'), \
+         (3, 1)",
+    )
+    .unwrap();
+    for stage in ["memtable", "flushed", "optimized"] {
+        if stage == "flushed" {
+            db.custom_tables().flush_table("wide_u128").unwrap();
+        } else if stage == "optimized" {
+            db.query("OPTIMIZE TABLE wide_u128 FINAL").unwrap();
+        }
+        let desc1 = db
+            .query("SELECT u FROM wide_u128 ORDER BY u DESC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            desc1[0][0],
+            JsonValue::String("340282366920938463463374607431768211455".into()),
+            "{stage}: UInt128 DESC LIMIT 1 must pick u128::MAX, got {:?}",
+            desc1
+        );
+        let asc1 = db
+            .query("SELECT u FROM wide_u128 ORDER BY u ASC LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            asc1[0][0],
+            JsonValue::Int(1),
+            "{stage}: UInt128 ASC LIMIT 1 must pick 1, got {:?}",
+            asc1
+        );
+    }
+}

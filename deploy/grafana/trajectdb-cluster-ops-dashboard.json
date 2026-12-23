@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "TrajectDB v1.12.0 Cluster Operations Dashboard: Ingest & Stateless Read/Write Split Throughput, Cold Reader vs Warm Writer P50/P95 Latency Histogram, Multi-Raft Readiness & Shard-Skew Rebalancer, NVMe & Columnar Cache Hit Ratio, Merkle Compression Dedup Ratio, Group-Commit & Query Governor, and GDPR/KMS Storage Integrity.",
+  "description": "TrajectDB v1.13.2 Cluster Operations Dashboard: Ingest & Stateless Read/Write Split Throughput, Cold Reader vs Warm Writer P50/P95 Latency Histogram, Multi-Raft Readiness & Shard-Skew Rebalancer, NVMe & Columnar Cache Hit Ratio, Merkle Compression Dedup Ratio, Group-Commit & Query Governor, and GDPR/KMS Storage Integrity.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -27,7 +27,7 @@
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
       "id": 100,
-      "title": "Cluster Executive SLO Summary (TrajectDB v1.12)",
+      "title": "Cluster Executive SLO Summary (TrajectDB v1.13)",
       "type": "row"
     },
     {
@@ -691,7 +691,7 @@
   ],
   "refresh": "15s",
   "schemaVersion": 39,
-  "tags": ["trajectdb", "cluster-ops", "future-agi", "stateless-readers", "rebalancer", "v1.12"],
+  "tags": ["trajectdb", "cluster-ops", "future-agi", "stateless-readers", "rebalancer", "v1.13"],
   "templating": {
     "list": [
       {
@@ -739,7 +739,7 @@
   "time": { "from": "now-6h", "to": "now" },
   "timepicker": {},
   "timezone": "utc",
-  "title": "TrajectDB v1.12 — Cluster Operations, Stateless Readers & Manual Rebalance",
+  "title": "TrajectDB v1.13 — Cluster Operations, Stateless Readers & Manual Rebalance",
   "uid": "trajectdb-cluster-ops-v111",
   "version": 2
 }

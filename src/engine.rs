@@ -14462,7 +14462,8 @@ impl TrajectDb {
         db.config.object_store_primary
             && db.cold_store.is_some()
             && (self.custom_tables.has_unpublished_writes()
-                || self.has_unpublished_raft_checkpoint())
+                || self.has_unpublished_raft_checkpoint()
+                || db.merkle.has_pending_remote_writes())
     }
 
     /// Spawn a background thread that flushes pending writes every `interval` (at least 50 ms)
@@ -19688,7 +19689,7 @@ impl TrajectDb {
         asset.blob_hash = hash;
         asset.byte_len = raw_bytes.len() as u64;
         if db.config.wal_sync_mode == SyncMode::Always {
-            db.merkle.sync()?;
+            db.merkle.sync_local_only()?;
         }
         db.wal.append(WalRecordType::MediaAsset, &asset.encode_bin())?;
         db.eval_lsm.put_media_asset(&asset)?;
@@ -19747,7 +19748,7 @@ impl TrajectDb {
         let info = db.merkle.put_blob_fastcdc(data)?;
         db.merkle.pin_standalone(info.blob_hash)?;
         if db.config.wal_sync_mode == SyncMode::Always {
-            db.merkle.sync()?;
+            db.merkle.sync_local_only()?;
         }
         Ok(info)
     }
@@ -19784,7 +19785,7 @@ impl TrajectDb {
             .put_raw_image_lossless(width, height, fmt, pixels, prev_frame_hash)?;
         db.merkle.pin_standalone(info.media_hash)?;
         if db.config.wal_sync_mode == SyncMode::Always {
-            db.merkle.sync()?;
+            db.merkle.sync_local_only()?;
         }
         Ok(info)
     }
@@ -19817,7 +19818,7 @@ impl TrajectDb {
             .put_raw_image_lossless(width, height, fmt, pixels, prev_frame_hash)?;
         let asset = owner.image_asset(&info, width, height);
         if db.config.wal_sync_mode == SyncMode::Always {
-            db.merkle.sync()?;
+            db.merkle.sync_local_only()?;
         }
         db.wal.append(WalRecordType::MediaAsset, &asset.encode_bin())?;
         db.eval_lsm.put_media_asset(&asset)?;
@@ -20473,7 +20474,7 @@ impl TrajectDb {
         }
 
         if db.config.wal_sync_mode == SyncMode::Always && blob_hash != Hash256::ZERO {
-            db.merkle.sync()?;
+            db.merkle.sync_local_only()?;
         }
 
         let mut clean_transcript = transcript.unwrap_or("").to_string();
@@ -21276,7 +21277,7 @@ impl TrajectDb {
         // Pass 1 sees all durable live bytes. Keep the live `db.merkle` intact unless chunk files
         // are actually written AND reopen succeeds (never leave `db.merkle` on a scratch dir!).
         db.merkle.flush_solid_staging()?;
-        db.merkle.flush_batch(true)?;
+        db.merkle.sync_local_only()?;
 
         let segments_only = db.merkle.requires_segment_only_restore()?;
         let allow_chunk_merge = !segments_only && db.merkle.lww_repacked()?;
@@ -53696,7 +53697,7 @@ impl TrajectDb {
 
         let mut db = self.compaction_writer(&referenced_hashes)?;
         let recorded = db.merkle.record_compaction_edge(edge)?;
-        db.merkle.sync()?;
+        db.merkle.sync_local_only()?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(recorded.edge_id)
     }
@@ -53714,7 +53715,7 @@ impl TrajectDb {
 
         let mut db = self.compaction_writer(&[head])?;
         db.merkle.record_trace_head(trace_id, tenant_id, head)?;
-        db.merkle.sync()?;
+        db.merkle.sync_local_only()?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -74028,6 +74029,192 @@ mod tests {
         );
 
         db.span_memtable.restore_flushing_to_active();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_blob_and_compaction_sync_offlock_on_object_store_primary() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::time::{Duration, Instant};
+
+        struct ControlledRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+            put_delay_ms: AtomicU64,
+            fail_puts: AtomicBool,
+            put_calls: AtomicUsize,
+        }
+
+        impl ObjectStore for ControlledRemoteStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.put_calls.fetch_add(1, Ordering::SeqCst);
+                let d = self.put_delay_ms.load(Ordering::Acquire);
+                if d > 0 {
+                    std::thread::sleep(Duration::from_millis(d));
+                }
+                if self.fail_puts.load(Ordering::Acquire) {
+                    return Err(DbError::Storage("injected remote PUT error".into()));
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.put_calls.fetch_add(1, Ordering::SeqCst);
+                let d = self.put_delay_ms.load(Ordering::Acquire);
+                if d > 0 {
+                    std::thread::sleep(Duration::from_millis(d));
+                }
+                if self.fail_puts.load(Ordering::Acquire) {
+                    return Err(DbError::Storage("injected remote conditional PUT error".into()));
+                }
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_offlock_merkle_sync_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let remote = Arc::new(ControlledRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            put_delay_ms: AtomicU64::new(0),
+            fail_puts: AtomicBool::new(false),
+            put_calls: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = remote.clone();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.object_store_primary = true;
+        cfg.wal_sync_mode = SyncMode::Always;
+        cfg.block_cache_bytes = 0;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.attach_cold_object_store(Arc::clone(&store)).unwrap();
+        assert!(
+            !db.has_unflushed_writes(),
+            "empty object-store-primary db should report no pending writes"
+        );
+
+        // Phase A: slow S3 PUTs (400ms each) must NOT stall put_blob_fastcdc, put_raw_image_lossless,
+        // or concurrent readers acquiring the engine lock.
+        remote.put_delay_ms.store(400, Ordering::Release);
+        remote.put_calls.store(0, Ordering::SeqCst);
+
+        let db_reader = db.clone();
+        let reader_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let t0 = Instant::now();
+            let _g = db_reader.inner.read().unwrap();
+            t0.elapsed()
+        });
+
+        let payload = b"offlock-fastcdc-blob-payload-data".to_vec();
+        let t_put = Instant::now();
+        let info = db.put_blob_fastcdc(&payload).unwrap();
+        let put_elapsed = t_put.elapsed();
+        let reader_wait = reader_handle.join().unwrap();
+
+        assert_eq!(
+            remote.put_calls.load(Ordering::SeqCst),
+            0,
+            "put_blob_fastcdc must not perform remote object-store PUTs under the engine write lock"
+        );
+        assert!(
+            put_elapsed < Duration::from_millis(350),
+            "put_blob_fastcdc should complete locally without waiting on slow S3 PUTs (took {put_elapsed:?})"
+        );
+        assert!(
+            reader_wait < Duration::from_millis(350),
+            "concurrent engine reader must not stall behind S3 PUTs (waited {reader_wait:?})"
+        );
+
+        let img_pixels = vec![0x42u8; 4 * 4 * 4];
+        let img_info = db
+            .put_raw_image_lossless(4, 4, PixelFormat::Rgba8, &img_pixels, None)
+            .unwrap();
+        assert_eq!(
+            remote.put_calls.load(Ordering::SeqCst),
+            0,
+            "put_raw_image_lossless must not perform remote object-store PUTs under the engine write lock"
+        );
+
+        // Positive control: blob and image are immediately readable locally, marked pending for
+        // off-lock publish, and uploaded to remote store on flush().
+        assert_eq!(
+            db.get_blob_fastcdc(&info.blob_hash, 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            payload
+        );
+        assert!(
+            db.get_raw_image_lossless(&img_info.media_hash, 64)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.has_unflushed_writes(),
+            "pending remote merkle blob must be reported by has_unflushed_writes()"
+        );
+        remote.put_delay_ms.store(0, Ordering::Release);
+        db.flush().unwrap();
+        assert!(
+            remote.put_calls.load(Ordering::SeqCst) >= 2,
+            "flush() must publish the pending remote merkle pack off-lock"
+        );
+        assert!(
+            !db.has_unflushed_writes(),
+            "after off-lock flush, has_unflushed_writes() must clear"
+        );
+
+        // Phase B: when S3 PUTs are failing, local blob and compaction writes still succeed
+        // because durability is local-first and remote publication is decoupled.
+        remote.fail_puts.store(true, Ordering::Release);
+        let payload2 = b"locally-durable-during-remote-outage".to_vec();
+        let info2 = db
+            .put_blob_fastcdc(&payload2)
+            .expect("put_blob_fastcdc must succeed locally even when remote PUTs fail");
+        assert_eq!(
+            db.get_blob_fastcdc(&info2.blob_hash, 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            payload2
+        );
+
+        let edge = CompactionEdge::new(
+            "trace-offlock-001",
+            "tenant-a",
+            1,
+            [0x11u8; 32],
+            vec![[0x22u8; 32]],
+            [0x33u8; 32],
+            None,
+            100,
+            20,
+            1_000,
+            "summary",
+            std::collections::BTreeMap::new(),
+        );
+        db.record_compaction_edge(edge)
+            .expect("record_compaction_edge must succeed locally even when remote PUTs fail");
+        db.record_compaction_trace_head("trace-offlock-001", "tenant-a", [0x33u8; 32])
+            .expect("record_compaction_trace_head must succeed locally even when remote PUTs fail");
+
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }

@@ -23,7 +23,7 @@
 
 image:
   repository: ghcr.io/future-agi/trajectdb
-  tag: "v1.12.0"
+  tag: "v1.13.2"
   digest: ""
   pullPolicy: IfNotPresent
 

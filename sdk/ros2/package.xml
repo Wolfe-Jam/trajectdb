@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>trajectdb_ros2</name>
-  <version>1.12.0</version>
+  <version>1.13.2</version>
   <description>
     Drop-in ROS 2 (rclcpp) C++20 encrypted Shadow-Mode Flight-Data Recorder and
     multimodal telemetry node powered by TrajectDB Edge (XChaCha20-Poly1305 TEDE/TEWE/TDFR).

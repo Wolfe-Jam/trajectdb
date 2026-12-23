@@ -1,6 +1,6 @@
 {
   "name": "@future-agi/trajectdb",
-  "version": "1.12.0",
+  "version": "1.13.2",
   "private": false,
   "description": "Zero-dependency TypeScript/Node.js SDK for TrajectDB — the AI Agent Telemetry, Voice/Robotics Multimodal, Cognitive Memory & RLVR Database by Future AGI",
   "type": "module",

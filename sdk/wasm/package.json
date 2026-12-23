@@ -1,6 +1,6 @@
 {
   "name": "@future-agi/trajectdb-edge",
-  "version": "1.12.0",
+  "version": "1.13.2",
   "description": "Ultra-compact zero-dependency WebAssembly local-AI database with BLAKE3 Merkle-DAG prefix dedup, FastCDC chunking, SQ8+BM25 hybrid search, bi-temporal agent memory, CRC32C micro-WAL, and Merkle delta sync.",
   "license": "Apache-2.0",
   "type": "module",

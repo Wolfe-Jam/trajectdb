@@ -6,12 +6,12 @@
 # checkout, Studio is copied from ./studio.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.12.0/scripts/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.12.0/scripts/install.sh | bash -s -- --with-studio
+#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/scripts/install.sh | bash -s -- --with-studio
 #   TRAJECTDB_BUILD_LOCAL=1 ./scripts/install.sh --with-studio
 set -eu
 
-VERSION="${TRAJECTDB_VERSION:-v1.12.0}"
+VERSION="${TRAJECTDB_VERSION:-v1.13.2}"
 REPO="${TRAJECTDB_REPO:-future-agi/trajectdb}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 WITH_STUDIO=0

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — 面向 AI Agent 轨迹、全文检索、向量搜索与 OLAP 的单二进制 Rust 数据库" width="100%" />
+<img src="../docs/assets/hero-banner.png" alt="TrajectDB — 由 ATQL（Agent 轨迹查询语言）驱动的单二进制 Rust 数据库" width="100%" />
 
 <br/>
 
@@ -19,15 +19,63 @@
 
 <br/>
 
-**专为 AI Agent 轨迹、全文检索、向量搜索与列式分析打造的 Rust 单二进制数据库。**
+**TrajectDB — 由 ATQL（*Agent 轨迹查询语言*）驱动的单二进制 Rust 数据库。**
 
-既可嵌入式运行于应用进程内，也可单节点部署或基于 S3/GCS 扩展为分布式集群；原生兼容 ClickHouse TCP、PostgreSQL 线协议、OTLP、Arrow Flight SQL 与 Apache Iceberg v2。
+在标准 ANSI PostgreSQL 与 ClickHouse SQL 之上原生扩展轨迹模式匹配（`TRAJECTORY`）、执行取证（`SHOW TREE`、`SHOW TIMELINE`、`DIFF TRAJECTORIES`、`REPLAY`、`ANALYZE CACHE`）、BM25 + 向量混合检索 `RRF(...)` 与零 ETL 的 Parquet/Iceberg 联邦关联 — 既可嵌入式运行、在浏览器中运行（`< 215 KiB` WASM），也可单节点部署或直接运行于 S3/GCS 之上。
 
 <br/>
 
-[**安装**](#install) · [**快速上手**](#quickstart) · [**为什么选择单二进制**](#why-trajectdb) · [**性能基准**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**WASM 在线体验**](https://future-agi.github.io/trajectdb/playground/) · [**文档**](https://future-agi.github.io/trajectdb/)
+[**20 秒体验 ATQL**](#atql-in-20-seconds) · [**安装**](#install) · [**为什么选择单二进制**](#why-trajectdb) · [**快速上手**](#quickstart) · [**性能基准**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**WASM 在线体验**](https://future-agi.github.io/trajectdb/playground/) · [**文档**](https://future-agi.github.io/trajectdb/)
 
 </div>
+
+---
+
+## ATQL：Agent 轨迹查询语言
+
+<a id="atql-in-20-seconds"></a>
+### 20 秒体验 ATQL
+
+在同一门 SQL 方言中即可完成多步 Agent 轨迹查询、调用树审查、Prompt 缓存失效定位、BM25 + 向量混合检索、实时 Span 与外部 Parquet/Iceberg 表的联邦关联以及合规管控（详见[完整 ATQL 参考](../docs/sql/atql-and-ai-queries.md)）：
+
+<!-- illustrative -->
+```sql
+-- 1. 轨迹模式匹配 + 外部 Parquet / Apache Iceberg v2 零 ETL 关联查询
+-- 启动 serve 时指定 --lake-local-root /data/lake（或针对 S3/GCS 使用 --lake-mount）
+SELECT s.trace_id, s.model, e.score
+FROM spans AS s
+JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
+WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
+LIMIT 20;
+
+-- 2. Trace 取证、Merkle-DAG Prompt 缓存诊断与确定性回放
+SHOW TREE '4bf92f3577b34da6a3ce929d0e0e4736';
+ANALYZE CACHE '4bf92f3577b34da6a3ce929d0e0e4736';
+REPLAY '4bf92f3577b34da6a3ce929d0e0e4736' FROM STEP 3;
+
+-- 3. BM25 + 向量混合检索（倒数排名融合 RRF）
+SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
+FROM spans
+WHERE project_id = 'prod_agent'
+ORDER BY score DESC
+LIMIT 10;
+
+-- 4. 增量流式汇总视图、严格地域驻留策略与离线合规证明
+CREATE ROLLUP VIEW hourly_model_stats
+  BUCKET 1h GROUP BY model
+  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
+SELECT * FROM rollup('hourly_model_stats');
+SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
+VERIFY COMPLIANCE;
+```
+
+| ATQL 能力 | 语法 | 核心作用 |
+| :--- | :--- | :--- |
+| **轨迹模式匹配** | `WHERE TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM'` | 跨多轮 Agent 执行过程进行结构化步骤匹配（`->`、`>>`、`{>=k}`）（详见 [ATQL 指南](../docs/sql/atql-and-ai-queries.md)）。 |
+| **Trace 取证与回放** | `SHOW TREE` · `SHOW TIMELINE` · `DIFF TRAJECTORIES` · `REPLAY ... FROM STEP n` | 调用树展示、多模态时间线、LCS 轨迹差异比对、确定性录制回放（cassette replay）以及写时复制（CoW）`BRANCH` 叠加层。 |
+| **Prompt 缓存诊断** | `ANALYZE CACHE '<trace_id>'` · `prompt_cache_stats` | Merkle-DAG 前缀去重，并逐轮精准定位 Prompt 缓存失效原因。 |
+| **混合检索** | `RRF(BM25_SCORE(...), COSINE_DISTANCE(...))` · `SEARCH_TEXT` · `SIMILAR_TO` | 直接在 SQL 内完成具备租户隔离的 `.ctidx` 全文检索与 `.tivf` RaBitQ 向量检索。 |
+| **湖仓一体、汇总视图与合规治理** | `JOIN parquet()` / `iceberg()` · `CREATE ROLLUP VIEW` · `VERIFY COMPLIANCE` | 零 ETL 的 Parquet/Iceberg v2 关联查询、流式 DDSketch/HLL++ 汇总视图、RLVR `MINE DPO PAIRS`、数据地域驻留策略与后量子（PQ）合规证明。 |
 
 ---
 
@@ -51,7 +99,7 @@ docker run --rm -p 127.0.0.1:4318:4318 -p 127.0.0.1:5432:5432 -p 127.0.0.1:9000:
 TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 ```
 
-**SDK 与多平台支持：** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.0` · [Windows、Cargo、Helm 与离线发行版](../docs/getting-started/installation.md) · [发行版产物](../docs/getting-started/access.md)
+**SDK 与多平台支持：** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.2` · [Windows、Cargo、Helm 与离线发行版](../docs/getting-started/installation.md) · [发行版产物](../docs/getting-started/access.md)
 
 ---
 
@@ -60,7 +108,7 @@ TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 
 构建 AI 应用与 Agent 平台时，工程团队往往不得不拼凑六套独立系统：存 Span 的 OLAP 集群、搜日志的倒排索引集群、存 Embedding 的向量数据库、PostgreSQL CDC 管道、原始对象存储落盘，以及面向训练数据的 Spark/Iceberg ETL 作业。
 
-TrajectDB 将上述分析、检索、向量、轨迹与 CDC 镜像负载收敛进单个 Rust 二进制中，直接运行在 S3、GCS 或 MinIO 之上；同时通过原生 `pg-mirror` 逻辑复制继续以 PostgreSQL 作为您的 OLTP 单一事实来源。
+TrajectDB 通过 ATQL 将上述负载统一收敛进单个 Rust 二进制中，直接运行在 S3、GCS 或 MinIO 之上；同时借助原生 `pg-mirror` 逻辑复制继续以 PostgreSQL 作为您的 OLTP 单一事实来源。
 
 <div align="center">
 <img src="../docs/assets/why-trajectdb-architecture.png" alt="六套独立系统对比单个 TrajectDB 二进制" width="100%" />
@@ -68,53 +116,21 @@ TrajectDB 将上述分析、检索、向量、轨迹与 CDC 镜像负载收敛�
 
 | 能力模块 | 单二进制开箱即得 |
 | :--- | :--- |
+| **ATQL 与 AI 轨迹** | 原生 `TRAJECTORY` 模式匹配、`SHOW TREE`/`SHOW TIMELINE`/`REPLAY`、Merkle-DAG 前缀去重（`ANALYZE CACHE`）、写时复制（CoW）分支、视频/音频/LiDAR 多模态数据，以及 `DLPack` / `TDBDL1` RLVR 训练数据加载器。 |
 | **列式 OLAP 与 JSON** | 磁盘持久化 `.ctseg` 表、在线 `ALTER TABLE`、`ASOF JOIN`、`TTL` 自动淘汰、递归 JSON 拆解（JSON shredding），以及 SIMD 比特级精确编解码（`BP128`、`ALP`、`ZDF3`、`FSST`）。 |
 | **全文与向量检索** | `.ctidx` 倒排全文索引、`.tivf` IVF/RaBitQ 向量索引，以及带租户隔离的 SQL 混合检索 `RRF(BM25_SCORE, COSINE_DISTANCE)`。 |
-| **AI 轨迹与 RLVR** | Merkle-DAG 前缀去重、原生 `TRAJECTORY` SQL 模式匹配、写时复制（CoW）分支、上下文压缩血缘、视频/音频/LiDAR 多模态数据，以及 `DLPack` / `TDBDL1` 训练数据加载器。 |
 | **存算分离** | 基于 S3/GCS 且配备 NVMe 缓存环的无状态 `trajectdb reader` 副本、Multi-Raft 分片、跨区域 WAN 复制，以及严格的数据地域驻留策略。 |
 | **协议兼容与湖仓一体** | ClickHouse HTTP 与原生 TCP（`:9000`）、PostgreSQL 线协议（`:5432`）、OTLP gRPC 与 Arrow Flight SQL（`:4317`）、Kafka/NATS 消费者、`pg-mirror` CDC、MCP JSON-RPC，以及 Iceberg v2 / Parquet 联邦关联。 |
 | **边缘、WASM 与企业级安全** | 零依赖纯 Rust `--no-default-features --features edge` 构建（gzip 压缩 WASM `< 215 KiB`）、嵌入式 `.tdb`、Swift/Kotlin/C++/ROS 2 SDK、后量子 TLS 1.3（`ML-KEM-768`）、KMS/HSM、TDE 与离线 `VERIFY COMPLIANCE`。 |
 
 <div align="center">
-<img src="../docs/assets/trace-waterfall-demo.gif" alt="TrajectDB Trace Explorer、Trajectory SQL 与无状态对象存储演示" width="96%" />
+<img src="../docs/assets/trace-waterfall-demo.gif" alt="TrajectDB Trace Explorer、ATQL 轨迹 SQL 与无状态对象存储演示" width="96%" />
 </div>
 
 ---
 
 <a id="quickstart"></a>
 ## 快速上手
-
-### 20 秒体验 SQL
-
-TrajectDB 在标准 SQL 之上原生融合了轨迹模式匹配、混合检索、零 ETL 的 Parquet/Iceberg 联邦关联、增量流式汇总视图（Rollup View）与合规管控能力：
-
-<!-- illustrative -->
-```sql
--- BM25 + 向量混合检索（倒数排名融合 RRF）
-SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
-FROM spans
-WHERE project_id = 'prod_agent'
-ORDER BY score DESC
-LIMIT 10;
-
--- 实时 spans 与外部 Parquet / Apache Iceberg v2 的零 ETL JOIN
--- 启动 serve 时指定 --lake-local-root /data/lake（或 S3/GCS 使用 --lake-mount）
-SELECT s.trace_id, s.model, e.score
-FROM spans AS s
-JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
-WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
-LIMIT 20;
-
--- 增量流式汇总视图（DDSketch 分位数 + HLL++ 独立 Trace 计数）
-CREATE ROLLUP VIEW hourly_model_stats
-  BUCKET 1h GROUP BY model
-  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
-SELECT * FROM rollup('hourly_model_stats');
-
--- 严格地域驻留策略与离线合规校验
-SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
-VERIFY COMPLIANCE;
-```
 
 ### 本地运行与验证（CI 实际执行）
 
@@ -145,7 +161,7 @@ trajectdb query --url http://127.0.0.1:4318 "SHOW GEO RESIDENCY POLICIES"
 trajectdb query --url http://127.0.0.1:4318 "DROP GEO RESIDENCY POLICY 'eu_enterprise'"
 ```
 
-校验证明签名的合规包，停止本地节点，并执行离线 BLAKE3 备份与完整性校验：
+校验签名合规包，停止本地节点，并执行离线 BLAKE3 备份与完整性校验：
 
 <!-- test -->
 ```bash
@@ -159,7 +175,7 @@ trajectdb backup --data-dir "$work/data" --out "$work/backup"
 trajectdb verify-backup --backup "$work/backup"
 ```
 
-**线协议端口：** `:4318` HTTP / SQL / MCP · `:5432` PostgreSQL 线协议（`psql`、BI 工具）· `:9000` ClickHouse 原生 TCP（`clickhouse-driver`）· `:4317` OTLP gRPC 与 Arrow Flight SQL。您也可以在[在线 WASM Playground](https://future-agi.github.io/trajectdb/playground/)中直接于浏览器体验零后端引擎。
+**线协议端口：** `:4318` HTTP / ATQL / MCP · `:5432` PostgreSQL 线协议（`psql`、BI 工具）· `:9000` ClickHouse 原生 TCP（`clickhouse-driver`）· `:4317` OTLP gRPC 与 Arrow Flight SQL。您也可以在[在线 WASM Playground](https://future-agi.github.io/trajectdb/playground/)中直接于浏览器体验 ATQL。
 
 ---
 
@@ -199,8 +215,8 @@ trajectdb verify-backup --backup "$work/backup"
 
 | 主题领域 | 核心指南与参考 |
 | :--- | :--- |
+| **ATQL 与 SQL** | [ATQL 与 AI 查询](../docs/sql/atql-and-ai-queries.md) · [ATQL 速查参考](../docs/ATQL_REFERENCE.md) · [SQL 参考](../docs/guides/sql-reference.md) · [DDL 语句](../docs/sql/statements-ddl.md) · [表引擎](../docs/reference/table-engines.md) · [数据类型](../docs/reference/data-types.md) · [`system.*` 系统表](../docs/reference/system-tables.md) |
 | **入门指南** | [安装指南](../docs/getting-started/installation.md) · [快速上手](../docs/getting-started/quickstart.md) · [核心概念](../docs/getting-started/concepts.md) · [SDK 与数据写入](../docs/getting-started/sdks-and-ingestion.md) · [WASM Playground](../docs/playground.md) |
-| **SQL 与数据模型** | [SQL 参考](../docs/guides/sql-reference.md) · [DDL 语句](../docs/sql/statements-ddl.md) · [ATQL 与 AI 查询](../docs/sql/atql-and-ai-queries.md) · [表引擎](../docs/reference/table-engines.md) · [数据类型](../docs/reference/data-types.md) · [`system.*` 系统表](../docs/reference/system-tables.md) |
 | **协议与工具** | [CLI 参考](../docs/interfaces/cli-reference.md) · [HTTP、REST 与 MCP](../docs/interfaces/http-rest-api.md) · [ClickHouse TCP](../docs/interfaces/clickhouse-native-tcp.md) · [PGwire 与 Flight SQL](../docs/interfaces/pgwire-and-flight-sql.md) · [TrajectDB Studio](../docs/guides/trajectdb-studio.md) |
 | **运维与安全** | [生产环境部署](../docs/operations/production-deployment.md) · [PostgreSQL CDC](../docs/guides/postgresql-cdc.md) · [从 ClickHouse 迁移](../docs/MIGRATION_CLICKHOUSE.md) · [备份与时间点恢复（PITR）](../docs/operations/backup-restore-pitr.md) · [企业级安全](../docs/operations/enterprise-security.md) |
 | **架构与边缘计算** | [引擎内部原理](../docs/architecture/engine-internals.md) · [无损压缩](../docs/architecture/lossless-compression.md) · [边缘与移动端 SDK](../docs/getting-started/access.md) · [开发者速查手册](../docs/guides/developer-cheatsheet.md) |

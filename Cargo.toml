@@ -1,6 +1,6 @@
 [package]
 name = "trajectdb"
-version = "1.12.0"
+version = "1.13.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute."

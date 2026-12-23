@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use crate::codec::base64::{hex_decode, hex_encode};
@@ -66,6 +66,8 @@ const MAX_COMPACTION_EDGE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPACTED_TURN_HASHES: usize = 131_072;
 const MAX_COMPACTION_METADATA_ENTRIES: usize = 256;
 const MAX_COMPACTION_STRING_LEN: usize = 65_536;
+const MAX_COMPACTION_ID_LEN: usize = 512;
+const MAX_COMPACTION_INDEX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
@@ -2014,11 +2016,23 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge trace_id".into()))?
             .to_string();
+        if trace_id.len() > MAX_COMPACTION_ID_LEN {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge trace_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                trace_id.len()
+            )));
+        }
         let tenant_id = v
             .get("tenant_id")
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge tenant_id".into()))?
             .to_string();
+        if tenant_id.len() > MAX_COMPACTION_ID_LEN {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge tenant_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                tenant_id.len()
+            )));
+        }
         let compaction_seq = v
             .get("compaction_seq")
             .and_then(|x| x.as_u64())
@@ -2043,6 +2057,12 @@ impl CompactionEdge {
             .ok_or_else(|| {
                 DbError::InvalidArgument("missing compacted_turn_hashes array".into())
             })?;
+        if arr.len() > MAX_COMPACTED_TURN_HASHES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge compacted_turn_hashes {} exceeds cap {MAX_COMPACTED_TURN_HASHES}",
+                arr.len()
+            )));
+        }
         let mut compacted_turn_hashes = Vec::with_capacity(arr.len());
         for item in arr {
             let s = item.as_str().ok_or_else(|| {
@@ -2067,13 +2087,30 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .unwrap_or("sliding_summary")
             .to_string();
+        if strategy.len() > MAX_COMPACTION_ID_LEN {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge strategy length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                strategy.len()
+            )));
+        }
         let mut metadata = BTreeMap::new();
         if let Some(obj) = v.get("metadata").and_then(|x| x.as_object()) {
+            if obj.len() > MAX_COMPACTION_METADATA_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "CompactionEdge metadata count {} exceeds cap {MAX_COMPACTION_METADATA_ENTRIES}",
+                    obj.len()
+                )));
+            }
             for (k, val) in obj {
                 let s = match val {
                     JsonValue::String(s) => s.clone(),
                     other => other.to_canonical_string(),
                 };
+                if k.len() > MAX_COMPACTION_STRING_LEN || s.len() > MAX_COMPACTION_STRING_LEN {
+                    return Err(DbError::PayloadTooLarge(
+                        "CompactionEdge metadata entry exceeds string cap".into(),
+                    ));
+                }
                 metadata.insert(k.clone(), s);
             }
         }
@@ -2297,25 +2334,95 @@ fn encode_compaction_log_frame(
     Ok(frame)
 }
 
-#[derive(Default)]
 struct CompactionEdgeIndex {
     edges_by_id: HashMap<[u8; 32], CompactionEdge>,
-    by_trace: HashMap<String, Vec<[u8; 32]>>,
-    trace_owner_tenant: HashMap<String, String>,
-    trace_heads: HashMap<String, [u8; 32]>,
-    by_trace_summary: HashMap<(String, [u8; 32]), [u8; 32]>,
-    /// Tree/forest structural guard (RT4-P0-4): maps `(trace_id, compacted_hash) -> edge_id`
-    /// so no turn or summary node can be compacted by more than one edge in the same trace,
-    /// mathematically preventing exponential diamond-DAG blowups.
-    compacted_by_edge: HashMap<(String, [u8; 32]), [u8; 32]>,
-    by_trace_referenced: HashMap<String, HashSet<[u8; 32]>>,
-    summary_depth: HashMap<(String, [u8; 32]), usize>,
+    by_trace: HashMap<Arc<str>, Vec<[u8; 32]>>,
+    trace_owner_tenant: HashMap<Arc<str>, Arc<str>>,
+    trace_heads: HashMap<Arc<str>, [u8; 32]>,
+    by_trace_summary: HashMap<Arc<str>, HashMap<[u8; 32], [u8; 32]>>,
+    /// Maps `trace_id -> (compacted_hash -> edge_id)` using an interned `Arc<str>` trace key so
+    /// each compacted turn hash costs O(1) memory regardless of `trace_id` length.
+    compacted_by_edge: HashMap<Arc<str>, HashMap<[u8; 32], [u8; 32]>>,
+    by_trace_referenced: HashMap<Arc<str>, HashSet<[u8; 32]>>,
+    summary_depth: HashMap<Arc<str>, HashMap<[u8; 32], usize>>,
+    approx_mem_bytes: usize,
+    max_mem_bytes: usize,
+}
+
+impl Default for CompactionEdgeIndex {
+    fn default() -> Self {
+        Self {
+            edges_by_id: HashMap::new(),
+            by_trace: HashMap::new(),
+            trace_owner_tenant: HashMap::new(),
+            trace_heads: HashMap::new(),
+            by_trace_summary: HashMap::new(),
+            compacted_by_edge: HashMap::new(),
+            by_trace_referenced: HashMap::new(),
+            summary_depth: HashMap::new(),
+            approx_mem_bytes: 0,
+            max_mem_bytes: MAX_COMPACTION_INDEX_BYTES,
+        }
+    }
 }
 
 impl CompactionEdgeIndex {
+    fn intern_trace_id(&self, trace_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(trace_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(trace_id)
+        }
+    }
+
+    fn estimate_edge_mem_bytes(edge: &CompactionEdge, is_new_trace: bool) -> usize {
+        let meta_bytes: usize = edge
+            .metadata
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 64)
+            .sum();
+        let edge_bytes = 256usize
+            .saturating_add(edge.trace_id.len())
+            .saturating_add(edge.tenant_id.len())
+            .saturating_add(edge.strategy.len())
+            .saturating_add(meta_bytes)
+            // Vec<[u8; 32]> (32 B) + compacted_by_edge entry (~96 B) + by_trace_referenced (~48 B)
+            .saturating_add(edge.compacted_turn_hashes.len().saturating_mul(176));
+        if is_new_trace {
+            edge_bytes
+                .saturating_add(edge.trace_id.len())
+                .saturating_add(edge.tenant_id.len())
+                .saturating_add(512)
+        } else {
+            edge_bytes
+        }
+    }
+
+    pub(crate) fn recompute_approx_mem_bytes(&mut self) {
+        let mut total = 0usize;
+        for (trace, owner) in &self.trace_owner_tenant {
+            total = total
+                .saturating_add(trace.len())
+                .saturating_add(owner.len())
+                .saturating_add(512);
+        }
+        for edge in self.edges_by_id.values() {
+            total = total.saturating_add(Self::estimate_edge_mem_bytes(edge, false));
+        }
+        self.approx_mem_bytes = total;
+    }
+
     fn validate_and_insert_edge(
         &mut self,
+        edge: CompactionEdge,
+    ) -> Result<(CompactionEdge, bool)> {
+        self.validate_and_insert_edge_with_limits(edge, true)
+    }
+
+    fn validate_and_insert_edge_with_limits(
+        &mut self,
         mut edge: CompactionEdge,
+        enforce_new_write_caps: bool,
     ) -> Result<(CompactionEdge, bool)> {
         if edge.tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2327,13 +2434,18 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a CompactionEdge".into(),
             ));
         }
-        if edge.trace_id.len() > MAX_COMPACTION_STRING_LEN
-            || edge.tenant_id.len() > MAX_COMPACTION_STRING_LEN
-            || edge.strategy.len() > MAX_COMPACTION_STRING_LEN
+        let id_cap = if enforce_new_write_caps {
+            MAX_COMPACTION_ID_LEN
+        } else {
+            MAX_COMPACTION_STRING_LEN
+        };
+        if edge.trace_id.len() > id_cap
+            || edge.tenant_id.len() > id_cap
+            || edge.strategy.len() > id_cap
         {
-            return Err(DbError::PayloadTooLarge(
-                "CompactionEdge string field exceeds safety cap".into(),
-            ));
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge identifier field exceeds cap ({id_cap} bytes)"
+            )));
         }
         if edge.compacted_turn_hashes.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -2390,12 +2502,23 @@ impl CompactionEdgeIndex {
         }
 
         // Strict fail-closed tenant ownership check per trace.
-        if let Some(owner) = self.trace_owner_tenant.get(&edge.trace_id)
-            && owner != &edge.tenant_id
+        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
+        if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str())
+            && owner.as_ref() != edge.tenant_id.as_str()
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{}' belongs to another tenant; cross-tenant compaction write denied",
                 edge.trace_id
+            )));
+        }
+
+        let delta_mem = Self::estimate_edge_mem_bytes(&edge, is_new_trace);
+        if enforce_new_write_caps
+            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
             )));
         }
 
@@ -2406,6 +2529,7 @@ impl CompactionEdgeIndex {
                     .into(),
             ));
         }
+        let trace_compacted = self.compacted_by_edge.get(edge.trace_id.as_str());
         let mut seen_turns: HashSet<[u8; 32]> =
             HashSet::with_capacity(edge.compacted_turn_hashes.len());
         for &th in &edge.compacted_turn_hashes {
@@ -2425,7 +2549,7 @@ impl CompactionEdgeIndex {
                     "CompactionEdge compacted_turn_hashes contains duplicate turn hash".into(),
                 ));
             }
-            if let Some(prev_eid) = self.compacted_by_edge.get(&(edge.trace_id.clone(), th)) {
+            if let Some(prev_eid) = trace_compacted.and_then(|m| m.get(&th)) {
                 return Err(DbError::InvalidArgument(format!(
                     "diamond compaction edge rejected: turn/summary hash {} in trace '{}' was already compacted by edge {}",
                     hex_encode(&th),
@@ -2445,10 +2569,8 @@ impl CompactionEdgeIndex {
             ));
         }
 
-        if self
-            .by_trace_summary
-            .contains_key(&(edge.trace_id.clone(), edge.summary_node_hash))
-        {
+        let trace_summaries = self.by_trace_summary.get(edge.trace_id.as_str());
+        if trace_summaries.is_some_and(|m| m.contains_key(&edge.summary_node_hash)) {
             return Err(DbError::InvalidArgument(format!(
                 "duplicate summary_node_hash {} in trace '{}'",
                 hex_encode(&edge.summary_node_hash),
@@ -2456,7 +2578,7 @@ impl CompactionEdgeIndex {
             )));
         }
 
-        let existing_ids = self.by_trace.get(&edge.trace_id);
+        let existing_ids = self.by_trace.get(edge.trace_id.as_str());
         let existing_count = existing_ids.map_or(0, Vec::len);
         if existing_count >= MAX_COMPACTION_CHAIN_DEPTH {
             return Err(DbError::InvalidArgument(format!(
@@ -2478,30 +2600,27 @@ impl CompactionEdgeIndex {
         }
 
         // Fast-path chronological DAG validation vs full iterative Kahn cycle & depth verification.
-        let referenced = self.by_trace_referenced.get(&edge.trace_id);
+        let referenced = self.by_trace_referenced.get(edge.trace_id.as_str());
         let summary_unreferenced =
             referenced.is_none_or(|set| !set.contains(&edge.summary_node_hash));
         let post_unreferenced = match edge.post_compaction_first_hash {
             None => true,
             Some(p) => {
                 referenced.is_none_or(|set| !set.contains(&p))
-                    && !self
-                        .by_trace_summary
-                        .contains_key(&(edge.trace_id.clone(), p))
+                    && !trace_summaries.is_some_and(|m| m.contains_key(&p))
             }
         };
 
         let computed_depth = if summary_unreferenced && post_unreferenced {
             let mut max_child_depth = 0usize;
-            if let Some(&d) = self
-                .summary_depth
-                .get(&(edge.trace_id.clone(), edge.pre_compaction_head))
-            {
-                max_child_depth = max_child_depth.max(d);
-            }
-            for &th in &edge.compacted_turn_hashes {
-                if let Some(&d) = self.summary_depth.get(&(edge.trace_id.clone(), th)) {
+            if let Some(depths) = self.summary_depth.get(edge.trace_id.as_str()) {
+                if let Some(&d) = depths.get(&edge.pre_compaction_head) {
                     max_child_depth = max_child_depth.max(d);
+                }
+                for &th in &edge.compacted_turn_hashes {
+                    if let Some(&d) = depths.get(&th) {
+                        max_child_depth = max_child_depth.max(d);
+                    }
                 }
             }
             let d = max_child_depth.saturating_add(1);
@@ -2615,15 +2734,18 @@ impl CompactionEdgeIndex {
             None
         };
 
-        // Commit into in-memory indexes.
-        let trace_id = edge.trace_id.clone();
+        // Commit into in-memory indexes using one interned `Arc<str>` key per trace.
+        let trace_key = self.intern_trace_id(&edge.trace_id);
         let edge_id = edge.edge_id;
         let summary_hash = edge.summary_node_hash;
         self.trace_owner_tenant
-            .entry(trace_id.clone())
-            .or_insert_with(|| edge.tenant_id.clone());
+            .entry(Arc::clone(&trace_key))
+            .or_insert_with(|| Arc::<str>::from(edge.tenant_id.as_str()));
         {
-            let ref_set = self.by_trace_referenced.entry(trace_id.clone()).or_default();
+            let ref_set = self
+                .by_trace_referenced
+                .entry(Arc::clone(&trace_key))
+                .or_default();
             ref_set.insert(edge.pre_compaction_head);
             for &th in &edge.compacted_turn_hashes {
                 ref_set.insert(th);
@@ -2633,20 +2755,35 @@ impl CompactionEdgeIndex {
             }
         }
         self.by_trace_summary
-            .insert((trace_id.clone(), summary_hash), edge_id);
-        for &th in &edge.compacted_turn_hashes {
-            self.compacted_by_edge
-                .insert((trace_id.clone(), th), edge_id);
+            .entry(Arc::clone(&trace_key))
+            .or_default()
+            .insert(summary_hash, edge_id);
+        {
+            let compacted_map = self
+                .compacted_by_edge
+                .entry(Arc::clone(&trace_key))
+                .or_default();
+            compacted_map.reserve(edge.compacted_turn_hashes.len());
+            for &th in &edge.compacted_turn_hashes {
+                compacted_map.insert(th, edge_id);
+            }
         }
         if let Some(d) = computed_depth {
-            self.summary_depth.insert((trace_id.clone(), summary_hash), d);
+            self.summary_depth
+                .entry(Arc::clone(&trace_key))
+                .or_default()
+                .insert(summary_hash, d);
         } else if let Some(pairs) = updated_depths {
+            let depth_map = self
+                .summary_depth
+                .entry(Arc::clone(&trace_key))
+                .or_default();
             for (sh, d) in pairs {
-                self.summary_depth.insert((trace_id.clone(), sh), d);
+                depth_map.insert(sh, d);
             }
         }
         self.edges_by_id.insert(edge_id, edge.clone());
-        let trace_list = self.by_trace.entry(trace_id).or_default();
+        let trace_list = self.by_trace.entry(trace_key).or_default();
         trace_list.push(edge_id);
         trace_list.sort_by(|a, b| {
             let ea = &self.edges_by_id[a];
@@ -2656,11 +2793,22 @@ impl CompactionEdgeIndex {
                 .then_with(|| ea.timestamp_ns.cmp(&eb.timestamp_ns))
                 .then_with(|| ea.edge_id.cmp(&eb.edge_id))
         });
+        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
 
         Ok((edge, true))
     }
 
     fn set_trace_head(&mut self, trace_id: &str, tenant_id: &str, head: [u8; 32]) -> Result<()> {
+        self.set_trace_head_with_limits(trace_id, tenant_id, head, true)
+    }
+
+    fn set_trace_head_with_limits(
+        &mut self,
+        trace_id: &str,
+        tenant_id: &str,
+        head: [u8; 32],
+        enforce_new_write_caps: bool,
+    ) -> Result<()> {
         if tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
                 "tenant_id must not be empty when recording a trace head".into(),
@@ -2671,22 +2819,48 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a trace head".into(),
             ));
         }
+        let id_cap = if enforce_new_write_caps {
+            MAX_COMPACTION_ID_LEN
+        } else {
+            MAX_COMPACTION_STRING_LEN
+        };
+        if trace_id.len() > id_cap || tenant_id.len() > id_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "trace head identifier exceeds cap ({id_cap} bytes)"
+            )));
+        }
         if head == [0u8; 32] {
             return Err(DbError::InvalidArgument(
                 "trace head hash must not be zero".into(),
             ));
         }
+        let is_new_trace = !self.trace_owner_tenant.contains_key(trace_id);
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant head update denied"
             )));
         }
+        let delta_mem = if is_new_trace {
+            trace_id.len().saturating_add(tenant_id.len()).saturating_add(512)
+        } else {
+            0
+        };
+        if enforce_new_write_caps
+            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
+            )));
+        }
+        let trace_key = self.intern_trace_id(trace_id);
         self.trace_owner_tenant
-            .entry(trace_id.to_string())
-            .or_insert_with(|| tenant_id.to_string());
-        self.trace_heads.insert(trace_id.to_string(), head);
+            .entry(Arc::clone(&trace_key))
+            .or_insert_with(|| Arc::<str>::from(tenant_id));
+        self.trace_heads.insert(trace_key, head);
+        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
         Ok(())
     }
 
@@ -2697,7 +2871,7 @@ impl CompactionEdgeIndex {
             ));
         }
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant read denied"
@@ -2713,7 +2887,7 @@ impl CompactionEdgeIndex {
             ));
         }
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant compaction read denied"
@@ -2870,7 +3044,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log frame AAD edge_id mismatch".into(),
                     ));
                 }
-                let _ = index.validate_and_insert_edge(edge)?;
+                let _ = index.validate_and_insert_edge_with_limits(edge, false)?;
             }
             COMPACTION_KIND_TRACE_HEAD => {
                 let (trace_id, tenant_id, head) = decode_trace_head_binary(raw_slice)?;
@@ -2880,7 +3054,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log trace_head frame AAD mismatch".into(),
                     ));
                 }
-                index.set_trace_head(&trace_id, &tenant_id, head)?;
+                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false)?;
             }
             other => {
                 return Err(DbError::Corruption(format!(
@@ -2978,24 +3152,37 @@ fn load_compaction_edges_log(
 
 fn rollback_inserted_compaction_edge(idx: &mut CompactionEdgeIndex, edge: &CompactionEdge) {
     idx.edges_by_id.remove(&edge.edge_id);
-    idx.by_trace_summary
-        .remove(&(edge.trace_id.clone(), edge.summary_node_hash));
-    for &th in &edge.compacted_turn_hashes {
-        idx.compacted_by_edge
-            .remove(&(edge.trace_id.clone(), th));
+    if let Some(summaries) = idx.by_trace_summary.get_mut(edge.trace_id.as_str()) {
+        summaries.remove(&edge.summary_node_hash);
+        if summaries.is_empty() {
+            idx.by_trace_summary.remove(edge.trace_id.as_str());
+        }
     }
-    idx.summary_depth
-        .remove(&(edge.trace_id.clone(), edge.summary_node_hash));
-    if let Some(list) = idx.by_trace.get_mut(&edge.trace_id) {
+    if let Some(compacted) = idx.compacted_by_edge.get_mut(edge.trace_id.as_str()) {
+        for &th in &edge.compacted_turn_hashes {
+            compacted.remove(&th);
+        }
+        if compacted.is_empty() {
+            idx.compacted_by_edge.remove(edge.trace_id.as_str());
+        }
+    }
+    if let Some(depths) = idx.summary_depth.get_mut(edge.trace_id.as_str()) {
+        depths.remove(&edge.summary_node_hash);
+        if depths.is_empty() {
+            idx.summary_depth.remove(edge.trace_id.as_str());
+        }
+    }
+    if let Some(list) = idx.by_trace.get_mut(edge.trace_id.as_str()) {
         list.retain(|id| *id != edge.edge_id);
         if list.is_empty() {
-            idx.by_trace.remove(&edge.trace_id);
-            idx.by_trace_referenced.remove(&edge.trace_id);
-            if !idx.trace_heads.contains_key(&edge.trace_id) {
-                idx.trace_owner_tenant.remove(&edge.trace_id);
+            idx.by_trace.remove(edge.trace_id.as_str());
+            idx.by_trace_referenced.remove(edge.trace_id.as_str());
+            if !idx.trace_heads.contains_key(edge.trace_id.as_str()) {
+                idx.trace_owner_tenant.remove(edge.trace_id.as_str());
             }
         }
     }
+    idx.recompute_approx_mem_bytes();
 }
 
 #[derive(Debug, Default, Clone)]
@@ -6002,6 +6189,7 @@ pub struct PendingRemoteMerkleBatch {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     first_pack_id: u32,
+    pack_id_initialized: bool,
     solid_blocks: Vec<PendingRemoteSolidBlock>,
     chunks: Vec<(Hash256, Vec<u8>)>,
     dags: Vec<(Hash256, [u8; 109])>,
@@ -6023,10 +6211,29 @@ pub struct UploadedRemoteMerkleBatch {
     pub packs_uploaded: usize,
     pub puts_issued: usize,
     next_pack_id: u32,
+    pack_id_initialized: bool,
     pub_pack_id: u32,
     pub_pack_offset: u64,
     pub_dag_offset: u64,
     loaded_packs: Vec<DecodedRemotePack>,
+}
+
+fn discover_max_remote_pack_id(
+    store: &dyn ObjectStore,
+    prefix: &str,
+) -> Result<(u32, Vec<(u32, String)>)> {
+    let keys = store.list(&format!("{prefix}/merkle/packs/"))?;
+    let mut max_id = 0u32;
+    let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
+    for k in keys {
+        if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
+            max_id = max_id.max(pid);
+            existing_tidx_keys.push((pid, k));
+        } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
+            max_id = max_id.max(pid);
+        }
+    }
+    Ok((max_id, existing_tidx_keys))
 }
 
 impl PendingRemoteMerkleBatch {
@@ -6041,11 +6248,24 @@ impl PendingRemoteMerkleBatch {
                 packs_uploaded: 0,
                 puts_issued: 0,
                 next_pack_id: self.first_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
                 pub_pack_id: self.pub_pack_id,
                 pub_pack_offset: self.pub_pack_offset,
                 pub_dag_offset: self.pub_dag_offset,
                 loaded_packs: Vec::new(),
             });
+        }
+
+        // Refuse uploads until a remote pack-directory LIST has succeeded at least once so
+        // restarts never allocate an already-occupied pack ID.
+        if !self.pack_id_initialized {
+            match discover_max_remote_pack_id(self.store.as_ref(), &self.prefix) {
+                Ok((max_id, _)) => {
+                    self.first_pack_id = self.first_pack_id.max(max_id.saturating_add(1));
+                    self.pack_id_initialized = true;
+                }
+                Err(e) => return Err(Box::new((e, self))),
+            }
         }
 
         // Deduplicate chunks (solid blocks first so they preserve cross-chunk Zstd compression!)
@@ -6078,6 +6298,28 @@ impl PendingRemoteMerkleBatch {
             raw_solid_blocks: Vec<PendingRemoteSolidBlock>,
             raw_chunks: Vec<(Hash256, Vec<u8>)>,
             raw_dags: Vec<(Hash256, [u8; 109])>,
+        }
+
+        impl BuiltPack {
+            fn rebind_pack_id(&mut self, new_pack_id: u32) {
+                self.pack_id = new_pack_id;
+                self.tpak_bytes[8..12].copy_from_slice(&new_pack_id.to_le_bytes());
+                let body_len = self.tpak_bytes.len() - 4;
+                let tpak_crc = crc32c(&self.tpak_bytes[..body_len]);
+                self.tpak_bytes[body_len..].copy_from_slice(&tpak_crc.to_le_bytes());
+                for (_, loc) in &mut self.chunk_locs {
+                    loc.pack_id = (loc.pack_id & SOLID_PACK_BIT) | new_pack_id;
+                }
+                for (_, loc) in &mut self.dag_locs {
+                    loc.pack_id = new_pack_id;
+                }
+                self.tidx_bytes = encode_remote_pack_tidx(
+                    new_pack_id,
+                    &self.chunk_locs,
+                    &self.dag_locs,
+                    &self.solid_locs,
+                );
+            }
         }
 
         let finalize_pack = |pack_id: u32,
@@ -6271,6 +6513,7 @@ impl PendingRemoteMerkleBatch {
                 packs_uploaded: 0,
                 puts_issued: 0,
                 next_pack_id: cur_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
                 pub_pack_id: self.pub_pack_id,
                 pub_pack_offset: self.pub_pack_offset,
                 pub_dag_offset: self.pub_dag_offset,
@@ -6278,32 +6521,74 @@ impl PendingRemoteMerkleBatch {
             });
         }
 
-        let put_with_retry = |key: &str, data: &[u8]| -> Result<()> {
+        let put_if_none_match_with_retry = |key: &str, data: &[u8]| -> Result<bool> {
             let mut last_err = None;
-            for _ in 0..3 {
-                match self.store.put(key, data) {
-                    Ok(()) => return Ok(()),
+            for attempt in 0..3 {
+                match self.store.put_if_none_match(key, data) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {
+                        // If a prior attempt in this retry loop returned an ambiguous transport
+                        // error, the object may have committed before the HTTP 200 was lost.
+                        // Verify byte-for-byte before treating 412 as an external writer conflict.
+                        if attempt > 0
+                            && let Ok(existing) = self.store.get(key)
+                            && existing == data
+                        {
+                            return Ok(true);
+                        }
+                        return Ok(false);
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
             Err(last_err.unwrap())
         };
 
-        // Upload `.tpak` payload FIRST, then `.tidx` pack directory (up to 8 packs in parallel over
-        // pooled Keep-Alive TLS 1.3 connections!) so stateless readers NEVER see a dangling `.tidx`.
+        let next_available_id = AtomicU32::new(cur_pack_id);
+        let puts_issued_total = AtomicUsize::new(0);
+        const MAX_PACK_ID_CONFLICT_RETRIES: usize = 16;
+
+        let upload_one_pack = |pack: &mut BuiltPack| -> Result<()> {
+            for _attempt in 0..MAX_PACK_ID_CONFLICT_RETRIES {
+                let tpak_key = remote_pack_key(&self.prefix, pack.pack_id);
+                let tidx_key = remote_pack_tidx_key(&self.prefix, pack.pack_id);
+                puts_issued_total.fetch_add(1, Ordering::Relaxed);
+                let tpak_created = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
+                if tpak_created {
+                    puts_issued_total.fetch_add(1, Ordering::Relaxed);
+                    let tidx_created = put_if_none_match_with_retry(&tidx_key, &pack.tidx_bytes)?;
+                    if tidx_created {
+                        return Ok(());
+                    }
+                }
+                // Existing object at this pack ID: refresh the remote high-water mark and move
+                // to an unused pack ID without overwriting sealed packs.
+                let (max_id, _) = discover_max_remote_pack_id(self.store.as_ref(), &self.prefix)?;
+                let floor = max_id
+                    .max(pack.pack_id)
+                    .saturating_add(1);
+                next_available_id.fetch_max(floor, Ordering::AcqRel);
+                let new_id = next_available_id.fetch_add(1, Ordering::AcqRel);
+                pack.rebind_pack_id(new_id);
+            }
+            Err(DbError::Storage(format!(
+                "remote merkle pack upload exceeded {MAX_PACK_ID_CONFLICT_RETRIES} pack ID conflict retries"
+            )))
+        };
+
+        // Upload `.tpak` payload FIRST, then `.tidx` pack directory using conditional
+        // `put_if_none_match` (up to 8 packs in parallel) so readers never see a dangling `.tidx`
+        // and sealed remote packs are never overwritten.
         let pack_count = packs.len();
+        let pack_slots: Vec<Mutex<BuiltPack>> = packs.into_iter().map(Mutex::new).collect();
         let uploaded_flags: Vec<AtomicBool> =
             (0..pack_count).map(|_| AtomicBool::new(false)).collect();
         let first_err: Mutex<Option<DbError>> = Mutex::new(None);
         let cancel = AtomicBool::new(false);
 
         if pack_count == 1 {
-            let p = &packs[0];
-            let tpak_key = remote_pack_key(&self.prefix, p.pack_id);
-            let tidx_key = remote_pack_tidx_key(&self.prefix, p.pack_id);
-            match put_with_retry(&tpak_key, &p.tpak_bytes)
-                .and_then(|()| put_with_retry(&tidx_key, &p.tidx_bytes))
-            {
+            let mut p = pack_slots[0].lock().unwrap();
+            match upload_one_pack(&mut p) {
                 Ok(()) => uploaded_flags[0].store(true, Ordering::Release),
                 Err(e) => {
                     *first_err.lock().unwrap() = Some(e);
@@ -6314,28 +6599,23 @@ impl PendingRemoteMerkleBatch {
             let next_idx = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..concurrency {
-                    let packs_ref = &packs;
+                    let slots_ref = &pack_slots;
                     let flags_ref = &uploaded_flags;
                     let next_ref = &next_idx;
                     let cancel_ref = &cancel;
                     let err_ref = &first_err;
-                    let prefix_ref = &self.prefix;
-                    let put_fn = &put_with_retry;
+                    let upload_fn = &upload_one_pack;
                     scope.spawn(move || {
                         loop {
                             if cancel_ref.load(Ordering::Acquire) {
                                 break;
                             }
                             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= packs_ref.len() {
+                            if idx >= slots_ref.len() {
                                 break;
                             }
-                            let p = &packs_ref[idx];
-                            let tpak_key = remote_pack_key(prefix_ref, p.pack_id);
-                            let tidx_key = remote_pack_tidx_key(prefix_ref, p.pack_id);
-                            match put_fn(&tpak_key, &p.tpak_bytes)
-                                .and_then(|()| put_fn(&tidx_key, &p.tidx_bytes))
-                            {
+                            let mut p = slots_ref[idx].lock().unwrap();
+                            match upload_fn(&mut p) {
                                 Ok(()) => flags_ref[idx].store(true, Ordering::Release),
                                 Err(e) => {
                                     cancel_ref.store(true, Ordering::Release);
@@ -6352,6 +6632,11 @@ impl PendingRemoteMerkleBatch {
                 }
             });
         }
+
+        let packs: Vec<BuiltPack> = pack_slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
 
         if let Some(e) = first_err.into_inner().ok().flatten() {
             let mut rem_solids = Vec::new();
@@ -6379,12 +6664,13 @@ impl PendingRemoteMerkleBatch {
                 pack.solid_locs,
             ));
         }
-        let puts_issued = loaded_packs.len().saturating_mul(2);
+        let puts_issued = puts_issued_total.load(Ordering::Relaxed);
 
         Ok(UploadedRemoteMerkleBatch {
             packs_uploaded: loaded_packs.len(),
             puts_issued,
-            next_pack_id: cur_pack_id,
+            next_pack_id: next_available_id.load(Ordering::Acquire),
+            pack_id_initialized: self.pack_id_initialized,
             pub_pack_id: self.pub_pack_id,
             pub_pack_offset: self.pub_pack_offset,
             pub_dag_offset: self.pub_dag_offset,
@@ -6431,6 +6717,7 @@ pub struct MerkleDagStore {
     remote_prewarm_started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     next_remote_pack_id: u32,
+    remote_pack_id_initialized: bool,
     remote_published_pack_id: u32,
     remote_published_pack_offset: u64,
     remote_published_dag_offset: u64,
@@ -6693,6 +6980,7 @@ impl MerkleDagStore {
             remote_prewarm_started: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             next_remote_pack_id: 1,
+            remote_pack_id_initialized: false,
             remote_published_pack_id: 0,
             remote_published_pack_offset: 0,
             remote_published_dag_offset: 0,
@@ -7029,13 +7317,15 @@ impl MerkleDagStore {
             Ok(f) => f,
             Err(e) => {
                 if let Some(ph) = prev_head {
-                    idx.trace_heads.insert(trace_id.to_string(), ph);
+                    let tk = idx.intern_trace_id(trace_id);
+                    idx.trace_heads.insert(tk, ph);
                 } else {
                     idx.trace_heads.remove(trace_id);
                 }
                 if !had_owner {
                     idx.trace_owner_tenant.remove(trace_id);
                 }
+                idx.recompute_approx_mem_bytes();
                 return Err(e);
             }
         };
@@ -7044,13 +7334,15 @@ impl MerkleDagStore {
             let _ = self.compaction_log.set_len(orig_len);
             let _ = self.compaction_log.seek(SeekFrom::End(0));
             if let Some(ph) = prev_head {
-                idx.trace_heads.insert(trace_id.to_string(), ph);
+                let tk = idx.intern_trace_id(trace_id);
+                idx.trace_heads.insert(tk, ph);
             } else {
                 idx.trace_heads.remove(trace_id);
             }
             if !had_owner {
                 idx.trace_owner_tenant.remove(trace_id);
             }
+            idx.recompute_approx_mem_bytes();
             return Err(e.into());
         }
         self.compaction_log_dirty = true;
@@ -7166,20 +7458,21 @@ impl MerkleDagStore {
             clean
         };
         self.remote_prewarm_started.store(false, Ordering::Release);
+        self.remote_pack_id_initialized = false;
         // Discover highest existing remote pack ID so restarts never overwrite sealed remote packs,
         // and capture existing `.tidx` keys to overlap background pre-warming with pod boot!
         let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
-        if let Ok(keys) = store.list(&format!("{eff_prefix}/merkle/packs/")) {
-            let mut max_id = 0u32;
-            for k in keys {
-                if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
-                    max_id = max_id.max(pid);
-                    existing_tidx_keys.push((pid, k));
-                } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
-                    max_id = max_id.max(pid);
-                }
+        match discover_max_remote_pack_id(store.as_ref(), &eff_prefix) {
+            Ok((max_id, tidx_keys)) => {
+                self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+                self.remote_pack_id_initialized = true;
+                existing_tidx_keys = tidx_keys;
             }
-            self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+            Err(e) => {
+                eprintln!(
+                    "[trajectdb] remote merkle pack list failed during attach (uploads deferred until list succeeds): {e}"
+                );
+            }
         }
         self.remote_store = Some((store, eff_prefix));
         if !existing_tidx_keys.is_empty() {
@@ -7589,7 +7882,7 @@ impl MerkleDagStore {
                 .filter_map(|(tid, head)| {
                     idx.trace_owner_tenant
                         .get(tid)
-                        .map(|tenant| (tid.clone(), tenant.clone(), *head))
+                        .map(|tenant| (tid.to_string(), tenant.to_string(), *head))
                 })
                 .collect();
             heads.sort_by(|a, b| a.0.cmp(&b.0));
@@ -8242,6 +8535,32 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Whether this store has local Merkle solid blocks, chunks, or DAG records not yet
+    /// published to its attached remote `ObjectStore`.
+    pub fn has_pending_remote_writes(&self) -> bool {
+        if self.remote_store.is_none() {
+            return false;
+        }
+        if !self.pending_remote_solid_blocks.is_empty()
+            || !self.pending_remote_chunks.is_empty()
+            || !self.pending_remote_dags.is_empty()
+            || !self.pending_dag_buf.is_empty()
+        {
+            return true;
+        }
+        let has_unpublished_pack_bytes = if self.remote_published_pack_id == 0 {
+            self.active_pack_id > 1 || self.active_pack_len > 0
+        } else {
+            self.active_pack_id > self.remote_published_pack_id
+                || (self.active_pack_id == self.remote_published_pack_id
+                    && self.active_pack_len > self.remote_published_pack_offset)
+        };
+        if has_unpublished_pack_bytes {
+            return true;
+        }
+        self.dag_log.metadata().map(|m| m.len()).unwrap_or(0) > self.remote_published_dag_offset
+    }
+
     /// Fsync local packfile + `dag_nodes.log` ONLY (zero S3 network I/O; used in Phase 1 of
     /// off-lock `TrajectDb::flush()` before releasing the global DB write lock!).
     pub fn sync_local_only(&mut self) -> Result<()> {
@@ -8313,6 +8632,7 @@ impl MerkleDagStore {
             store,
             prefix,
             first_pack_id,
+            pack_id_initialized: self.remote_pack_id_initialized,
             solid_blocks,
             chunks,
             dags,
@@ -8324,6 +8644,9 @@ impl MerkleDagStore {
 
     /// Phase 3 commit after `PendingRemoteMerkleBatch::upload` succeeds off-lock.
     pub fn record_uploaded_remote_batch(&mut self, uploaded: UploadedRemoteMerkleBatch) {
+        if uploaded.pack_id_initialized {
+            self.remote_pack_id_initialized = true;
+        }
         self.next_remote_pack_id = self.next_remote_pack_id.max(uploaded.next_pack_id);
         if uploaded.pub_pack_id > self.remote_published_pack_id
             || (uploaded.pub_pack_id == self.remote_published_pack_id
@@ -8433,6 +8756,7 @@ impl MerkleDagStore {
                     store: Arc::clone(&store),
                     prefix: prefix.clone(),
                     first_pack_id,
+                    pack_id_initialized: self.remote_pack_id_initialized,
                     solid_blocks,
                     chunks,
                     dags: Vec::new(),
@@ -8467,6 +8791,7 @@ impl MerkleDagStore {
                         store,
                         prefix,
                         first_pack_id,
+                        pack_id_initialized: self.remote_pack_id_initialized,
                         solid_blocks: Vec::new(),
                         chunks: Vec::new(),
                         dags,
@@ -8493,18 +8818,15 @@ impl MerkleDagStore {
     }
 
     /// Flush any staged DAG nodes in one batched write syscall, optionally fsyncing `active_pack`
-    /// strictly BEFORE `dag_log` for crash-safe pointer ordering, and (when `sync == true` with a
-    /// remote store attached) uploading batched 64 MiB `.tpak` + `.tidx` packfiles!
+    /// strictly BEFORE `dag_log` for crash-safe local pointer ordering (zero remote object-store
+    /// network I/O; remote `.tpak` + `.tidx` publication runs off-lock via
+    /// `take_pending_remote_batch` or explicit `publish_remote_packs`).
     pub fn flush_batch(&mut self, sync: bool) -> Result<()> {
-        self.flush_local_batch(sync)?;
-        if sync && self.remote_store.is_some() {
-            let _ = self.publish_remote_packs()?;
-        }
-        Ok(())
+        self.flush_local_batch(sync)
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.flush_batch(true)
+        self.sync_local_only()
     }
 
     fn write_chunk(&mut self, hash: Hash256, raw: &[u8]) -> Result<()> {
@@ -12536,5 +12858,300 @@ mod tests {
         assert!(leftover.is_empty(), "staging dir was not cleaned up: {leftover:?}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_compaction_edge_oversized_trace_id_rejected_and_positive_control() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_merkle_compaction_cap_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut store = MerkleDagStore::open(&root).unwrap();
+
+        // Positive control: normal trace_id succeeds and survives reopen.
+        let valid_turns = vec![[0x11u8; 32], [0x22u8; 32]];
+        let valid_edge = CompactionEdge::new(
+            "trace-normal-001",
+            "tenant-a",
+            1,
+            [0x01u8; 32],
+            valid_turns,
+            [0x33u8; 32],
+            None,
+            100,
+            20,
+            1_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let stored = store.record_compaction_edge(valid_edge).unwrap();
+        assert_eq!(
+            store
+                .compaction_edges_for_trace("trace-normal-001", "tenant-a")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(stored.trace_id, "trace-normal-001");
+
+        // Oversized trace_id (65,536 bytes) with many turns must be rejected cleanly.
+        let mut many_turns = Vec::with_capacity(500);
+        for i in 0..500u32 {
+            let mut h = [0u8; 32];
+            h[0..4].copy_from_slice(&(i + 1).to_le_bytes());
+            h[31] = 0xAA;
+            many_turns.push(h);
+        }
+        let huge_trace = "t".repeat(65_536);
+        let oversized = CompactionEdge::new(
+            huge_trace.clone(),
+            "tenant-a",
+            1,
+            [0x44u8; 32],
+            many_turns.clone(),
+            [0x55u8; 32],
+            None,
+            5_000,
+            100,
+            2_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let json_val = oversized.to_json();
+        let json_res = CompactionEdge::from_json(&json_val);
+        assert!(
+            matches!(json_res, Err(DbError::PayloadTooLarge(_))),
+            "CompactionEdge::from_json must reject oversized trace_id with PayloadTooLarge, got {json_res:?}"
+        );
+        let rec_res = store.record_compaction_edge(oversized.clone());
+        assert!(
+            matches!(rec_res, Err(DbError::PayloadTooLarge(_))),
+            "record_compaction_edge must reject oversized trace_id with PayloadTooLarge, got {rec_res:?}"
+        );
+        let head_res = store.record_trace_head(&huge_trace, "tenant-a", [0x66u8; 32]);
+        assert!(
+            matches!(head_res, Err(DbError::PayloadTooLarge(_))),
+            "record_trace_head must reject oversized trace_id with PayloadTooLarge, got {head_res:?}"
+        );
+
+        // Pre-upgrade log replay with a legacy 65,536-byte trace_id and 500 turns must use
+        // O(1) trace_id storage via nested Arc<str> maps rather than copying trace_id per turn.
+        let raw_bin = oversized.encode_binary().unwrap();
+        let frame = encode_compaction_log_frame(
+            COMPACTION_KIND_EDGE,
+            &oversized.edge_id,
+            &raw_bin,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut legacy_idx = CompactionEdgeIndex::default();
+        let parsed = parse_compaction_edges_log_bytes(&frame, None, &mut legacy_idx).unwrap();
+        assert_eq!(parsed, frame.len());
+        assert_eq!(legacy_idx.compacted_by_edge.len(), 1);
+        assert_eq!(
+            legacy_idx
+                .compacted_by_edge
+                .get(huge_trace.as_str())
+                .map(HashMap::len),
+            Some(500)
+        );
+        assert!(
+            legacy_idx.approx_mem_bytes < 512 * 1024,
+            "nested trace index must keep memory bounded instead of cloning trace_id per turn (approx_mem_bytes={})",
+            legacy_idx.approx_mem_bytes
+        );
+
+        // Compaction index memory budget enforcement.
+        let mut bounded_idx = CompactionEdgeIndex {
+            max_mem_bytes: 2048,
+            ..Default::default()
+        };
+        let small_edge = CompactionEdge::new(
+            "trace-budget-ok",
+            "tenant-a",
+            1,
+            [0x71u8; 32],
+            vec![[0x72u8; 32]],
+            [0x73u8; 32],
+            None,
+            10,
+            5,
+            3_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        assert!(bounded_idx.validate_and_insert_edge(small_edge).is_ok());
+        let big_edge = CompactionEdge::new(
+            "trace-budget-over",
+            "tenant-a",
+            1,
+            [0x81u8; 32],
+            many_turns,
+            [0x82u8; 32],
+            None,
+            5_000,
+            100,
+            4_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let budget_res = bounded_idx.validate_and_insert_edge(big_edge);
+        assert!(
+            matches!(budget_res, Err(DbError::PayloadTooLarge(_))),
+            "index budget cap must reject writes exceeding max_mem_bytes, got {budget_res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_remote_pack_startup_list_failure_preserves_existing_packs() {
+        struct FailListRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+            fail_list_remaining: AtomicUsize,
+        }
+
+        impl ObjectStore for FailListRemoteStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                loop {
+                    let cur = self.fail_list_remaining.load(Ordering::SeqCst);
+                    if cur == 0 {
+                        break;
+                    }
+                    if self
+                        .fail_list_remaining
+                        .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return Err(DbError::Storage("injected transient S3 LIST error".into()));
+                    }
+                }
+                self.inner.list(prefix)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_list_fail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir1 = base.join("writer1");
+        let dir2 = base.join("writer2");
+        let dir3 = base.join("writer3");
+        let reader_dir = base.join("reader");
+
+        let mock = Arc::new(FailListRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            fail_list_remaining: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = mock.clone();
+        let prefix = "shard_list_test/s0";
+
+        // Positive control: publish packs 1..=3 cleanly.
+        let mut writer1 = MerkleDagStore::open(&dir1).unwrap();
+        writer1.attach_remote_store(Arc::clone(&store), prefix);
+        let mut old_blobs = Vec::new();
+        for i in 1..=3u32 {
+            let data = format!("original-pack-{i}-payload-content").into_bytes();
+            let h = writer1.intern_blob(&data).unwrap();
+            assert_eq!(writer1.publish_remote_packs().unwrap(), 1);
+            old_blobs.push((h, data));
+        }
+        drop(writer1);
+
+        let pack1_tpak_before = store.get(&remote_pack_key(prefix, 1)).unwrap();
+        let pack1_tidx_before = store.get(&remote_pack_tidx_key(prefix, 1)).unwrap();
+        let pack3_tpak_before = store.get(&remote_pack_key(prefix, 3)).unwrap();
+
+        // Case 1: Single LIST failure at startup, then remote recovers before publish.
+        mock.fail_list_remaining.store(1, Ordering::SeqCst);
+        let mut writer2 = MerkleDagStore::open(&dir2).unwrap();
+        writer2.attach_remote_store(Arc::clone(&store), prefix);
+
+        let new_data = b"post-restart-pack-4-payload-content".to_vec();
+        let new_hash = writer2.intern_blob(&new_data).unwrap();
+        assert_eq!(writer2.publish_remote_packs().unwrap(), 1);
+        drop(writer2);
+
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 1)).unwrap(),
+            pack1_tpak_before,
+            "pack_00000001.tpak must NOT be overwritten after startup LIST failure"
+        );
+        assert_eq!(
+            store.get(&remote_pack_tidx_key(prefix, 1)).unwrap(),
+            pack1_tidx_before,
+            "pack_00000001.tidx must NOT be overwritten after startup LIST failure"
+        );
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 3)).unwrap(),
+            pack3_tpak_before
+        );
+        assert!(store.exists(&remote_pack_key(prefix, 4)).unwrap());
+
+        // Case 2: Persistent LIST failures must refuse upload without overwriting existing packs,
+        // then succeed once LIST recovers.
+        mock.fail_list_remaining.store(2, Ordering::SeqCst);
+        let mut writer3 = MerkleDagStore::open(&dir3).unwrap();
+        writer3.attach_remote_store(Arc::clone(&store), prefix);
+        let data5 = b"post-recovery-pack-5-payload-content".to_vec();
+        let hash5 = writer3.intern_blob(&data5).unwrap();
+        assert!(
+            writer3.publish_remote_packs().is_err(),
+            "publish must refuse uploading while remote pack LIST has never succeeded"
+        );
+        assert_eq!(store.get(&remote_pack_key(prefix, 1)).unwrap(), pack1_tpak_before);
+        // Now LIST succeeds; retry lands cleanly at pack 5.
+        assert_eq!(writer3.publish_remote_packs().unwrap(), 1);
+        assert!(store.exists(&remote_pack_key(prefix, 5)).unwrap());
+
+        // Case 3: Conditional put_if_none_match conflict when another writer occupies pack 6
+        // after startup LIST already succeeded -> preserves pack 6 and advances to pack 7!
+        let external_pack6 = b"external-writer-sealed-pack-6".to_vec();
+        store
+            .put(&remote_pack_key(prefix, 6), &external_pack6)
+            .unwrap();
+        let data7 = b"conflict-advanced-pack-7-payload".to_vec();
+        let hash7 = writer3.intern_blob(&data7).unwrap();
+        assert_eq!(writer3.publish_remote_packs().unwrap(), 1);
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 6)).unwrap(),
+            external_pack6,
+            "existing pack 6 must not be overwritten on conditional PUT conflict"
+        );
+        assert!(store.exists(&remote_pack_key(prefix, 7)).unwrap());
+        drop(writer3);
+
+        // Cold reader reads ALL original packs 1..=3 plus packs 4, 5, and 7 cleanly!
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&store), prefix);
+        for (h, expected) in &old_blobs {
+            assert_eq!(reader.read_blob(*h).unwrap(), *expected);
+        }
+        assert_eq!(reader.read_blob(new_hash).unwrap(), new_data);
+        assert_eq!(reader.read_blob(hash5).unwrap(), data5);
+        assert_eq!(reader.read_blob(hash7).unwrap(), data7);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
