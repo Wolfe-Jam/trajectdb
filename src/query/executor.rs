@@ -52445,17 +52445,36 @@ fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             right,
         } => {
             let l = eval_expr(left, row, ctx);
-            if json_is_non_null_falsy(&l) {
+            if expr_val_non_null_falsy(left, &l, ctx) {
                 return JsonValue::Bool(false);
             }
             let r = eval_expr(right, row, ctx);
-            eval_3vl_and(&l, &r)
+            if expr_val_non_null_falsy(right, &r, ctx) {
+                JsonValue::Bool(false)
+            } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
+                JsonValue::Null
+            } else {
+                JsonValue::Bool(true)
+            }
         }
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
-        } => sql_or(eval_expr(left, row, ctx), || eval_expr(right, row, ctx)),
+        } => {
+            let l = eval_expr(left, row, ctx);
+            if expr_val_truthy(left, &l, ctx) {
+                return JsonValue::Bool(true);
+            }
+            let r = eval_expr(right, row, ctx);
+            if expr_val_truthy(right, &r, ctx) {
+                JsonValue::Bool(true)
+            } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
+                JsonValue::Null
+            } else {
+                JsonValue::Bool(false)
+            }
+        }
         Expr::Binary {
             left,
             op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
@@ -52547,7 +52566,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::Not(inner) => match eval_expr(inner, row, ctx) {
             JsonValue::Null => JsonValue::Null,
-            v => JsonValue::Bool(!json_truthy(&v)),
+            v => JsonValue::Bool(!expr_val_truthy(inner, &v, ctx)),
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(eval_expr(expr, row, ctx), JsonValue::Null);
@@ -52607,9 +52626,22 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                JsonValue::Bool(json_truthy(&l) && json_truthy(&r))
+                JsonValue::Bool(expr_val_truthy(left, &l, ctx) && expr_val_truthy(right, &r, ctx))
             }
-            BinOp::Or => sql_or(eval_expr(left, row, ctx), || eval_expr(right, row, ctx)),
+            BinOp::Or => {
+                let l = eval_expr(left, row, ctx);
+                if expr_val_truthy(left, &l, ctx) {
+                    return JsonValue::Bool(true);
+                }
+                let r = eval_expr(right, row, ctx);
+                if expr_val_truthy(right, &r, ctx) {
+                    JsonValue::Bool(true)
+                } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Bool(false)
+                }
+            }
             BinOp::Like | BinOp::ILike | BinOp::NotLike | BinOp::NotILike => {
                 let lv = eval_expr(left, row, ctx);
                 let rv = eval_expr(right, row, ctx);
@@ -61705,14 +61737,75 @@ fn json_truthy(v: &JsonValue) -> bool {
     match v {
         JsonValue::Bool(b) => *b,
         JsonValue::Int(i) => *i != 0,
+        JsonValue::UInt(u)
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
+            ) =>
+        {
+            *u != 0
+        }
         JsonValue::Float(f) => *f != 0.0,
         _ => false,
     }
 }
 
+fn is_wide_int_or_uint64_col_type(ct: &CustomColType) -> bool {
+    match ct {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_wide_int_or_uint64_col_type(inner)
+        }
+        CustomColType::UInt64 | CustomColType::Int128 | CustomColType::UInt128 => true,
+        _ => false,
+    }
+}
+
+fn expr_is_wide_int_or_uint64(expr: &Expr, ctx: &EvalContext) -> bool {
+    let Expr::Column(name) = expr else {
+        return false;
+    };
+    let Some(types) = ctx
+        .extras
+        .as_ref()
+        .and_then(|e| e.subscript_column_types.as_ref())
+    else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    types
+        .get(&low)
+        .is_some_and(is_wide_int_or_uint64_col_type)
+}
+
+fn numeric_int_str_is_nonzero(s: &str) -> bool {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.bytes().any(|b| b != b'0')
+}
+
+#[inline]
+fn expr_val_truthy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
+    if let JsonValue::String(s) = v
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
+        )
+        && expr_is_wide_int_or_uint64(expr, ctx)
+    {
+        return numeric_int_str_is_nonzero(s);
+    }
+    json_truthy(v)
+}
+
+#[inline]
+fn expr_val_non_null_falsy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
+    !matches!(v, JsonValue::Null) && !expr_val_truthy(expr, v, ctx)
+}
+
 fn eval_bool(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> bool {
     let mark = eval_thread_charged();
-    let hit = json_truthy(&eval_expr(expr, row, ctx));
+    let val = eval_expr(expr, row, ctx);
+    let hit = expr_val_truthy(expr, &val, ctx);
     let charged = eval_thread_charged().saturating_sub(mark);
     if charged > 0 {
         ctx.release_eval_memory(charged);
@@ -145243,6 +145336,99 @@ mod tests {
             db.stats().unwrap().query_cache_hits,
             hits_before_vol,
             "volatile function in window PARTITION BY must not hit query cache"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uint64_and_wide_int_truthiness_in_predicates_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_uint64_truthy_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE flags (id Int64, mask UInt64, big Int128) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO flags VALUES \
+             (1, 9223372036854775808, '170141183460469231731687303715884105728'), \
+             (2, 1, '1'), \
+             (3, 0, '0')",
+        )
+        .unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                db.query("FLUSH").unwrap();
+            }
+            let c_where = db.query("SELECT count() FROM flags WHERE mask").unwrap();
+            assert_eq!(
+                c_where.rows,
+                vec![vec![JsonValue::Int(2)]],
+                "WHERE mask must count UInt64 > i64::MAX as truthy (flushed={flushed})"
+            );
+            let c_not = db.query("SELECT count() FROM flags WHERE NOT mask").unwrap();
+            assert_eq!(
+                c_not.rows,
+                vec![vec![JsonValue::Int(1)]],
+                "WHERE NOT mask must match only 0 (flushed={flushed})"
+            );
+            let c_big = db.query("SELECT count() FROM flags WHERE big").unwrap();
+            assert_eq!(
+                c_big.rows,
+                vec![vec![JsonValue::Int(2)]],
+                "WHERE big must count wide Int128 > i64::MAX as truthy (flushed={flushed})"
+            );
+            let c_if = db
+                .query("SELECT countIf(mask), countIf(NOT mask) FROM flags")
+                .unwrap();
+            assert_eq!(
+                c_if.rows,
+                vec![vec![JsonValue::Int(2), JsonValue::Int(1)]],
+                "countIf(mask) must treat UInt64 > i64::MAX as truthy (flushed={flushed})"
+            );
+        }
+
+        // Scalar IF / CASE / AND / OR / NOT on UInt64 literals above i64::MAX + positive controls.
+        let scalar = db
+            .query(
+                "SELECT if(18446744073709551615, 'y', 'n'), \
+                        if(0, 'y', 'n'), \
+                        CASE WHEN 9223372036854775808 THEN 'y' ELSE 'n' END, \
+                        NOT 9223372036854775808, \
+                        9223372036854775808 AND true, \
+                        9223372036854775808 OR false",
+            )
+            .unwrap();
+        assert_eq!(
+            scalar.rows,
+            vec![vec![
+                JsonValue::String("y".into()),
+                JsonValue::String("n".into()),
+                JsonValue::String("y".into()),
+                JsonValue::Bool(false),
+                JsonValue::Bool(true),
+                JsonValue::Bool(true),
+            ]]
+        );
+
+        // DELETE ... WHERE NOT mask must delete only id = 3 and preserve id = 1 and id = 2.
+        db.query("DELETE FROM flags WHERE NOT mask").unwrap();
+        let remaining = db.query("SELECT id FROM flags ORDER BY id").unwrap();
+        assert_eq!(
+            remaining.rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "DELETE WHERE NOT mask must not remove rows with UInt64 >= 2^63"
         );
 
         drop(db);

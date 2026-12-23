@@ -35903,6 +35903,7 @@ fn json_val_is_truthy(v: &JsonValue) -> bool {
     match v {
         JsonValue::Bool(b) => *b,
         JsonValue::Int(i) => *i != 0,
+        JsonValue::UInt(u) => *u != 0,
         JsonValue::Float(f) => *f != 0.0 && !f.is_nan(),
         _ => false,
     }
@@ -54220,5 +54221,14 @@ mod route_fence_cutover_tests {
             evaluate(&[vec![JsonValue::Float(1e308)]], "x * 10.0 AS ov"),
             vec![JsonValue::Null]
         );
+    }
+
+    #[test]
+    fn coordinator_uint64_truthiness_above_i64_max() {
+        assert!(json_val_is_truthy(&JsonValue::UInt(
+            9_223_372_036_854_775_808
+        )));
+        assert!(json_val_is_truthy(&JsonValue::UInt(u64::MAX)));
+        assert!(!json_val_is_truthy(&JsonValue::UInt(0)));
     }
 }
