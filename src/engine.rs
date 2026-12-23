@@ -6951,6 +6951,20 @@ impl TrajectDb {
                     if entry.lsn > erasure_watermark {
                         mv_replay_invalidated_spans = true;
                     }
+                    let planned_media_keys = purge
+                        .plan
+                        .as_ref()
+                        .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
+                        .unwrap_or_default();
+                    let empty_traces = HashSet::new();
+                    let empty_spans = HashSet::new();
+                    let extra_links = (!planned_media_keys.is_empty()).then_some(
+                        merkle_purge::MerkleExtraLinks {
+                            exclusive_traces: &empty_traces,
+                            erased_spans: &empty_spans,
+                            planned_media_keys: Some(&planned_media_keys),
+                        },
+                    );
                     MerklePurgeTarget::User(uid).replay(
                         (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                         &mut eval_lsm,
@@ -6964,7 +6978,7 @@ impl TrajectDb {
                         }),
                         PurgeKeyFilter::All,
                         include_trace_linked,
-                        None,
+                        extra_links,
                     )?;
                     // Replaying an older purge against segments flushed after the purge
                     // would wrongly wipe post-purge spans.
@@ -22831,12 +22845,26 @@ impl TrajectDb {
                     WalRecordType::GdprPurgeUser => {
                         let uid = purge.target;
                         let target = PurgeTarget::legacy_user(uid);
+                        let planned_media_keys = purge
+                            .plan
+                            .as_ref()
+                            .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
+                            .unwrap_or_default();
+                        let empty_traces = HashSet::new();
+                        let empty_spans = HashSet::new();
+                        let extra_links = (!planned_media_keys.is_empty()).then_some(
+                            merkle_purge::MerkleExtraLinks {
+                                exclusive_traces: &empty_traces,
+                                erased_spans: &empty_spans,
+                                planned_media_keys: Some(&planned_media_keys),
+                            },
+                        );
                         self.purge_payloads(
                             db,
                             MerklePurgeTarget::User(uid),
                             ver,
                             include_trace_linked,
-                            None,
+                            extra_links,
                         )?;
                         if !ext_tombstones.is_empty() {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
@@ -23147,6 +23175,7 @@ impl TrajectDb {
                     .map(|l| merkle_purge::MerkleExtraLinks {
                         exclusive_traces: &l.exclusive_traces,
                         erased_spans: &l.erased_spans,
+                        planned_media_keys: None,
                     });
                 let cp_tombstones = merkle_purge::plan_checkpoint_tombstones(
                     &db.eval_lsm,
@@ -23214,12 +23243,22 @@ impl TrajectDb {
             db.config.resolved_key_ring().as_ref(),
         )?;
         append_osp_secondary_exclusions(&db.config, &ivf_excluded_ids)?;
-        let extra_links = merkle_links
-            .as_ref()
-            .map(|l| merkle_purge::MerkleExtraLinks {
+        let planned_media_keys = merkle_purge::collect_planned_media_keys(&eval_plan.tombstones);
+        let empty_traces = HashSet::new();
+        let empty_spans = HashSet::new();
+        let extra_links = match merkle_links.as_ref() {
+            Some(l) => Some(merkle_purge::MerkleExtraLinks {
                 exclusive_traces: &l.exclusive_traces,
                 erased_spans: &l.erased_spans,
-            });
+                planned_media_keys: (!planned_media_keys.is_empty()).then_some(&planned_media_keys),
+            }),
+            None if !planned_media_keys.is_empty() => Some(merkle_purge::MerkleExtraLinks {
+                exclusive_traces: &empty_traces,
+                erased_spans: &empty_spans,
+                planned_media_keys: Some(&planned_media_keys),
+            }),
+            None => None,
+        };
         lsm_deleted += self.purge_payloads(
             &mut db,
             MerklePurgeTarget::User(user_id),
@@ -29300,12 +29339,26 @@ impl TrajectDb {
                             )?;
                         }
                         let ver = purge.floor.unwrap_or_else(now_unix_nanos);
+                        let planned_media_keys = purge
+                            .plan
+                            .as_ref()
+                            .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
+                            .unwrap_or_default();
+                        let empty_traces = HashSet::new();
+                        let empty_spans = HashSet::new();
+                        let extra_links = (!planned_media_keys.is_empty()).then_some(
+                            merkle_purge::MerkleExtraLinks {
+                                exclusive_traces: &empty_traces,
+                                erased_spans: &empty_spans,
+                                planned_media_keys: Some(&planned_media_keys),
+                            },
+                        );
                         self.purge_payloads(
                             &mut db,
                             MerklePurgeTarget::User(uid),
                             ver,
                             include_trace_linked,
-                            None,
+                            extra_links,
                         )?;
                         if !uid.is_empty() && self.branches.has_any_overlays() {
                             let mem_snap = db.span_memtable.snapshot_all();
@@ -74922,5 +74975,348 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_user_erases_trace_linked_unattributed_media_blobs_and_tracks() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_unattr_media_erasure_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let now = now_unix_nanos();
+
+        let alice_tid = TraceId::new_random();
+        let bob_tid = TraceId::new_random();
+        let shared_tid = TraceId::new_random();
+
+        let (alice_img_hash, alice_asset_hash, alice_chunk_hash, bob_img_hash, bob_chunk_hash, shared_img_hash) = {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_spans(vec![
+                Span {
+                    trace_id: alice_tid,
+                    span_id: SpanId::new_random(),
+                    name: "alice_only".into(),
+                    user_id: "alice".into(),
+                    start_ns: now,
+                    end_ns: now + 1000,
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: bob_tid,
+                    span_id: SpanId::new_random(),
+                    name: "bob_only".into(),
+                    user_id: "bob".into(),
+                    start_ns: now + 10,
+                    end_ns: now + 1010,
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: shared_tid,
+                    span_id: SpanId::new_random(),
+                    name: "shared_alice".into(),
+                    user_id: "alice".into(),
+                    start_ns: now + 20,
+                    end_ns: now + 1020,
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: shared_tid,
+                    span_id: SpanId::new_random(),
+                    name: "shared_bob".into(),
+                    user_id: "bob".into(),
+                    start_ns: now + 30,
+                    end_ns: now + 1030,
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            // 1. Raw image uploaded with trace_id = alice_tid and empty user_id.
+            let alice_pixels: Vec<u8> = (0..12).map(|i| (i * 17 + 1) as u8).collect();
+            let alice_img = db
+                .put_raw_image_lossless_owned(
+                    (2, 2, crate::codec::media::PixelFormat::Rgb8),
+                    &alice_pixels,
+                    None,
+                    &RawImageOwner {
+                        user_id: String::new(),
+                        trace_id: Some(alice_tid),
+                        span_id: None,
+                        timestamp_ns: Some(now),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["team_a".into()],
+                )
+                .unwrap();
+
+            // 2. MediaAsset uploaded with trace_id = alice_tid and empty user_id.
+            let alice_asset = db
+                .put_media_blob_scoped(
+                    b"alice-unattributed-screenshot-bytes-unique",
+                    MediaAsset {
+                        asset_id: "asset_alice_unattr".into(),
+                        trace_id: alice_tid,
+                        span_id: None,
+                        user_id: String::new(),
+                        step_index: 0,
+                        timestamp_ns: now,
+                        modality: crate::MediaModality::Screenshot,
+                        mime_type: "image/png".into(),
+                        blob_hash: Hash256::ZERO,
+                        byte_len: 0,
+                        width: None,
+                        height: None,
+                        duration_ms: None,
+                        sample_rate_hz: None,
+                        fps: None,
+                        codec: String::new(),
+                        transcript: String::new(),
+                        caption: String::new(),
+                        storage_tier: "hot".into(),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["team_a".into()],
+                )
+                .unwrap();
+
+            // 3. MediaTrack + chunk with trace_id = alice_tid and empty user_id.
+            let make_track = |track_id: &str, trace_id: TraceId| MediaTrack {
+                track_id: track_id.into(),
+                trace_id,
+                session_id: String::new(),
+                user_id: String::new(),
+                track_name: "mic".into(),
+                modality: "AUDIO".into(),
+                codec: "pcm16".into(),
+                sample_rate_hz: Some(16_000),
+                channels: Some(1),
+                width: None,
+                height: None,
+                fps: None,
+                start_ns: now,
+                total_duration_ms: 0,
+                raw_bytes_total: 0,
+                stored_bytes_total: 0,
+                dedup_chunks: 0,
+                silence_chunks: 0,
+                delta_chunks: 0,
+                chunks: Vec::new(),
+                last_keyframe_hash: None,
+                last_keyframe_dhash: None,
+                attributes: BTreeMap::new(),
+            };
+            db.create_media_track(make_track("trk_alice_unattr", alice_tid))
+                .unwrap();
+            let (alice_chunk, _) = db
+                .append_media_chunk_scoped(
+                    "trk_alice_unattr",
+                    0,
+                    100,
+                    &[11, 22, 33, 44, 55, 66, 77, 88],
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            // Positive controls: Bob's exclusive trace image/track and shared-trace image.
+            let bob_pixels: Vec<u8> = (0..12).map(|i| (i * 19 + 5) as u8).collect();
+            let bob_img = db
+                .put_raw_image_lossless_owned(
+                    (2, 2, crate::codec::media::PixelFormat::Rgb8),
+                    &bob_pixels,
+                    None,
+                    &RawImageOwner {
+                        user_id: String::new(),
+                        trace_id: Some(bob_tid),
+                        span_id: None,
+                        timestamp_ns: Some(now),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["team_b".into()],
+                )
+                .unwrap();
+            db.create_media_track(make_track("trk_bob_unattr", bob_tid))
+                .unwrap();
+            let (bob_chunk, _) = db
+                .append_media_chunk_scoped(
+                    "trk_bob_unattr",
+                    0,
+                    100,
+                    &[91, 92, 93, 94, 95, 96, 97, 98],
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let shared_pixels: Vec<u8> = (0..12).map(|i| (i * 23 + 7) as u8).collect();
+            let shared_img = db
+                .put_raw_image_lossless_owned(
+                    (2, 2, crate::codec::media::PixelFormat::Rgb8),
+                    &shared_pixels,
+                    None,
+                    &RawImageOwner {
+                        user_id: String::new(),
+                        trace_id: Some(shared_tid),
+                        span_id: None,
+                        timestamp_ns: Some(now),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["team_shared".into()],
+                )
+                .unwrap();
+
+            assert!(db.get_raw_image_lossless(&alice_img.media_hash, 1024).unwrap().is_some());
+            assert!(db.get_media_blob(alice_asset.blob_hash).is_ok());
+            assert!(db.get_media_blob(alice_chunk.blob_hash).is_ok());
+            assert!(db.media_acl.has_entry(&alice_img.media_hash.to_hex()));
+
+            db.delete_user_data("alice").unwrap();
+            db.vacuum().unwrap();
+
+            assert!(
+                db.get_raw_image_lossless(&alice_img.media_hash, 1024)
+                    .unwrap()
+                    .is_none(),
+                "trace-linked unattributed image for erased user must be unreadable after DELETE USER + VACUUM"
+            );
+            assert!(
+                !db.media_acl.has_entry(&alice_img.media_hash.to_hex()),
+                "ACL grant for trace-linked unattributed image must be revoked"
+            );
+            assert!(
+                db.get_media_blob(alice_asset.blob_hash).is_err(),
+                "trace-linked unattributed media asset blob must be unreadable after DELETE USER + VACUUM"
+            );
+            assert!(
+                !db.media_acl.has_entry(&alice_asset.blob_hash.to_hex()),
+                "ACL grant for trace-linked unattributed media asset must be revoked"
+            );
+            assert!(
+                db.get_media_blob(alice_chunk.blob_hash).is_err(),
+                "trace-linked unattributed media track chunk blob must be unreadable after DELETE USER + VACUUM"
+            );
+
+            assert!(db.get_raw_image_lossless(&bob_img.media_hash, 1024).unwrap().is_some());
+            assert!(db.get_media_blob(bob_chunk.blob_hash).is_ok());
+            assert!(db.get_raw_image_lossless(&shared_img.media_hash, 1024).unwrap().is_some());
+
+            (
+                alice_img.media_hash,
+                alice_asset.blob_hash,
+                alice_chunk.blob_hash,
+                bob_img.media_hash,
+                bob_chunk.blob_hash,
+                shared_img.media_hash,
+            )
+        };
+
+        // Reopen from disk to confirm blobs stay erased across restart.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            assert!(
+                db.get_raw_image_lossless(&alice_img_hash, 1024)
+                    .unwrap()
+                    .is_none(),
+                "erased trace-linked image must stay unreadable after restart"
+            );
+            assert!(
+                db.get_media_blob(alice_asset_hash).is_err(),
+                "erased trace-linked media asset blob must stay unreadable after restart"
+            );
+            assert!(
+                db.get_media_blob(alice_chunk_hash).is_err(),
+                "erased trace-linked track chunk blob must stay unreadable after restart"
+            );
+            assert!(db.get_raw_image_lossless(&bob_img_hash, 1024).unwrap().is_some());
+            assert!(db.get_media_blob(bob_chunk_hash).is_ok());
+            assert!(db.get_raw_image_lossless(&shared_img_hash, 1024).unwrap().is_some());
+        }
+
+        // Follower WAL apply path: replicating the leader's GdprPurgeUser record must also
+        // erase trace-linked unattributed media asset and track blobs and revoke ACL grants.
+        let dir_follower = std::env::temp_dir().join(format!(
+            "tdb_unattr_media_follower_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir_follower);
+        {
+            let leader = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let follower = TrajectDb::open(DbConfig::new(&dir_follower)).unwrap();
+            let f_tid = TraceId::new_random();
+            let f_pixels: Vec<u8> = (0..12).map(|i| (i * 29 + 3) as u8).collect();
+            let f_span = Span {
+                trace_id: f_tid,
+                span_id: SpanId::new_random(),
+                name: "f_alice".into(),
+                user_id: "alice_f".into(),
+                start_ns: now,
+                end_ns: now + 1000,
+                ..Span::default()
+            };
+            leader.ingest_spans(vec![f_span.clone()]).unwrap();
+            follower.ingest_spans(vec![f_span]).unwrap();
+            let f_img = leader
+                .put_raw_image_lossless_owned(
+                    (2, 2, crate::codec::media::PixelFormat::Rgb8),
+                    &f_pixels,
+                    None,
+                    &RawImageOwner {
+                        user_id: String::new(),
+                        trace_id: Some(f_tid),
+                        span_id: None,
+                        timestamp_ns: Some(now),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["team_f".into()],
+                )
+                .unwrap();
+            let f_img_follower = follower
+                .put_raw_image_lossless_owned(
+                    (2, 2, crate::codec::media::PixelFormat::Rgb8),
+                    &f_pixels,
+                    None,
+                    &RawImageOwner {
+                        user_id: String::new(),
+                        trace_id: Some(f_tid),
+                        span_id: None,
+                        timestamp_ns: Some(now),
+                        attributes: BTreeMap::new(),
+                    },
+                    &["team_f".into()],
+                )
+                .unwrap();
+            assert_eq!(f_img.media_hash, f_img_follower.media_hash);
+            let lsn_before = leader.inner.read().unwrap().wal.last_lsn();
+            leader.delete_user_data("alice_f").unwrap();
+            let wal_records: Vec<_> = leader
+                .wal_entries_since(lsn_before, 1000)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                .collect();
+            assert_eq!(wal_records.len(), 1);
+            follower.apply_replicated_wal_entries(wal_records).unwrap();
+            follower.vacuum().unwrap();
+            assert!(
+                follower
+                    .get_raw_image_lossless(&f_img_follower.media_hash, 1024)
+                    .unwrap()
+                    .is_none(),
+                "follower WAL apply of DELETE USER must erase trace-linked unattributed image blob"
+            );
+            assert!(
+                !follower
+                    .media_acl
+                    .has_entry(&f_img_follower.media_hash.to_hex()),
+                "follower WAL apply of DELETE USER must revoke ACL grant for trace-linked unattributed image"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_follower);
     }
 }
