@@ -129931,6 +129931,31 @@ fn try_execute_cbo_hybrid_search(
                     }
                 }
             }
+            // Reject wrong-width ranking queries when visible rows have stored embeddings but
+            // none match the query width, computing available dimensions strictly from visible rows.
+            let mut visible_matched_w = 0usize;
+            let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
+            for (sp, _) in allowed_map.values() {
+                if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
+                    if emb.len() == qvec.len() {
+                        visible_matched_w += 1;
+                    } else {
+                        visible_mismatched_dims.insert(emb.len());
+                    }
+                }
+            }
+            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
+                let dims_list: Vec<String> = visible_mismatched_dims
+                    .iter()
+                    .map(usize::to_string)
+                    .collect();
+                qctx.release_memory(allowed_ids_bytes);
+                return Err(DbError::InvalidArgument(format!(
+                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                    qvec.len(),
+                    dims_list.join(", ")
+                )));
+            }
         }
 
         // 3. Fuse / sort & materialize ordered rows
