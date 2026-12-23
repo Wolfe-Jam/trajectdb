@@ -3013,3 +3013,170 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
     }
 }
 
+#[test]
+fn ivf_search_bounds_in_flight_cluster_block_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use trajectdb::error::Result as DbResult;
+    use trajectdb::storage::ivf_vector::IvfVectorIndex;
+    use trajectdb::storage::object_store::{ByteRange, ObjectStore};
+
+    struct PeakRangeStore {
+        inner: LocalFsObjectStore,
+        max_call_bytes: Arc<AtomicUsize>,
+        call_count: Arc<AtomicUsize>,
+    }
+
+    impl ObjectStore for PeakRangeStore {
+        fn put(&self, key: &str, data: &[u8]) -> DbResult<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> DbResult<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> DbResult<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> DbResult<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> DbResult<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn get_ranges_coalesced(
+            &self,
+            key: &str,
+            ranges: &[ByteRange],
+            max_gap_bytes: u64,
+            max_merged_bytes: u64,
+        ) -> DbResult<Vec<Vec<u8>>> {
+            let total_bytes: usize = ranges.iter().map(|r| r.len as usize).sum();
+            self.max_call_bytes.fetch_max(total_bytes, Ordering::SeqCst);
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .get_ranges_coalesced(key, ranges, max_gap_bytes, max_merged_bytes)
+        }
+        fn exists(&self, key: &str) -> DbResult<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> DbResult<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> DbResult<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let dir = TempDirGuard::new("ivf_bounded_fetch_batches");
+    let obj_dir = dir.0.join("obj");
+    let build_dir = dir.0.join("build");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&build_dir).unwrap();
+
+    // 6,000 x 768-d vectors across 32 clusters => ~18.4 MiB exact TV01 tier.
+    let dim = 768usize;
+    let n = 6_000usize;
+    let mut items = Vec::with_capacity(n);
+    let mut query = vec![0.0f32; dim];
+    query[0] = 1.0;
+
+    let mut small_tenant_ids = Vec::new();
+    for i in 0..n {
+        let mut v = vec![0.0f32; dim];
+        let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut norm_sq = 0.0f32;
+        for slot in &mut v {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let val = (((x >> 33) as f32) / (u32::MAX as f32)) - 0.5;
+            *slot = val;
+            norm_sq += val * val;
+        }
+        let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+        for val in &mut v {
+            *val *= inv;
+        }
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let tenant = if i < 3 {
+            small_tenant_ids.push(sid);
+            "small_tenant".to_string()
+        } else {
+            "large_tenant".to_string()
+        };
+        items.push(IvfVectorItem {
+            trace_id: tid,
+            span_id: sid,
+            tenant_id: tenant,
+            vector: v,
+        });
+    }
+
+    let local_tivf = build_dir.join("large_768d.tivf");
+    let cfg = IvfBuildConfig {
+        dim,
+        metric: DistanceMetric::Cosine,
+        nlist: 32,
+        rabitq_bits: IvfQuantBits::Bits1,
+        store_exact_f32: true,
+        kmeans_iters: 2,
+        ..IvfBuildConfig::default()
+    };
+    IvfVectorIndex::build_and_save(&items, &cfg, &local_tivf).unwrap();
+    let plain_store = LocalFsObjectStore::new(&obj_dir).unwrap();
+    let key = "remote/large_768d.tivf";
+    let remote_bytes =
+        IvfVectorIndex::publish_file_to_object_store(&local_tivf, &plain_store, key).unwrap();
+
+    let max_call_bytes = Arc::new(AtomicUsize::new(0));
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(PeakRangeStore {
+        inner: LocalFsObjectStore::new(&obj_dir).unwrap(),
+        max_call_bytes: max_call_bytes.clone(),
+        call_count: call_count.clone(),
+    });
+    let idx = IvfVectorIndex::open_remote(key, remote_bytes, store).unwrap();
+
+    // Case A: high-k + high-nprobe forces probing all clusters and reranking across the exact tier.
+    let (hits, _stats) = idx.search_with_stats(&query, 4_000, 32, None).unwrap();
+    assert_eq!(hits.len(), 4_000, "high-k search must still return all 4,000 hits");
+
+    let peak_single_fetch = max_call_bytes.load(Ordering::SeqCst);
+    assert!(
+        peak_single_fetch <= 10 * 1024 * 1024,
+        "remote IVF search fetched {peak_single_fetch} bytes in a single unbatched call (limit <= 10 MiB)"
+    );
+    assert!(
+        call_count.load(Ordering::SeqCst) >= 2,
+        "expected multi-batch streaming across ~18.4 MiB exact tier, got {} call(s)",
+        call_count.load(Ordering::SeqCst)
+    );
+
+    // Positive control: top-1 exact cosine hit matches brute force.
+    let best_brute = items
+        .iter()
+        .min_by(|a, b| {
+            let da = 1.0 - a.vector[0];
+            let db = 1.0 - b.vector[0];
+            da.total_cmp(&db)
+        })
+        .unwrap();
+    assert_eq!(
+        hits[0].span_id, best_brute.span_id,
+        "batched IVF search must preserve exact top-1 recall"
+    );
+
+    // Case B: sparse tenant with only 3 vectors still finds all 3 without holding all blocks at once.
+    let (small_hits, _) = idx
+        .search_with_stats(&query, 10, 4, Some("small_tenant"))
+        .unwrap();
+    assert_eq!(
+        small_hits.len(),
+        3,
+        "sparse tenant search must find all 3 vectors across batched probes"
+    );
+    for sid in &small_tenant_ids {
+        assert!(
+            small_hits.iter().any(|h| h.span_id == *sid),
+            "missing sparse tenant vector {sid:?}"
+        );
+    }
+}

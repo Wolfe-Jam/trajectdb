@@ -832,7 +832,15 @@ impl Snapshot {
         }
         let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
-        let (hits, _) = ivf.search_with_prefilter_stats(qvec, count, 0, None, None, 4)?;
+        let (hits, _) = ivf.search_with_prefilter_stats_budgeted(
+            qvec,
+            count,
+            0,
+            None,
+            None,
+            4,
+            Some(qctx),
+        )?;
         if hits.len() < k {
             return Ok(None);
         }

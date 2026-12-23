@@ -31552,7 +31552,15 @@ impl TrajectDb {
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let k = k.min(10_000);
-        let (hits, stats) = index.search_with_stats(query_vec, k, nprobe, tenant_id)?;
+        let qctx = self.inner.read().ok().map(|db| {
+            crate::query::executor::QueryExecutionContext::new(
+                db.config.max_query_ms,
+                db.config.max_query_memory_bytes,
+                None,
+            )
+        });
+        let (hits, stats) =
+            index.search_with_stats_budgeted(query_vec, k, nprobe, tenant_id, qctx.as_ref())?;
         let mut delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
         self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
         let mut merged = ivf_delta::merge(hits, delta_hits, k);

@@ -129891,24 +129891,26 @@ fn try_execute_cbo_hybrid_search(
                 // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
                 // (no artificial 16-cluster recall ceiling!).
                 let nprobe = 0usize;
-                let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats(
+                let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
                     qvec,
                     leg_k,
                     nprobe,
                     inline_tenant.as_deref(),
                     Some(&allowed_ids),
                     4,
+                    Some(qctx),
                 )?;
                 // Retry without `inline_tenant` when `.tivf` tenant tags mismatch or are empty!
                 let mut dropped_inline_tenant = false;
                 if hits.is_empty() && inline_tenant.is_some() {
-                    let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats(
+                    let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats_budgeted(
                         qvec,
                         leg_k,
                         nprobe,
                         None,
                         Some(&allowed_ids),
                         4,
+                        Some(qctx),
                     )?;
                     hits = retry_hits;
                     ivf_stats = retry_stats;
@@ -130239,23 +130241,26 @@ fn try_execute_cbo_hybrid_search(
                         // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
                         // (no artificial 16-cluster recall ceiling!).
                         let nprobe = 0usize;
-                        let (mut ivf_hits, mut ivf_stats) = ivf.search_with_prefilter_stats(
+                        let (mut ivf_hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
                             qvec,
                             m,
                             nprobe,
                             inline_tenant.as_deref(),
                             None,
                             4,
+                            Some(qctx),
                         )?;
                         if ivf_hits.is_empty() && inline_tenant.is_some() {
-                            let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats(
-                                qvec,
-                                m,
-                                nprobe,
-                                None,
-                                None,
-                                4,
-                            )?;
+                            let (retry_hits, retry_stats) = ivf
+                                .search_with_prefilter_stats_budgeted(
+                                    qvec,
+                                    m,
+                                    nprobe,
+                                    None,
+                                    None,
+                                    4,
+                                    Some(qctx),
+                                )?;
                             ivf_hits = retry_hits;
                             ivf_stats = retry_stats;
                             dropped_inline_tenant = true;
