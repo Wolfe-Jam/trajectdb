@@ -24225,7 +24225,7 @@ fn handle_edge_sync_push_with_compat(
                 return HttpResponse::error_json(500, &e.to_string());
             }
             if guard.config.wal_sync_mode == crate::storage::wal::SyncMode::Always
-                && let Err(e) = guard.merkle.sync()
+                && let Err(e) = guard.merkle.sync_local_only()
             {
                 return HttpResponse::error_json(500, &e.to_string());
             }
@@ -24310,7 +24310,7 @@ fn handle_edge_sync_push_with_compat(
             return HttpResponse::error_json(500, &e.to_string());
         }
         if guard.config.wal_sync_mode == crate::storage::wal::SyncMode::Always
-            && let Err(e) = guard.merkle.sync()
+            && let Err(e) = guard.merkle.sync_local_only()
         {
             return HttpResponse::error_json(500, &e.to_string());
         }

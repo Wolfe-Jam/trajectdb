@@ -8523,6 +8523,32 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Whether this store has local Merkle solid blocks, chunks, or DAG records not yet
+    /// published to its attached remote `ObjectStore`.
+    pub fn has_pending_remote_writes(&self) -> bool {
+        if self.remote_store.is_none() {
+            return false;
+        }
+        if !self.pending_remote_solid_blocks.is_empty()
+            || !self.pending_remote_chunks.is_empty()
+            || !self.pending_remote_dags.is_empty()
+            || !self.pending_dag_buf.is_empty()
+        {
+            return true;
+        }
+        let has_unpublished_pack_bytes = if self.remote_published_pack_id == 0 {
+            self.active_pack_id > 1 || self.active_pack_len > 0
+        } else {
+            self.active_pack_id > self.remote_published_pack_id
+                || (self.active_pack_id == self.remote_published_pack_id
+                    && self.active_pack_len > self.remote_published_pack_offset)
+        };
+        if has_unpublished_pack_bytes {
+            return true;
+        }
+        self.dag_log.metadata().map(|m| m.len()).unwrap_or(0) > self.remote_published_dag_offset
+    }
+
     /// Fsync local packfile + `dag_nodes.log` ONLY (zero S3 network I/O; used in Phase 1 of
     /// off-lock `TrajectDb::flush()` before releasing the global DB write lock!).
     pub fn sync_local_only(&mut self) -> Result<()> {
@@ -8780,18 +8806,15 @@ impl MerkleDagStore {
     }
 
     /// Flush any staged DAG nodes in one batched write syscall, optionally fsyncing `active_pack`
-    /// strictly BEFORE `dag_log` for crash-safe pointer ordering, and (when `sync == true` with a
-    /// remote store attached) uploading batched 64 MiB `.tpak` + `.tidx` packfiles!
+    /// strictly BEFORE `dag_log` for crash-safe local pointer ordering (zero remote object-store
+    /// network I/O; remote `.tpak` + `.tidx` publication runs off-lock via
+    /// `take_pending_remote_batch` or explicit `publish_remote_packs`).
     pub fn flush_batch(&mut self, sync: bool) -> Result<()> {
-        self.flush_local_batch(sync)?;
-        if sync && self.remote_store.is_some() {
-            let _ = self.publish_remote_packs()?;
-        }
-        Ok(())
+        self.flush_local_batch(sync)
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        self.flush_batch(true)
+        self.sync_local_only()
     }
 
     fn write_chunk(&mut self, hash: Hash256, raw: &[u8]) -> Result<()> {

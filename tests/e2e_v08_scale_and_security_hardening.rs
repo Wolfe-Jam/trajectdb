@@ -606,7 +606,7 @@ fn test_3_batched_tpak_merkle_s3_upload_and_checkpointed_fast_boot() {
         dag_messages = msgs;
 
         // Publish all 500+ unique chunks & 10 DAG nodes to ObjectStore in batched `.tpak` + `.tidx`!
-        store.sync().unwrap();
+        store.publish_remote_packs().unwrap();
 
         let put_count = counting_store.puts();
         let put_keys = counting_store.recorded_put_keys();
