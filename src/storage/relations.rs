@@ -228,6 +228,10 @@ pub struct UserTable {
     /// Highest local WAL LSN already applied to this table image (persisted in local SST
     /// checkpoints so crash-recovery replay skips already-checkpointed deltas deterministically).
     pub last_wal_lsn: u64,
+    /// Highest applied `(raft_index, step_ordinal)` per Raft shard group, persisted in local
+    /// checkpoints and keyed snapshots so crash recovery and snapshot catch-up never apply a
+    /// relational mutation twice.
+    pub raft_watermarks: BTreeMap<u32, (u64, u32)>,
 }
 
 impl UserTable {
@@ -241,6 +245,24 @@ impl UserTable {
             created_ns: now,
             updated_ns: now,
             last_wal_lsn: 0,
+            raft_watermarks: BTreeMap::new(),
+        }
+    }
+
+    /// Return `true` when `(shard_id, raft_index, step_ordinal)` was already applied to this table.
+    #[inline]
+    pub fn raft_step_already_applied(&self, step: (u32, u64, u32)) -> bool {
+        self.raft_watermarks
+            .get(&step.0)
+            .is_some_and(|&(idx, ord)| (step.1, step.2) <= (idx, ord))
+    }
+
+    /// Advance this table's monotonic Raft apply watermark for `step.0`.
+    #[inline]
+    pub fn record_raft_step(&mut self, step: (u32, u64, u32)) {
+        let entry = self.raft_watermarks.entry(step.0).or_insert((0, 0));
+        if (step.1, step.2) > *entry {
+            *entry = (step.1, step.2);
         }
     }
 
@@ -462,6 +484,16 @@ impl UserTable {
         if include_wal_lsn && self.last_wal_lsn > 0 {
             m.insert("last_wal_lsn".into(), u64_to_json(self.last_wal_lsn));
         }
+        if !self.raft_watermarks.is_empty() {
+            let mut wm = BTreeMap::new();
+            for (&shard_id, &(raft_idx, step_ord)) in &self.raft_watermarks {
+                wm.insert(
+                    shard_id.to_string(),
+                    JsonValue::Array(vec![u64_to_json(raft_idx), u64_to_json(step_ord as u64)]),
+                );
+            }
+            m.insert("raft_watermarks".into(), JsonValue::Object(wm));
+        }
         JsonValue::Object(m)
     }
 
@@ -496,6 +528,18 @@ impl UserTable {
                 }
             }
         }
+        let mut raft_watermarks = BTreeMap::new();
+        if let Some(wm_obj) = v.get("raft_watermarks").and_then(|x| x.as_object()) {
+            for (k, val) in wm_obj {
+                if let Ok(shard_id) = k.parse::<u32>()
+                    && let Some(pair) = val.as_array()
+                    && pair.len() == 2
+                    && let (Some(ridx), Some(step)) = (pair[0].as_u64(), pair[1].as_u64())
+                {
+                    raft_watermarks.insert(shard_id, (ridx, step as u32));
+                }
+            }
+        }
         Ok(Self {
             name,
             columns,
@@ -513,6 +557,7 @@ impl UserTable {
                 .get("last_wal_lsn")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
+            raft_watermarks,
         })
     }
 
@@ -603,6 +648,9 @@ pub struct UserTableWalRecord {
     /// Optional upstream leader WAL LSN persisted on a WAL-shipping follower so crash recovery
     /// before the replicated cursor advances skips already-applied deltas idempotently.
     pub origin_lsn: Option<u64>,
+    /// Optional Multi-Raft apply cursor `(shard_id, raft_index, step_ordinal)` persisted with the
+    /// delta so crash recovery restores the table's Raft replay watermark before Raft log replay.
+    pub raft_step: Option<(u32, u64, u32)>,
 }
 
 impl UserTableWalRecord {
@@ -612,11 +660,17 @@ impl UserTableWalRecord {
             updated_ns,
             op,
             origin_lsn: None,
+            raft_step: None,
         }
     }
 
     pub fn with_origin_lsn(mut self, origin_lsn: u64) -> Self {
         self.origin_lsn = Some(origin_lsn);
+        self
+    }
+
+    pub fn with_raft_step(mut self, raft_step: Option<(u32, u64, u32)>) -> Self {
+        self.raft_step = raft_step;
         self
     }
 
@@ -626,6 +680,16 @@ impl UserTableWalRecord {
         m.insert("updated_ns".into(), u64_to_json(self.updated_ns));
         if let Some(origin_lsn) = self.origin_lsn {
             m.insert("origin_lsn".into(), u64_to_json(origin_lsn));
+        }
+        if let Some((shard_id, raft_idx, step_ord)) = self.raft_step {
+            m.insert(
+                "raft_step".into(),
+                JsonValue::Array(vec![
+                    u64_to_json(shard_id as u64),
+                    u64_to_json(raft_idx),
+                    u64_to_json(step_ord as u64),
+                ]),
+            );
         }
         match &self.op {
             UserTableDeltaOp::CreateTable {
@@ -921,11 +985,23 @@ impl UserTableWalRecord {
             }
         };
         let origin_lsn = v.get("origin_lsn").and_then(|x| x.as_u64());
+        let raft_step = v.get("raft_step").and_then(|x| x.as_array()).and_then(|a| {
+            if a.len() == 3 {
+                Some((
+                    a[0].as_u64()? as u32,
+                    a[1].as_u64()?,
+                    a[2].as_u64()? as u32,
+                ))
+            } else {
+                None
+            }
+        });
         Ok(Self {
             tx_id,
             updated_ns,
             op,
             origin_lsn,
+            raft_step,
         })
     }
 

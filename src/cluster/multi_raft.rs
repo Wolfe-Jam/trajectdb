@@ -11444,7 +11444,8 @@ impl ShardRaftGroup {
     ///
     /// Replay guards:
     /// - Earlier entries that succeed before a mid-batch error are persisted before returning `Err`.
-    /// - Custom table mutations (INSERT, TRUNCATE, UPDATE, DELETE, CLEAR COLUMN), built-in
+    /// - Custom table mutations (INSERT, TRUNCATE, UPDATE, DELETE, CLEAR COLUMN), relational user
+    ///   table mutations (CREATE, ALTER, INSERT, UPDATE, DELETE, TRUNCATE, DROP), built-in
     ///   `CLEAR COLUMN`, and custom-table-sourced MV feeds record the highest applied
     ///   `(shard_id, raft_index, step_ordinal)` per table / MV and skip any write at or below it.
     ///   Step ordinals are assigned deterministically by top-level statement position (and action

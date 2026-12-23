@@ -6432,12 +6432,27 @@ impl EvalLsmStore {
 
     /// Apply a single O(1) relational-table delta directly to the live in-memory overlay without
     /// serializing the whole table; whole-table snapshots are written to SSTs on flush/checkpoint.
+    #[cfg(test)]
     pub(crate) fn apply_user_table_delta(
         &mut self,
         op: &UserTableDeltaOp,
         updated_ns: u64,
         wal_lsn: u64,
         respect_lsn_gate: bool,
+    ) -> Result<bool> {
+        self.apply_user_table_delta_with_raft(op, updated_ns, wal_lsn, respect_lsn_gate, None)
+    }
+
+    /// Apply a relational-table delta with an optional Multi-Raft apply step watermark
+    /// `(shard_id, raft_index, step_ordinal)`. Entries at or below the table's recorded watermark
+    /// for that shard are skipped idempotently.
+    pub(crate) fn apply_user_table_delta_with_raft(
+        &mut self,
+        op: &UserTableDeltaOp,
+        updated_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+        raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
         match op {
             UserTableDeltaOp::CreateTable {
@@ -6447,12 +6462,16 @@ impl EvalLsmStore {
             } => {
                 let low = table.to_ascii_lowercase();
                 self.load_user_table_into_cache(&low)?;
-                if respect_lsn_gate
-                    && let Some(existing) = self.user_tables.get(&low)
-                {
+                if let Some(existing) = self.user_tables.get(&low) {
                     match &existing.state {
                         LiveUserTableState::Live(live) => {
-                            if wal_lsn > 0
+                            if let Some(step) = raft_step
+                                && live.table.raft_step_already_applied(step)
+                            {
+                                return Ok(false);
+                            }
+                            if respect_lsn_gate
+                                && wal_lsn > 0
                                 && live.table.last_wal_lsn > 0
                                 && wal_lsn <= live.table.last_wal_lsn
                             {
@@ -6460,11 +6479,15 @@ impl EvalLsmStore {
                             }
                         }
                         LiveUserTableState::Deleted(del_ver) => {
-                            if updated_ns <= *del_ver {
+                            if respect_lsn_gate && updated_ns <= *del_ver {
                                 return Ok(false);
                             }
                         }
                     }
+                }
+                let mut raft_watermarks = BTreeMap::new();
+                if let Some((sid, ridx, ord)) = raft_step {
+                    raft_watermarks.insert(sid, (ridx, ord));
                 }
                 let tbl = UserTable {
                     name: low.clone(),
@@ -6474,6 +6497,7 @@ impl EvalLsmStore {
                     created_ns: *created_ns,
                     updated_ns,
                     last_wal_lsn: wal_lsn,
+                    raft_watermarks,
                 };
                 self.user_tables.insert(
                     low,
@@ -6485,6 +6509,16 @@ impl EvalLsmStore {
                 Ok(true)
             }
             UserTableDeltaOp::DropTable { table } => {
+                if let Some(step) = raft_step {
+                    let low = table.to_ascii_lowercase();
+                    self.load_user_table_into_cache(&low)?;
+                    if let Some(existing) = self.user_tables.get(&low)
+                        && let LiveUserTableState::Live(live) = &existing.state
+                        && live.table.raft_step_already_applied(step)
+                    {
+                        return Ok(false);
+                    }
+                }
                 self.delete_user_table_at_lsn(table, updated_ns, wal_lsn, respect_lsn_gate)?;
                 Ok(true)
             }
@@ -6497,6 +6531,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6505,6 +6544,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_alter_add_column(column.clone(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6517,6 +6559,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6525,6 +6572,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_truncate(updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6541,6 +6591,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6549,6 +6604,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_insert_rows(rows.clone(), *next_rowid, updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6565,6 +6623,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6573,6 +6636,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_update_rows(rows.clone(), positions.as_deref(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
@@ -6589,6 +6655,11 @@ impl EvalLsmStore {
                 let LiveUserTableState::Live(live) = &mut entry.state else {
                     return Ok(false);
                 };
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(false);
+                }
                 if respect_lsn_gate
                     && wal_lsn > 0
                     && live.table.last_wal_lsn > 0
@@ -6597,6 +6668,9 @@ impl EvalLsmStore {
                     return Ok(false);
                 }
                 live.apply_delete_rows(rowids, positions.as_deref(), updated_ns, wal_lsn);
+                if let Some(step) = raft_step {
+                    live.table.record_raft_step(step);
+                }
                 entry.dirty = true;
                 Ok(true)
             }
