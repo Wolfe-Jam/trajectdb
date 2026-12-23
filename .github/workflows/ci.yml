@@ -107,14 +107,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "128"
+      CARGO_BUILD_JOBS: "4"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
-          sudo apt-get clean
-          df -h /
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc || true
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -272,8 +270,11 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
@@ -366,7 +367,7 @@ jobs:
     # The single check a branch ruleset requires. `always()` makes it run when a dependency fails
     # or is skipped or cancelled, and the step below fails unless every dependency succeeded.
     if: always()
-    needs: [rust-check-and-test, edge-feature-tests, supply-chain-security, edge-wasm-budget, sdk-e2e, container-and-k8s, native-edge-sdks, fuzz-check, studio-browser, windows-embedded, windows-clippy, windows-unit-tests, windows-release-smoke]
+    needs: [rust-check-and-test, edge-feature-tests, supply-chain-security, edge-wasm-budget, sdk-e2e, container-and-k8s, native-edge-sdks, fuzz-check, studio-browser, windows-embedded, windows-embedded-python, windows-clippy, windows-unit-tests, windows-release-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -388,9 +389,9 @@ jobs:
   windows-embedded:
     # docs/getting-started/embedded.md labels Windows embedded mode experimental until this job
     # passes on every pull request.
-    name: Windows Embedded Lock & Crash Recovery (LockFileEx, TerminateProcess, taskkill /F)
+    name: Windows Embedded Lock (LockFileEx, TerminateProcess)
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     defaults:
       run:
         # Git Bash, so `--` reaches cargo unchanged, as in the Windows jobs below.
@@ -398,12 +399,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
-      # Two parallel rustc jobs keep the release and test builds of this crate within runner memory.
-      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
+      RUSTFLAGS: "-C link-arg=/STACK:16777216"
     steps:
       - name: Allow long paths in git
         # Some committed benchmark result files have paths longer than 260 characters.
@@ -411,15 +412,40 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-test-o0
+      - name: Portable embedded lock tests (second process refused, killed holder recovered, stale sidecar)
+        # Quoted: unquoted, the `: ` in `portable:: --` starts a YAML mapping value and the file
+        # does not parse ("mapping values are not allowed here").
+        run: 'cargo test --locked --test suite_storage e2e_tra76_embedded_tdb_lock_portable:: -- --nocapture'
+
+  windows-embedded-python:
+    name: Windows Embedded Python Crash Recovery (trajectdb.dll, taskkill /F)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "128"
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - name: Allow long paths in git
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-fast
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build the native library (trajectdb.dll)
         run: cargo build --locked --release --lib
-      - name: Portable embedded lock tests (second process refused, killed holder recovered, stale sidecar)
-        # Quoted: unquoted, the `: ` in `portable:: --` starts a YAML mapping value and the file
-        # does not parse ("mapping values are not allowed here").
-        run: 'cargo test --locked --test suite_storage e2e_tra76_embedded_tdb_lock_portable:: -- --nocapture'
       - name: Python embedded crash recovery (killed writer, taskkill /F, legacy workspace)
         # TRAJECTDB_LIB points the tests at the library built above; without it they would skip.
         env:
@@ -471,8 +497,12 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
+      CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
+      RUSTFLAGS: "-C link-arg=/STACK:16777216"
     defaults:
       run:
         shell: bash
@@ -483,7 +513,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-unit-tests
+          shared-key: windows-test-o0
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -502,7 +532,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "128"
+      CARGO_BUILD_JOBS: "4"
     defaults:
       run:
         # Git Bash, so `--` reaches cargo unchanged; the smoke tests set their own shell.
@@ -515,7 +546,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-release-smoke
+          shared-key: windows-release-fast
       - name: Release Build (trajectdb.exe)
         run: cargo build --locked --release --bin trajectdb
       - name: Serve smoke test (/readyz, /healthz and SELECT 1 over HTTP)
