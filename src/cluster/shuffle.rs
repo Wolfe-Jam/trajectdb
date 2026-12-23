@@ -622,16 +622,24 @@ impl ShuffleExchange {
 
     #[inline]
     fn is_broadcast_dimension_table(&self, table_name: &str) -> bool {
-        if self.broadcast_dimension_tables.is_empty() {
-            return false;
+        let trimmed = table_name.trim().trim_matches(|c| c == '`' || c == '"');
+        let low_full = trimmed.to_ascii_lowercase();
+        if low_full.starts_with("experiment:")
+            || low_full.starts_with("external_parquet:")
+            || low_full.starts_with("external_iceberg:")
+        {
+            return true;
         }
-        let bare = table_name
+        let bare = trimmed
             .rsplit('.')
             .next()
-            .unwrap_or(table_name)
+            .unwrap_or(trimmed)
             .trim_matches(|c| c == '`' || c == '"')
             .trim()
             .to_ascii_lowercase();
+        if matches!(bare.as_str(), "experiments" | "generations") {
+            return true;
+        }
         self.broadcast_dimension_tables.contains(&bare)
     }
 

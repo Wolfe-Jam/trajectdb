@@ -736,3 +736,207 @@ fn test_live_zero_downtime_online_shard_rebalance() {
     h2.stop();
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn test_coordinator_reference_tables_and_lake_sources_read_single_shard() {
+    use trajectdb::storage::external_lake::ExternalAccessPolicy;
+    use trajectdb::storage::iceberg::export_iceberg_v2_local;
+    use trajectdb::codec::arrow_parquet::write_zstd_parquet_file;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_coord_ref_tables_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    let lake_root = base_dir.join("lake");
+    fs::create_dir_all(&lake_root).unwrap();
+
+    // Seed shared external Parquet (2 rows) and Iceberg (2 rows) files visible to every shard.
+    let pq_path = lake_root.join("evals.parquet");
+    let cols = vec!["eval_id".to_string(), "label".to_string()];
+    let rows = vec![
+        vec![
+            JsonValue::String("e1".into()),
+            JsonValue::String("pass".into()),
+        ],
+        vec![
+            JsonValue::String("e2".into()),
+            JsonValue::String("fail".into()),
+        ],
+    ];
+    write_zstd_parquet_file(&pq_path, &cols, &rows).unwrap();
+    let ice_dir = lake_root.join("ice_evals");
+    export_iceberg_v2_local(&ice_dir, "ice_evals", &cols, &rows).unwrap();
+
+    // Spawn 3 shards (all with the same local lake root) + default Coordinator (no broadcast-dimension-tables).
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let sdir = base_dir.join(format!("shard_{sid}"));
+        let cfg = DbConfig::new(&sdir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    let query_json = |sql: &str| -> JsonValue {
+        let payload = format!(r#"{{"query":"{}"}}"#, sql.replace('"', "\\\""));
+        let (st, body) = http_req(&coord_addr, "POST", "/api/v1/query", payload.as_bytes());
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body).expect("parse query json")
+    };
+    let first_int = |v: &JsonValue| -> i64 {
+        let row = v
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .and_then(|rows| rows.first())
+            .expect("expected at least one result row");
+        if let Some(obj) = row.as_object() {
+            obj.values()
+                .find_map(|c| c.as_i64().or_else(|| c.as_f64().map(|f| f as i64)))
+                .expect("expected integer count value in row object")
+        } else if let Some(arr) = row.as_array() {
+            arr.first()
+                .and_then(|c| c.as_i64().or_else(|| c.as_f64().map(|f| f as i64)))
+                .expect("expected integer count value in row array")
+        } else {
+            panic!("unexpected row shape: {row:?}");
+        }
+    };
+
+    // Positive control: 6 sharded spans spread across 3 shards still sum to 6.
+    let mut spans_json = Vec::new();
+    for i in 0..6usize {
+        let tid = TraceId::new_random();
+        let mut sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: format!("exp_span_{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("experiment_id".into(), JsonValue::String("exp-ref-1".into()));
+        spans_json.push(sp.to_json());
+    }
+    let batch_body = JsonValue::Array(spans_json).to_canonical_string();
+    let (st, body) = http_req(&coord_addr, "POST", "/api/v1/spans/batch", batch_body.as_bytes());
+    assert_eq!(st, 201, "span batch failed: {body}");
+    assert_eq!(first_int(&query_json("SELECT count(*) FROM spans")), 6);
+
+    // 1. POST one experiment through coordinator -> SELECT count(*) and SELECT * must return 1 row (not 3).
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/experiments",
+        br#"{"experiment_id":"exp-ref-1","name":"baseline-eval","model_version":"v1"}"#,
+    );
+    assert!(
+        (200..300).contains(&st),
+        "POST /api/v1/experiments failed ({st}): {body}"
+    );
+    assert_eq!(
+        first_int(&query_json("SELECT count(*) FROM experiments")),
+        1,
+        "SELECT count(*) FROM experiments must return 1 across 3 shards"
+    );
+    let exp_rows = query_json("SELECT experiment_id FROM experiments");
+    assert_eq!(
+        exp_rows.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(1),
+        "SELECT experiment_id FROM experiments must return 1 row (got {exp_rows:?})"
+    );
+
+    // 2. POST one RL generation through coordinator -> SELECT count(*) FROM generations must return 1.
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/rl/generations",
+        br#"{"generation_id":"gen-ref-1","policy_version":"p1"}"#,
+    );
+    assert!(
+        (200..300).contains(&st),
+        "POST /api/v1/rl/generations failed ({st}): {body}"
+    );
+    assert_eq!(
+        first_int(&query_json("SELECT count(*) FROM generations")),
+        1,
+        "SELECT count(*) FROM generations must return 1 across 3 shards"
+    );
+
+    // 3. External parquet() and iceberg() table functions must read 2 rows (not 6).
+    let pq_uri = format!("file://{}", pq_path.display());
+    assert_eq!(
+        first_int(&query_json(&format!(
+            "SELECT count(*) FROM parquet('{pq_uri}')"
+        ))),
+        2,
+        "parquet() must return 2 rows across 3 shards"
+    );
+    let ice_uri = format!("file://{}", ice_dir.display());
+    assert_eq!(
+        first_int(&query_json(&format!(
+            "SELECT count(*) FROM iceberg('{ice_uri}')"
+        ))),
+        2,
+        "iceberg() must return 2 rows across 3 shards"
+    );
+
+    // 4. Registered lake external table must return 2 rows (not 6).
+    let reg_body = format!(
+        r#"{{"name":"ext_evals","format":"parquet","location":"{pq_uri}"}}"#
+    );
+    let (st, body) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/lake/external-tables",
+        reg_body.as_bytes(),
+    );
+    assert!(
+        (200..300).contains(&st),
+        "POST /api/v1/lake/external-tables failed ({st}): {body}"
+    );
+    assert_eq!(
+        first_int(&query_json("SELECT count(*) FROM ext_evals")),
+        2,
+        "registered external lake table must return 2 rows across 3 shards"
+    );
+
+    // 5. Sharded-to-reference JOIN (`spans JOIN experiments`) must return 1x count (6, not 18).
+    let join_res = query_json(
+        "SELECT e.name, count(*) FROM spans s JOIN experiments e ON s.attributes['experiment_id'] = e.experiment_id GROUP BY e.name",
+    );
+    let join_rows = join_res
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .expect("join rows");
+    assert_eq!(join_rows.len(), 1, "expected 1 grouped experiment row: {join_res:?}");
+    let join_cnt = join_rows[0]
+        .as_object()
+        .and_then(|obj| {
+            obj.iter()
+                .find(|(k, _)| k.to_ascii_lowercase().contains("count"))
+                .and_then(|(_, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        })
+        .expect("join count");
+    assert_eq!(
+        join_cnt, 6,
+        "spans JOIN experiments must return 6 (not 3x=18)"
+    );
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}

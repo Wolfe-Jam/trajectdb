@@ -5018,6 +5018,169 @@ struct ShardReadRoutePolicy {
     reader_staleness_bound_ms: u64,
 }
 
+fn select_mentions_named_table(sel: &crate::query::ast::SelectStmt, depth: usize) -> bool {
+    use crate::query::ast::TableRef;
+    if depth > 16 {
+        return false;
+    }
+    let check_ref = |tref: &TableRef| -> bool {
+        match tref {
+            TableRef::MaterializedView(n) => {
+                let low = n.to_ascii_lowercase();
+                low != "__dual__" && !low.starts_with("system.")
+            }
+            TableRef::Subquery(sub) => select_mentions_named_table(sub, depth + 1),
+            _ => false,
+        }
+    };
+    if check_ref(&sel.from) {
+        return true;
+    }
+    if sel.joins.iter().any(|j| check_ref(&j.table)) {
+        return true;
+    }
+    if sel
+        .ctes
+        .iter()
+        .any(|c| select_mentions_named_table(&c.query, depth + 1))
+    {
+        return true;
+    }
+    sel.set_ops
+        .iter()
+        .any(|(_, s)| select_mentions_named_table(s, depth + 1))
+}
+
+fn fetch_registered_lake_external_tables(
+    state: &CoordinatorState,
+    shard_id: u32,
+    shard_eps: &[String],
+    fwd_hdrs: &[(String, String)],
+    route_policy: ShardReadRoutePolicy,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok((200, resp_bytes)) = dispatch_shard_read_with_policy(
+        state,
+        shard_id,
+        shard_eps,
+        "GET",
+        "/api/v1/lake/external-tables",
+        &[],
+        fwd_hdrs,
+        "lake_external_tables",
+        route_policy.use_readers,
+        route_policy.allow_writer_fallback,
+        route_policy.reader_staleness_bound_ms,
+        1024 * 1024,
+        None,
+        None,
+        None,
+    ) && let Ok(resp_str) = std::str::from_utf8(&resp_bytes)
+        && let Ok(v) = json::parse(resp_str)
+        && let Some(arr) = v.get("tables").and_then(|t| t.as_array())
+    {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                let low = name.trim().to_ascii_lowercase();
+                if !low.is_empty() {
+                    out.insert(low);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn select_reads_only_reference_sources(
+    sel: &crate::query::ast::SelectStmt,
+    broadcast_dims: &HashSet<String>,
+    external_lake_tables: &HashSet<String>,
+    outer_ctes: &HashSet<String>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::TableRef;
+    if depth > 16 || select_has_any_subquery(sel) {
+        return false;
+    }
+    let mut ctes = outer_ctes.clone();
+    for cte in &sel.ctes {
+        if !select_reads_only_reference_sources(
+            &cte.query,
+            broadcast_dims,
+            external_lake_tables,
+            &ctes,
+            depth + 1,
+        ) {
+            return false;
+        }
+        ctes.insert(cte.name.to_ascii_lowercase());
+    }
+    let is_ref_source = |tref: &TableRef, raw_name: Option<&str>| -> bool {
+        let bare_raw = raw_name.map(|raw| {
+            raw.rsplit('.')
+                .next()
+                .unwrap_or(raw)
+                .trim_matches(|c| c == '`' || c == '"')
+                .trim()
+                .to_ascii_lowercase()
+        });
+        match tref {
+            TableRef::Experiments
+            | TableRef::ExperimentNamed { .. }
+            | TableRef::Generations
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. } => true,
+            TableRef::Subquery(sub) => select_reads_only_reference_sources(
+                sub,
+                broadcast_dims,
+                external_lake_tables,
+                &ctes,
+                depth + 1,
+            ),
+            TableRef::MaterializedView(n) => {
+                let bare = n
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(n)
+                    .trim_matches(|c| c == '`' || c == '"')
+                    .trim()
+                    .to_ascii_lowercase();
+                bare == "__dual__"
+                    || n.to_ascii_lowercase().starts_with("system.")
+                    || ctes.contains(&bare)
+                    || broadcast_dims.contains(&bare)
+                    || external_lake_tables.contains(&bare)
+                    || bare_raw
+                        .as_deref()
+                        .is_some_and(|b| broadcast_dims.contains(b) || external_lake_tables.contains(b))
+            }
+            _ => bare_raw
+                .as_deref()
+                .is_some_and(|b| broadcast_dims.contains(b)),
+        }
+    };
+    if !is_ref_source(&sel.from, sel.from_raw_name.as_deref()) {
+        return false;
+    }
+    for j in &sel.joins {
+        if !is_ref_source(&j.table, j.table_raw_name.as_deref()) {
+            return false;
+        }
+    }
+    for (_, rhs) in &sel.set_ops {
+        if !select_reads_only_reference_sources(
+            rhs,
+            broadcast_dims,
+            external_lake_tables,
+            &ctes,
+            depth + 1,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 fn shard_has_physical_custom_table(
     state: &CoordinatorState,
     shard_id: u32,
@@ -17091,43 +17254,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         })
         .unwrap_or_else(|| "all".to_string());
 
-    // Direct `SELECT` against a broadcast-replicated dimension table (e.g. `end_users`,
-    // `trace_sessions`) with no JOINs reads from a single shard so rows are NEVER duplicated N×!
-    let is_broadcast_dim_single_read = parsed_select.as_ref().is_some_and(|sel| {
-        if !sel.joins.is_empty() || state.broadcast_dimension_tables.is_empty() {
-            return false;
-        }
-        let raw_match = sel.from_raw_name.as_deref().is_some_and(|raw| {
-            let bare = raw
-                .rsplit('.')
-                .next()
-                .unwrap_or(raw)
-                .trim_matches(|c| c == '`' || c == '"')
-                .to_ascii_lowercase();
-            state.broadcast_dimension_tables.contains(&bare)
-        });
-        let mv_match = match &sel.from {
-            crate::query::ast::TableRef::MaterializedView(n) => {
-                let bare = n
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(n)
-                    .trim_matches(|c| c == '`' || c == '"')
-                    .to_ascii_lowercase();
-                state.broadcast_dimension_tables.contains(&bare)
-            }
-            _ => false,
-        };
-        raw_match || mv_match
-    });
-
     let (_read_guard, mut shards, exclude_by_shard) =
         state.enter_read_ring_and_exclusions(ast_pinned_tid.as_deref())?;
     if shards.is_empty() {
         return Err((503, "coordinator has no shards configured".into()));
-    }
-    if (single_shard_meta || is_broadcast_dim_single_read) && shards.len() > 1 {
-        shards.truncate(1);
     }
     let (use_readers, allow_writer_fallback) =
         resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
@@ -17147,6 +17277,44 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         allow_writer_fallback,
         reader_staleness_bound_ms,
     };
+
+    // Resolve registered lake external tables from shard 0 only when the query names a non-built-in
+    // table across multiple shards, so lake external tables are treated as single-shard reference sources.
+    let external_lake_tables = if shards.len() > 1
+        && !single_shard_meta
+        && parsed_select
+            .as_ref()
+            .is_some_and(|sel| select_mentions_named_table(sel, 0))
+    {
+        fetch_registered_lake_external_tables(
+            state,
+            shards[0].0,
+            &shards[0].1,
+            fwd_hdrs,
+            route_policy,
+        )
+    } else {
+        HashSet::new()
+    };
+
+    // Single-shard read when every table referenced by the SELECT is held in full on every shard:
+    // broadcast dimension tables, built-in reference tables (`experiments`, `generations`),
+    // external lake table functions (`parquet()`, `iceberg()`), and registered lake external tables.
+    let is_reference_single_read = parsed_select.as_ref().is_some_and(|sel| {
+        !select_is_tableless_source(sel)
+            && !select_is_system_table_source(sel)
+            && select_reads_only_reference_sources(
+                sel,
+                &state.broadcast_dimension_tables,
+                &external_lake_tables,
+                &HashSet::new(),
+                0,
+            )
+    });
+
+    if (single_shard_meta || is_reference_single_read) && shards.len() > 1 {
+        shards.truncate(1);
+    }
 
     if shards.len() > 1 {
         // A routable `SHOW TREE` was already pinned to one shard above; anything left here
@@ -17254,13 +17422,15 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 .min(state.max_fanin_bytes)
                                 .max(16 * 1024)
                         });
+                let mut shuffle_broadcast_dims = state.broadcast_dimension_tables.clone();
+                shuffle_broadcast_dims.extend(external_lake_tables.iter().cloned());
                 let exchange = ShuffleExchange::new(shard_eps)
                     .with_mtls_client(state.effective_client_tls().cloned())
                     .with_max_fanin_bytes(state.max_fanin_bytes)
                     .with_spill_dir(Some(spill_dir))
                     .with_spill_budget_bytes(spill_budget)
                     .with_spill_key_ring(state.spill_key_ring.clone())
-                    .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
+                    .with_broadcast_dimension_tables(shuffle_broadcast_dims)
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,

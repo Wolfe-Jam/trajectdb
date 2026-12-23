@@ -123313,6 +123313,8 @@ pub fn table_ref_canonical_name(t: &TableRef) -> String {
             None => format!("dataset:{name}"),
         },
         TableRef::ExperimentNamed { id } => format!("experiment:{id}"),
+        TableRef::ExternalParquet { uri } => format!("external_parquet:{uri}"),
+        TableRef::ExternalIceberg { uri } => format!("external_iceberg:{uri}"),
         other => table_ref_name_lower(other),
     }
 }
@@ -123337,6 +123339,16 @@ fn parse_shuffle_table_ref(raw: &str) -> TableRef {
     if let Some(rest) = trimmed.strip_prefix("experiment:") {
         return TableRef::ExperimentNamed {
             id: rest.to_string(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("external_parquet:") {
+        return TableRef::ExternalParquet {
+            uri: rest.to_string(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("external_iceberg:") {
+        return TableRef::ExternalIceberg {
+            uri: rest.to_string(),
         };
     }
     match low.as_str() {
