@@ -6956,11 +6956,10 @@ impl TrajectDb {
                         .as_ref()
                         .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
                         .unwrap_or_default();
-                    let empty_traces = HashSet::new();
                     let empty_spans = HashSet::new();
                     let extra_links = (!planned_media_keys.is_empty()).then_some(
                         merkle_purge::MerkleExtraLinks {
-                            exclusive_traces: &empty_traces,
+                            exclusive_traces: None,
                             erased_spans: &empty_spans,
                             planned_media_keys: Some(&planned_media_keys),
                         },
@@ -6984,7 +6983,11 @@ impl TrajectDb {
                     // would wrongly wipe post-purge spans.
                     if entry.lsn > flushed_lsn {
                         let target = SpanUserMatch::purge(uid);
-                        if !read_only && !uid.is_empty() && branches.has_any_overlays() {
+                        if !read_only
+                            && include_trace_linked
+                            && !uid.is_empty()
+                            && branches.has_any_overlays()
+                        {
                             let floor_cap = purge.floor.map(|f| f.min(i64::MAX as u64) as i64);
                             let _ = erase_branch_overlays_for_user(
                                 &branches,
@@ -7127,7 +7130,11 @@ impl TrajectDb {
                             None,
                         )?;
                         if entry.lsn > flushed_lsn {
-                            if !read_only && purge.floor != Some(0) && branches.has_any_overlays() {
+                            if !read_only
+                                && include_trace_linked
+                                && purge.floor != Some(0)
+                                && branches.has_any_overlays()
+                            {
                                 let floor_cap = purge.floor.map(|f| f.min(i64::MAX as u64) as i64);
                                 let _ = branches.purge_trace_overlays(&tid, floor_cap)?;
                             }
@@ -20152,13 +20159,26 @@ impl TrajectDb {
         self.ensure_writable()?;
         // Validate geo-residency before taking the exclusive DbInner write lock so a
         // trace-tenant cache miss can safely inspect storage without re-entering `self.inner`.
+        // For `Some((fields, None))`, read any existing header under a brief read lock and
+        // merge before validating so a partial metadata update is never rejected against its
+        // unmerged input.
         let mut prechecked_geo: Option<(TraceId, String, BTreeMap<String, JsonValue>)> = None;
         if self.geo_route_gate_enabled() && self.geo_residency_enforcement_active() {
             let preview = match metadata {
                 Some((fields, Some(expected))) => {
                     Some(merge_media_track_update(expected.clone(), track.clone(), fields))
                 }
-                _ => None,
+                Some((fields, None)) => {
+                    let current = {
+                        let db = self
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        db.eval_lsm.get_media_track_meta(&track.track_id)?
+                    };
+                    current.map(|c| merge_media_track_update(c, track.clone(), fields))
+                }
+                None => None,
             };
             let check = preview.as_ref().unwrap_or(&track);
             self.enforce_geo_residency_for_record(
@@ -22850,11 +22870,10 @@ impl TrajectDb {
                             .as_ref()
                             .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
                             .unwrap_or_default();
-                        let empty_traces = HashSet::new();
                         let empty_spans = HashSet::new();
                         let extra_links = (!planned_media_keys.is_empty()).then_some(
                             merkle_purge::MerkleExtraLinks {
-                                exclusive_traces: &empty_traces,
+                                exclusive_traces: None,
                                 erased_spans: &empty_spans,
                                 planned_media_keys: Some(&planned_media_keys),
                             },
@@ -23173,7 +23192,7 @@ impl TrajectDb {
                 let extra_links = merkle_links
                     .as_ref()
                     .map(|l| merkle_purge::MerkleExtraLinks {
-                        exclusive_traces: &l.exclusive_traces,
+                        exclusive_traces: Some(&l.exclusive_traces),
                         erased_spans: &l.erased_spans,
                         planned_media_keys: None,
                     });
@@ -23244,16 +23263,15 @@ impl TrajectDb {
         )?;
         append_osp_secondary_exclusions(&db.config, &ivf_excluded_ids)?;
         let planned_media_keys = merkle_purge::collect_planned_media_keys(&eval_plan.tombstones);
-        let empty_traces = HashSet::new();
         let empty_spans = HashSet::new();
         let extra_links = match merkle_links.as_ref() {
             Some(l) => Some(merkle_purge::MerkleExtraLinks {
-                exclusive_traces: &l.exclusive_traces,
+                exclusive_traces: Some(&l.exclusive_traces),
                 erased_spans: &l.erased_spans,
                 planned_media_keys: (!planned_media_keys.is_empty()).then_some(&planned_media_keys),
             }),
             None if !planned_media_keys.is_empty() => Some(merkle_purge::MerkleExtraLinks {
-                exclusive_traces: &empty_traces,
+                exclusive_traces: None,
                 erased_spans: &empty_spans,
                 planned_media_keys: Some(&planned_media_keys),
             }),
@@ -29344,11 +29362,10 @@ impl TrajectDb {
                             .as_ref()
                             .map(|p| merkle_purge::collect_planned_media_keys(&p.tombstones))
                             .unwrap_or_default();
-                        let empty_traces = HashSet::new();
                         let empty_spans = HashSet::new();
                         let extra_links = (!planned_media_keys.is_empty()).then_some(
                             merkle_purge::MerkleExtraLinks {
-                                exclusive_traces: &empty_traces,
+                                exclusive_traces: None,
                                 erased_spans: &empty_spans,
                                 planned_media_keys: Some(&planned_media_keys),
                             },
@@ -29360,7 +29377,8 @@ impl TrajectDb {
                             include_trace_linked,
                             extra_links,
                         )?;
-                        if !uid.is_empty() && self.branches.has_any_overlays() {
+                        if include_trace_linked && !uid.is_empty() && self.branches.has_any_overlays()
+                        {
                             let mem_snap = db.span_memtable.snapshot_all();
                             let _ = erase_branch_overlays_for_user(
                                 &self.branches,
@@ -29431,7 +29449,10 @@ impl TrajectDb {
                             include_trace_linked,
                             None,
                         )?;
-                        if purge.floor != Some(0) && self.branches.has_any_overlays() {
+                        if include_trace_linked
+                            && purge.floor != Some(0)
+                            && self.branches.has_any_overlays()
+                        {
                             let _ = self.branches.purge_trace_overlays(&tid, None)?;
                         }
                         let mut tset = HashSet::new();
@@ -74197,6 +74218,39 @@ mod tests {
             us_append.is_ok(),
             "append_media_chunk_scoped on us-east-1 allowed trace must succeed on cache miss: {us_append:?}"
         );
+        // Partial metadata update (`metadata = Some((fields, None))`) on an existing track
+        // carrying an allowed tenant attribute must merge the stored header before geo-residency
+        // validation rather than rejecting the unmerged partial input.
+        let mut attr_track = make_track("attr_track_us", TraceId::new_random());
+        attr_track.attributes.insert(
+            "tenant_id".into(),
+            JsonValue::String("us_allowed_tenant".into()),
+        );
+        db.create_media_track(attr_track).unwrap();
+        let mut rename_fields = BTreeMap::new();
+        rename_fields.insert("track_name".into(), JsonValue::String("renamed".into()));
+        let rename_fields_val = JsonValue::Object(rename_fields);
+        let mut unmerged_rename = make_track("attr_track_us", TraceId::ZERO);
+        unmerged_rename.track_name = "renamed".into();
+        let merged_check_res =
+            db.save_media_track(unmerged_rename.clone(), Some((&rename_fields_val, None)));
+        assert!(
+            matches!(merged_check_res, Err(DbError::Conflict(_))),
+            "non-replicated metadata Some((fields, None)) on an existing allowed track must merge before geo validation (reaching Conflict instead of PermissionDenied): {merged_check_res:?}"
+        );
+        let db_us3 = Arc::clone(&db);
+        let (tx_us3, rx_us3) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                db_us3.save_media_track(unmerged_rename, Some((&rename_fields_val, None)))
+            });
+            let _ = tx_us3.send(res);
+        });
+        let partial_res = rx_us3
+            .recv_timeout(Duration::from_secs(3))
+            .expect("replicated save_media_track with metadata Some((fields, None)) timed out")
+            .expect("replicated partial metadata update must merge stored attributes before geo validation");
+        assert_eq!(partial_res.track_name, "renamed");
         assert!(db.query("SELECT 1 FROM spans LIMIT 1").is_ok());
 
         // Negative control: uncached trace belonging to eu_only_tenant is rejected promptly.
@@ -74972,6 +75026,85 @@ mod tests {
                 1,
                 "positive control: bob's surviving branch span must merge cleanly onto main"
             );
+
+            // Level-1 / legacy WAL parity: replicated apply at level 1 and follower apply of a
+            // legacy V3 WAL record (`include_trace_linked == false`) preserve branch overlays.
+            db.query("CREATE BRANCH legacy_alt").unwrap();
+            let leg_tid = TraceId::new_random();
+            db.write_spans_to_branch(
+                "legacy_alt",
+                "default",
+                vec![Span {
+                    trace_id: leg_tid,
+                    span_id: SpanId::new_random(),
+                    name: "legacy_span".into(),
+                    user_id: "dave".into(),
+                    output_text: "dave branch text".into(),
+                    start_ns: now + 50,
+                    end_ns: now + 1050,
+                    ..Span::default()
+                }],
+            )
+            .unwrap();
+            let lsn_before_leg = db.inner.read().unwrap().wal.last_lsn();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 91, || {
+                let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+                db.delete_user_data("dave").unwrap();
+            });
+            assert_eq!(
+                db.query("SELECT user_id FROM spans BRANCH 'legacy_alt' WHERE user_id = 'dave'")
+                    .unwrap()
+                    .rows
+                    .len(),
+                1,
+                "level-1 replicated DELETE USER must preserve branch overlays"
+            );
+            let leg_entries: Vec<_> = db
+                .wal_entries_since(lsn_before_leg, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+                .collect();
+            assert_eq!(leg_entries.len(), 1);
+            let dir_leg_follower = std::env::temp_dir().join(format!(
+                "tdb_branch_legacy_follower_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            let _ = fs::remove_dir_all(&dir_leg_follower);
+            {
+                let follower = TrajectDb::open(DbConfig::new(&dir_leg_follower)).unwrap();
+                follower.query("CREATE BRANCH legacy_alt").unwrap();
+                follower
+                    .write_spans_to_branch(
+                        "legacy_alt",
+                        "default",
+                        vec![Span {
+                            trace_id: leg_tid,
+                            span_id: SpanId::new_random(),
+                            name: "legacy_span".into(),
+                            user_id: "dave".into(),
+                            output_text: "dave branch text".into(),
+                            start_ns: now + 50,
+                            end_ns: now + 1050,
+                            ..Span::default()
+                        }],
+                    )
+                    .unwrap();
+                follower.apply_replicated_wal_entries(leg_entries).unwrap();
+                assert_eq!(
+                    follower
+                        .query(
+                            "SELECT user_id FROM spans BRANCH 'legacy_alt' WHERE user_id = 'dave'"
+                        )
+                        .unwrap()
+                        .rows
+                        .len(),
+                    1,
+                    "follower WAL apply of legacy V3 GdprPurgeUser must preserve branch overlays"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir_leg_follower);
         }
 
         let _ = fs::remove_dir_all(&dir);

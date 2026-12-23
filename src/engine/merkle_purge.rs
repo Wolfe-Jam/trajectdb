@@ -125,7 +125,7 @@ pub(super) struct MerkleReplayPositions<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct MerkleExtraLinks<'a> {
-    pub(super) exclusive_traces: &'a HashSet<TraceId>,
+    pub(super) exclusive_traces: Option<&'a HashSet<TraceId>>,
     pub(super) erased_spans: &'a HashSet<(TraceId, SpanId)>,
     pub(super) planned_media_keys: Option<&'a HashSet<String>>,
 }
@@ -754,7 +754,9 @@ impl MerklePurgeTarget<'_> {
             None => PayloadPurge::default(),
         };
         if let Some(extra) = extra_links {
-            purge.traces.extend(extra.exclusive_traces.iter().copied());
+            if let Some(traces) = extra.exclusive_traces {
+                purge.traces.extend(traces.iter().copied());
+            }
             purge.spans.extend(extra.erased_spans.iter().copied());
         }
         let planned_media_keys = extra_links.and_then(|e| e.planned_media_keys);
@@ -762,14 +764,8 @@ impl MerklePurgeTarget<'_> {
             match self {
                 Self::Trace(_) => purge.traces.clone(),
                 Self::User(uid) => {
-                    if let Some(extra) = extra_links
-                        && !extra.exclusive_traces.is_empty()
-                    {
-                        extra.exclusive_traces.clone()
-                    } else if let Some(extra) = extra_links
-                        && extra.planned_media_keys.is_none()
-                    {
-                        extra.exclusive_traces.clone()
+                    if let Some(traces) = extra_links.and_then(|e| e.exclusive_traces) {
+                        traces.clone()
                     } else {
                         let mut shared = HashSet::new();
                         if let Some((columnar, memtable)) = spans {

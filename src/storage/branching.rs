@@ -4408,7 +4408,7 @@ impl BranchCatalog {
                     .chain(g.main_overlays.values())
                     .any(|m| !m.overlay_spans.is_empty() || !m.overlay_evals.is_empty())
             })
-            .unwrap_or(false)
+            .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
     }
 
     /// Returns `true` if any branch (or main overlay) holds overlay evals.
@@ -4421,7 +4421,7 @@ impl BranchCatalog {
                     .chain(g.main_overlays.values())
                     .any(|m| !m.overlay_evals.is_empty())
             })
-            .unwrap_or(false)
+            .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
     }
 
     /// Collect all non-zero trace IDs of overlay spans matching `matches_span` across every
