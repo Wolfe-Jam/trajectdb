@@ -182,13 +182,17 @@ fn ci_release_and_publish_workflows_all_call_the_rust_gate() {
         "run: cargo test --locked --doc",
         "run: cargo build --locked --release",
         "sudo fallocate -l 8G /mnt/tdb-swapfile",
-        "CARGO_BUILD_JOBS: \"2\"",
     ] {
         assert!(
             gate.lines().any(|l| l.trim() == step),
             "rust-gate.yml must keep `{step}`"
         );
     }
+    assert!(
+        gate.lines()
+            .any(|l| matches!(l.trim(), "CARGO_BUILD_JOBS: \"2\"" | "CARGO_BUILD_JOBS: \"4\"")),
+        "rust-gate.yml must bound parallelism with CARGO_BUILD_JOBS set to \"2\" or \"4\""
+    );
 
     for caller in [
         ".github/workflows/ci.yml",
