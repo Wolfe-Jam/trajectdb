@@ -120,6 +120,55 @@ class CheckNoSilentSkipsTest(unittest.TestCase):
         self.assertEqual(self.run_check(None).returncode, 2)
         self.assertEqual(self.run_check("<testsuites><testsuite>").returncode, 2)
 
+    def test_multiple_shard_reports_are_aggregated_and_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shard1 = os.path.join(tmp, "shard1.xml")
+            shard2 = os.path.join(tmp, "shard2.xml")
+            with open(shard1, "w", encoding="utf-8") as handle:
+                handle.write(report(testcase("s1::a"), testcase("s1::b")))
+            with open(shard2, "w", encoding="utf-8") as handle:
+                handle.write(report(testcase("s2::c"), testcase("s2::d"), testcase("s2::e")))
+
+            ok = subprocess.run(
+                [sys.executable, SCRIPT, shard1, shard2, "--min-testcases", "5"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("OK: 5 test cases, 5 passed, none printed a skip marker across 2 reports", ok.stdout)
+
+            too_small = subprocess.run(
+                [sys.executable, SCRIPT, shard1, shard2, "--min-testcases", "6"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(too_small.returncode, 1, too_small.stdout)
+            self.assertIn("fewer than --min-testcases 6", too_small.stderr)
+
+            bad_shard = os.path.join(tmp, "shard3.xml")
+            with open(bad_shard, "w", encoding="utf-8") as handle:
+                handle.write(
+                    report(testcase("s3::skip", err="[SKIP] duckdb: missing\n"))
+                )
+            failed = subprocess.run(
+                [sys.executable, SCRIPT, shard1, shard2, bad_shard, "--min-testcases", "5"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(failed.returncode, 1, failed.stdout)
+            self.assertIn("s3::skip printed a skip marker", failed.stderr)
+
+            missing = subprocess.run(
+                [sys.executable, SCRIPT, shard1, os.path.join(tmp, "missing.xml")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(missing.returncode, 2, missing.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

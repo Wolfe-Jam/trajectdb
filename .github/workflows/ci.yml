@@ -106,6 +106,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
         run: |
@@ -115,6 +118,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -268,10 +273,14 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -357,7 +366,7 @@ jobs:
     # The single check a branch ruleset requires. `always()` makes it run when a dependency fails
     # or is skipped or cancelled, and the step below fails unless every dependency succeeded.
     if: always()
-    needs: [rust-check-and-test, edge-feature-tests, supply-chain-security, edge-wasm-budget, sdk-e2e, container-and-k8s, native-edge-sdks, fuzz-check, studio-browser, windows-embedded, windows-build-and-unit-tests]
+    needs: [rust-check-and-test, edge-feature-tests, supply-chain-security, edge-wasm-budget, sdk-e2e, container-and-k8s, native-edge-sdks, fuzz-check, studio-browser, windows-embedded, windows-clippy, windows-unit-tests, windows-release-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -384,12 +393,15 @@ jobs:
     timeout-minutes: 150
     defaults:
       run:
-        # Git Bash, so `--` reaches cargo unchanged, as in windows-build-and-unit-tests below.
+        # Git Bash, so `--` reaches cargo unchanged, as in the Windows jobs below.
         shell: bash
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
       # Two parallel rustc jobs keep the release and test builds of this crate within runner memory.
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -414,11 +426,11 @@ jobs:
           TRAJECTDB_LIB: ${{ github.workspace }}\target\release\trajectdb.dll
         run: python sdk/python/test_embedded_crash.py -v
 
-  windows-build-and-unit-tests:
-    name: Windows Build, Clippy & Unit Tests
+  windows-clippy:
+    name: Windows Clippy (Default & Edge)
     # x86_64-pc-windows-msvc, the target release.yml ships as windows-amd64.
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
@@ -427,7 +439,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
     defaults:
       run:
-        # Git Bash, so `--` reaches cargo unchanged; the smoke test sets its own shell.
         shell: bash
     steps:
       - name: Allow long paths in git
@@ -438,14 +449,73 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-clippy
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy, edge features (-D warnings)
         # The windows-amd64 release leg builds trajectdb-edge with these features; check them
         # here so a Windows-only error in that build shows up before a tag.
         run: cargo clippy --locked --no-default-features --features edge --all-targets -- -D warnings
-      - name: Unit Tests (lib)
-        run: cargo test --locked --lib
+
+  windows-unit-tests:
+    name: Windows Unit Tests (shard ${{ matrix.shard }}/2)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths in git
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-unit-tests
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Unit Tests (lib shard ${{ matrix.shard }}/2)
+        run: cargo nextest run --locked --lib --partition hash:${{ matrix.shard }}/2 --no-fail-fast
+
+  windows-release-smoke:
+    name: Windows Release Build & Serve/Restart Smoke
+    # x86_64-pc-windows-msvc, the target release.yml ships as windows-amd64.
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+    defaults:
+      run:
+        # Git Bash, so `--` reaches cargo unchanged; the smoke tests set their own shell.
+        shell: bash
+    steps:
+      - name: Allow long paths in git
+        # Some committed benchmark result files have paths longer than 260 characters.
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-smoke
       - name: Release Build (trajectdb.exe)
         run: cargo build --locked --release --bin trajectdb
       - name: Serve smoke test (/readyz, /healthz and SELECT 1 over HTTP)

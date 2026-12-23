@@ -53,10 +53,10 @@ jobs:
   build-binaries:
     name: Release Binaries (${{ matrix.target }})
     needs: [ci-gate, edge-feature-tests]
-    # A cold release build took about 31 minutes on CI's runner, plus a release-mode test build.
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
