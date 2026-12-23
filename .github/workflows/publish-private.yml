@@ -179,37 +179,42 @@ jobs:
           registry-url: "https://npm.pkg.github.com"
           scope: "@future-agi"
 
-      - name: Fail-closed private NPM registry & scope guard
-        working-directory: sdk/typescript
-        run: |
-          node - <<'JS'
-          const fs = require("node:fs");
-          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          if (pkg.name !== "@future-agi/trajectdb") {
-            throw new Error(`Expected scoped package @future-agi/trajectdb, got ${pkg.name}`);
-          }
-          const reg = pkg.publishConfig?.registry;
-          const access = pkg.publishConfig?.access;
-          if (reg !== "https://npm.pkg.github.com") {
-            throw new Error(`SECURITY BLOCK: publishConfig.registry must be https://npm.pkg.github.com, got ${reg}`);
-          }
-          if (access !== "restricted") {
-            throw new Error(`SECURITY BLOCK: publishConfig.access must be 'restricted', got ${access}`);
-          }
-          console.log(`Verified private NPM config: ${pkg.name}@${pkg.version} -> ${reg} (${access})`);
-          JS
-
-      - name: Compile TypeScript declarations & verify tarball
+      - name: Compile TypeScript declarations & stage private GitHub Packages tarball
         working-directory: sdk/typescript
         run: |
           npm install --no-save typescript@5.8.2 @types/node@22
           npx tsc --project tsconfig.json
           ls -lh dist/
-          npm pack --dry-run
+          STAGE_DIR="${RUNNER_TEMP}/private-npm-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp -R package.json trajectdb.ts README.md dist scripts "$STAGE_DIR/"
+          node - "$STAGE_DIR/package.json" <<'JS'
+          const fs = require("node:fs");
+          const pkgPath = process.argv[2];
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+          if (pkg.name !== "@future-agi/trajectdb") {
+            throw new Error(`Expected scoped package @future-agi/trajectdb, got ${pkg.name}`);
+          }
+          pkg.publishConfig = {
+            registry: "https://npm.pkg.github.com",
+            access: "restricted",
+          };
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+          const verified = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+          if (verified.publishConfig?.registry !== "https://npm.pkg.github.com") {
+            throw new Error(`Expected GitHub Packages registry, got ${verified.publishConfig?.registry}`);
+          }
+          if (verified.publishConfig?.access !== "restricted") {
+            throw new Error(`Expected restricted access, got ${verified.publishConfig?.access}`);
+          }
+          console.log(`Staged private GitHub Packages manifest: ${verified.name}@${verified.version}`);
+          JS
+          (cd "$STAGE_DIR" && npm pack --dry-run)
 
       - name: Publish @future-agi/trajectdb to Private GitHub Packages NPM
         if: needs.resolve-meta.outputs.should_push == 'true'
-        working-directory: sdk/typescript
+        working-directory: ${{ runner.temp }}/private-npm-stage
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
