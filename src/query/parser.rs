@@ -700,9 +700,26 @@ impl Parser<'_> {
     }
 
     fn parse_order_by_list(&mut self) -> Result<Vec<OrderByItem>> {
+        self.parse_order_by_list_with_ordinals(true)
+    }
+
+    fn parse_order_by_list_with_ordinals(
+        &mut self,
+        allow_ordinals: bool,
+    ) -> Result<Vec<OrderByItem>> {
         let mut order_by = Vec::new();
         loop {
-            let expr = self.parse_expr()?;
+            let is_direct_pos_int =
+                allow_ordinals && matches!(self.peek(), Token::IntLit(i) if *i >= 1);
+            let parsed = self.parse_expr()?;
+            let expr = if is_direct_pos_int
+                && let Expr::Literal(Literal::Int(ord)) = parsed
+                && ord >= 1
+            {
+                Expr::Ordinal(ord as usize)
+            } else {
+                parsed
+            };
             let column = expr_to_group_label(&expr);
             let desc = if self.eat_kw("DESC") {
                 true
@@ -3224,7 +3241,16 @@ impl Parser<'_> {
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                let expr = self.parse_expr()?;
+                let is_direct_pos_int = matches!(self.peek(), Token::IntLit(i) if *i >= 1);
+                let parsed = self.parse_expr()?;
+                let expr = if is_direct_pos_int
+                    && let Expr::Literal(Literal::Int(ord)) = parsed
+                    && ord >= 1
+                {
+                    Expr::Ordinal(ord as usize)
+                } else {
+                    parsed
+                };
                 group_by.push(expr_to_group_label(&expr));
                 group_by_exprs.push(expr);
                 if matches!(self.peek(), Token::Comma) {
@@ -3299,7 +3325,17 @@ impl Parser<'_> {
             if self.eat_kw("BY") {
                 let mut by_exprs = Vec::new();
                 loop {
-                    by_exprs.push(self.parse_expr()?);
+                    let is_direct_pos_int = matches!(self.peek(), Token::IntLit(i) if *i >= 1);
+                    let parsed = self.parse_expr()?;
+                    let expr = if is_direct_pos_int
+                        && let Expr::Literal(Literal::Int(ord)) = parsed
+                        && ord >= 1
+                    {
+                        Expr::Ordinal(ord as usize)
+                    } else {
+                        parsed
+                    };
+                    by_exprs.push(expr);
                     if matches!(self.peek(), Token::Comma) {
                         self.advance();
                     } else {
@@ -8224,7 +8260,7 @@ impl Parser<'_> {
                         }
                         let order_by = if self.eat_kw("ORDER") {
                             self.expect_kw("BY")?;
-                            self.parse_order_by_list()?
+                            self.parse_order_by_list_with_ordinals(false)?
                         } else {
                             Vec::new()
                         };
@@ -8511,6 +8547,7 @@ fn normalize_map_column(full_name: &str) -> String {
 pub(crate) fn expr_to_group_label(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => c.clone(),
+        Expr::Ordinal(ord) => ord.to_string(),
         Expr::JsonExtract { column, path, .. } => format!("{column}->{path}"),
         Expr::Literal(Literal::Int(i)) => i.to_string(),
         Expr::Literal(Literal::Str(s)) => s.clone(),

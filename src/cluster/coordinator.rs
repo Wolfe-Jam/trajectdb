@@ -15333,6 +15333,7 @@ fn expr_subqueries_read_only_metadata(e: &crate::query::ast::Expr) -> bool {
                 })
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -16340,6 +16341,7 @@ fn cast_target_in_expr(e: &crate::query::ast::Expr, depth: usize) -> Option<Stri
                     .and_then(|x| cast_target_in_expr(x, next))
             }),
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -17459,10 +17461,9 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         let mut extras: Vec<String> = Vec::new();
         let mut extra_expr_aliases: Vec<(String, String)> = Vec::new();
         for (ob_idx, ob) in sel.order_by.iter().enumerate() {
-            if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                &ob.expr
+            if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
-                && (*ord as usize) <= sel.projections.len()
+                && *ord <= sel.projections.len()
             {
                 continue;
             }
@@ -26898,7 +26899,7 @@ fn is_trace_colocated_group_by_topk(sel: &crate::query::ast::SelectStmt) -> bool
             .filter_map(projection_output_name)
             .collect();
         for ob in &sel.order_by {
-            let ok_ord = matches!(&ob.expr, Some(Expr::Literal(crate::query::ast::Literal::Int(ord))) if *ord >= 1 && (*ord as usize) <= sel.projections.len());
+            let ok_ord = matches!(&ob.expr, Some(Expr::Ordinal(ord)) if *ord >= 1 && *ord <= sel.projections.len());
             let ok_name = proj_names.iter().any(|c| c.eq_ignore_ascii_case(&ob.column));
             if !ok_ord && !ok_name {
                 return false;
@@ -26971,10 +26972,9 @@ fn select_has_unmergeable_cross_shard_ops_ex(
         && sel.group_by_exprs.is_empty();
     if !has_star && !sel.order_by.is_empty() {
         for ob in &sel.order_by {
-            if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                &ob.expr
+            if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
-                && (*ord as usize) <= sel.projections.len()
+                && *ord <= sel.projections.len()
             {
                 continue;
             }
@@ -29006,6 +29006,7 @@ fn format_expr_with_mode(
     };
     match e {
         Expr::Column(c) => Some(fmt_col(c)),
+        Expr::Ordinal(ord) => Some(ord.to_string()),
         Expr::Literal(lit) => Some(match lit {
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
@@ -31603,8 +31604,8 @@ fn detect_late_payload_plan(
         return None;
     }
     let resolved_gb: Expr = match &raw_gbs[0] {
-        Expr::Literal(crate::query::ast::Literal::Int(ord)) if *ord >= 1 => {
-            match sel.projections.get((*ord - 1) as usize) {
+        Expr::Ordinal(ord) if *ord >= 1 => {
+            match sel.projections.get(*ord - 1) {
                 Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => expr.clone(),
                 _ => return None,
             }
@@ -31667,9 +31668,9 @@ fn detect_late_payload_plan(
         return None;
     }
     for ob in &sel.order_by {
-        if let Some(Expr::Literal(crate::query::ast::Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && deferred_indices.contains(&((*ord - 1) as usize))
+            && deferred_indices.contains(&(*ord - 1))
         {
             return None;
         }
@@ -31748,9 +31749,7 @@ fn build_dremel_plan_with_dialect_full(
             sel.group_by.iter().map(|g| Expr::Column(g.clone())).collect()
         };
         raw_gbs.iter().any(|ge| match ge {
-            Expr::Literal(crate::query::ast::Literal::Int(ord)) if *ord >= 1 => {
-                (*ord as usize) > sel.projections.len()
-            }
+            Expr::Ordinal(ord) if *ord >= 1 => *ord > sel.projections.len(),
             Expr::Column(name) => {
                 let low = name.to_ascii_lowercase();
                 !proj_names.contains(&low) && !proj_exprs.contains(&low)
@@ -31883,14 +31882,12 @@ fn build_dremel_plan_with_dialect_full(
     };
     for ge in &raw_gb_exprs {
         let resolved: Expr = match ge {
-            Expr::Literal(crate::query::ast::Literal::Int(ord)) if *ord >= 1 => {
-                match sel.projections.get((*ord - 1) as usize) {
-                    Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => {
-                        expr.clone()
-                    }
-                    _ => return None,
+            Expr::Ordinal(ord) if *ord >= 1 => match sel.projections.get(*ord - 1) {
+                Some(SelectItem::Expr { expr, .. }) if !expr_contains_any_agg(expr) => {
+                    expr.clone()
                 }
-            }
+                _ => return None,
+            },
             Expr::Column(name) => {
                 let mut found = None;
                 for p in &sel.projections {
@@ -33581,11 +33578,10 @@ fn resolve_select_order_by_specs(
         .iter()
         .enumerate()
         .filter_map(|(ob_idx, ob)| {
-            if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                &ob.expr
+            if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                 && *ord >= 1
             {
-                let idx = (*ord - 1) as usize;
+                let idx = *ord - 1;
                 if idx < columns.len() {
                     return Some((idx, ob.desc, ob.nulls_first));
                 }
@@ -36948,11 +36944,10 @@ fn execute_distributed_set_op(
             .order_by
             .iter()
             .filter_map(|ob| {
-                if let Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(ord))) =
-                    &ob.expr
+                if let Some(crate::query::ast::Expr::Ordinal(ord)) = &ob.expr
                     && *ord >= 1
                 {
-                    let idx = (*ord - 1) as usize;
+                    let idx = *ord - 1;
                     if idx < columns.len() {
                         return Some((idx, ob.desc, ob.nulls_first));
                     }
@@ -39034,7 +39029,7 @@ fn eval_select_over_derived_table_with_dialect(
     in_rows: &[Vec<JsonValue>],
     sql_dialect: crate::query::lexer::SqlDialect,
 ) -> DerivedTableResult {
-    use crate::query::ast::{Expr, Literal, SelectItem};
+    use crate::query::ast::{Expr, SelectItem};
     validate_derived_outer_aggs(sel)?;
     let from_alias = sel.from_alias.as_deref();
 
@@ -39107,11 +39102,11 @@ fn eval_select_over_derived_table_with_dialect(
                 .order_by
                 .iter()
                 .map(|ob| {
-                    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                    if let Some(Expr::Ordinal(ord)) = &ob.expr
                         && *ord >= 1
-                        && (*ord as usize) <= vals.len()
+                        && *ord <= vals.len()
                     {
-                        return vals[(*ord - 1) as usize].clone();
+                        return vals[*ord - 1].clone();
                     }
                     if let Some(idx) = out_cols
                         .iter()
@@ -39154,12 +39149,10 @@ fn eval_select_over_derived_table_with_dialect(
         let mut resolved_gbs: Vec<Expr> = Vec::with_capacity(raw_gbs.len());
         for ge in &raw_gbs {
             let resolved = match ge {
-                Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-                    match sel.projections.get((*ord - 1) as usize) {
-                        Some(SelectItem::Expr { expr, .. }) => expr.clone(),
-                        _ => ge.clone(),
-                    }
-                }
+                Expr::Ordinal(ord) if *ord >= 1 => match sel.projections.get(*ord - 1) {
+                    Some(SelectItem::Expr { expr, .. }) => expr.clone(),
+                    _ => ge.clone(),
+                },
                 Expr::Column(name) => outer_projs
                     .iter()
                     .find(|(n, pe)| n.eq_ignore_ascii_case(name) && !expr_contains_any_agg(pe))
@@ -39214,11 +39207,11 @@ fn eval_select_over_derived_table_with_dialect(
             }
             let mut sort_keys: Vec<JsonValue> = Vec::with_capacity(sel.order_by.len());
             for ob in &sel.order_by {
-                let key = if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                let key = if let Some(Expr::Ordinal(ord)) = &ob.expr
                     && *ord >= 1
-                    && (*ord as usize) <= vals.len()
+                    && *ord <= vals.len()
                 {
-                    vals[(*ord - 1) as usize].clone()
+                    vals[*ord - 1].clone()
                 } else if let Some(idx) = out_cols
                     .iter()
                     .position(|c| c.eq_ignore_ascii_case(&ob.column))

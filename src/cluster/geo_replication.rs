@@ -11157,6 +11157,7 @@ pub(crate) fn collect_tables_from_expr(
             }
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)

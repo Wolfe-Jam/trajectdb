@@ -6464,6 +6464,7 @@ fn validate_live_view_acyclic(db: &TrajectDb, root_name: &str, root_sql: &str) -
                 }
             }
             Expr::Literal(_)
+            | Expr::Ordinal(_)
             | Expr::Column(_)
             | Expr::JsonExtract { .. }
             | Expr::Matches(_)
@@ -6682,6 +6683,7 @@ fn expr_contains_subquery_for_mv_rls(expr: &Expr) -> bool {
                     .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_subquery_for_mv_rls))
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -6835,6 +6837,7 @@ fn collect_mv_expr_base_tables(
             Ok(())
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -8342,6 +8345,7 @@ fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
         | Expr::Window { .. }
         | Expr::InSubquery { .. }
         | Expr::NotInSubquery { .. }
+        | Expr::Ordinal(_)
         | Expr::Exists(_)
         | Expr::ScalarSubquery(_)
         | Expr::Matches(_)
@@ -9065,10 +9069,10 @@ fn execute_statement_inner_body(
                         if join_exact_int_agg_legacy() {
                             return None;
                         }
-                        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                        if let Some(Expr::Ordinal(ord)) = &ob.expr
                             && *ord >= 1
                         {
-                            return col_sort_types.get((*ord - 1) as usize).cloned().flatten();
+                            return col_sort_types.get(*ord - 1).cloned().flatten();
                         }
                         if let Some(pos) = cols
                             .iter()
@@ -9082,9 +9086,9 @@ fn execute_statement_inner_body(
                     })
                     .collect();
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
-                    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                    if let Some(Expr::Ordinal(ord)) = &ob.expr
                         && *ord >= 1
-                        && let Some(v) = row.get((*ord - 1) as usize)
+                        && let Some(v) = row.get(*ord - 1)
                     {
                         return v.clone();
                     }
@@ -20112,6 +20116,7 @@ fn authorize_expr_dict_reads_with_ctx(
             }
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -25027,6 +25032,7 @@ fn is_native_simd_span_col(col_low: &str) -> bool {
 fn expr_references_any_col_in(expr: &Expr, names: &HashSet<String>) -> bool {
     match expr {
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Matches(_)
         | Expr::SimilarTo { .. }
         | Expr::Trajectory(_)
@@ -25641,6 +25647,7 @@ fn col_name_is_raw_id_sensitive(col: &str) -> bool {
 fn expr_references_raw_id_cols(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Matches(_)
         | Expr::SimilarTo { .. }
         | Expr::Trajectory(_)
@@ -28347,6 +28354,7 @@ fn subquery_is_correlated_dml_scoped(
             // Literals carry no column reference. `MATCHES`, `SIMILAR TO` and `TRAJECTORY` take
             // only literal operands and read the subquery's own current row.
             Expr::Literal(_)
+            | Expr::Ordinal(_)
             | Expr::Matches(_)
             | Expr::SimilarTo { .. }
             | Expr::Trajectory(_) => false,
@@ -31037,6 +31045,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             *oe = substitute_expr_columns(oe, &subst, Some(&outer_select_aliases));
             if let Expr::Column(ref c) = *oe {
                 ob.column = c.clone();
+            } else if !matches!(oe, Expr::Ordinal(_)) {
+                ob.column.clear();
             }
         } else if !ob.column.is_empty() {
             let low = ob.column.to_ascii_lowercase();
@@ -31046,6 +31056,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                 if let Expr::Column(rc) = repl {
                     ob.column = rc.clone();
                 } else {
+                    ob.column.clear();
                     ob.expr = Some(repl.clone());
                 }
             }
@@ -46301,6 +46312,7 @@ fn execute_select_leaf_inner(
                         }
                         match expr {
                             Expr::Literal(_)
+                            | Expr::Ordinal(_)
                             | Expr::Matches(_)
                             | Expr::SimilarTo { .. }
                             | Expr::Trajectory(_)
@@ -52439,6 +52451,7 @@ fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
+        Expr::Ordinal(ord) => JsonValue::Int(*ord as i64),
         Expr::Binary {
             left,
             op: BinOp::And,
@@ -52504,6 +52517,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
+        Expr::Ordinal(ord) => JsonValue::Int(*ord as i64),
         Expr::Column(c) => {
             if let Some(v) = row.get(c) {
                 return clone_row_value_checked(v, ctx);
@@ -60751,6 +60765,7 @@ fn validate_expr_functions_depth(
             validate_select_functions_depth(sub, allow_mv_state, next)
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -61009,6 +61024,7 @@ fn validate_no_agg_or_window_in_where(expr: &Expr, depth: usize) -> Result<()> {
         Expr::Exists(_)
         | Expr::ScalarSubquery(_)
         | Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -64708,6 +64724,7 @@ fn default_expr_name(expr: &Expr) -> String {
             Literal::Float(f) => f.to_string(),
             Literal::Str(s) => format!("'{s}'"),
         },
+        Expr::Ordinal(ord) => ord.to_string(),
         Expr::JsonExtract { column, path, .. } => format!("{column}->{path}"),
         Expr::CountDistinct(inner) => format!("COUNT(DISTINCT {})", default_expr_name(inner)),
         Expr::Window { func, .. } => format!("{func}_over"),
@@ -64910,7 +64927,7 @@ fn collect_projected_ref_names_expr(
         return;
     }
     match expr {
-        Expr::Literal(_) => {}
+        Expr::Literal(_) | Expr::Ordinal(_) => {}
         Expr::Column(c) => {
             if c == "*" || c.ends_with(".*") {
                 *keep_all = true;
@@ -65001,9 +65018,9 @@ fn collect_order_limit_by_projected_names(
     let mut needed = HashSet::new();
     let mut keep_all = false;
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && (*ord as usize) <= num_columns
+            && *ord <= num_columns
         {
             continue;
         }
@@ -65018,9 +65035,9 @@ fn collect_order_limit_by_projected_names(
     }
     if let Some((_, ref by_exprs)) = stmt.limit_by {
         for e in by_exprs {
-            if let Expr::Literal(Literal::Int(ord)) = e
+            if let Expr::Ordinal(ord) = e
                 && *ord >= 1
-                && (*ord as usize) <= num_columns
+                && *ord <= num_columns
             {
                 continue;
             }
@@ -65683,6 +65700,7 @@ fn infer_sort_expr_type_with_aliases(
         | Expr::InList { .. }
         | Expr::NotInList { .. }
         | Expr::InSubquery { .. }
+        | Expr::Ordinal(_)
         | Expr::NotInSubquery { .. }
         | Expr::Exists(_)
         | Expr::Matches(_)
@@ -66342,10 +66360,10 @@ fn order_by_sort_expr_type(
     ctx: &EvalContext,
     source_has_exact: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<SortExprType> {
-    if let Some(Expr::Literal(Literal::Int(pos))) = &ob.expr
+    if let Some(Expr::Ordinal(pos)) = &ob.expr
         && *pos >= 1
     {
-        let target_idx = (*pos - 1) as usize;
+        let target_idx = *pos - 1;
         let wildcard_count = projections
             .iter()
             .filter(|p| is_select_wildcard_item(p))
@@ -66766,9 +66784,8 @@ fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
     raw_exprs
         .into_iter()
         .map(|e| match &e {
-            Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-                if let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get((*ord - 1) as usize)
-                {
+            Expr::Ordinal(ord) if *ord >= 1 => {
+                if let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1) {
                     return expr.clone();
                 }
                 e
@@ -71459,21 +71476,26 @@ fn eval_order_key(
     projections: &[SelectItem],
     ctx: &EvalContext,
 ) -> JsonValue {
-    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+    if let Some(Expr::Ordinal(ord)) = &ob.expr
         && *ord >= 1
-        && let Some(v) = projected_vals.get((*ord - 1) as usize)
+        && let Some(v) = projected_vals.get(*ord - 1)
     {
         return v.clone();
     }
-    if let Some(v) = projected.get(&ob.column) {
-        return v.clone();
+    if let Some(Expr::Literal(lit)) = &ob.expr {
+        return eval_expr(&Expr::Literal(lit.clone()), source, ctx);
     }
-    if let Some(v) = source.get(&ob.column) {
-        return v.clone();
-    }
-    for (k, v) in projected {
-        if k.eq_ignore_ascii_case(&ob.column) {
+    if !ob.column.is_empty() {
+        if let Some(v) = projected.get(&ob.column) {
             return v.clone();
+        }
+        if let Some(v) = source.get(&ob.column) {
+            return v.clone();
+        }
+        for (k, v) in projected {
+            if k.eq_ignore_ascii_case(&ob.column) {
+                return v.clone();
+            }
         }
     }
     if let Some(ref e) = ob.expr {
@@ -74300,12 +74322,12 @@ fn try_eval_scores_fast_agg(
     let mut order_rewrites: Vec<(ScoreOrdKey, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && ((*ord - 1) as usize) < proj_rewrites.len()
+            && (*ord - 1) < proj_rewrites.len()
         {
             order_rewrites.push((
-                ScoreOrdKey::ProjIdx((*ord - 1) as usize),
+                ScoreOrdKey::ProjIdx(*ord - 1),
                 ob.desc,
                 ob.nulls_first,
             ));
@@ -75569,11 +75591,11 @@ fn try_custom_table_fast_agg(
     let mut order_col_indices: Vec<(usize, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && ((*ord - 1) as usize) < out_names.len()
+            && (*ord - 1) < out_names.len()
         {
-            order_col_indices.push(((*ord - 1) as usize, ob.desc, ob.nulls_first));
+            order_col_indices.push((*ord - 1, ob.desc, ob.nulls_first));
             continue;
         }
         let key_name = if let Some(ref e) = ob.expr {
@@ -96358,7 +96380,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         Vec::with_capacity(outer.order_by.len());
     for ob in &outer.order_by {
         let key_name = match &ob.expr {
-            Some(Expr::Literal(_)) => return Ok(None),
+            Some(Expr::Literal(_) | Expr::Ordinal(_)) => return Ok(None),
             Some(Expr::Column(c)) => c.clone(),
             Some(other) => default_expr_name(other),
             None if ob.column.trim().parse::<i64>().is_ok() => return Ok(None),
@@ -96484,7 +96506,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     )
                     || args.iter().any(expr_needs_outer_eval_ctx)
             }
-            Expr::Column(_) | Expr::Literal(_) | Expr::JsonExtract { .. } => false,
+            Expr::Column(_) | Expr::Literal(_) | Expr::Ordinal(_) | Expr::JsonExtract { .. } => false,
         }
     }
     if residual_outer_expr
@@ -103028,9 +103050,9 @@ fn try_vectorized_span_aggregation(
     let mut order_rewrites: Vec<(OrderKeyRewrite, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && let Some((cname, _)) = proj_rewrites.get((*ord - 1) as usize)
+            && let Some((cname, _)) = proj_rewrites.get(*ord - 1)
         {
             order_rewrites.push((
                 OrderKeyRewrite::ProjectedCol(cname.clone()),
@@ -114342,6 +114364,7 @@ fn try_vectorized_entity_rollup(
                     }
                 }
                 Expr::Literal(_)
+                | Expr::Ordinal(_)
                 | Expr::Matches(_)
                 | Expr::SimilarTo { .. }
                 | Expr::Trajectory(_)
@@ -116329,6 +116352,7 @@ fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
         | Expr::InSubquery { expr, .. }
         | Expr::NotInSubquery { expr, .. } => expr_needs_payload_hydration_inner(expr, legacy),
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Exists(_)
         | Expr::ScalarSubquery(_)
         | Expr::Trajectory(_)
@@ -116451,6 +116475,7 @@ pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
         | Expr::NotInSubquery { .. }
         | Expr::Exists(_)
         | Expr::ScalarSubquery(_)
+        | Expr::Ordinal(_)
         | Expr::JsonExtract { .. }
         | Expr::Window { .. }
         | Expr::Matches(_)
@@ -122073,7 +122098,7 @@ fn collect_and_validate_analysis_where(
     trajectory_patterns: &mut Vec<String>,
 ) -> Result<()> {
     match expr {
-        Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
         Expr::Function { args, .. } => {
             for a in args {
                 collect_and_validate_analysis_where(a, trajectory_patterns)?;
@@ -128352,9 +128377,9 @@ fn extract_canonical_rrf_args_key(stmt: &SelectStmt) -> Option<String> {
                 break;
             }
         }
-    } else if let Some(Expr::Literal(Literal::Int(ord))) = target_expr
+    } else if let Some(Expr::Ordinal(ord)) = target_expr
         && *ord >= 1
-        && let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get((*ord - 1) as usize)
+        && let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1)
     {
         target_expr = Some(expr);
     } else if target_expr.is_none() {
@@ -145509,6 +145534,85 @@ mod tests {
         assert!(
             mixed_rn2.iter().all(|r| !matches!(r[1], JsonValue::Null)),
             "mixed short+long decimal segments must produce no NULLs"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_order_by_and_group_by_not_treated_as_ordinal() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_const_ord_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE items (name String, amount Int64) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query("INSERT INTO items VALUES ('a', 1), ('b', 100)")
+            .unwrap();
+
+        // 1. Constant column from a merged derived table must sort as constant 1, not column 1.
+        let r1 = db
+            .query("SELECT name, amount FROM (SELECT 1 AS prio, name, amount FROM items) s ORDER BY prio, amount DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r1.rows,
+            vec![vec![JsonValue::String("b".into()), JsonValue::Int(100)]],
+            "merged derived constant prio=1 must not be treated as ORDER BY column 1"
+        );
+
+        // 2. Constant CASE / arithmetic / parenthesized literals must sort as constants, not ordinals.
+        for sql in [
+            "SELECT name, amount FROM items ORDER BY CASE WHEN 'x' = 'x' THEN 1 ELSE 0 END, amount DESC LIMIT 1",
+            "SELECT name, amount FROM items ORDER BY 1 + 0, amount DESC LIMIT 1",
+            "SELECT name, amount FROM items ORDER BY (1), amount DESC LIMIT 1",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(
+                r.rows,
+                vec![vec![JsonValue::String("b".into()), JsonValue::Int(100)]],
+                "constant ORDER BY expression must not be treated as column position: {sql}"
+            );
+        }
+
+        // 3. Merged derived constant and folded CASE in GROUP BY must group all rows together.
+        for sql in [
+            "SELECT count(*) FROM (SELECT 1 AS prio, name FROM items) s GROUP BY prio",
+            "SELECT count(*) FROM items GROUP BY CASE WHEN 'x' = 'x' THEN 1 ELSE 0 END",
+            "SELECT count(*) FROM items GROUP BY (1)",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(
+                r.rows,
+                vec![vec![JsonValue::Int(2)]],
+                "constant GROUP BY expression must not be treated as column position: {sql}"
+            );
+        }
+
+        // Positive controls: explicit written ordinals ORDER BY 1 and GROUP BY 1 still work.
+        let ctrl_ord = db
+            .query("SELECT name, amount FROM items ORDER BY 1, amount DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            ctrl_ord.rows,
+            vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+            "written ordinal ORDER BY 1 must still sort by output column 1"
+        );
+        let ctrl_grp = db
+            .query("SELECT name, count(*) FROM items GROUP BY 1 ORDER BY 1")
+            .unwrap();
+        assert_eq!(
+            ctrl_grp.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1)],
+            ],
+            "written ordinal GROUP BY 1 must still group by output column 1"
         );
 
         drop(db);

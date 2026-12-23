@@ -270,6 +270,7 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, bool)>) {
             }
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)

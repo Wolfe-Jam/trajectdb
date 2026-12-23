@@ -15566,7 +15566,7 @@ fn validate_ttl_where_expr_ast(
                 validate_ttl_where_expr_ast(e, schema, bound_params, out_cols)?;
             }
         }
-        Expr::Window { .. } => {
+        Expr::Ordinal(_) | Expr::Window { .. } => {
             return Err(DbError::InvalidArgument(
                 "TTL DELETE WHERE clause does not support window functions".into(),
             ));
