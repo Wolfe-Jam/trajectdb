@@ -22105,9 +22105,23 @@ fn extract_ct_literal_json(expr: &Expr) -> Option<JsonValue> {
     }
 }
 
-fn resolve_custom_pred_col<'a>(
+fn collect_select_alias_names(projections: &[SelectItem]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for p in projections {
+        if let SelectItem::Expr {
+            alias: Some(al), ..
+        } = p
+        {
+            out.insert(al.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn resolve_custom_pred_col_with_aliases<'a>(
     raw_col: &str,
     schema: &'a CustomTableSchema,
+    blocked_extra_aliases: Option<&HashSet<String>>,
 ) -> Option<(String, Option<&'a CustomColType>, bool)> {
     if let Some(col_def) = schema
         .columns
@@ -22121,9 +22135,19 @@ fn resolve_custom_pred_col<'a>(
         ));
     }
     if schema.allow_extra_columns {
+        if blocked_extra_aliases.is_some_and(|s| s.contains(&raw_col.to_ascii_lowercase())) {
+            return None;
+        }
         return Some((raw_col.to_string(), None, false));
     }
     None
+}
+
+fn resolve_custom_pred_col<'a>(
+    raw_col: &str,
+    schema: &'a CustomTableSchema,
+) -> Option<(String, Option<&'a CustomColType>, bool)> {
+    resolve_custom_pred_col_with_aliases(raw_col, schema, None)
 }
 
 fn push_ct_cmp_pred(
@@ -22355,14 +22379,36 @@ fn collect_custom_ct_predicates(
     schema: &CustomTableSchema,
     out: &mut Vec<CtColPred>,
 ) -> bool {
+    collect_custom_ct_predicates_with_aliases(expr, from_alias, schema, None, out)
+}
+
+fn collect_custom_ct_predicates_with_aliases(
+    expr: &Expr,
+    from_alias: Option<&str>,
+    schema: &CustomTableSchema,
+    blocked_extra_aliases: Option<&HashSet<String>>,
+    out: &mut Vec<CtColPred>,
+) -> bool {
     match expr {
         Expr::Binary {
             left,
             op: BinOp::And,
             right,
         } => {
-            let l_ok = collect_custom_ct_predicates(left, from_alias, schema, out);
-            let r_ok = collect_custom_ct_predicates(right, from_alias, schema, out);
+            let l_ok = collect_custom_ct_predicates_with_aliases(
+                left,
+                from_alias,
+                schema,
+                blocked_extra_aliases,
+                out,
+            );
+            let r_ok = collect_custom_ct_predicates_with_aliases(
+                right,
+                from_alias,
+                schema,
+                blocked_extra_aliases,
+                out,
+            );
             l_ok && r_ok
         }
         Expr::Binary {
@@ -22392,7 +22438,8 @@ fn collect_custom_ct_predicates(
                                 .and_then(|c| extract_ct_literal_json(left).map(|v| (c, v)))
                         });
                     if let Some((raw_c, val)) = pair
-                        && let Some(res) = resolve_custom_pred_col(&raw_c, schema)
+                        && let Some(res) =
+                            resolve_custom_pred_col_with_aliases(&raw_c, schema, blocked_extra_aliases)
                     {
                         if let Some((ref prev_c, _, _)) = same_col {
                             if !prev_c.eq_ignore_ascii_case(&res.0) {
@@ -22482,7 +22529,13 @@ fn collect_custom_ct_predicates(
             let mut all_exact = true;
             for b in branches {
                 let mut bp = Vec::new();
-                let exact = collect_custom_ct_predicates(b, from_alias, schema, &mut bp);
+                let exact = collect_custom_ct_predicates_with_aliases(
+                    b,
+                    from_alias,
+                    schema,
+                    blocked_extra_aliases,
+                    &mut bp,
+                );
                 if bp.is_empty() {
                     return false;
                 }
@@ -22510,7 +22563,9 @@ fn collect_custom_ct_predicates(
             if pattern.contains('\\') {
                 return false;
             }
-            let Some((col, col_ty, is_declared)) = resolve_custom_pred_col(&raw_col, schema) else {
+            let Some((col, col_ty, is_declared)) =
+                resolve_custom_pred_col_with_aliases(&raw_col, schema, blocked_extra_aliases)
+            else {
                 return false;
             };
             match col_ty {
@@ -22588,9 +22643,14 @@ fn collect_custom_ct_predicates(
                     right_col: rc,
                 });
                 true
-            } else if let Some((pred, is_declared)) =
-                extract_ct_position_substr_pred(left, *op, right, from_alias, schema)
-            {
+            } else if let Some((pred, is_declared)) = extract_ct_position_substr_pred(
+                left,
+                *op,
+                right,
+                from_alias,
+                schema,
+                blocked_extra_aliases,
+            ) {
                 out.push(pred);
                 is_declared
             } else {
@@ -22599,7 +22659,7 @@ fn collect_custom_ct_predicates(
         }
         Expr::Function { .. } => {
             if let Some((pred, is_declared)) =
-                extract_ct_text_pred(expr, from_alias, schema, false)
+                extract_ct_text_pred(expr, from_alias, schema, blocked_extra_aliases, false)
             {
                 out.push(pred);
                 is_declared
@@ -22610,7 +22670,7 @@ fn collect_custom_ct_predicates(
         Expr::Not(inner) => match inner.as_ref() {
             Expr::Function { .. } => {
                 if let Some((pred, is_declared)) =
-                    extract_ct_text_pred(inner, from_alias, schema, true)
+                    extract_ct_text_pred(inner, from_alias, schema, blocked_extra_aliases, true)
                 {
                     out.push(pred);
                     is_declared
@@ -22666,7 +22726,7 @@ fn collect_custom_ct_predicates(
                 } else {
                     BinOp::NotILike
                 };
-                collect_custom_ct_predicates(
+                collect_custom_ct_predicates_with_aliases(
                     &Expr::Binary {
                         left: left.clone(),
                         op: neg_op,
@@ -22674,6 +22734,7 @@ fn collect_custom_ct_predicates(
                     },
                     from_alias,
                     schema,
+                    blocked_extra_aliases,
                     out,
                 )
             }
@@ -22699,7 +22760,9 @@ fn collect_custom_ct_predicates(
         }
         Expr::InList { expr, list } => {
             if let Some(raw_col) = extract_simple_custom_col(expr, from_alias) {
-                let Some((col, col_ty, is_declared)) = resolve_custom_pred_col(&raw_col, schema) else {
+                let Some((col, col_ty, is_declared)) =
+                    resolve_custom_pred_col_with_aliases(&raw_col, schema, blocked_extra_aliases)
+                else {
                     return false;
                 };
                 if list.is_empty() {
@@ -22780,8 +22843,12 @@ fn collect_custom_ct_predicates(
                 && matches!(extract_ct_literal_json(&args[1]), Some(JsonValue::Int(1)))
                 && let Some(JsonValue::Int(len_i)) = extract_ct_literal_json(&args[2])
                 && len_i >= 1
-                && let Some((col, is_declared)) =
-                    resolve_custom_str_pred_col(&args[0], from_alias, schema)
+                && let Some((col, is_declared)) = resolve_custom_str_pred_col(
+                    &args[0],
+                    from_alias,
+                    schema,
+                    blocked_extra_aliases,
+                )
                 && is_declared
                 && !list.is_empty()
                 && list.len() <= 64
@@ -22816,7 +22883,9 @@ fn collect_custom_ct_predicates(
             let Some(raw_col) = extract_simple_custom_col(expr, from_alias) else {
                 return false;
             };
-            let Some((col, col_ty, is_declared)) = resolve_custom_pred_col(&raw_col, schema) else {
+            let Some((col, col_ty, is_declared)) =
+                resolve_custom_pred_col_with_aliases(&raw_col, schema, blocked_extra_aliases)
+            else {
                 return false;
             };
             if list.is_empty() {
@@ -22906,7 +22975,8 @@ fn collect_custom_ct_predicates(
             negated: true,
         } => {
             if let Some(raw_col) = extract_simple_custom_col(expr, from_alias)
-                && let Some((col, _, is_declared)) = resolve_custom_pred_col(&raw_col, schema)
+                && let Some((col, _, is_declared)) =
+                    resolve_custom_pred_col_with_aliases(&raw_col, schema, blocked_extra_aliases)
             {
                 out.push(CtColPred::IsNotNull(col));
                 is_declared
@@ -22918,17 +22988,32 @@ fn collect_custom_ct_predicates(
     }
 }
 
-fn extract_custom_ct_predicates(
+fn extract_custom_ct_predicates_with_aliases(
     where_clause: Option<&Expr>,
     from_alias: Option<&str>,
     schema: &CustomTableSchema,
+    blocked_extra_aliases: Option<&HashSet<String>>,
 ) -> (Vec<CtColPred>, bool) {
     let mut out = Vec::new();
     let Some(w) = where_clause else {
         return (out, true);
     };
-    let all_pushed = collect_custom_ct_predicates(w, from_alias, schema, &mut out);
+    let all_pushed = collect_custom_ct_predicates_with_aliases(
+        w,
+        from_alias,
+        schema,
+        blocked_extra_aliases,
+        &mut out,
+    );
     (out, all_pushed)
+}
+
+fn extract_custom_ct_predicates(
+    where_clause: Option<&Expr>,
+    from_alias: Option<&str>,
+    schema: &CustomTableSchema,
+) -> (Vec<CtColPred>, bool) {
+    extract_custom_ct_predicates_with_aliases(where_clause, from_alias, schema, None)
 }
 
 /// Same as [`extract_custom_ct_predicates`], plus pushes down decorrelator-generated
@@ -22965,11 +23050,37 @@ fn extract_custom_ct_predicates_with_extras(
     schema: &CustomTableSchema,
     extras: Option<&EvalContextExtras>,
 ) -> (Vec<CtColPred>, bool) {
+    extract_custom_ct_predicates_with_extras_and_aliases(
+        where_clause,
+        from_alias,
+        schema,
+        extras,
+        None,
+    )
+}
+
+fn extract_custom_ct_predicates_with_extras_and_aliases(
+    where_clause: Option<&Expr>,
+    from_alias: Option<&str>,
+    schema: &CustomTableSchema,
+    extras: Option<&EvalContextExtras>,
+    blocked_extra_aliases: Option<&HashSet<String>>,
+) -> (Vec<CtColPred>, bool) {
     let Some(ex) = extras else {
-        return extract_custom_ct_predicates(where_clause, from_alias, schema);
+        return extract_custom_ct_predicates_with_aliases(
+            where_clause,
+            from_alias,
+            schema,
+            blocked_extra_aliases,
+        );
     };
     if ex.corr_int_sets.is_empty() {
-        return extract_custom_ct_predicates(where_clause, from_alias, schema);
+        return extract_custom_ct_predicates_with_aliases(
+            where_clause,
+            from_alias,
+            schema,
+            blocked_extra_aliases,
+        );
     }
     let Some(w) = where_clause else {
         return (Vec::new(), true);
@@ -22986,7 +23097,8 @@ fn extract_custom_ct_predicates_with_extras(
             && slot_id >= 0
             && let Some(set) = ex.corr_int_sets.get(slot_id as usize)
             && set.len() <= 2_000_000
-            && let Some((col, Some(col_ty), true)) = resolve_custom_pred_col(&raw_col, schema)
+            && let Some((col, Some(col_ty), true)) =
+                resolve_custom_pred_col_with_aliases(&raw_col, schema, blocked_extra_aliases)
             && matches!(
                 col_ty,
                 CustomColType::Int8
@@ -23003,7 +23115,13 @@ fn extract_custom_ct_predicates_with_extras(
             push_exact_int_set_pred(col, &keys, &mut out);
             continue;
         }
-        if !collect_custom_ct_predicates(&conj, from_alias, schema, &mut out) {
+        if !collect_custom_ct_predicates_with_aliases(
+            &conj,
+            from_alias,
+            schema,
+            blocked_extra_aliases,
+            &mut out,
+        ) {
             all_pushed = false;
         }
     }
@@ -23014,9 +23132,11 @@ fn resolve_custom_str_pred_col(
     expr: &Expr,
     from_alias: Option<&str>,
     schema: &CustomTableSchema,
+    blocked_extra_aliases: Option<&HashSet<String>>,
 ) -> Option<(String, bool)> {
     let raw_col = extract_simple_custom_col(expr, from_alias)?;
-    let (col, col_ty, is_declared) = resolve_custom_pred_col(&raw_col, schema)?;
+    let (col, col_ty, is_declared) =
+        resolve_custom_pred_col_with_aliases(&raw_col, schema, blocked_extra_aliases)?;
     match col_ty {
         Some(
             CustomColType::String
@@ -23069,6 +23189,7 @@ fn extract_ct_position_substr_pred(
     right: &Expr,
     from_alias: Option<&str>,
     schema: &CustomTableSchema,
+    blocked_extra_aliases: Option<&HashSet<String>>,
 ) -> Option<(CtColPred, bool)> {
     let (pos_fn, zero_cmp) = match op {
         BinOp::Gt => (left, right),
@@ -23085,7 +23206,8 @@ fn extract_ct_position_substr_pred(
         return None;
     }
     let col_expr = unwrap_lower_col_expr(&args[0])?;
-    let (col, is_declared) = resolve_custom_str_pred_col(col_expr, from_alias, schema)?;
+    let (col, is_declared) =
+        resolve_custom_str_pred_col(col_expr, from_alias, schema, blocked_extra_aliases)?;
     let JsonValue::String(lit) = extract_ct_literal_json(&args[1])? else {
         return None;
     };
@@ -23121,6 +23243,7 @@ fn extract_ct_text_pred(
     expr: &Expr,
     from_alias: Option<&str>,
     schema: &CustomTableSchema,
+    blocked_extra_aliases: Option<&HashSet<String>>,
     negated: bool,
 ) -> Option<(CtColPred, bool)> {
     use crate::storage::custom_tables::CtTextPred;
@@ -23129,7 +23252,8 @@ fn extract_ct_text_pred(
     };
     match name.as_str() {
         "HASTOKEN" if args.len() == 2 => {
-            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
             let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
@@ -23153,7 +23277,8 @@ fn extract_ct_text_pred(
             if args.len() == 2
                 && !crate::cluster::apply_level::hastoken_legacy_for_current_thread() =>
         {
-            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
             let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
@@ -23167,7 +23292,8 @@ fn extract_ct_text_pred(
             ))
         }
         "HASALLTOKENS" if args.len() == 2 => {
-            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
             let toks = extract_ct_literal_str_list(&args[1])?;
             Some((
                 CtColPred::Text {
@@ -23179,7 +23305,8 @@ fn extract_ct_text_pred(
             ))
         }
         "HASANYTOKENS" if args.len() == 2 => {
-            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
             let toks = extract_ct_literal_str_list(&args[1])?;
             Some((
                 CtColPred::Text {
@@ -23191,7 +23318,8 @@ fn extract_ct_text_pred(
             ))
         }
         "MATCHPHRASE" if args.len() == 2 => {
-            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
             let JsonValue::String(phrase) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
@@ -23206,7 +23334,8 @@ fn extract_ct_text_pred(
             ))
         }
         "MATCHPROXIMITY" if args.len() == 2 || args.len() == 3 => {
-            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(&args[0], from_alias, schema, blocked_extra_aliases)?;
             let JsonValue::String(phrase) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
@@ -23258,7 +23387,8 @@ fn extract_ct_text_pred(
                 }
             }
             let col_expr = unwrap_lower_col_expr(&tok_args[0])?;
-            let (col, is_declared) = resolve_custom_str_pred_col(col_expr, from_alias, schema)?;
+            let (col, is_declared) =
+                resolve_custom_str_pred_col(col_expr, from_alias, schema, blocked_extra_aliases)?;
             if negated {
                 fn col_type_is_nullable(ty: &CustomColType) -> bool {
                     match ty {
@@ -32160,6 +32290,7 @@ struct OuterScopeInfo {
     outer_join_nullable_aliases: HashSet<String>,
     all_inner_joins: bool,
     single_table_unaliased: bool,
+    select_aliases: HashSet<String>,
 }
 
 fn build_outer_scope_info(
@@ -32310,6 +32441,7 @@ fn build_outer_scope_info(
         }
     }
 
+    let select_aliases = collect_select_alias_names(&stmt.projections);
     OuterScopeInfo {
         aliases,
         unique_col_to_ref,
@@ -32318,6 +32450,7 @@ fn build_outer_scope_info(
         outer_join_nullable_aliases,
         all_inner_joins,
         single_table_unaliased,
+        select_aliases,
     }
 }
 
@@ -32576,8 +32709,14 @@ fn try_collect_selective_outer_int_keys(
     let Some(rw) = rel_where else {
         return Ok(None);
     };
-    let (preds, _all_pushed) =
-        extract_custom_ct_predicates_with_extras(Some(&rw), None, schema, ctx_extras);
+    let outer_aliases = (!outer.select_aliases.is_empty()).then_some(&outer.select_aliases);
+    let (preds, _all_pushed) = extract_custom_ct_predicates_with_extras_and_aliases(
+        Some(&rw),
+        None,
+        schema,
+        ctx_extras,
+        outer_aliases,
+    );
     if preds.is_empty() {
         return Ok(None);
     }
@@ -45639,12 +45778,15 @@ fn execute_select_leaf_inner(
                 // For join queries (all INNER/LEFT), extract necessary single-alias filters
                 // (including disjunctive OR branches) while keeping `all_where_pushed = false`
                 // so full post-join `WHERE` still evaluates afterward.
+                let select_aliases = collect_select_alias_names(&stmt.projections);
+                let select_aliases_opt = (!select_aliases.is_empty()).then_some(&select_aliases);
                 let (mut ct_preds, all_where_pushed) = if stmt.joins.is_empty() {
-                    extract_custom_ct_predicates_with_extras(
+                    extract_custom_ct_predicates_with_extras_and_aliases(
                         stmt.where_clause.as_ref(),
                         stmt.from_alias.as_deref(),
                         &schema,
                         ctx.extras.as_deref(),
+                        select_aliases_opt,
                     )
                 } else if stmt
                     .joins
@@ -45654,8 +45796,12 @@ fn execute_select_leaf_inner(
                     && let Some(left_where) =
                         extract_alias_only_where(stmt.where_clause.as_ref(), l_alias)
                 {
-                    let (preds, _) =
-                        extract_custom_ct_predicates(Some(&left_where), None, &schema);
+                    let (preds, _) = extract_custom_ct_predicates_with_aliases(
+                        Some(&left_where),
+                        None,
+                        &schema,
+                        select_aliases_opt,
+                    );
                     (preds, false)
                 } else {
                     (Vec::new(), false)
@@ -45860,11 +46006,12 @@ fn execute_select_leaf_inner(
                             &jshred,
                             &mut overlay_schema,
                         );
-                        let (jp, j_all) = extract_custom_ct_predicates_with_extras(
+                        let (jp, j_all) = extract_custom_ct_predicates_with_extras_and_aliases(
                             Some(&rw_where),
                             stmt.from_alias.as_deref(),
                             &overlay_schema,
                             ctx.extras.as_deref(),
+                            select_aliases_opt,
                         );
                         (Some(jp), j_all)
                     } else {
@@ -46051,11 +46198,12 @@ fn execute_select_leaf_inner(
                                 Some((sid as usize, kcols))
                             };
                             for conj in &conjs {
-                                if extract_custom_ct_predicates_with_extras(
+                                if extract_custom_ct_predicates_with_extras_and_aliases(
                                     Some(conj),
                                     stmt.from_alias.as_deref(),
                                     &schema,
                                     ctx.extras.as_deref(),
+                                    select_aliases_opt,
                                 )
                                 .1
                                 {
@@ -127680,8 +127828,14 @@ fn custom_table_explain_segment_counts(
         ));
         factor_common_or_conjuncts(folded)
     });
-    let (preds, _) =
-        extract_custom_ct_predicates(where_clause.as_ref(), sel.from_alias.as_deref(), &schema);
+    let sel_aliases = collect_select_alias_names(&sel.projections);
+    let sel_aliases_opt = (!sel_aliases.is_empty()).then_some(&sel_aliases);
+    let (preds, _) = extract_custom_ct_predicates_with_aliases(
+        where_clause.as_ref(),
+        sel.from_alias.as_deref(),
+        &schema,
+        sel_aliases_opt,
+    );
     db.custom_tables()
         .explain_segment_counts(&actual, &preds, sel.final_modifier)
         .ok()
