@@ -318,7 +318,7 @@ ORDER BY (model, ts);
 
 ## Check conversions on a small batch
 
-The following example demonstrates custom-table coercion, including an undeclared enum value, a large unsigned number, an invalid IP and UTC midnight in nanoseconds. In a production pipeline, validate before loading.
+The following example demonstrates custom-table coercion, including a numeric enum code, a large unsigned number, an invalid IP and UTC midnight in nanoseconds. In a production pipeline, validate before loading.
 
 <!-- test -->
 ```sql
@@ -327,9 +327,9 @@ CREATE TABLE conversion_sample (
     val UInt64, address IPv4, raw_midnight Date
 ) ENGINE = MergeTree() ORDER BY id;
 INSERT INTO conversion_sample VALUES
-    (1, 'unlisted', 1.239, 'yes', -1, 'invalid', toDate('2024-01-01T12:00:00Z')),
+    (1, 1, 1.239, 'yes', -1, 'invalid', toDate('2024-01-01T12:00:00Z')),
     (2, 'ok', 1.5, 'true', '18446744073709551615', '127.0.0.1', 19723);
--- expect [{"state":"unlisted","amount":1.24,"flag":false,"val":0,"address":"invalid","raw_midnight":1704067200000000000}]
+-- expect [{"state":"ok","amount":1.24,"flag":false,"val":0,"address":"invalid","raw_midnight":1704067200000000000}]
 SELECT state, amount, flag, val, address, raw_midnight FROM conversion_sample WHERE id = 1;
 -- expect [{"val":"18446744073709551615","flag":true}]
 SELECT val, flag FROM conversion_sample WHERE id = 2;
@@ -345,7 +345,7 @@ To defend against adversarial wire payloads, recursive wrapper types (`Nullable`
 
 ## Not supported
 
-A `Decimal` declaration does not provide exact accounting. `Enum` and IP types cannot replace input validation.
+A `Decimal` declaration does not provide exact accounting. IP types do not validate address syntax on write.
 
 ## Related Documentation
 

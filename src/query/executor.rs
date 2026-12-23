@@ -67302,7 +67302,7 @@ fn execute_aggregation(
             }
         }
         for ob in &stmt.order_by {
-            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_))))
+            if matches!(ob.expr, Some(Expr::Ordinal(_)))
                 || (!legacy_order_by_window_apply()
                     && ob.expr.as_ref().is_some_and(expr_contains_window))
             {
@@ -68048,7 +68048,7 @@ fn try_execute_spilled_aggregation(
 
     let mut extra_order_rewrites: Vec<(String, Expr)> = Vec::new();
     for ob in &stmt.order_by {
-        if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_)))) {
+        if matches!(ob.expr, Some(Expr::Ordinal(_))) {
             continue;
         }
         if columns.iter().any(|c| c == &ob.column)
@@ -93892,6 +93892,7 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     for ob in &stmt.order_by {
         let key_name = if let Some(ref e) = ob.expr {
             match e {
+                Expr::Ordinal(_) => return Ok(None),
                 Expr::Column(c) => c.clone(),
                 other => default_expr_name(other),
             }
@@ -95612,7 +95613,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let mut order_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
         let pos: Option<usize> = match ob.expr.as_ref() {
-            Some(Expr::Literal(_)) => {
+            Some(Expr::Literal(_) | Expr::Ordinal(_)) => {
                 // Positional ordinals (`ORDER BY 1`, `ORDER BY 2`) and constant keys route to the
                 // generic path so an ordinal never binds to a projected literal expression.
                 return Ok(None);
