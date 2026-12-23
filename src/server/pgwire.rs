@@ -7474,7 +7474,11 @@ fn exec_pg_sql(
         }
         db.savepoint_in(ctx.session_id, sp_name).map_err(|e| {
             *tx_state = PgTxState::Failed;
-            ("25P01".into(), e.to_string())
+            let code = match e {
+                crate::error::DbError::ResourceExhausted(_) => "54000",
+                _ => "25P01",
+            };
+            (code.into(), e.to_string())
         })?;
         return Ok(pg_command_ok("SAVEPOINT"));
     }
@@ -7494,34 +7498,26 @@ fn exec_pg_sql(
                 "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
             ));
         }
-        let target = sp_name.to_ascii_lowercase();
-        let released = {
-            let mut guard = db
-                .inner
-                .write()
-                .map_err(|e| ("XX000".into(), e.to_string()))?;
-            let Some(tx) = guard.active_txs.get_mut(ctx.session_id) else {
+        match db.release_savepoint_in(ctx.session_id, sp_name) {
+            Ok(()) => return Ok(pg_command_ok("RELEASE")),
+            Err(crate::error::DbError::NotFound(_)) => {
+                *tx_state = PgTxState::Failed;
+                return Err((
+                    "3B001".into(),
+                    format!("savepoint \"{sp_name}\" does not exist"),
+                ));
+            }
+            Err(crate::error::DbError::InvalidArgument(_)) => {
                 return Err((
                     "25P01".into(),
                     "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
                 ));
-            };
-            if let Some(pos) = tx.savepoints.iter().rposition(|(n, _, _, _)| n == &target) {
-                // Pop the named savepoint and any later nested savepoints while keeping staged writes.
-                tx.savepoints.truncate(pos);
-                true
-            } else {
-                false
             }
-        };
-        if !released {
-            *tx_state = PgTxState::Failed;
-            return Err((
-                "3B001".into(),
-                format!("savepoint \"{sp_name}\" does not exist"),
-            ));
+            Err(e) => {
+                *tx_state = PgTxState::Failed;
+                return Err(("XX000".into(), e.to_string()));
+            }
         }
-        return Ok(pg_command_ok("RELEASE"));
     }
 
     // A role change this session cannot apply is refused, never acknowledged without effect.
