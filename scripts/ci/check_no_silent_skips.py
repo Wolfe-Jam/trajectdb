@@ -13,9 +13,9 @@ stderr.
 It only finds tests that print a marker. A test that returns early without printing one is not
 detected here; the source lint in tests/no_silent_skip_lint.rs covers the known probe sites.
 
-Usage: check_no_silent_skips.py <junit.xml> [--min-testcases N]
+Usage: check_no_silent_skips.py <junit.xml> [<junit2.xml> ...] [--min-testcases N]
 Exit status: 0 clean, 1 a passing test printed a skip marker or the report is too small,
-2 the report is missing or unreadable.
+2 a report is missing or unreadable.
 """
 
 from __future__ import annotations
@@ -70,22 +70,30 @@ def scan(path: str) -> tuple[int, int, list[tuple[str, str]]]:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("junit", help="nextest JUnit report")
+    parser.add_argument("junit", nargs="+", help="one or more nextest JUnit reports")
     parser.add_argument(
         "--min-testcases",
         type=int,
         default=DEFAULT_MIN_TESTCASES,
-        help="fail when the report holds fewer test cases than this",
+        help="fail when the reports hold fewer combined test cases than this",
     )
     args = parser.parse_args(argv)
-    try:
-        total, passed, offenders = scan(args.junit)
-    except (OSError, ET.ParseError) as exc:
-        print(f"ERROR: cannot read JUnit report {args.junit}: {exc}", file=sys.stderr)
-        return 2
+    total = 0
+    passed = 0
+    offenders: list[tuple[str, str]] = []
+    for path in args.junit:
+        try:
+            file_total, file_passed, file_offenders = scan(path)
+        except (OSError, ET.ParseError) as exc:
+            print(f"ERROR: cannot read JUnit report {path}: {exc}", file=sys.stderr)
+            return 2
+        total += file_total
+        passed += file_passed
+        offenders.extend(file_offenders)
     if total < args.min_testcases:
+        subject = args.junit[0] if len(args.junit) == 1 else f"{len(args.junit)} JUnit reports"
         print(
-            f"ERROR: {args.junit} holds {total} test cases, fewer than --min-testcases "
+            f"ERROR: {subject} holds {total} test cases, fewer than --min-testcases "
             f"{args.min_testcases}; the run or the report is incomplete",
             file=sys.stderr,
         )
@@ -100,7 +108,8 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"OK: {total} test cases, {passed} passed, none printed a skip marker")
+    suffix = f" across {len(args.junit)} reports" if len(args.junit) > 1 else ""
+    print(f"OK: {total} test cases, {passed} passed, none printed a skip marker{suffix}")
     return 0
 
 

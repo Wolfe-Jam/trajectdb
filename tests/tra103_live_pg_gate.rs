@@ -201,10 +201,11 @@ fn ci_release_and_publish_workflows_all_call_the_rust_gate() {
             "{caller} must run the Rust gate with `{GATE_CALL}`"
         );
         assert!(
-            !text
-                .lines()
-                .any(|l| l.trim_start().starts_with("run: cargo nextest run")
-                    || (l.trim_start().starts_with("run: cargo test") && l.contains("--all-targets"))),
+            !text.lines().any(|l| {
+                let t = l.trim_start();
+                (t.starts_with("run: cargo nextest run") || t.starts_with("run: cargo test"))
+                    && (t.contains("--all-targets") || t.contains("--profile ci"))
+            }),
             "{caller} must not keep its own copy of the full-suite step; call rust-gate.yml"
         );
     }
@@ -338,6 +339,79 @@ fn rust_gate_sets_strict_skip_switches_and_scans_the_junit_report() {
         })
         .expect("rust-gate.yml must run scripts/ci/check_no_silent_skips.py on the JUnit report");
     assert!(scan_idx > run_idx, "the JUnit scan must run after the full suite");
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("scripts/ci/check_no_silent_skips.py")
+                && l.contains("shard-junits/*/junit.xml")
+                && l.contains("--min-testcases 6000")
+        }),
+        "rust-gate.yml must aggregate and verify all shard JUnit reports with --min-testcases 6000"
+    );
+
+    // Every `[[test]]` binary declared in Cargo.toml plus `--lib`, `--bins`, and `--examples`
+    // must be covered by `test-shards` so sharding can never silently drop a target.
+    let cargo_toml = read_repo_file("Cargo.toml");
+    let cargo_lines: Vec<&str> = cargo_toml.lines().collect();
+    let mut test_bins: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < cargo_lines.len() {
+        if cargo_lines[i].trim() == "[[test]]" {
+            let mut j = i + 1;
+            while j < cargo_lines.len() && !cargo_lines[j].trim_start().starts_with('[') {
+                if let Some(rest) = cargo_lines[j].trim().strip_prefix("name")
+                    && let Some(val) = rest.trim_start().strip_prefix('=')
+                {
+                    let name = val.trim().trim_matches('"').to_string();
+                    if !name.is_empty() {
+                        test_bins.push(name);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(
+        test_bins.len() >= 10,
+        "expected at least 10 [[test]] targets in Cargo.toml, found {}",
+        test_bins.len()
+    );
+    let is_job_header =
+        |l: &str| l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':');
+    let shard_job: Vec<&str> = lines
+        .iter()
+        .copied()
+        .skip_while(|l| l.trim_end() != "  test-shards:")
+        .skip(1)
+        .take_while(|l| !is_job_header(l))
+        .collect();
+    let shard_args: String = shard_job
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix("args:"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens: Vec<&str> = shard_args.split_whitespace().collect();
+    for required_flag in ["--lib", "--bins", "--examples"] {
+        assert!(
+            tokens.contains(&required_flag),
+            "rust-gate.yml test-shards must cover `{required_flag}`: {shard_args}"
+        );
+    }
+    let covered_tests: std::collections::BTreeSet<&str> = tokens
+        .windows(2)
+        .filter_map(|w| (w[0] == "--test").then_some(w[1]))
+        .collect();
+    let missing_tests: Vec<String> = test_bins
+        .into_iter()
+        .filter(|name| !covered_tests.contains(name.as_str()))
+        .collect();
+    assert!(
+        missing_tests.is_empty(),
+        "rust-gate.yml test-shards is missing Cargo.toml [[test]] target(s): {missing_tests:?}"
+    );
 
     let nextest = read_repo_file(".config/nextest.toml");
     assert!(

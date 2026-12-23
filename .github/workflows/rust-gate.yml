@@ -16,19 +16,18 @@ permissions:
   contents: read
 
 jobs:
-  rust-check-and-test:
-    name: Rust Clippy, Unit, DST & E2E Tests
+  clippy-and-docs:
+    name: Rust Clippy, Suite Check & Doctests
     runs-on: ubuntu-latest
-    # The limit bounds clippy, the test build with two compile jobs, the full suite with the live
-    # PostgreSQL tests, the mixed-version matrix, the doctests, the release build and the release
-    # latency gate.
-    timeout-minutes: 150
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+      CARGO_BUILD_JOBS: "2"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
@@ -36,9 +35,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
           sudo apt-get clean
           df -h /
-      - name: Add swap for the test build
-        # The runner (about 7.7 GiB RAM) is shut down with exit 143 while compiling the
-        # crate in test mode; extra swap and two build jobs keep the build alive.
+      - name: Add swap for the build
         run: |
           sudo swapoff -a || true
           sudo fallocate -l 8G /mnt/tdb-swapfile
@@ -52,6 +49,77 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-gate-dev
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+      - name: Verify all integration test files are registered in suites
+        run: python3 scripts/check_test_suites.py
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Rust Doctests
+        run: cargo test --locked --doc
+
+  test-shards:
+    name: Rust Tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lib-1
+            args: --lib --partition hash:1/2
+          - name: lib-2
+            args: --lib --partition hash:2/2
+          - name: platform-1
+            args: --test suite_platform --partition hash:1/3
+          - name: platform-2
+            args: --test suite_platform --partition hash:2/3
+          - name: platform-3
+            args: --test suite_platform --partition hash:3/3
+          - name: storage
+            args: --test suite_storage
+          - name: cluster
+            args: --test suite_cluster
+          - name: query
+            args: --test suite_query
+          - name: security
+            args: --test suite_security
+          - name: rls-scale
+            args: --test linked_span_rls_scale
+          - name: edge-bins-examples-standalone
+            args: --bins --examples --test suite_edge --test e2e_tra237_vector_budget --test e2e_tra337_matches_budget_alloc --test e2e_tra337_index_path_control_10k --test e2e_tra42_edge_checkpoint_dir_fsync --test e2e_tra96_ch_tcp_memory_bound --test fd_budget_low_nofile --test http_admission_burst --test open_file_limit_library --test rollup_record_memory_bound
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
+          sudo apt-get clean
+          df -h /
+      - name: Add swap for the test build
+        # The runner (about 7.7 GiB RAM) can hit OOM while compiling the crate in test mode;
+        # extra swap and two build jobs keep the build reliable.
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-gate-test
       - name: Install PostgreSQL 17 server & client and lld linker
         # docs/interfaces/cli-reference.md gives PostgreSQL 15-17 as the tested source range.
         # The image ships PostgreSQL 18 and its Ubuntu archive has no postgresql-17, so enable
@@ -89,9 +157,9 @@ jobs:
         run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
       - name: Flight SQL snapshot client imports from the pinned venv (pyarrow.flight + protobuf)
         # tests/e2e_tra269_flight_snapshots.rs runs tests/support/flight_snapshots.py with
-        # TRAJECTDB_TEST_PYTHON, which the full-suite step sets to this venv's python3, so the
-        # client uses the hash-pinned pyarrow and protobuf, not an unpinned uv environment. This
-        # step fails early when the venv cannot import what that client uses.
+        # TRAJECTDB_TEST_PYTHON, which the test step sets to this venv's python3, so the client
+        # uses the hash-pinned pyarrow and protobuf, not an unpinned uv environment. This step
+        # fails early when the venv cannot import what that client uses.
         run: |
           "$RUNNER_TEMP/tdb-test-venv/bin/python3" -c "from google.protobuf import any_pb2, descriptor_pb2, descriptor_pool, message_factory; import pyarrow.flight; message_factory.GetMessageClass"
       # Node.js 22.6+ and Go for the TypeScript and Go examples that
@@ -103,15 +171,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.24"
-      - name: Verify all integration test files are registered in suites
-        run: python3 scripts/check_test_suites.py
-      - name: Clippy (-D warnings)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Full Test Suite (Unit + DST + Fuzz + E2E)
+      - name: Sharded Test Suite (Unit + DST + Fuzz + E2E)
         # TDB_STRICT_SKIPS makes every require_or_skip site (tests/support/require.rs) panic
         # instead of skipping. The older per-capability switches stay set as well. The ci
         # profile (.config/nextest.toml) writes target/nextest/ci/junit.xml with the output of
-        # passing tests, which the next step scans.
+        # passing tests, which the next step and verify-junit-no-skips scan.
         env:
           TDB_STRICT_SKIPS: "1"
           TDB_REQUIRE_LIVE_PG: "1"
@@ -120,25 +184,82 @@ jobs:
           TRA23_PYTHON: ${{ runner.temp }}/tdb-test-venv/bin/python3
           TRAJECTDB_TEST_PYTHON: ${{ runner.temp }}/tdb-test-venv/bin/python3
           CARGO_BUILD_JOBS: "2"
-        run: cargo nextest run --locked --all-targets --no-fail-fast --profile ci
+          CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: cargo nextest run --locked ${{ matrix.args }} --no-fail-fast --profile ci
       - name: Fail if a passing test printed a skip marker
-        run: python3 scripts/ci/check_no_silent_skips.py target/nextest/ci/junit.xml --min-testcases 1500
+        run: python3 scripts/ci/check_no_silent_skips.py target/nextest/ci/junit.xml --min-testcases 1
       - name: Upload the nextest JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: rust-gate-junit
+          name: rust-gate-junit-${{ matrix.name }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
+
+  verify-junit-no-skips:
+    name: Verify All Shards JUnit (Zero Silent Skips)
+    needs: [test-shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download all shard JUnit reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rust-gate-junit-*
+          path: shard-junits
+      - name: Fail if any passing test across all shards printed a skip marker or total count is low
+        run: python3 scripts/ci/check_no_silent_skips.py shard-junits/*/junit.xml --min-testcases 6000
+
+  mixed-version-upgrade:
+    name: Mixed-Version Upgrade Matrix (v1.12.0 -> HEAD)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "64"
+      CARGO_BUILD_JOBS: "2"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
+          sudo apt-get clean
+          df -h /
+      - name: Add swap for the test build
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-gate-test
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Mixed-version upgrade matrix against the previous release (v1.12.0 linux-amd64 binary)
         # tests/e2e_mixed_version_matrix.rs starts Multi-Raft shards and a coordinator on the
         # previous release's trajectdb binary and upgrades them to the candidate built here. The
-        # test is #[ignore] in the full suite above, which has no previous binary. This step
-        # downloads the public release archive, checks it against its published .sha256, and runs
-        # only that test. TDB_REQUIRE_MIXED_VERSION makes a missing binary fail the step instead of
-        # skipping. It uses the default nextest profile, so the JUnit report above is not
-        # overwritten. Move PREVIOUS_TAG to the latest published release after each release.
+        # test is #[ignore] in the sharded suite, which has no previous binary. This step downloads
+        # the public release archive, checks it against its published .sha256, and runs only that
+        # test. TDB_REQUIRE_MIXED_VERSION makes a missing binary fail the step instead of skipping.
+        # Move PREVIOUS_TAG to the latest published release after each release.
         timeout-minutes: 45
         env:
           PREVIOUS_TAG: v1.12.0
@@ -159,20 +280,49 @@ jobs:
           "$prev_dir/trajectdb" --version
           export TRAJECTDB_MIXED_VERSION_PREVIOUS_BIN="$prev_dir/trajectdb"
           cargo nextest run --locked --test suite_cluster --no-fail-fast --run-ignored ignored-only -E 'test(=e2e_mixed_version_matrix::mixed_version_matrix_against_the_previous_release)'
-      - name: Rust Doctests
-        run: cargo test --locked --doc
-      - name: Free debug test binaries before release build
+
+  release-build-and-latency:
+    name: Release Build & Latency Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_BUILD_JOBS: "2"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Free runner disk space
         run: |
-          rm -rf target/debug
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
+          sudo apt-get clean
           df -h /
+      - name: Add swap for the release build
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-gate-release
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
       - name: Release Build
         run: cargo build --locked --release
       - name: Release Latency Gate (<5ms zero-overflow Pass-0 queries)
         run: |
           cargo test --locked --release --test suite_query e2e_v104_fulltext_and_trajectory_fast::
-      - name: Release OIDC first sign-in timing bounds (TRA-369)
-        # The growth and lock-hold bounds hold only in optimized builds, so the debug suite above
-        # checks just the structure. This reuses the release suite_query binary from the step
-        # above; one test thread keeps the timed loops from competing for cores.
+      - name: Release OIDC first sign-in timing bounds
+        # The growth and lock-hold bounds hold only in optimized builds, so the debug suite checks
+        # just the structure. This reuses the release suite_query binary from the step above; one
+        # test thread keeps the timed loops from competing for cores.
         run: |
           cargo test --locked --release --test suite_query e2e_tra369_oidc_onboarding_timing:: -- --test-threads=1 --nocapture
