@@ -66,6 +66,8 @@ const MAX_COMPACTION_EDGE_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMPACTED_TURN_HASHES: usize = 131_072;
 const MAX_COMPACTION_METADATA_ENTRIES: usize = 256;
 const MAX_COMPACTION_STRING_LEN: usize = 65_536;
+const MAX_COMPACTION_ID_LEN: usize = 512;
+const MAX_COMPACTION_INDEX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
@@ -2014,11 +2016,23 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge trace_id".into()))?
             .to_string();
+        if trace_id.len() > MAX_COMPACTION_ID_LEN {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge trace_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                trace_id.len()
+            )));
+        }
         let tenant_id = v
             .get("tenant_id")
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge tenant_id".into()))?
             .to_string();
+        if tenant_id.len() > MAX_COMPACTION_ID_LEN {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge tenant_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                tenant_id.len()
+            )));
+        }
         let compaction_seq = v
             .get("compaction_seq")
             .and_then(|x| x.as_u64())
@@ -2043,6 +2057,12 @@ impl CompactionEdge {
             .ok_or_else(|| {
                 DbError::InvalidArgument("missing compacted_turn_hashes array".into())
             })?;
+        if arr.len() > MAX_COMPACTED_TURN_HASHES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge compacted_turn_hashes {} exceeds cap {MAX_COMPACTED_TURN_HASHES}",
+                arr.len()
+            )));
+        }
         let mut compacted_turn_hashes = Vec::with_capacity(arr.len());
         for item in arr {
             let s = item.as_str().ok_or_else(|| {
@@ -2067,13 +2087,30 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .unwrap_or("sliding_summary")
             .to_string();
+        if strategy.len() > MAX_COMPACTION_ID_LEN {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge strategy length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                strategy.len()
+            )));
+        }
         let mut metadata = BTreeMap::new();
         if let Some(obj) = v.get("metadata").and_then(|x| x.as_object()) {
+            if obj.len() > MAX_COMPACTION_METADATA_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "CompactionEdge metadata count {} exceeds cap {MAX_COMPACTION_METADATA_ENTRIES}",
+                    obj.len()
+                )));
+            }
             for (k, val) in obj {
                 let s = match val {
                     JsonValue::String(s) => s.clone(),
                     other => other.to_canonical_string(),
                 };
+                if k.len() > MAX_COMPACTION_STRING_LEN || s.len() > MAX_COMPACTION_STRING_LEN {
+                    return Err(DbError::PayloadTooLarge(
+                        "CompactionEdge metadata entry exceeds string cap".into(),
+                    ));
+                }
                 metadata.insert(k.clone(), s);
             }
         }
@@ -2297,25 +2334,95 @@ fn encode_compaction_log_frame(
     Ok(frame)
 }
 
-#[derive(Default)]
 struct CompactionEdgeIndex {
     edges_by_id: HashMap<[u8; 32], CompactionEdge>,
-    by_trace: HashMap<String, Vec<[u8; 32]>>,
-    trace_owner_tenant: HashMap<String, String>,
-    trace_heads: HashMap<String, [u8; 32]>,
-    by_trace_summary: HashMap<(String, [u8; 32]), [u8; 32]>,
-    /// Tree/forest structural guard (RT4-P0-4): maps `(trace_id, compacted_hash) -> edge_id`
-    /// so no turn or summary node can be compacted by more than one edge in the same trace,
-    /// mathematically preventing exponential diamond-DAG blowups.
-    compacted_by_edge: HashMap<(String, [u8; 32]), [u8; 32]>,
-    by_trace_referenced: HashMap<String, HashSet<[u8; 32]>>,
-    summary_depth: HashMap<(String, [u8; 32]), usize>,
+    by_trace: HashMap<Arc<str>, Vec<[u8; 32]>>,
+    trace_owner_tenant: HashMap<Arc<str>, Arc<str>>,
+    trace_heads: HashMap<Arc<str>, [u8; 32]>,
+    by_trace_summary: HashMap<Arc<str>, HashMap<[u8; 32], [u8; 32]>>,
+    /// Maps `trace_id -> (compacted_hash -> edge_id)` using an interned `Arc<str>` trace key so
+    /// each compacted turn hash costs O(1) memory regardless of `trace_id` length.
+    compacted_by_edge: HashMap<Arc<str>, HashMap<[u8; 32], [u8; 32]>>,
+    by_trace_referenced: HashMap<Arc<str>, HashSet<[u8; 32]>>,
+    summary_depth: HashMap<Arc<str>, HashMap<[u8; 32], usize>>,
+    approx_mem_bytes: usize,
+    max_mem_bytes: usize,
+}
+
+impl Default for CompactionEdgeIndex {
+    fn default() -> Self {
+        Self {
+            edges_by_id: HashMap::new(),
+            by_trace: HashMap::new(),
+            trace_owner_tenant: HashMap::new(),
+            trace_heads: HashMap::new(),
+            by_trace_summary: HashMap::new(),
+            compacted_by_edge: HashMap::new(),
+            by_trace_referenced: HashMap::new(),
+            summary_depth: HashMap::new(),
+            approx_mem_bytes: 0,
+            max_mem_bytes: MAX_COMPACTION_INDEX_BYTES,
+        }
+    }
 }
 
 impl CompactionEdgeIndex {
+    fn intern_trace_id(&self, trace_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(trace_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(trace_id)
+        }
+    }
+
+    fn estimate_edge_mem_bytes(edge: &CompactionEdge, is_new_trace: bool) -> usize {
+        let meta_bytes: usize = edge
+            .metadata
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 64)
+            .sum();
+        let edge_bytes = 256usize
+            .saturating_add(edge.trace_id.len())
+            .saturating_add(edge.tenant_id.len())
+            .saturating_add(edge.strategy.len())
+            .saturating_add(meta_bytes)
+            // Vec<[u8; 32]> (32 B) + compacted_by_edge entry (~96 B) + by_trace_referenced (~48 B)
+            .saturating_add(edge.compacted_turn_hashes.len().saturating_mul(176));
+        if is_new_trace {
+            edge_bytes
+                .saturating_add(edge.trace_id.len())
+                .saturating_add(edge.tenant_id.len())
+                .saturating_add(512)
+        } else {
+            edge_bytes
+        }
+    }
+
+    pub(crate) fn recompute_approx_mem_bytes(&mut self) {
+        let mut total = 0usize;
+        for (trace, owner) in &self.trace_owner_tenant {
+            total = total
+                .saturating_add(trace.len())
+                .saturating_add(owner.len())
+                .saturating_add(512);
+        }
+        for edge in self.edges_by_id.values() {
+            total = total.saturating_add(Self::estimate_edge_mem_bytes(edge, false));
+        }
+        self.approx_mem_bytes = total;
+    }
+
     fn validate_and_insert_edge(
         &mut self,
+        edge: CompactionEdge,
+    ) -> Result<(CompactionEdge, bool)> {
+        self.validate_and_insert_edge_with_limits(edge, true)
+    }
+
+    fn validate_and_insert_edge_with_limits(
+        &mut self,
         mut edge: CompactionEdge,
+        enforce_new_write_caps: bool,
     ) -> Result<(CompactionEdge, bool)> {
         if edge.tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2327,13 +2434,18 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a CompactionEdge".into(),
             ));
         }
-        if edge.trace_id.len() > MAX_COMPACTION_STRING_LEN
-            || edge.tenant_id.len() > MAX_COMPACTION_STRING_LEN
-            || edge.strategy.len() > MAX_COMPACTION_STRING_LEN
+        let id_cap = if enforce_new_write_caps {
+            MAX_COMPACTION_ID_LEN
+        } else {
+            MAX_COMPACTION_STRING_LEN
+        };
+        if edge.trace_id.len() > id_cap
+            || edge.tenant_id.len() > id_cap
+            || edge.strategy.len() > id_cap
         {
-            return Err(DbError::PayloadTooLarge(
-                "CompactionEdge string field exceeds safety cap".into(),
-            ));
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge identifier field exceeds cap ({id_cap} bytes)"
+            )));
         }
         if edge.compacted_turn_hashes.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -2390,12 +2502,23 @@ impl CompactionEdgeIndex {
         }
 
         // Strict fail-closed tenant ownership check per trace.
-        if let Some(owner) = self.trace_owner_tenant.get(&edge.trace_id)
-            && owner != &edge.tenant_id
+        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
+        if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str())
+            && owner.as_ref() != edge.tenant_id.as_str()
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{}' belongs to another tenant; cross-tenant compaction write denied",
                 edge.trace_id
+            )));
+        }
+
+        let delta_mem = Self::estimate_edge_mem_bytes(&edge, is_new_trace);
+        if enforce_new_write_caps
+            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
             )));
         }
 
@@ -2406,6 +2529,7 @@ impl CompactionEdgeIndex {
                     .into(),
             ));
         }
+        let trace_compacted = self.compacted_by_edge.get(edge.trace_id.as_str());
         let mut seen_turns: HashSet<[u8; 32]> =
             HashSet::with_capacity(edge.compacted_turn_hashes.len());
         for &th in &edge.compacted_turn_hashes {
@@ -2425,7 +2549,7 @@ impl CompactionEdgeIndex {
                     "CompactionEdge compacted_turn_hashes contains duplicate turn hash".into(),
                 ));
             }
-            if let Some(prev_eid) = self.compacted_by_edge.get(&(edge.trace_id.clone(), th)) {
+            if let Some(prev_eid) = trace_compacted.and_then(|m| m.get(&th)) {
                 return Err(DbError::InvalidArgument(format!(
                     "diamond compaction edge rejected: turn/summary hash {} in trace '{}' was already compacted by edge {}",
                     hex_encode(&th),
@@ -2445,10 +2569,8 @@ impl CompactionEdgeIndex {
             ));
         }
 
-        if self
-            .by_trace_summary
-            .contains_key(&(edge.trace_id.clone(), edge.summary_node_hash))
-        {
+        let trace_summaries = self.by_trace_summary.get(edge.trace_id.as_str());
+        if trace_summaries.is_some_and(|m| m.contains_key(&edge.summary_node_hash)) {
             return Err(DbError::InvalidArgument(format!(
                 "duplicate summary_node_hash {} in trace '{}'",
                 hex_encode(&edge.summary_node_hash),
@@ -2456,7 +2578,7 @@ impl CompactionEdgeIndex {
             )));
         }
 
-        let existing_ids = self.by_trace.get(&edge.trace_id);
+        let existing_ids = self.by_trace.get(edge.trace_id.as_str());
         let existing_count = existing_ids.map_or(0, Vec::len);
         if existing_count >= MAX_COMPACTION_CHAIN_DEPTH {
             return Err(DbError::InvalidArgument(format!(
@@ -2478,30 +2600,27 @@ impl CompactionEdgeIndex {
         }
 
         // Fast-path chronological DAG validation vs full iterative Kahn cycle & depth verification.
-        let referenced = self.by_trace_referenced.get(&edge.trace_id);
+        let referenced = self.by_trace_referenced.get(edge.trace_id.as_str());
         let summary_unreferenced =
             referenced.is_none_or(|set| !set.contains(&edge.summary_node_hash));
         let post_unreferenced = match edge.post_compaction_first_hash {
             None => true,
             Some(p) => {
                 referenced.is_none_or(|set| !set.contains(&p))
-                    && !self
-                        .by_trace_summary
-                        .contains_key(&(edge.trace_id.clone(), p))
+                    && !trace_summaries.is_some_and(|m| m.contains_key(&p))
             }
         };
 
         let computed_depth = if summary_unreferenced && post_unreferenced {
             let mut max_child_depth = 0usize;
-            if let Some(&d) = self
-                .summary_depth
-                .get(&(edge.trace_id.clone(), edge.pre_compaction_head))
-            {
-                max_child_depth = max_child_depth.max(d);
-            }
-            for &th in &edge.compacted_turn_hashes {
-                if let Some(&d) = self.summary_depth.get(&(edge.trace_id.clone(), th)) {
+            if let Some(depths) = self.summary_depth.get(edge.trace_id.as_str()) {
+                if let Some(&d) = depths.get(&edge.pre_compaction_head) {
                     max_child_depth = max_child_depth.max(d);
+                }
+                for &th in &edge.compacted_turn_hashes {
+                    if let Some(&d) = depths.get(&th) {
+                        max_child_depth = max_child_depth.max(d);
+                    }
                 }
             }
             let d = max_child_depth.saturating_add(1);
@@ -2615,15 +2734,18 @@ impl CompactionEdgeIndex {
             None
         };
 
-        // Commit into in-memory indexes.
-        let trace_id = edge.trace_id.clone();
+        // Commit into in-memory indexes using one interned `Arc<str>` key per trace.
+        let trace_key = self.intern_trace_id(&edge.trace_id);
         let edge_id = edge.edge_id;
         let summary_hash = edge.summary_node_hash;
         self.trace_owner_tenant
-            .entry(trace_id.clone())
-            .or_insert_with(|| edge.tenant_id.clone());
+            .entry(Arc::clone(&trace_key))
+            .or_insert_with(|| Arc::<str>::from(edge.tenant_id.as_str()));
         {
-            let ref_set = self.by_trace_referenced.entry(trace_id.clone()).or_default();
+            let ref_set = self
+                .by_trace_referenced
+                .entry(Arc::clone(&trace_key))
+                .or_default();
             ref_set.insert(edge.pre_compaction_head);
             for &th in &edge.compacted_turn_hashes {
                 ref_set.insert(th);
@@ -2633,20 +2755,35 @@ impl CompactionEdgeIndex {
             }
         }
         self.by_trace_summary
-            .insert((trace_id.clone(), summary_hash), edge_id);
-        for &th in &edge.compacted_turn_hashes {
-            self.compacted_by_edge
-                .insert((trace_id.clone(), th), edge_id);
+            .entry(Arc::clone(&trace_key))
+            .or_default()
+            .insert(summary_hash, edge_id);
+        {
+            let compacted_map = self
+                .compacted_by_edge
+                .entry(Arc::clone(&trace_key))
+                .or_default();
+            compacted_map.reserve(edge.compacted_turn_hashes.len());
+            for &th in &edge.compacted_turn_hashes {
+                compacted_map.insert(th, edge_id);
+            }
         }
         if let Some(d) = computed_depth {
-            self.summary_depth.insert((trace_id.clone(), summary_hash), d);
+            self.summary_depth
+                .entry(Arc::clone(&trace_key))
+                .or_default()
+                .insert(summary_hash, d);
         } else if let Some(pairs) = updated_depths {
+            let depth_map = self
+                .summary_depth
+                .entry(Arc::clone(&trace_key))
+                .or_default();
             for (sh, d) in pairs {
-                self.summary_depth.insert((trace_id.clone(), sh), d);
+                depth_map.insert(sh, d);
             }
         }
         self.edges_by_id.insert(edge_id, edge.clone());
-        let trace_list = self.by_trace.entry(trace_id).or_default();
+        let trace_list = self.by_trace.entry(trace_key).or_default();
         trace_list.push(edge_id);
         trace_list.sort_by(|a, b| {
             let ea = &self.edges_by_id[a];
@@ -2656,11 +2793,22 @@ impl CompactionEdgeIndex {
                 .then_with(|| ea.timestamp_ns.cmp(&eb.timestamp_ns))
                 .then_with(|| ea.edge_id.cmp(&eb.edge_id))
         });
+        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
 
         Ok((edge, true))
     }
 
     fn set_trace_head(&mut self, trace_id: &str, tenant_id: &str, head: [u8; 32]) -> Result<()> {
+        self.set_trace_head_with_limits(trace_id, tenant_id, head, true)
+    }
+
+    fn set_trace_head_with_limits(
+        &mut self,
+        trace_id: &str,
+        tenant_id: &str,
+        head: [u8; 32],
+        enforce_new_write_caps: bool,
+    ) -> Result<()> {
         if tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
                 "tenant_id must not be empty when recording a trace head".into(),
@@ -2671,22 +2819,48 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a trace head".into(),
             ));
         }
+        let id_cap = if enforce_new_write_caps {
+            MAX_COMPACTION_ID_LEN
+        } else {
+            MAX_COMPACTION_STRING_LEN
+        };
+        if trace_id.len() > id_cap || tenant_id.len() > id_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "trace head identifier exceeds cap ({id_cap} bytes)"
+            )));
+        }
         if head == [0u8; 32] {
             return Err(DbError::InvalidArgument(
                 "trace head hash must not be zero".into(),
             ));
         }
+        let is_new_trace = !self.trace_owner_tenant.contains_key(trace_id);
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant head update denied"
             )));
         }
+        let delta_mem = if is_new_trace {
+            trace_id.len().saturating_add(tenant_id.len()).saturating_add(512)
+        } else {
+            0
+        };
+        if enforce_new_write_caps
+            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
+            )));
+        }
+        let trace_key = self.intern_trace_id(trace_id);
         self.trace_owner_tenant
-            .entry(trace_id.to_string())
-            .or_insert_with(|| tenant_id.to_string());
-        self.trace_heads.insert(trace_id.to_string(), head);
+            .entry(Arc::clone(&trace_key))
+            .or_insert_with(|| Arc::<str>::from(tenant_id));
+        self.trace_heads.insert(trace_key, head);
+        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
         Ok(())
     }
 
@@ -2697,7 +2871,7 @@ impl CompactionEdgeIndex {
             ));
         }
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant read denied"
@@ -2713,7 +2887,7 @@ impl CompactionEdgeIndex {
             ));
         }
         if let Some(owner) = self.trace_owner_tenant.get(trace_id)
-            && owner != tenant_id
+            && owner.as_ref() != tenant_id
         {
             return Err(DbError::PermissionDenied(format!(
                 "trace '{trace_id}' belongs to another tenant; cross-tenant compaction read denied"
@@ -2870,7 +3044,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log frame AAD edge_id mismatch".into(),
                     ));
                 }
-                let _ = index.validate_and_insert_edge(edge)?;
+                let _ = index.validate_and_insert_edge_with_limits(edge, false)?;
             }
             COMPACTION_KIND_TRACE_HEAD => {
                 let (trace_id, tenant_id, head) = decode_trace_head_binary(raw_slice)?;
@@ -2880,7 +3054,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log trace_head frame AAD mismatch".into(),
                     ));
                 }
-                index.set_trace_head(&trace_id, &tenant_id, head)?;
+                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false)?;
             }
             other => {
                 return Err(DbError::Corruption(format!(
@@ -2978,24 +3152,37 @@ fn load_compaction_edges_log(
 
 fn rollback_inserted_compaction_edge(idx: &mut CompactionEdgeIndex, edge: &CompactionEdge) {
     idx.edges_by_id.remove(&edge.edge_id);
-    idx.by_trace_summary
-        .remove(&(edge.trace_id.clone(), edge.summary_node_hash));
-    for &th in &edge.compacted_turn_hashes {
-        idx.compacted_by_edge
-            .remove(&(edge.trace_id.clone(), th));
+    if let Some(summaries) = idx.by_trace_summary.get_mut(edge.trace_id.as_str()) {
+        summaries.remove(&edge.summary_node_hash);
+        if summaries.is_empty() {
+            idx.by_trace_summary.remove(edge.trace_id.as_str());
+        }
     }
-    idx.summary_depth
-        .remove(&(edge.trace_id.clone(), edge.summary_node_hash));
-    if let Some(list) = idx.by_trace.get_mut(&edge.trace_id) {
+    if let Some(compacted) = idx.compacted_by_edge.get_mut(edge.trace_id.as_str()) {
+        for &th in &edge.compacted_turn_hashes {
+            compacted.remove(&th);
+        }
+        if compacted.is_empty() {
+            idx.compacted_by_edge.remove(edge.trace_id.as_str());
+        }
+    }
+    if let Some(depths) = idx.summary_depth.get_mut(edge.trace_id.as_str()) {
+        depths.remove(&edge.summary_node_hash);
+        if depths.is_empty() {
+            idx.summary_depth.remove(edge.trace_id.as_str());
+        }
+    }
+    if let Some(list) = idx.by_trace.get_mut(edge.trace_id.as_str()) {
         list.retain(|id| *id != edge.edge_id);
         if list.is_empty() {
-            idx.by_trace.remove(&edge.trace_id);
-            idx.by_trace_referenced.remove(&edge.trace_id);
-            if !idx.trace_heads.contains_key(&edge.trace_id) {
-                idx.trace_owner_tenant.remove(&edge.trace_id);
+            idx.by_trace.remove(edge.trace_id.as_str());
+            idx.by_trace_referenced.remove(edge.trace_id.as_str());
+            if !idx.trace_heads.contains_key(edge.trace_id.as_str()) {
+                idx.trace_owner_tenant.remove(edge.trace_id.as_str());
             }
         }
     }
+    idx.recompute_approx_mem_bytes();
 }
 
 #[derive(Debug, Default, Clone)]
@@ -7029,13 +7216,15 @@ impl MerkleDagStore {
             Ok(f) => f,
             Err(e) => {
                 if let Some(ph) = prev_head {
-                    idx.trace_heads.insert(trace_id.to_string(), ph);
+                    let tk = idx.intern_trace_id(trace_id);
+                    idx.trace_heads.insert(tk, ph);
                 } else {
                     idx.trace_heads.remove(trace_id);
                 }
                 if !had_owner {
                     idx.trace_owner_tenant.remove(trace_id);
                 }
+                idx.recompute_approx_mem_bytes();
                 return Err(e);
             }
         };
@@ -7044,13 +7233,15 @@ impl MerkleDagStore {
             let _ = self.compaction_log.set_len(orig_len);
             let _ = self.compaction_log.seek(SeekFrom::End(0));
             if let Some(ph) = prev_head {
-                idx.trace_heads.insert(trace_id.to_string(), ph);
+                let tk = idx.intern_trace_id(trace_id);
+                idx.trace_heads.insert(tk, ph);
             } else {
                 idx.trace_heads.remove(trace_id);
             }
             if !had_owner {
                 idx.trace_owner_tenant.remove(trace_id);
             }
+            idx.recompute_approx_mem_bytes();
             return Err(e.into());
         }
         self.compaction_log_dirty = true;
@@ -7589,7 +7780,7 @@ impl MerkleDagStore {
                 .filter_map(|(tid, head)| {
                     idx.trace_owner_tenant
                         .get(tid)
-                        .map(|tenant| (tid.clone(), tenant.clone(), *head))
+                        .map(|tenant| (tid.to_string(), tenant.to_string(), *head))
                 })
                 .collect();
             heads.sort_by(|a, b| a.0.cmp(&b.0));
@@ -12534,6 +12725,152 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tde-upgrade"))
             .collect();
         assert!(leftover.is_empty(), "staging dir was not cleaned up: {leftover:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_compaction_edge_oversized_trace_id_rejected_and_positive_control() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_merkle_compaction_cap_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut store = MerkleDagStore::open(&root).unwrap();
+
+        // Positive control: normal trace_id succeeds and survives reopen.
+        let valid_turns = vec![[0x11u8; 32], [0x22u8; 32]];
+        let valid_edge = CompactionEdge::new(
+            "trace-normal-001",
+            "tenant-a",
+            1,
+            [0x01u8; 32],
+            valid_turns,
+            [0x33u8; 32],
+            None,
+            100,
+            20,
+            1_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let stored = store.record_compaction_edge(valid_edge).unwrap();
+        assert_eq!(
+            store
+                .compaction_edges_for_trace("trace-normal-001", "tenant-a")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(stored.trace_id, "trace-normal-001");
+
+        // Oversized trace_id (65,536 bytes) with many turns must be rejected cleanly.
+        let mut many_turns = Vec::with_capacity(500);
+        for i in 0..500u32 {
+            let mut h = [0u8; 32];
+            h[0..4].copy_from_slice(&(i + 1).to_le_bytes());
+            h[31] = 0xAA;
+            many_turns.push(h);
+        }
+        let huge_trace = "t".repeat(65_536);
+        let oversized = CompactionEdge::new(
+            huge_trace.clone(),
+            "tenant-a",
+            1,
+            [0x44u8; 32],
+            many_turns.clone(),
+            [0x55u8; 32],
+            None,
+            5_000,
+            100,
+            2_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let json_val = oversized.to_json();
+        let json_res = CompactionEdge::from_json(&json_val);
+        assert!(
+            matches!(json_res, Err(DbError::PayloadTooLarge(_))),
+            "CompactionEdge::from_json must reject oversized trace_id with PayloadTooLarge, got {json_res:?}"
+        );
+        let rec_res = store.record_compaction_edge(oversized.clone());
+        assert!(
+            matches!(rec_res, Err(DbError::PayloadTooLarge(_))),
+            "record_compaction_edge must reject oversized trace_id with PayloadTooLarge, got {rec_res:?}"
+        );
+        let head_res = store.record_trace_head(&huge_trace, "tenant-a", [0x66u8; 32]);
+        assert!(
+            matches!(head_res, Err(DbError::PayloadTooLarge(_))),
+            "record_trace_head must reject oversized trace_id with PayloadTooLarge, got {head_res:?}"
+        );
+
+        // Pre-upgrade log replay with a legacy 65,536-byte trace_id and 500 turns must use
+        // O(1) trace_id storage via nested Arc<str> maps rather than copying trace_id per turn.
+        let raw_bin = oversized.encode_binary().unwrap();
+        let frame = encode_compaction_log_frame(
+            COMPACTION_KIND_EDGE,
+            &oversized.edge_id,
+            &raw_bin,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut legacy_idx = CompactionEdgeIndex::default();
+        let parsed = parse_compaction_edges_log_bytes(&frame, None, &mut legacy_idx).unwrap();
+        assert_eq!(parsed, frame.len());
+        assert_eq!(legacy_idx.compacted_by_edge.len(), 1);
+        assert_eq!(
+            legacy_idx
+                .compacted_by_edge
+                .get(huge_trace.as_str())
+                .map(HashMap::len),
+            Some(500)
+        );
+        assert!(
+            legacy_idx.approx_mem_bytes < 512 * 1024,
+            "nested trace index must keep memory bounded instead of cloning trace_id per turn (approx_mem_bytes={})",
+            legacy_idx.approx_mem_bytes
+        );
+
+        // Compaction index memory budget enforcement.
+        let mut bounded_idx = CompactionEdgeIndex {
+            max_mem_bytes: 2048,
+            ..Default::default()
+        };
+        let small_edge = CompactionEdge::new(
+            "trace-budget-ok",
+            "tenant-a",
+            1,
+            [0x71u8; 32],
+            vec![[0x72u8; 32]],
+            [0x73u8; 32],
+            None,
+            10,
+            5,
+            3_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        assert!(bounded_idx.validate_and_insert_edge(small_edge).is_ok());
+        let big_edge = CompactionEdge::new(
+            "trace-budget-over",
+            "tenant-a",
+            1,
+            [0x81u8; 32],
+            many_turns,
+            [0x82u8; 32],
+            None,
+            5_000,
+            100,
+            4_000,
+            "summary",
+            BTreeMap::new(),
+        );
+        let budget_res = bounded_idx.validate_and_insert_edge(big_edge);
+        assert!(
+            matches!(budget_res, Err(DbError::PayloadTooLarge(_))),
+            "index budget cap must reject writes exceeding max_mem_bytes, got {budget_res:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

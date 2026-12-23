@@ -24974,6 +24974,11 @@ fn handle_compaction_record(
         Err(e) => return db_err_to_http_resp(e),
     };
 
+    if let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
+        && tid.len() > 512
+    {
+        return HttpResponse::error_json(413, "trace_id exceeds 512 byte limit");
+    }
     if let Some(arr) = edge_src
         .get("compacted_turn_hashes")
         .and_then(|v| v.as_array())

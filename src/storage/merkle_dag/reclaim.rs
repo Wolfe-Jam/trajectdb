@@ -1716,7 +1716,7 @@ impl MerkleDagStore {
             let idx = self.compaction_edges.read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             roots.compaction(&idx, affected);
-            for trace in idx.trace_owner_tenant.keys().filter(|t| affected(t.as_str())) {
+            for trace in idx.trace_owner_tenant.keys().filter(|t| affected(t.as_ref())) {
                 let Some(gone) = exclusive.get(&TraceId::parse_lossless(trace).0) else {
                     continue;
                 };
@@ -1724,7 +1724,11 @@ impl MerkleDagStore {
                 if let Some(head) = idx.trace_heads.get(trace)
                     && !drop_ref(head)
                 {
-                    retained_heads.push((trace.clone(), idx.trace_owner_tenant[trace].clone(), *head));
+                    retained_heads.push((
+                        trace.to_string(),
+                        idx.trace_owner_tenant[trace].to_string(),
+                        *head,
+                    ));
                 }
                 for id in idx.by_trace.get(trace).into_iter().flatten() {
                     let e = &idx.edges_by_id[id];
@@ -1737,7 +1741,11 @@ impl MerkleDagStore {
                     }
                 }
             }
-            idx.trace_owner_tenant.keys().filter(|t| affected(t.as_str())).cloned().collect::<HashSet<_>>()
+            idx.trace_owner_tenant
+                .keys()
+                .filter(|t| affected(t.as_ref()))
+                .map(|t| t.to_string())
+                .collect::<HashSet<_>>()
         };
         let mut hashes = roots.expand(self)?;
         hashes.remove(&Hash256::ZERO);
@@ -1768,18 +1776,24 @@ impl MerkleDagStore {
                 let mut idx = self.compaction_edges.write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 idx.edges_by_id.retain(|_, e| !remove.contains(&e.trace_id));
-                idx.by_trace.retain(|t, _| !remove.contains(t));
-                idx.trace_owner_tenant.retain(|t, _| !remove.contains(t));
-                idx.trace_heads.retain(|t, _| !remove.contains(t));
-                idx.by_trace_summary.retain(|(t, _), _| !remove.contains(t));
-                idx.compacted_by_edge.retain(|(t, _), _| !remove.contains(t));
-                idx.by_trace_referenced.retain(|t, _| !remove.contains(t));
-                idx.summary_depth.retain(|(t, _), _| !remove.contains(t));
+                idx.by_trace.retain(|t, _| !remove.contains(t.as_ref()));
+                idx.trace_owner_tenant
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.trace_heads.retain(|t, _| !remove.contains(t.as_ref()));
+                idx.by_trace_summary
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.compacted_by_edge
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.by_trace_referenced
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.summary_depth
+                    .retain(|t, _| !remove.contains(t.as_ref()));
+                idx.recompute_approx_mem_bytes();
                 for edge in retained_edges {
-                    idx.validate_and_insert_edge(edge)?;
+                    idx.validate_and_insert_edge_with_limits(edge, false)?;
                 }
                 for (trace, tenant, head) in retained_heads {
-                    idx.set_trace_head(&trace, &tenant, head)?;
+                    idx.set_trace_head_with_limits(&trace, &tenant, head, false)?;
                 }
             }
             self.rewrite_compaction_edges_log_atomic()?;
