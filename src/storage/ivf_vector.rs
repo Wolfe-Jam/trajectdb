@@ -1119,8 +1119,8 @@ pub struct IvfVectorIndex {
     verified_exact_raw: RwLock<Vec<Option<(FileMetaStamp, u32)>>>,
     /// In-memory deletion tombstones (`[trace_id(16B) | span_id(8B)]` and `TraceId`) so GDPR
     /// deletes, LWW deletes, and `apply_remove_index_ids` immediately mask vectors from `.tivf` search.
-    deleted_ids: RwLock<HashSet<[u8; 24]>>,
-    deleted_traces: RwLock<HashSet<TraceId>>,
+    deleted_ids: RwLock<Arc<HashSet<[u8; 24]>>>,
+    deleted_traces: RwLock<Arc<HashSet<TraceId>>>,
     has_deleted: AtomicBool,
     /// `true` when in-place compaction without exact `TV01`/`SQ8` blocks shrank at least one
     /// cluster, leaving its stored centroid derived from pre-erasure vectors until rebuilt.
@@ -1975,8 +1975,8 @@ impl IvfVectorIndex {
                 false,
             ),
             verified_exact_raw: RwLock::new(vec![None; nlist]),
-            deleted_ids: RwLock::new(HashSet::new()),
-            deleted_traces: RwLock::new(HashSet::new()),
+            deleted_ids: RwLock::new(Arc::new(HashSet::new())),
+            deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
         })
@@ -2965,8 +2965,8 @@ impl IvfVectorIndex {
                 false,
             ),
             verified_exact_raw: RwLock::new(vec![None; parsed.nlist]),
-            deleted_ids: RwLock::new(HashSet::new()),
-            deleted_traces: RwLock::new(HashSet::new()),
+            deleted_ids: RwLock::new(Arc::new(HashSet::new())),
+            deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
         })
@@ -3080,8 +3080,8 @@ impl IvfVectorIndex {
                 true,
             ),
             verified_exact_raw: RwLock::new(vec![None; parsed.nlist]),
-            deleted_ids: RwLock::new(HashSet::new()),
-            deleted_traces: RwLock::new(HashSet::new()),
+            deleted_ids: RwLock::new(Arc::new(HashSet::new())),
+            deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
         })
@@ -3311,15 +3311,16 @@ impl IvfVectorIndex {
         }
         let mut added = 0usize;
         if let Ok(mut guard) = self.deleted_ids.write() {
+            let set = Arc::make_mut(&mut *guard);
             for &(tid, sid) in ids {
                 let mut key = [0u8; 24];
                 key[..16].copy_from_slice(&tid.0);
                 key[16..24].copy_from_slice(&sid.0);
-                if guard.insert(key) {
+                if set.insert(key) {
                     added += 1;
                 }
             }
-            if !guard.is_empty() {
+            if !set.is_empty() {
                 self.has_deleted.store(true, AtomicOrdering::Release);
             }
         }
@@ -3333,12 +3334,13 @@ impl IvfVectorIndex {
         }
         let mut added = 0usize;
         if let Ok(mut guard) = self.deleted_ids.write() {
+            let set = Arc::make_mut(&mut *guard);
             for &key in ids {
-                if guard.insert(key) {
+                if set.insert(key) {
                     added += 1;
                 }
             }
-            if !guard.is_empty() {
+            if !set.is_empty() {
                 self.has_deleted.store(true, AtomicOrdering::Release);
             }
         }
@@ -3352,12 +3354,13 @@ impl IvfVectorIndex {
         }
         let mut added = 0usize;
         if let Ok(mut guard) = self.deleted_traces.write() {
+            let set = Arc::make_mut(&mut *guard);
             for &tid in traces {
-                if guard.insert(tid) {
+                if set.insert(tid) {
                     added += 1;
                 }
             }
-            if !guard.is_empty() {
+            if !set.is_empty() {
                 self.has_deleted.store(true, AtomicOrdering::Release);
             }
         }
@@ -3401,12 +3404,12 @@ impl IvfVectorIndex {
         if !ids.is_empty()
             && let Ok(mut guard) = self.deleted_ids.write()
         {
-            guard.retain(|id| !ids.contains(id));
+            Arc::make_mut(&mut *guard).retain(|id| !ids.contains(id));
         }
         if !traces.is_empty()
             && let Ok(mut guard) = self.deleted_traces.write()
         {
-            guard.retain(|tid| !traces.contains(tid));
+            Arc::make_mut(&mut *guard).retain(|tid| !traces.contains(tid));
         }
     }
 
@@ -4026,12 +4029,12 @@ impl IvfVectorIndex {
             return Ok((Vec::new(), stats));
         }
         let deleted_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_ids.read().ok()
+            self.deleted_ids.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
         let deleted_traces_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_traces.read().ok()
+            self.deleted_traces.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
@@ -5078,12 +5081,12 @@ impl IvfVectorIndex {
             return Ok((Vec::new(), stats));
         }
         let deleted_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_ids.read().ok()
+            self.deleted_ids.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
         let deleted_traces_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_traces.read().ok()
+            self.deleted_traces.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
