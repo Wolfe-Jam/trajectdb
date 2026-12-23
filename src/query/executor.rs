@@ -4824,6 +4824,23 @@ fn enforce_statement_privileges(
             }
             return Ok(());
         }
+        Statement::Listen { .. } => {
+            if !role.can_admin {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+                )));
+            }
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            ) && db.role_is_rls_bound(&role.role_name)?
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied: LISTEN event stream is not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
+                    role.role_name
+                )));
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -145802,6 +145819,86 @@ mod tests {
         assert_eq!(
             ok_hour.rows,
             vec![vec![JsonValue::Int(4), JsonValue::String("04".into())]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_listen_refused_for_policy_bound_admin_role() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_listen_rls_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_a_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "unscoped_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_tenant_a".into(),
+            table_name: "*".into(),
+            role_name: "tenant_a_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "A".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        db.query("CREATE TRIGGER vt_notify ON voice_turns WHEN speaker = 'user' NOTIFY vchan")
+            .unwrap();
+        let mut turn = crate::multimodal::voice::VoiceTurn {
+            turn_id: "turn-b-1".into(),
+            session_id: "sess-b".into(),
+            user_id: "user-b".into(),
+            speaker: crate::multimodal::voice::VoiceSpeaker::User,
+            spoken_text: "tenant-b-transcript".into(),
+            ..Default::default()
+        };
+        turn.attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        db.put_voice_turn(turn).unwrap();
+
+        // Policy-bound admin must be refused for named channel, wildcard LISTEN, and EXPLAIN.
+        for sql in ["LISTEN vchan", "LISTEN '*'", "EXPLAIN LISTEN vchan"] {
+            let err = db
+                .query_as_role(sql, Some("tenant_a_admin"))
+                .expect_err(&format!("policy-bound admin must be refused `{sql}`"));
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied for `{sql}`, got {err:?}"
+            );
+        }
+
+        // Positive control: unscoped admin (without RLS policies) can still LISTEN and see event.
+        let ok = db
+            .query_as_role("LISTEN vchan", Some("unscoped_admin"))
+            .unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        assert!(
+            format!("{:?}", ok.rows[0]).contains("tenant-b-transcript"),
+            "unscoped admin must receive the trigger event"
         );
 
         drop(db);
