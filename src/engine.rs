@@ -6970,6 +6970,18 @@ impl TrajectDb {
                     // would wrongly wipe post-purge spans.
                     if entry.lsn > flushed_lsn {
                         let target = SpanUserMatch::purge(uid);
+                        if !read_only && !uid.is_empty() && branches.has_any_overlays() {
+                            let floor_cap = purge.floor.map(|f| f.min(i64::MAX as u64) as i64);
+                            let _ = erase_branch_overlays_for_user(
+                                &branches,
+                                &columnar,
+                                span_memtable.as_slice(),
+                                target,
+                                None,
+                                None,
+                                floor_cap,
+                            )?;
+                        }
                         columnar.purge_user_during_replay_with(target, entry.lsn, |s| {
                             let packed = pack_ivf_id(s.trace_id, s.span_id);
                             replayed_ivf_excluded_ids.insert(packed);
@@ -7101,6 +7113,10 @@ impl TrajectDb {
                             None,
                         )?;
                         if entry.lsn > flushed_lsn {
+                            if !read_only && purge.floor != Some(0) && branches.has_any_overlays() {
+                                let floor_cap = purge.floor.map(|f| f.min(i64::MAX as u64) as i64);
+                                let _ = branches.purge_trace_overlays(&tid, floor_cap)?;
+                            }
                             replayed_ivf_excluded_traces.insert(tid);
                             replayed_ivf_excluded_trace_lsns
                                 .entry(tid)
@@ -23211,7 +23227,24 @@ impl TrajectDb {
             include_trace_linked,
             extra_links,
         )?;
-        let mem_removed = db.span_memtable.retain_active(|s| !target.matches(s));
+        let (branch_spans_removed, branch_evals_removed) =
+            if include_trace_linked && self.branches.has_any_overlays() {
+                let mem_snap = db.span_memtable.snapshot_all();
+                erase_branch_overlays_for_user(
+                    &self.branches,
+                    &db.columnar,
+                    &mem_snap,
+                    target,
+                    merkle_links.as_ref(),
+                    Some(&ivf_excluded_ids),
+                    None,
+                )?
+            } else {
+                (0, 0)
+            };
+        let mem_removed =
+            db.span_memtable.retain_active(|s| !target.matches(s)) + branch_spans_removed;
+        lsm_deleted += branch_evals_removed;
         let (segs_rewritten, seg_removed) =
             soft_delete_user_segments_inner(&mut db, plan, |sid| {
                 self.branches.is_segment_pinned(sid)
@@ -24284,9 +24317,17 @@ impl TrajectDb {
             include_trace_linked,
             None,
         )?;
+        let (branch_spans_removed, branch_evals_removed) =
+            if snapshot_keys.is_none() && include_trace_linked && self.branches.has_any_overlays() {
+                self.branches.purge_trace_overlays(trace_id, None)?
+            } else {
+                (0, 0)
+            };
         let mem_removed = db
             .span_memtable
-            .retain_active_for_traces(&tset, |s| s.trace_id != *trace_id);
+            .retain_active_for_traces(&tset, |s| s.trace_id != *trace_id)
+            + branch_spans_removed;
+        lsm_deleted += branch_evals_removed;
         let (segs_rewritten, seg_removed) =
             soft_delete_traces_segments_inner(&mut db, &tset, |sid| {
                 self.branches.is_segment_pinned(sid)
@@ -29266,6 +29307,18 @@ impl TrajectDb {
                             include_trace_linked,
                             None,
                         )?;
+                        if !uid.is_empty() && self.branches.has_any_overlays() {
+                            let mem_snap = db.span_memtable.snapshot_all();
+                            let _ = erase_branch_overlays_for_user(
+                                &self.branches,
+                                &db.columnar,
+                                &mem_snap,
+                                span_target,
+                                None,
+                                Some(&replicated_ivf_excluded_ids),
+                                None,
+                            )?;
+                        }
                         db.span_memtable.retain_active(|s| !span_target.matches(s));
                         db.columnar.purge_user_during_replay_at_lsn(uid, wal_lsn)?;
                         let had_ext = !ext_tombstones.is_empty();
@@ -29325,6 +29378,9 @@ impl TrajectDb {
                             include_trace_linked,
                             None,
                         )?;
+                        if purge.floor != Some(0) && self.branches.has_any_overlays() {
+                            let _ = self.branches.purge_trace_overlays(&tid, None)?;
+                        }
                         let mut tset = HashSet::new();
                         tset.insert(tid);
                         db.span_memtable
@@ -44363,6 +44419,80 @@ fn load_trace_spans_from_stores(
 struct UserTraceLinks {
     exclusive_traces: HashSet<TraceId>,
     erased_spans: HashSet<(TraceId, SpanId)>,
+}
+
+/// Erase matching branch overlay spans and linked overlay evals across all branches while
+/// main spans are still intact so exclusive-trace checks preserve shared-trace evals.
+fn erase_branch_overlays_for_user(
+    branches: &BranchCatalog,
+    columnar: &ColumnarStore,
+    mem_spans: &[Arc<Span>],
+    target: SpanUserMatch<'_>,
+    precomputed: Option<&UserTraceLinks>,
+    erased_ids: Option<&HashSet<[u8; 24]>>,
+    max_updated_at_ns: Option<i64>,
+) -> Result<(usize, usize)> {
+    let mut exclusive_traces: HashSet<TraceId> = precomputed
+        .map(|l| l.exclusive_traces.clone())
+        .unwrap_or_default();
+    let mut erased_spans: HashSet<(TraceId, SpanId)> = precomputed
+        .map(|l| l.erased_spans.clone())
+        .unwrap_or_default();
+
+    if branches.has_any_overlay_evals() {
+        if precomputed.is_none() {
+            let mut local_ids: HashSet<[u8; 24]> = erased_ids.cloned().unwrap_or_default();
+            if erased_ids.is_none() {
+                for sp in mem_spans {
+                    if target.matches(sp) {
+                        local_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                    }
+                }
+                for seg in &columnar.segments {
+                    if !target.may_match(seg) {
+                        continue;
+                    }
+                    for sp in seg.read_all_spans()? {
+                        if target.matches(&sp) {
+                            local_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                        }
+                    }
+                }
+            }
+            let links = resolve_user_trace_links_from_stores(
+                columnar,
+                target,
+                &local_ids,
+                mem_spans,
+                false,
+                None,
+                None,
+            )?;
+            exclusive_traces.extend(links.exclusive_traces);
+            erased_spans.extend(links.erased_spans);
+        }
+        let mut branch_only_traces: HashSet<TraceId> = branches
+            .matching_overlay_span_traces(|sp| target.matches(sp))?
+            .into_iter()
+            .filter(|tid| !exclusive_traces.contains(tid))
+            .collect();
+        if !branch_only_traces.is_empty() {
+            retain_exclusive_user_traces_in_stores(
+                columnar,
+                target,
+                mem_spans,
+                &mut branch_only_traces,
+            )?;
+            exclusive_traces.extend(branch_only_traces);
+        }
+    }
+
+    branches.purge_user_overlays(
+        |sp| target.matches(sp),
+        &exclusive_traces,
+        &erased_spans,
+        max_updated_at_ns,
+    )
 }
 
 /// Resolve exclusive traces and erased `(trace_id, span_id)` pairs belonging to `target`
@@ -74583,6 +74713,214 @@ mod tests {
         assert!(db.get_trace_spans(&unprot_trace).unwrap().is_empty());
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erasure_removes_branch_overlay_spans_and_evals_preventing_merge_restoration() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_branch_overlay_erasure_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let now = now_unix_nanos();
+
+        let alice_tid = TraceId::new_random();
+        let alice_sid = SpanId::new_random();
+        let bob_tid = TraceId::new_random();
+        let bob_sid = SpanId::new_random();
+        let main_alice_tid = TraceId::new_random();
+        let purge_tid = TraceId::new_random();
+        let purge_sid = SpanId::new_random();
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_spans(vec![Span {
+                trace_id: main_alice_tid,
+                span_id: SpanId::new_random(),
+                name: "main_alice".into(),
+                user_id: "alice".into(),
+                output_text: "main alice output".into(),
+                start_ns: now,
+                end_ns: now + 1000,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+
+            db.query("CREATE BRANCH alt").unwrap();
+
+            let alice_span = Span {
+                trace_id: alice_tid,
+                span_id: alice_sid,
+                name: "branch_alice".into(),
+                user_id: "alice".into(),
+                output_text: "alice branch text".into(),
+                start_ns: now + 10,
+                end_ns: now + 1010,
+                ..Span::default()
+            };
+            let bob_span = Span {
+                trace_id: bob_tid,
+                span_id: bob_sid,
+                name: "branch_bob".into(),
+                user_id: "bob".into(),
+                output_text: "bob branch text".into(),
+                start_ns: now + 20,
+                end_ns: now + 1020,
+                ..Span::default()
+            };
+            let purge_span = Span {
+                trace_id: purge_tid,
+                span_id: purge_sid,
+                name: "branch_purge".into(),
+                user_id: "carol".into(),
+                output_text: "carol purge text".into(),
+                start_ns: now + 30,
+                end_ns: now + 1030,
+                ..Span::default()
+            };
+            db.write_spans_to_branch("alt", "default", vec![alice_span, bob_span, purge_span])
+                .unwrap();
+
+            let mk_eval = |id: &str, tid: TraceId, sid: Option<SpanId>, name: &str, rationale: &str| {
+                EvalScore {
+                    score_id: id.into(),
+                    trace_id: tid,
+                    span_id: sid,
+                    name: name.into(),
+                    value_num: Some(0.9),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Human,
+                    evaluator_version: "v1".into(),
+                    rationale: rationale.into(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: now,
+                    version_ns: now,
+                }
+            };
+            db.branches
+                .write_evals_to_branch(
+                    "alt",
+                    "default",
+                    vec![
+                        mk_eval("e_a_span", alice_tid, Some(alice_sid), "qa", "alice span note"),
+                        mk_eval("e_a_trace", alice_tid, None, "trace_qa", "alice trace note"),
+                        mk_eval("e_main_a", main_alice_tid, None, "main_qa", "main alice note"),
+                        mk_eval("e_bob", bob_tid, Some(bob_sid), "qa", "bob note"),
+                        mk_eval("e_purge", purge_tid, Some(purge_sid), "qa", "purge note"),
+                    ],
+                )
+                .unwrap();
+
+            // Positive control before erasure: branch reads see all overlay spans.
+            let pre_alice = db
+                .query("SELECT user_id, output_text FROM spans BRANCH 'alt' WHERE user_id = 'alice'")
+                .unwrap();
+            assert_eq!(pre_alice.rows.len(), 2);
+
+            // DELETE USER 'alice' must erase alice's overlay spans and overlay evals.
+            db.delete_user_data("alice").unwrap();
+            let post_alice = db
+                .query("SELECT user_id, output_text FROM spans BRANCH 'alt' WHERE user_id = 'alice'")
+                .unwrap();
+            assert_eq!(
+                post_alice.rows.len(),
+                0,
+                "branch overlay spans for erased user must not remain readable"
+            );
+            let branch_meta = db.branches.get_branch("alt", "default").unwrap();
+            assert!(
+                !branch_meta
+                    .overlay_evals
+                    .values()
+                    .any(|e| e.trace_id == alice_tid || e.trace_id == main_alice_tid),
+                "branch overlay evals linked to erased user must be removed"
+            );
+            assert!(
+                branch_meta
+                    .overlay_spans
+                    .values()
+                    .any(|s| s.user_id == "bob"),
+                "positive control: bob's branch overlay span must survive DELETE USER 'alice'"
+            );
+            assert!(
+                branch_meta
+                    .overlay_evals
+                    .values()
+                    .any(|e| e.trace_id == bob_tid),
+                "positive control: bob's branch overlay eval must survive DELETE USER 'alice'"
+            );
+
+            // PURGE TRACE must erase matching branch overlay spans and evals.
+            db.purge_trace(&purge_tid).unwrap();
+            let post_purge = db
+                .query(&format!(
+                    "SELECT user_id FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    purge_tid.to_hex()
+                ))
+                .unwrap();
+            assert_eq!(
+                post_purge.rows.len(),
+                0,
+                "branch overlay spans for purged trace must not remain readable"
+            );
+            let branch_meta2 = db.branches.get_branch("alt", "default").unwrap();
+            assert!(
+                !branch_meta2
+                    .overlay_evals
+                    .values()
+                    .any(|e| e.trace_id == purge_tid),
+                "branch overlay evals for purged trace must be removed"
+            );
+        }
+
+        // Reopen from disk to verify branch catalog persistence, then MERGE BRANCH alt INTO main.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let reopen_alice = db
+                .query("SELECT user_id FROM spans BRANCH 'alt' WHERE user_id = 'alice'")
+                .unwrap();
+            assert_eq!(
+                reopen_alice.rows.len(),
+                0,
+                "erased branch overlay spans must remain absent after restart"
+            );
+
+            db.query("MERGE BRANCH alt INTO main WITH CONFLICT SOURCE_WINS")
+                .unwrap();
+            let main_alice = db
+                .query("SELECT user_id FROM spans WHERE user_id = 'alice'")
+                .unwrap();
+            assert_eq!(
+                main_alice.rows.len(),
+                0,
+                "MERGE BRANCH must not restore erased user spans onto main"
+            );
+            let main_purge = db
+                .query(&format!(
+                    "SELECT user_id FROM spans WHERE trace_id = '{}'",
+                    purge_tid.to_hex()
+                ))
+                .unwrap();
+            assert_eq!(
+                main_purge.rows.len(),
+                0,
+                "MERGE BRANCH must not restore purged trace spans onto main"
+            );
+            let main_bob = db
+                .query("SELECT user_id FROM spans WHERE user_id = 'bob'")
+                .unwrap();
+            assert_eq!(
+                main_bob.rows.len(),
+                1,
+                "positive control: bob's surviving branch span must merge cleanly onto main"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
