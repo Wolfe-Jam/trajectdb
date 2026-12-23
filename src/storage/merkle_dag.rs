@@ -6523,9 +6523,21 @@ impl PendingRemoteMerkleBatch {
 
         let put_if_none_match_with_retry = |key: &str, data: &[u8]| -> Result<bool> {
             let mut last_err = None;
-            for _ in 0..3 {
+            for attempt in 0..3 {
                 match self.store.put_if_none_match(key, data) {
-                    Ok(created) => return Ok(created),
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {
+                        // If a prior attempt in this retry loop returned an ambiguous transport
+                        // error, the object may have committed before the HTTP 200 was lost.
+                        // Verify byte-for-byte before treating 412 as an external writer conflict.
+                        if attempt > 0
+                            && let Ok(existing) = self.store.get(key)
+                            && existing == data
+                        {
+                            return Ok(true);
+                        }
+                        return Ok(false);
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
