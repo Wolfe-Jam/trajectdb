@@ -40531,6 +40531,8 @@ impl TrajectDb {
                     );
                 });
         }
+        let use_builtin_span_hints =
+            is_plain_spans || sched.table_name.eq_ignore_ascii_case("spans");
         let report_res: Result<IcebergSnapshotReport> = if sched.use_object_store {
             let store = {
                 let db = self
@@ -40543,20 +40545,22 @@ impl TrajectDb {
                     )
                 })?
             };
-            crate::storage::iceberg::append_iceberg_v2_data_object_store(
+            crate::storage::iceberg::append_iceberg_v2_scheduled_object_store(
                 &store,
                 &sched.target,
                 &sched.table_name,
                 &res.columns,
                 &rows_to_export,
+                use_builtin_span_hints,
             )
         } else {
             let validated_dir = self.validate_local_admin_path(&sched.target, true)?;
-            crate::storage::iceberg::append_iceberg_v2_data_local(
+            crate::storage::iceberg::append_iceberg_v2_scheduled_local(
                 validated_dir.to_string_lossy().as_ref(),
                 &sched.table_name,
                 &res.columns,
                 &rows_to_export,
+                use_builtin_span_hints,
             )
         };
         match report_res {

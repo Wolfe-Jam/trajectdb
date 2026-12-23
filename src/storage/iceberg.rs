@@ -662,33 +662,258 @@ pub fn encode_equality_delete_parquet_bytes(
     Ok(out)
 }
 
+/// Declared Iceberg column kinds for canonical built-in `spans` columns so an all-empty or
+/// single-typed initial export tick does not freeze `tags`, `events`, or string attributes to an
+/// overly narrow inferred type.
+fn builtin_span_iceberg_col_kind(col: &str) -> Option<ArrowColKind> {
+    match col {
+        "tags" | "events" => Some(ArrowColKind::ListUtf8),
+        "embedding" => Some(ArrowColKind::ListFloat64),
+        "trace_id"
+        | "span_id"
+        | "parent_span_id"
+        | "user_id"
+        | "session_id"
+        | "conversation_id"
+        | "project_id"
+        | "org_id"
+        | "workspace_id"
+        | "environment"
+        | "prompt_name"
+        | "prompt_version"
+        | "trace_name"
+        | "agent_name"
+        | "name"
+        | "kind"
+        | "provider"
+        | "model"
+        | "tool_name"
+        | "status"
+        | "mcp_method"
+        | "mcp_resource_uri"
+        | "attributes"
+        | "input_text"
+        | "output_text"
+        | "tool_args"
+        | "tool_result"
+        | "experiment_id"
+        | "dataset_item_id"
+        | "service_name"
+        | "guardrail_policy" => Some(ArrowColKind::Utf8),
+        "start_ns"
+        | "end_ns"
+        | "input_tokens"
+        | "output_tokens"
+        | "cache_read_tokens"
+        | "cache_write_tokens"
+        | "reasoning_tokens"
+        | "context_depth"
+        | "total_tokens"
+        | "step_index" => Some(ArrowColKind::Int64),
+        "duration_ms" | "latency_ms" | "cost_usd" | "cost" => Some(ArrowColKind::Float64),
+        _ => None,
+    }
+}
+
+fn arrow_kind_to_iceberg_type_json(kind: ArrowColKind, existing_element_id: Option<i64>, last_id: &mut i64) -> JsonValue {
+    let primitive = match kind {
+        ArrowColKind::Int64 | ArrowColKind::ListInt64 => "long",
+        ArrowColKind::Float64 | ArrowColKind::ListFloat64 => "double",
+        ArrowColKind::Bool => "boolean",
+        ArrowColKind::Utf8 | ArrowColKind::ListUtf8 => "string",
+    };
+    let mut ty = JsonValue::String(primitive.into());
+    if matches!(
+        kind,
+        ArrowColKind::ListInt64 | ArrowColKind::ListFloat64 | ArrowColKind::ListUtf8
+    ) {
+        let eid = match existing_element_id {
+            Some(id) => id,
+            None => {
+                *last_id += 1;
+                *last_id
+            }
+        };
+        ty = JsonValue::Object(BTreeMap::from([
+            ("type".into(), JsonValue::String("list".into())),
+            ("element".into(), ty),
+            ("element-id".into(), JsonValue::Int(eid)),
+            ("element-required".into(), JsonValue::Bool(false)),
+        ]));
+    }
+    ty
+}
+
+fn widen_arrow_kind_for_value(kind: ArrowColKind, value: &JsonValue) -> ArrowColKind {
+    if fits_data_type(kind, value) {
+        return kind;
+    }
+    match kind {
+        ArrowColKind::Int64 => {
+            if fits_data_type(ArrowColKind::Float64, value) {
+                ArrowColKind::Float64
+            } else {
+                ArrowColKind::Utf8
+            }
+        }
+        ArrowColKind::Float64 | ArrowColKind::Bool => ArrowColKind::Utf8,
+        ArrowColKind::Utf8 => ArrowColKind::Utf8,
+        ArrowColKind::ListInt64 => {
+            if fits_data_type(ArrowColKind::ListFloat64, value) {
+                ArrowColKind::ListFloat64
+            } else if value.as_array().is_some() {
+                ArrowColKind::ListUtf8
+            } else {
+                ArrowColKind::Utf8
+            }
+        }
+        ArrowColKind::ListFloat64 => {
+            if value.as_array().is_some() {
+                ArrowColKind::ListUtf8
+            } else {
+                ArrowColKind::Utf8
+            }
+        }
+        ArrowColKind::ListUtf8 => ArrowColKind::Utf8,
+    }
+}
+
+fn parse_iceberg_field_kind(name: &str, field: &JsonValue) -> Result<(ArrowColKind, Option<i64>)> {
+    let ty = field
+        .get("type")
+        .ok_or_else(|| DbError::Corruption("Iceberg field missing type".into()))?;
+    let list = ty.get("type").and_then(JsonValue::as_str) == Some("list");
+    let element_id = if list {
+        ty.get("element-id").and_then(JsonValue::as_i64)
+    } else {
+        None
+    };
+    let primitive = if list {
+        ty.get("element").and_then(JsonValue::as_str)
+    } else {
+        ty.as_str()
+    };
+    let kind = match (list, primitive) {
+        (false, Some("long")) => ArrowColKind::Int64,
+        (false, Some("double")) => ArrowColKind::Float64,
+        (false, Some("boolean")) => ArrowColKind::Bool,
+        (false, Some("string")) => ArrowColKind::Utf8,
+        (true, Some("long")) => ArrowColKind::ListInt64,
+        (true, Some("double")) => ArrowColKind::ListFloat64,
+        (true, Some("string")) => ArrowColKind::ListUtf8,
+        _ => {
+            return Err(DbError::InvalidArgument(format!(
+                "unsupported Iceberg type for '{name}': {}",
+                ty.to_canonical_string()
+            )));
+        }
+    };
+    Ok((kind, element_id))
+}
+
+/// Widen the current Iceberg schema in `meta` when scheduled refresh rows contain a value whose
+/// type is strictly wider than the previously inferred column type (e.g. `long` -> `string` or
+/// `list<double>` -> `list<string>`). Preserves field IDs and element IDs and registers a new
+/// incremented `schema-id`.
+fn maybe_widen_schema_for_scheduled_rows(
+    meta: &mut JsonValue,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+) -> Result<bool> {
+    let schema = current_schema(meta)?.clone();
+    let fields = schema
+        .get("fields")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| DbError::Corruption("Iceberg schema missing fields".into()))?;
+    if fields.len() != columns.len() || rows.iter().any(|r| r.len() != columns.len()) {
+        return Ok(false);
+    }
+
+    let mut widened_fields = fields.to_vec();
+    let mut changed = false;
+    let mut last_id = meta
+        .get("last-column-id")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(fields.len() as i64);
+
+    for (idx, (name, field)) in columns.iter().zip(fields.iter()).enumerate() {
+        if field.get("name").and_then(JsonValue::as_str) != Some(name.as_str()) {
+            return Ok(false);
+        }
+        let (orig_kind, elem_id) = parse_iceberg_field_kind(name, field)?;
+        let mut cur_kind = orig_kind;
+        for r in rows {
+            cur_kind = widen_arrow_kind_for_value(cur_kind, &r[idx]);
+        }
+        if cur_kind != orig_kind {
+            let mut new_field = field
+                .as_object()
+                .cloned()
+                .ok_or_else(|| DbError::Corruption("Iceberg field is not a JSON object".into()))?;
+            new_field.insert(
+                "type".into(),
+                arrow_kind_to_iceberg_type_json(cur_kind, elem_id, &mut last_id),
+            );
+            widened_fields[idx] = JsonValue::Object(new_field);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let JsonValue::Object(meta_obj) = meta else {
+        return Err(DbError::Corruption(
+            "existing Iceberg metadata root is not a JSON object".into(),
+        ));
+    };
+    let mut schemas = meta_obj
+        .get("schemas")
+        .and_then(JsonValue::as_array)
+        .map(<[JsonValue]>::to_vec)
+        .unwrap_or_default();
+    let max_schema_id = schemas
+        .iter()
+        .filter_map(|s| s.get("schema-id").and_then(JsonValue::as_i64))
+        .max()
+        .unwrap_or(0);
+    let new_schema_id = max_schema_id.checked_add(1).ok_or_else(|| {
+        DbError::InvalidArgument("Iceberg schema-id overflow".into())
+    })?;
+    let new_schema = JsonValue::Object(BTreeMap::from([
+        ("type".into(), JsonValue::String("struct".into())),
+        ("schema-id".into(), JsonValue::Int(new_schema_id)),
+        ("fields".into(), JsonValue::Array(widened_fields)),
+    ]));
+    schemas.push(new_schema);
+    meta_obj.insert("schemas".into(), JsonValue::Array(schemas));
+    meta_obj.insert("current-schema-id".into(), JsonValue::Int(new_schema_id));
+    meta_obj.insert("last-column-id".into(), JsonValue::Int(last_id));
+    Ok(true)
+}
+
 /// Infer once, over the whole result. The first writer and appends both plan
 /// Parquet from this Iceberg schema, including optional list element IDs.
-fn new_data_schema(columns: &[String], rows: &[Vec<JsonValue>]) -> Result<(JsonValue, i64)> {
+fn new_data_schema(
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
+) -> Result<(JsonValue, i64)> {
     check_parquet_row_limit(rows, MAX_HTTP_EXPORT_ROWS)?;
     let mut last_id = columns.len() as i64;
     let mut fields = Vec::with_capacity(columns.len());
     for (idx, col) in columns.iter().enumerate() {
-        let kind = infer_arrow_col_kind(rows, idx);
-        let primitive = match kind {
-            ArrowColKind::Int64 | ArrowColKind::ListInt64 => "long",
-            ArrowColKind::Float64 | ArrowColKind::ListFloat64 => "double",
-            ArrowColKind::Bool => "boolean",
-            ArrowColKind::Utf8 | ArrowColKind::ListUtf8 => "string",
+        let inferred = infer_arrow_col_kind(rows, idx);
+        let kind = if use_builtin_span_hints {
+            match builtin_span_iceberg_col_kind(col) {
+                Some(hint) if rows.iter().all(|r| fits_data_type(hint, &r[idx])) => hint,
+                _ => inferred,
+            }
+        } else {
+            inferred
         };
-        let mut ty = JsonValue::String(primitive.into());
-        if matches!(
-            kind,
-            ArrowColKind::ListInt64 | ArrowColKind::ListFloat64 | ArrowColKind::ListUtf8
-        ) {
-            last_id += 1;
-            ty = JsonValue::Object(BTreeMap::from([
-                ("type".into(), JsonValue::String("list".into())),
-                ("element".into(), ty),
-                ("element-id".into(), JsonValue::Int(last_id)),
-                ("element-required".into(), JsonValue::Bool(false)),
-            ]));
-        }
+        let ty = arrow_kind_to_iceberg_type_json(kind, None, &mut last_id);
         fields.push(JsonValue::Object(BTreeMap::from([
             ("id".into(), JsonValue::Int((idx + 1) as i64)),
             ("name".into(), JsonValue::String(col.clone())),
@@ -1046,9 +1271,10 @@ fn create_iceberg_v2_local(
     table_name: &str,
     columns: &[String],
     rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
 ) -> Result<IcebergSnapshotReport> {
     let meta_dir = dir.join("metadata");
-    let (schema, last_column_id) = new_data_schema(columns, rows)?;
+    let (schema, last_column_id) = new_data_schema(columns, rows, use_builtin_span_hints)?;
     let pq_bytes = encode_iceberg_data(&schema, columns, rows)?;
 
     let now_ns = now_unix_nanos();
@@ -1117,8 +1343,9 @@ fn create_iceberg_v2_object_store(
     table_name: &str,
     columns: &[String],
     rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
 ) -> Result<IcebergSnapshotReport> {
-    let (schema, last_column_id) = new_data_schema(columns, rows)?;
+    let (schema, last_column_id) = new_data_schema(columns, rows, use_builtin_span_hints)?;
     let pq_bytes = encode_iceberg_data(&schema, columns, rows)?;
     let now_ns = now_unix_nanos();
     let ts_ms = (now_ns / 1_000_000) as i64;
@@ -1829,20 +2056,51 @@ pub fn append_iceberg_v2_data_local(
     columns: &[String],
     rows: &[Vec<JsonValue>],
 ) -> Result<IcebergSnapshotReport> {
+    append_iceberg_v2_data_local_impl(table_dir, table_name, columns, rows, false, false)
+}
+
+pub(crate) fn append_iceberg_v2_scheduled_local(
+    table_dir: impl AsRef<Path>,
+    table_name: &str,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
+) -> Result<IcebergSnapshotReport> {
+    append_iceberg_v2_data_local_impl(
+        table_dir,
+        table_name,
+        columns,
+        rows,
+        use_builtin_span_hints,
+        true,
+    )
+}
+
+fn append_iceberg_v2_data_local_impl(
+    table_dir: impl AsRef<Path>,
+    table_name: &str,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
+    widen_schema: bool,
+) -> Result<IcebergSnapshotReport> {
     let dir = &std::path::absolute(table_dir)?;
     let meta_dir = dir.join("metadata");
     ensure_non_symlink_dir(dir)?;
     ensure_non_symlink_dir(&dir.join("data"))?;
     ensure_non_symlink_dir(&meta_dir)?;
     let Some(prev_meta_path) = resolve_local_latest_metadata_path(&meta_dir)? else {
-        return create_iceberg_v2_local(dir, table_name, columns, rows);
+        return create_iceberg_v2_local(dir, table_name, columns, rows, use_builtin_span_hints);
     };
     let prev_meta_bytes = read_local_iceberg_artifact_bounded(
         &prev_meta_path.to_string_lossy(),
         dir,
         MAX_ICEBERG_ARTIFACT_READ_BYTES,
     )?;
-    let existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let mut existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    if widen_schema {
+        maybe_widen_schema_for_scheduled_rows(&mut existing_meta, columns, rows)?;
+    }
     let schema = current_schema(&existing_meta)?;
     let schema_json_str = schema.to_canonical_string();
 
@@ -2009,6 +2267,37 @@ pub fn append_iceberg_v2_data_object_store(
     columns: &[String],
     rows: &[Vec<JsonValue>],
 ) -> Result<IcebergSnapshotReport> {
+    append_iceberg_v2_data_object_store_impl(store, prefix, table_name, columns, rows, false, false)
+}
+
+pub(crate) fn append_iceberg_v2_scheduled_object_store(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    table_name: &str,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
+) -> Result<IcebergSnapshotReport> {
+    append_iceberg_v2_data_object_store_impl(
+        store,
+        prefix,
+        table_name,
+        columns,
+        rows,
+        use_builtin_span_hints,
+        true,
+    )
+}
+
+fn append_iceberg_v2_data_object_store_impl(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    table_name: &str,
+    columns: &[String],
+    rows: &[Vec<JsonValue>],
+    use_builtin_span_hints: bool,
+    widen_schema: bool,
+) -> Result<IcebergSnapshotReport> {
     let clean_prefix = prefix.trim_matches('/');
     let table_prefix = if clean_prefix.is_empty() {
         format!("iceberg/{table_name}")
@@ -2017,11 +2306,21 @@ pub fn append_iceberg_v2_data_object_store(
     };
     let hint_key = format!("{table_prefix}/metadata/version-hint.text");
     let Some(prev_meta_key) = resolve_object_store_latest_metadata_key(store, &table_prefix)? else {
-        return create_iceberg_v2_object_store(store, &table_prefix, table_name, columns, rows);
+        return create_iceberg_v2_object_store(
+            store,
+            &table_prefix,
+            table_name,
+            columns,
+            rows,
+            use_builtin_span_hints,
+        );
     };
     let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
-    let existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let mut existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
     let location = existing_store_location(store, &table_prefix, &existing_meta)?;
+    if widen_schema {
+        maybe_widen_schema_for_scheduled_rows(&mut existing_meta, columns, rows)?;
+    }
     let schema = current_schema(&existing_meta)?;
     let schema_json_str = schema.to_canonical_string();
 
