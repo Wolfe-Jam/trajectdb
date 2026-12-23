@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use crate::codec::base64::{hex_decode, hex_encode};
@@ -6189,6 +6189,7 @@ pub struct PendingRemoteMerkleBatch {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     first_pack_id: u32,
+    pack_id_initialized: bool,
     solid_blocks: Vec<PendingRemoteSolidBlock>,
     chunks: Vec<(Hash256, Vec<u8>)>,
     dags: Vec<(Hash256, [u8; 109])>,
@@ -6210,10 +6211,29 @@ pub struct UploadedRemoteMerkleBatch {
     pub packs_uploaded: usize,
     pub puts_issued: usize,
     next_pack_id: u32,
+    pack_id_initialized: bool,
     pub_pack_id: u32,
     pub_pack_offset: u64,
     pub_dag_offset: u64,
     loaded_packs: Vec<DecodedRemotePack>,
+}
+
+fn discover_max_remote_pack_id(
+    store: &dyn ObjectStore,
+    prefix: &str,
+) -> Result<(u32, Vec<(u32, String)>)> {
+    let keys = store.list(&format!("{prefix}/merkle/packs/"))?;
+    let mut max_id = 0u32;
+    let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
+    for k in keys {
+        if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
+            max_id = max_id.max(pid);
+            existing_tidx_keys.push((pid, k));
+        } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
+            max_id = max_id.max(pid);
+        }
+    }
+    Ok((max_id, existing_tidx_keys))
 }
 
 impl PendingRemoteMerkleBatch {
@@ -6228,11 +6248,24 @@ impl PendingRemoteMerkleBatch {
                 packs_uploaded: 0,
                 puts_issued: 0,
                 next_pack_id: self.first_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
                 pub_pack_id: self.pub_pack_id,
                 pub_pack_offset: self.pub_pack_offset,
                 pub_dag_offset: self.pub_dag_offset,
                 loaded_packs: Vec::new(),
             });
+        }
+
+        // Refuse uploads until a remote pack-directory LIST has succeeded at least once so
+        // restarts never allocate an already-occupied pack ID.
+        if !self.pack_id_initialized {
+            match discover_max_remote_pack_id(self.store.as_ref(), &self.prefix) {
+                Ok((max_id, _)) => {
+                    self.first_pack_id = self.first_pack_id.max(max_id.saturating_add(1));
+                    self.pack_id_initialized = true;
+                }
+                Err(e) => return Err(Box::new((e, self))),
+            }
         }
 
         // Deduplicate chunks (solid blocks first so they preserve cross-chunk Zstd compression!)
@@ -6265,6 +6298,28 @@ impl PendingRemoteMerkleBatch {
             raw_solid_blocks: Vec<PendingRemoteSolidBlock>,
             raw_chunks: Vec<(Hash256, Vec<u8>)>,
             raw_dags: Vec<(Hash256, [u8; 109])>,
+        }
+
+        impl BuiltPack {
+            fn rebind_pack_id(&mut self, new_pack_id: u32) {
+                self.pack_id = new_pack_id;
+                self.tpak_bytes[8..12].copy_from_slice(&new_pack_id.to_le_bytes());
+                let body_len = self.tpak_bytes.len() - 4;
+                let tpak_crc = crc32c(&self.tpak_bytes[..body_len]);
+                self.tpak_bytes[body_len..].copy_from_slice(&tpak_crc.to_le_bytes());
+                for (_, loc) in &mut self.chunk_locs {
+                    loc.pack_id = (loc.pack_id & SOLID_PACK_BIT) | new_pack_id;
+                }
+                for (_, loc) in &mut self.dag_locs {
+                    loc.pack_id = new_pack_id;
+                }
+                self.tidx_bytes = encode_remote_pack_tidx(
+                    new_pack_id,
+                    &self.chunk_locs,
+                    &self.dag_locs,
+                    &self.solid_locs,
+                );
+            }
         }
 
         let finalize_pack = |pack_id: u32,
@@ -6458,6 +6513,7 @@ impl PendingRemoteMerkleBatch {
                 packs_uploaded: 0,
                 puts_issued: 0,
                 next_pack_id: cur_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
                 pub_pack_id: self.pub_pack_id,
                 pub_pack_offset: self.pub_pack_offset,
                 pub_dag_offset: self.pub_dag_offset,
@@ -6465,32 +6521,62 @@ impl PendingRemoteMerkleBatch {
             });
         }
 
-        let put_with_retry = |key: &str, data: &[u8]| -> Result<()> {
+        let put_if_none_match_with_retry = |key: &str, data: &[u8]| -> Result<bool> {
             let mut last_err = None;
             for _ in 0..3 {
-                match self.store.put(key, data) {
-                    Ok(()) => return Ok(()),
+                match self.store.put_if_none_match(key, data) {
+                    Ok(created) => return Ok(created),
                     Err(e) => last_err = Some(e),
                 }
             }
             Err(last_err.unwrap())
         };
 
-        // Upload `.tpak` payload FIRST, then `.tidx` pack directory (up to 8 packs in parallel over
-        // pooled Keep-Alive TLS 1.3 connections!) so stateless readers NEVER see a dangling `.tidx`.
+        let next_available_id = AtomicU32::new(cur_pack_id);
+        let puts_issued_total = AtomicUsize::new(0);
+        const MAX_PACK_ID_CONFLICT_RETRIES: usize = 16;
+
+        let upload_one_pack = |pack: &mut BuiltPack| -> Result<()> {
+            for _attempt in 0..MAX_PACK_ID_CONFLICT_RETRIES {
+                let tpak_key = remote_pack_key(&self.prefix, pack.pack_id);
+                let tidx_key = remote_pack_tidx_key(&self.prefix, pack.pack_id);
+                puts_issued_total.fetch_add(1, Ordering::Relaxed);
+                let tpak_created = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
+                if tpak_created {
+                    puts_issued_total.fetch_add(1, Ordering::Relaxed);
+                    let tidx_created = put_if_none_match_with_retry(&tidx_key, &pack.tidx_bytes)?;
+                    if tidx_created {
+                        return Ok(());
+                    }
+                }
+                // Existing object at this pack ID: refresh the remote high-water mark and move
+                // to an unused pack ID without overwriting sealed packs.
+                let (max_id, _) = discover_max_remote_pack_id(self.store.as_ref(), &self.prefix)?;
+                let floor = max_id
+                    .max(pack.pack_id)
+                    .saturating_add(1);
+                next_available_id.fetch_max(floor, Ordering::AcqRel);
+                let new_id = next_available_id.fetch_add(1, Ordering::AcqRel);
+                pack.rebind_pack_id(new_id);
+            }
+            Err(DbError::Storage(format!(
+                "remote merkle pack upload exceeded {MAX_PACK_ID_CONFLICT_RETRIES} pack ID conflict retries"
+            )))
+        };
+
+        // Upload `.tpak` payload FIRST, then `.tidx` pack directory using conditional
+        // `put_if_none_match` (up to 8 packs in parallel) so readers never see a dangling `.tidx`
+        // and sealed remote packs are never overwritten.
         let pack_count = packs.len();
+        let pack_slots: Vec<Mutex<BuiltPack>> = packs.into_iter().map(Mutex::new).collect();
         let uploaded_flags: Vec<AtomicBool> =
             (0..pack_count).map(|_| AtomicBool::new(false)).collect();
         let first_err: Mutex<Option<DbError>> = Mutex::new(None);
         let cancel = AtomicBool::new(false);
 
         if pack_count == 1 {
-            let p = &packs[0];
-            let tpak_key = remote_pack_key(&self.prefix, p.pack_id);
-            let tidx_key = remote_pack_tidx_key(&self.prefix, p.pack_id);
-            match put_with_retry(&tpak_key, &p.tpak_bytes)
-                .and_then(|()| put_with_retry(&tidx_key, &p.tidx_bytes))
-            {
+            let mut p = pack_slots[0].lock().unwrap();
+            match upload_one_pack(&mut p) {
                 Ok(()) => uploaded_flags[0].store(true, Ordering::Release),
                 Err(e) => {
                     *first_err.lock().unwrap() = Some(e);
@@ -6501,28 +6587,23 @@ impl PendingRemoteMerkleBatch {
             let next_idx = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..concurrency {
-                    let packs_ref = &packs;
+                    let slots_ref = &pack_slots;
                     let flags_ref = &uploaded_flags;
                     let next_ref = &next_idx;
                     let cancel_ref = &cancel;
                     let err_ref = &first_err;
-                    let prefix_ref = &self.prefix;
-                    let put_fn = &put_with_retry;
+                    let upload_fn = &upload_one_pack;
                     scope.spawn(move || {
                         loop {
                             if cancel_ref.load(Ordering::Acquire) {
                                 break;
                             }
                             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= packs_ref.len() {
+                            if idx >= slots_ref.len() {
                                 break;
                             }
-                            let p = &packs_ref[idx];
-                            let tpak_key = remote_pack_key(prefix_ref, p.pack_id);
-                            let tidx_key = remote_pack_tidx_key(prefix_ref, p.pack_id);
-                            match put_fn(&tpak_key, &p.tpak_bytes)
-                                .and_then(|()| put_fn(&tidx_key, &p.tidx_bytes))
-                            {
+                            let mut p = slots_ref[idx].lock().unwrap();
+                            match upload_fn(&mut p) {
                                 Ok(()) => flags_ref[idx].store(true, Ordering::Release),
                                 Err(e) => {
                                     cancel_ref.store(true, Ordering::Release);
@@ -6539,6 +6620,11 @@ impl PendingRemoteMerkleBatch {
                 }
             });
         }
+
+        let packs: Vec<BuiltPack> = pack_slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
 
         if let Some(e) = first_err.into_inner().ok().flatten() {
             let mut rem_solids = Vec::new();
@@ -6566,12 +6652,13 @@ impl PendingRemoteMerkleBatch {
                 pack.solid_locs,
             ));
         }
-        let puts_issued = loaded_packs.len().saturating_mul(2);
+        let puts_issued = puts_issued_total.load(Ordering::Relaxed);
 
         Ok(UploadedRemoteMerkleBatch {
             packs_uploaded: loaded_packs.len(),
             puts_issued,
-            next_pack_id: cur_pack_id,
+            next_pack_id: next_available_id.load(Ordering::Acquire),
+            pack_id_initialized: self.pack_id_initialized,
             pub_pack_id: self.pub_pack_id,
             pub_pack_offset: self.pub_pack_offset,
             pub_dag_offset: self.pub_dag_offset,
@@ -6618,6 +6705,7 @@ pub struct MerkleDagStore {
     remote_prewarm_started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     next_remote_pack_id: u32,
+    remote_pack_id_initialized: bool,
     remote_published_pack_id: u32,
     remote_published_pack_offset: u64,
     remote_published_dag_offset: u64,
@@ -6880,6 +6968,7 @@ impl MerkleDagStore {
             remote_prewarm_started: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             next_remote_pack_id: 1,
+            remote_pack_id_initialized: false,
             remote_published_pack_id: 0,
             remote_published_pack_offset: 0,
             remote_published_dag_offset: 0,
@@ -7357,20 +7446,21 @@ impl MerkleDagStore {
             clean
         };
         self.remote_prewarm_started.store(false, Ordering::Release);
+        self.remote_pack_id_initialized = false;
         // Discover highest existing remote pack ID so restarts never overwrite sealed remote packs,
         // and capture existing `.tidx` keys to overlap background pre-warming with pod boot!
         let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
-        if let Ok(keys) = store.list(&format!("{eff_prefix}/merkle/packs/")) {
-            let mut max_id = 0u32;
-            for k in keys {
-                if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tidx") {
-                    max_id = max_id.max(pid);
-                    existing_tidx_keys.push((pid, k));
-                } else if let Some(pid) = parse_remote_pack_id_from_key(&k, ".tpak") {
-                    max_id = max_id.max(pid);
-                }
+        match discover_max_remote_pack_id(store.as_ref(), &eff_prefix) {
+            Ok((max_id, tidx_keys)) => {
+                self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+                self.remote_pack_id_initialized = true;
+                existing_tidx_keys = tidx_keys;
             }
-            self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
+            Err(e) => {
+                eprintln!(
+                    "[trajectdb] remote merkle pack list failed during attach (uploads deferred until list succeeds): {e}"
+                );
+            }
         }
         self.remote_store = Some((store, eff_prefix));
         if !existing_tidx_keys.is_empty() {
@@ -8504,6 +8594,7 @@ impl MerkleDagStore {
             store,
             prefix,
             first_pack_id,
+            pack_id_initialized: self.remote_pack_id_initialized,
             solid_blocks,
             chunks,
             dags,
@@ -8515,6 +8606,9 @@ impl MerkleDagStore {
 
     /// Phase 3 commit after `PendingRemoteMerkleBatch::upload` succeeds off-lock.
     pub fn record_uploaded_remote_batch(&mut self, uploaded: UploadedRemoteMerkleBatch) {
+        if uploaded.pack_id_initialized {
+            self.remote_pack_id_initialized = true;
+        }
         self.next_remote_pack_id = self.next_remote_pack_id.max(uploaded.next_pack_id);
         if uploaded.pub_pack_id > self.remote_published_pack_id
             || (uploaded.pub_pack_id == self.remote_published_pack_id
@@ -8624,6 +8718,7 @@ impl MerkleDagStore {
                     store: Arc::clone(&store),
                     prefix: prefix.clone(),
                     first_pack_id,
+                    pack_id_initialized: self.remote_pack_id_initialized,
                     solid_blocks,
                     chunks,
                     dags: Vec::new(),
@@ -8658,6 +8753,7 @@ impl MerkleDagStore {
                         store,
                         prefix,
                         first_pack_id,
+                        pack_id_initialized: self.remote_pack_id_initialized,
                         solid_blocks: Vec::new(),
                         chunks: Vec::new(),
                         dags,
@@ -12873,5 +12969,154 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_remote_pack_startup_list_failure_preserves_existing_packs() {
+        struct FailListRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+            fail_list_remaining: AtomicUsize,
+        }
+
+        impl ObjectStore for FailListRemoteStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                loop {
+                    let cur = self.fail_list_remaining.load(Ordering::SeqCst);
+                    if cur == 0 {
+                        break;
+                    }
+                    if self
+                        .fail_list_remaining
+                        .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return Err(DbError::Storage("injected transient S3 LIST error".into()));
+                    }
+                }
+                self.inner.list(prefix)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_list_fail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir1 = base.join("writer1");
+        let dir2 = base.join("writer2");
+        let dir3 = base.join("writer3");
+        let reader_dir = base.join("reader");
+
+        let mock = Arc::new(FailListRemoteStore {
+            inner: crate::storage::object_store::InMemoryObjectStore::new(),
+            fail_list_remaining: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = mock.clone();
+        let prefix = "shard_list_test/s0";
+
+        // Positive control: publish packs 1..=3 cleanly.
+        let mut writer1 = MerkleDagStore::open(&dir1).unwrap();
+        writer1.attach_remote_store(Arc::clone(&store), prefix);
+        let mut old_blobs = Vec::new();
+        for i in 1..=3u32 {
+            let data = format!("original-pack-{i}-payload-content").into_bytes();
+            let h = writer1.intern_blob(&data).unwrap();
+            assert_eq!(writer1.publish_remote_packs().unwrap(), 1);
+            old_blobs.push((h, data));
+        }
+        drop(writer1);
+
+        let pack1_tpak_before = store.get(&remote_pack_key(prefix, 1)).unwrap();
+        let pack1_tidx_before = store.get(&remote_pack_tidx_key(prefix, 1)).unwrap();
+        let pack3_tpak_before = store.get(&remote_pack_key(prefix, 3)).unwrap();
+
+        // Case 1: Single LIST failure at startup, then remote recovers before publish.
+        mock.fail_list_remaining.store(1, Ordering::SeqCst);
+        let mut writer2 = MerkleDagStore::open(&dir2).unwrap();
+        writer2.attach_remote_store(Arc::clone(&store), prefix);
+
+        let new_data = b"post-restart-pack-4-payload-content".to_vec();
+        let new_hash = writer2.intern_blob(&new_data).unwrap();
+        assert_eq!(writer2.publish_remote_packs().unwrap(), 1);
+        drop(writer2);
+
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 1)).unwrap(),
+            pack1_tpak_before,
+            "pack_00000001.tpak must NOT be overwritten after startup LIST failure"
+        );
+        assert_eq!(
+            store.get(&remote_pack_tidx_key(prefix, 1)).unwrap(),
+            pack1_tidx_before,
+            "pack_00000001.tidx must NOT be overwritten after startup LIST failure"
+        );
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 3)).unwrap(),
+            pack3_tpak_before
+        );
+        assert!(store.exists(&remote_pack_key(prefix, 4)).unwrap());
+
+        // Case 2: Persistent LIST failures must refuse upload without overwriting existing packs,
+        // then succeed once LIST recovers.
+        mock.fail_list_remaining.store(2, Ordering::SeqCst);
+        let mut writer3 = MerkleDagStore::open(&dir3).unwrap();
+        writer3.attach_remote_store(Arc::clone(&store), prefix);
+        let data5 = b"post-recovery-pack-5-payload-content".to_vec();
+        let hash5 = writer3.intern_blob(&data5).unwrap();
+        assert!(
+            writer3.publish_remote_packs().is_err(),
+            "publish must refuse uploading while remote pack LIST has never succeeded"
+        );
+        assert_eq!(store.get(&remote_pack_key(prefix, 1)).unwrap(), pack1_tpak_before);
+        // Now LIST succeeds; retry lands cleanly at pack 5.
+        assert_eq!(writer3.publish_remote_packs().unwrap(), 1);
+        assert!(store.exists(&remote_pack_key(prefix, 5)).unwrap());
+
+        // Case 3: Conditional put_if_none_match conflict when another writer occupies pack 6
+        // after startup LIST already succeeded -> preserves pack 6 and advances to pack 7!
+        let external_pack6 = b"external-writer-sealed-pack-6".to_vec();
+        store
+            .put(&remote_pack_key(prefix, 6), &external_pack6)
+            .unwrap();
+        let data7 = b"conflict-advanced-pack-7-payload".to_vec();
+        let hash7 = writer3.intern_blob(&data7).unwrap();
+        assert_eq!(writer3.publish_remote_packs().unwrap(), 1);
+        assert_eq!(
+            store.get(&remote_pack_key(prefix, 6)).unwrap(),
+            external_pack6,
+            "existing pack 6 must not be overwritten on conditional PUT conflict"
+        );
+        assert!(store.exists(&remote_pack_key(prefix, 7)).unwrap());
+        drop(writer3);
+
+        // Cold reader reads ALL original packs 1..=3 plus packs 4, 5, and 7 cleanly!
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&store), prefix);
+        for (h, expected) in &old_blobs {
+            assert_eq!(reader.read_blob(*h).unwrap(), *expected);
+        }
+        assert_eq!(reader.read_blob(new_hash).unwrap(), new_data);
+        assert_eq!(reader.read_blob(hash5).unwrap(), data5);
+        assert_eq!(reader.read_blob(hash7).unwrap(), data7);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
