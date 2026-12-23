@@ -19573,6 +19573,23 @@ impl TrajectDb {
         trace_id: Option<&TraceId>,
         allow_trace_cache: bool,
     ) -> Result<()> {
+        self.enforce_geo_residency_for_record_with_db(
+            None,
+            attributes,
+            user_id,
+            trace_id,
+            allow_trace_cache,
+        )
+    }
+
+    fn enforce_geo_residency_for_record_with_db(
+        &self,
+        locked_db: Option<&DbInner>,
+        attributes: &BTreeMap<String, JsonValue>,
+        user_id: &str,
+        trace_id: Option<&TraceId>,
+        allow_trace_cache: bool,
+    ) -> Result<()> {
         if !self.geo_residency_enforcement_active() {
             return Ok(());
         }
@@ -19585,7 +19602,7 @@ impl TrajectDb {
         }
         if tenants.is_empty()
             && allow_trace_cache
-            && let Some(tid) = trace_id.and_then(|t| self.lookup_cached_trace_tenant(t))
+            && let Some(tid) = trace_id.and_then(|t| self.lookup_cached_trace_tenant_with_db(locked_db, t))
         {
             tenants.push(tid);
         }
@@ -20099,6 +20116,28 @@ impl TrajectDb {
         metadata: Option<(&JsonValue, Option<&MediaTrack>)>,
     ) -> Result<MediaTrack> {
         self.ensure_writable()?;
+        // Validate geo-residency before taking the exclusive DbInner write lock so a
+        // trace-tenant cache miss can safely inspect storage without re-entering `self.inner`.
+        let mut prechecked_geo: Option<(TraceId, String, BTreeMap<String, JsonValue>)> = None;
+        if self.geo_route_gate_enabled() && self.geo_residency_enforcement_active() {
+            let preview = match metadata {
+                Some((fields, Some(expected))) => {
+                    Some(merge_media_track_update(expected.clone(), track.clone(), fields))
+                }
+                _ => None,
+            };
+            let check = preview.as_ref().unwrap_or(&track);
+            self.enforce_geo_residency_for_record(
+                &check.attributes,
+                &check.user_id,
+                Some(&check.trace_id),
+            )?;
+            prechecked_geo = Some((
+                check.trace_id,
+                check.user_id.clone(),
+                check.attributes.clone(),
+            ));
+        }
         let mut db = self
             .inner
             .write()
@@ -20134,11 +20173,19 @@ impl TrajectDb {
             }
         }
         if self.geo_route_gate_enabled() {
-            self.enforce_geo_residency_for_record(
-                &track.attributes,
-                &track.user_id,
-                Some(&track.trace_id),
-            )?;
+            let unchanged = prechecked_geo.as_ref().is_some_and(|(tid, uid, attrs)| {
+                *tid == track.trace_id && uid == &track.user_id && attrs == &track.attributes
+            });
+            if !unchanged {
+                let allow_trace_cache = !Self::is_in_replicated_apply();
+                self.enforce_geo_residency_for_record_with_db(
+                    Some(&db),
+                    &track.attributes,
+                    &track.user_id,
+                    Some(&track.trace_id),
+                    allow_trace_cache,
+                )?;
+            }
         }
         db.wal
             .append(WalRecordType::MediaTrack, &track.encode_bin())?;
@@ -20191,17 +20238,45 @@ impl TrajectDb {
             self.ensure_writable()?;
         }
         self.maybe_inject_test_fault()?;
+        // Resolve the track header and check geo-residency before taking the exclusive write
+        // lock so a trace-tenant cache miss never attempts to re-lock `self.inner`.
+        let mut prechecked_geo: Option<(TraceId, String, BTreeMap<String, JsonValue>)> = None;
+        if self.geo_route_gate_enabled() && self.geo_residency_enforcement_active() {
+            let track_meta = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.eval_lsm.get_media_track_meta(track_id)?
+            };
+            if let Some(t) = track_meta {
+                self.enforce_geo_residency_for_record(
+                    &t.attributes,
+                    &t.user_id,
+                    Some(&t.trace_id),
+                )?;
+                prechecked_geo = Some((t.trace_id, t.user_id, t.attributes));
+            }
+        }
         let mut db = self.merkle_write_lock()?;
         let mut track = db
             .eval_lsm
             .get_media_track_meta(track_id)?
             .ok_or_else(|| DbError::NotFound(format!("media track '{track_id}'")))?;
         if self.geo_route_gate_enabled() {
-            self.enforce_geo_residency_for_record(
-                &track.attributes,
-                &track.user_id,
-                Some(&track.trace_id),
-            )?;
+            let unchanged = prechecked_geo.as_ref().is_some_and(|(tid, uid, attrs)| {
+                *tid == track.trace_id && uid == &track.user_id && attrs == &track.attributes
+            });
+            if !unchanged {
+                let allow_trace_cache = !Self::is_in_replicated_apply();
+                self.enforce_geo_residency_for_record_with_db(
+                    Some(&db),
+                    &track.attributes,
+                    &track.user_id,
+                    Some(&track.trace_id),
+                    allow_trace_cache,
+                )?;
+            }
         }
 
         let chunk_index = db.eval_lsm.next_media_chunk_index(track_id)?;
@@ -51923,6 +51998,14 @@ impl TrajectDb {
     /// Returns `Some(Some(t))` when uniquely owned by tenant `t`, `Some(None)` when contested
     /// across >=2 tenants, and `None` when no live span with `trace_id` exists anywhere.
     fn resolve_trace_tenant_from_storage(&self, trace_id: TraceId) -> Option<Option<String>> {
+        self.resolve_trace_tenant_from_storage_with_db(None, trace_id)
+    }
+
+    fn resolve_trace_tenant_from_storage_with_db(
+        &self,
+        locked_db: Option<&DbInner>,
+        trace_id: TraceId,
+    ) -> Option<Option<String>> {
         if let Some(s3_eng) = self.stateless_s3() {
             let Ok(spans) = s3_eng.read_trace_spans(trace_id) else {
                 return None;
@@ -51935,7 +52018,12 @@ impl TrajectDb {
             }
             return found.remove(&trace_id);
         }
-        let (mem_spans, segs) = {
+        let (mem_spans, segs) = if let Some(db) = locked_db {
+            (
+                db.span_memtable.spans_for_trace(&trace_id),
+                db.columnar.snapshot_segments(),
+            )
+        } else {
             let Ok(db) = self.inner.read() else {
                 return None;
             };
@@ -61907,6 +61995,14 @@ impl TrajectDb {
     }
 
     fn lookup_cached_trace_tenant(&self, trace_id: &TraceId) -> Option<String> {
+        self.lookup_cached_trace_tenant_with_db(None, trace_id)
+    }
+
+    fn lookup_cached_trace_tenant_with_db(
+        &self,
+        locked_db: Option<&DbInner>,
+        trace_id: &TraceId,
+    ) -> Option<String> {
         if crate::cluster::multi_raft::current_raft_apply_entry().is_some() {
             if crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP,
@@ -61938,7 +62034,7 @@ impl TrajectDb {
         // Direct client writes fall back to durable storage on cache miss without mutating the
         // shared `trace_tenant_cache` so level-1 Multi-Raft apply on the same node never observes
         // storage-resolved entries that the cache would not otherwise hold.
-        match self.resolve_trace_tenant_from_storage(*trace_id) {
+        match self.resolve_trace_tenant_from_storage_with_db(locked_db, *trace_id) {
             Some(Some(tenant)) => Some(tenant),
             Some(None) | None => None,
         }
@@ -73716,6 +73812,244 @@ mod tests {
         );
 
         db.span_memtable.restore_flushing_to_active();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_residency_media_track_create_and_append_do_not_deadlock_on_cache_miss() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_geo_media_track_nomiss_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let eu_trace = TraceId::new_random();
+        let us_trace = TraceId::new_random();
+        let pre_track_trace = TraceId::new_random();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mut eu_span = Span {
+                trace_id: eu_trace,
+                span_id: SpanId::new_random(),
+                name: "eu_span".into(),
+                ..Span::default()
+            };
+            eu_span
+                .attributes
+                .insert("tenant_id".into(), JsonValue::String("eu_only_tenant".into()));
+            let mut us_span = Span {
+                trace_id: us_trace,
+                span_id: SpanId::new_random(),
+                name: "us_span".into(),
+                ..Span::default()
+            };
+            us_span
+                .attributes
+                .insert("tenant_id".into(), JsonValue::String("us_allowed_tenant".into()));
+            db.ingest_spans(vec![eu_span, us_span]).unwrap();
+            db.flush().unwrap();
+
+            let make_track = |track_id: &str, trace_id: TraceId| MediaTrack {
+                track_id: track_id.into(),
+                trace_id,
+                session_id: String::new(),
+                user_id: String::new(),
+                track_name: "audio".into(),
+                modality: "AUDIO".into(),
+                codec: "pcm16".into(),
+                sample_rate_hz: Some(16_000),
+                channels: Some(1),
+                width: None,
+                height: None,
+                fps: None,
+                start_ns: now_unix_nanos(),
+                total_duration_ms: 0,
+                raw_bytes_total: 0,
+                stored_bytes_total: 0,
+                dedup_chunks: 0,
+                silence_chunks: 0,
+                delta_chunks: 0,
+                chunks: Vec::new(),
+                last_keyframe_hash: None,
+                last_keyframe_dhash: None,
+                attributes: BTreeMap::new(),
+            };
+            db.create_media_track(make_track("pre_track_open", pre_track_trace))
+                .unwrap();
+            db.create_media_track(make_track("pre_track_us", us_trace))
+                .unwrap();
+            db.create_media_track(make_track("pre_track_eu", eu_trace))
+                .unwrap();
+        }
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.region_id = Some("us-east-1".into());
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned(
+                "eu_only_tenant",
+                RegionId::new("eu-west-1").unwrap(),
+                vec![RegionId::new("eu-west-1").unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned(
+                "us_allowed_tenant",
+                RegionId::new("us-east-1").unwrap(),
+                vec![RegionId::new("us-east-1").unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let make_track = |track_id: &str, trace_id: TraceId| MediaTrack {
+            track_id: track_id.into(),
+            trace_id,
+            session_id: String::new(),
+            user_id: String::new(),
+            track_name: "audio".into(),
+            modality: "AUDIO".into(),
+            codec: "pcm16".into(),
+            sample_rate_hz: Some(16_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: now_unix_nanos(),
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        };
+
+        // Case 1: uncached fresh trace with empty user_id/attributes must return promptly
+        // without deadlocking (empty tenant is denied while policies are active).
+        let fresh_trace = TraceId::new_random();
+        let db_c = Arc::clone(&db);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = db_c.create_media_track(make_track("t_fresh", fresh_trace));
+            let _ = tx.send(res);
+        });
+        let create_res = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("create_media_track timed out waiting on engine lock");
+        assert!(
+            matches!(create_res, Err(DbError::PermissionDenied(_))),
+            "create_media_track on unattributed trace under active geo policy should return PermissionDenied without deadlocking: {create_res:?}"
+        );
+        assert!(db.query("SELECT 1 FROM spans LIMIT 1").is_ok());
+
+        // Case 2: append_media_chunk_scoped on a pre-existing tenant-less track whose trace is
+        // not cached must return promptly without deadlocking.
+        let db_a = Arc::clone(&db);
+        let (tx2, rx2) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pcm = vec![1u8, 0, 2, 0, 3, 0, 4, 0];
+            let res = db_a.append_media_chunk_scoped("pre_track_open", 0, 100, &pcm, None, None);
+            let _ = tx2.send(res);
+        });
+        let append_res = rx2
+            .recv_timeout(Duration::from_secs(3))
+            .expect("append_media_chunk_scoped timed out waiting on engine lock");
+        assert!(
+            matches!(append_res, Err(DbError::PermissionDenied(_))),
+            "append_media_chunk_scoped on unattributed trace should return PermissionDenied without deadlocking: {append_res:?}"
+        );
+        assert!(db.query("SELECT 1 FROM spans LIMIT 1").is_ok());
+
+        // Positive control: uncached trace belonging to us_allowed_tenant resolves from storage
+        // on cache miss without deadlocking and SUCCEEDS on both create and append in us-east-1.
+        let db_us1 = Arc::clone(&db);
+        let (tx_us1, rx_us1) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = db_us1.create_media_track(make_track("t_us_new", us_trace));
+            let _ = tx_us1.send(res);
+        });
+        let us_create = rx_us1
+            .recv_timeout(Duration::from_secs(3))
+            .expect("create_media_track on allowed trace timed out");
+        assert!(
+            us_create.is_ok(),
+            "create_media_track on us-east-1 allowed trace must succeed on cache miss: {us_create:?}"
+        );
+
+        let db_us2 = Arc::clone(&db);
+        let (tx_us2, rx_us2) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pcm = vec![9u8, 0, 10, 0, 11, 0, 12, 0];
+            let res = db_us2.append_media_chunk_scoped("pre_track_us", 0, 100, &pcm, None, None);
+            let _ = tx_us2.send(res);
+        });
+        let us_append = rx_us2
+            .recv_timeout(Duration::from_secs(3))
+            .expect("append_media_chunk_scoped on allowed trace timed out");
+        assert!(
+            us_append.is_ok(),
+            "append_media_chunk_scoped on us-east-1 allowed trace must succeed on cache miss: {us_append:?}"
+        );
+        assert!(db.query("SELECT 1 FROM spans LIMIT 1").is_ok());
+
+        // Negative control: uncached trace belonging to eu_only_tenant is rejected promptly.
+        let db_eu1 = Arc::clone(&db);
+        let (tx3, rx3) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = db_eu1.create_media_track(make_track("t_eu_new", eu_trace));
+            let _ = tx3.send(res);
+        });
+        let eu_create = rx3
+            .recv_timeout(Duration::from_secs(3))
+            .expect("create_media_track on restricted trace timed out");
+        assert!(
+            matches!(eu_create, Err(DbError::PermissionDenied(_))),
+            "create_media_track on eu-pinned trace must be rejected in us-east-1"
+        );
+
+        let db_eu2 = Arc::clone(&db);
+        let (tx4, rx4) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pcm = vec![5u8, 0, 6, 0, 7, 0, 8, 0];
+            let res = db_eu2.append_media_chunk_scoped("pre_track_eu", 0, 100, &pcm, None, None);
+            let _ = tx4.send(res);
+        });
+        let eu_append = rx4
+            .recv_timeout(Duration::from_secs(3))
+            .expect("append_media_chunk_scoped on restricted trace timed out");
+        assert!(
+            matches!(eu_append, Err(DbError::PermissionDenied(_))),
+            "append_media_chunk_scoped on eu-pinned trace must be rejected in us-east-1"
+        );
+
+        db.set_geo_default_deny_unregistered(true).unwrap();
+        let deny_trace = TraceId::new_random();
+        let db_deny = Arc::clone(&db);
+        let (tx5, rx5) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = db_deny.create_media_track(make_track("t_deny", deny_trace));
+            let _ = tx5.send(res);
+        });
+        let deny_res = rx5
+            .recv_timeout(Duration::from_secs(3))
+            .expect("create_media_track under default-deny timed out");
+        assert!(
+            deny_res.is_err(),
+            "create_media_track under default-deny must reject unregistered trace"
+        );
+
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
