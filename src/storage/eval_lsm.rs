@@ -4,7 +4,7 @@
 //! Keeps immutable columnar `.tseg` trace segments untouched while supporting high-throughput
 //! upserts, LWW versioning, tombstones, sorted `.tsst` SSTables, Bloom filters, and leveled compaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -2134,6 +2134,9 @@ pub struct EvalLsmStore {
     pending_remote_deletes: Vec<String>,
     /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
     hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
+    /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
+    /// so voice session authorization avoids full-namespace scans and record decoding.
+    voice_session_index: RwLock<Option<HashMap<String, BTreeSet<String>>>>,
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
     inventory_cache: Arc<RwLock<Option<(u64, EvalInventoryCounts)>>>,
     inventory_gen: Arc<AtomicU64>,
@@ -2265,6 +2268,7 @@ impl EvalLsmStore {
             held_remote_deletes,
             pending_remote_deletes,
             hot_score_cache: RwLock::new(None),
+            voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
             shard_ownership: ShardKeyOwnership {
@@ -2382,6 +2386,38 @@ impl EvalLsmStore {
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
             *slot = None;
+        }
+        if let Ok(slot) = self.voice_session_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
+    fn voice_session_id_from_raw_key(raw_key: &str) -> Option<&str> {
+        raw_key
+            .split_once(':')
+            .map(|(_, sid)| sid)
+            .filter(|sid| !sid.is_empty())
+    }
+
+    #[inline]
+    fn update_voice_session_index_on_write(&mut self, raw_key: &str, deleted: bool) {
+        let Some(sid) = Self::voice_session_id_from_raw_key(raw_key) else {
+            return;
+        };
+        if let Ok(Some(map)) = self.voice_session_index.get_mut().map(Option::as_mut) {
+            if deleted {
+                if let Some(keys) = map.get_mut(sid) {
+                    keys.remove(raw_key);
+                    if keys.is_empty() {
+                        map.remove(sid);
+                    }
+                }
+            } else {
+                map.entry(sid.to_string())
+                    .or_default()
+                    .insert(raw_key.to_string());
+            }
         }
     }
 
@@ -2943,6 +2979,8 @@ impl EvalLsmStore {
         if should_insert {
             if ns == LsmNamespace::Score {
                 self.invalidate_score_cache();
+            } else if ns == LsmNamespace::VoiceSession {
+                self.update_voice_session_index_on_write(key, false);
             }
             self.update_inventory_on_write(ns, &ck, false);
             self.memtable_bytes += ck.len() + payload.len() + 16;
@@ -2991,11 +3029,12 @@ impl EvalLsmStore {
             if ck.starts_with(SCORE_NS_PREFIX) {
                 self.invalidate_score_cache();
             }
-            if let Some(ns) = ck
-                .split_once(':')
-                .and_then(|(p, _)| p.parse::<u8>().ok())
-                .and_then(LsmNamespace::from_u8)
+            if let Some((p, raw_key)) = ck.split_once(':')
+                && let Some(ns) = p.parse::<u8>().ok().and_then(LsmNamespace::from_u8)
             {
+                if ns == LsmNamespace::VoiceSession {
+                    self.update_voice_session_index_on_write(raw_key, true);
+                }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
                 self.invalidate_inventory_cache();
@@ -6875,6 +6914,54 @@ impl EvalLsmStore {
         rows.into_iter()
             .map(|(_, b)| VoiceSession::decode_bin(&b))
             .collect()
+    }
+
+    /// O(1) indexed lookup of all live `VoiceSession` records matching `session_id`.
+    /// Builds the `session_id -> lsm_keys` key-only map once lazily (without decoding payloads)
+    /// and maintains it incrementally on `VoiceSession` puts and deletes.
+    pub fn get_voice_sessions_by_id(&self, session_id: &str) -> Result<Vec<VoiceSession>> {
+        if session_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matching_keys: Vec<String> = {
+            let cached = self
+                .voice_session_index
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|m| m.get(session_id).cloned()));
+            if let Some(opt_keys) = cached {
+                opt_keys.map(|s| s.into_iter().collect()).unwrap_or_default()
+            } else {
+                // Cold path (runs at most once after open or bulk SST replacement):
+                // index live VoiceSession keys without decoding any VoiceSession payload.
+                let rows = self.scan_prefix(LsmNamespace::VoiceSession, "")?;
+                let mut built: HashMap<String, BTreeSet<String>> =
+                    HashMap::with_capacity(rows.len());
+                for (raw_key, _) in rows {
+                    if let Some(sid) = Self::voice_session_id_from_raw_key(&raw_key) {
+                        built
+                            .entry(sid.to_string())
+                            .or_default()
+                            .insert(raw_key);
+                    }
+                }
+                let matched = built
+                    .get(session_id)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                if let Ok(mut wg) = self.voice_session_index.write() {
+                    *wg = Some(built);
+                }
+                matched
+            }
+        };
+        let mut out = Vec::with_capacity(matching_keys.len());
+        for lsm_key in matching_keys {
+            if let Some(bytes) = self.get_exact(LsmNamespace::VoiceSession, &lsm_key)? {
+                out.push(VoiceSession::decode_bin(&bytes)?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_voice_session(&mut self, lsm_key: &str, version_ns: u64) -> Result<()> {

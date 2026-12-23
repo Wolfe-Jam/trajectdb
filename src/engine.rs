@@ -19942,6 +19942,15 @@ impl TrajectDb {
         db.eval_lsm.all_voice_sessions()
     }
 
+    /// O(1) indexed lookup of voice sessions matching `session_id` without scanning all sessions.
+    pub fn get_voice_sessions_by_id(&self, session_id: &str) -> Result<Vec<VoiceSession>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.get_voice_sessions_by_id(session_id)
+    }
+
     /// Ingest a Voice AI turn with automatic latency waterfall derivation, PII redaction,
     /// BM25 + SQ8 HNSW indexing (using supplied audio/text embeddings when provided), and CDC triggers.
     pub fn put_voice_turn(&self, mut turn: VoiceTurn) -> Result<VoiceTurn> {

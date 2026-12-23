@@ -4182,11 +4182,9 @@ fn authorize_existing_voice_session(
     let acl_key = format!("voice_session:{session_id}");
     check_acl_owner_for_overwrite(db, principal, &acl_key, &format!("voice session '{session_id}'"))?;
     let existing = db
-        .list_voice_sessions()
-        .map_err(|e| (e.http_status(), e.to_string()))?
-        .into_iter()
-        .find(|s| s.session_id == session_id);
-    if let Some(ex) = existing {
+        .get_voice_sessions_by_id(session_id)
+        .map_err(|e| (e.http_status(), e.to_string()))?;
+    for ex in existing {
         if !preds.is_empty() && !attrs_match_rls(&ex.attributes, &ex.user_id, preds) {
             return Err((
                 403,
@@ -6917,7 +6915,11 @@ fn handle_put_voice_turn(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
-    let validate_turn = |item: &JsonValue| -> std::result::Result<VoiceTurn, (u16, String)> {
+    let mut authorized_sessions: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut authorized_tracks: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut validate_turn = |item: &JsonValue| -> std::result::Result<VoiceTurn, (u16, String)> {
         validate_raw_json_rls_fields(item, &preds, "voice_turns")?;
         let mut turn = VoiceTurn::from_json(item).map_err(|e| (400, e.to_string()))?;
         validate_trace_write_ownership(db, turn.trace_id, &preds, "voice_turns")?;
@@ -6928,10 +6930,13 @@ fn handle_put_voice_turn(
             &preds,
             "voice_turns",
         )?;
-        if !turn.session_id.is_empty() {
+        if !turn.session_id.is_empty() && !authorized_sessions.contains(&turn.session_id) {
             authorize_existing_voice_session(db, principal, &preds, &turn.session_id, "voice_turns")?;
+            authorized_sessions.insert(turn.session_id.clone());
         }
-        if let Some(ref audio_tid) = turn.audio_track_id {
+        if let Some(ref audio_tid) = turn.audio_track_id
+            && !authorized_tracks.contains(audio_tid)
+        {
             authorize_existing_media_track(
                 db,
                 principal,
@@ -6940,6 +6945,7 @@ fn handle_put_voice_turn(
                 "voice_turns",
                 false,
             )?;
+            authorized_tracks.insert(audio_tid.clone());
         }
         let turn_acl_key = format!("voice_turn:{}", turn.turn_id);
         check_acl_owner_for_overwrite(db, principal, &turn_acl_key, "voice turn")?;
