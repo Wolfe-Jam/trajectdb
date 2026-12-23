@@ -142,7 +142,7 @@ ORDER BY request_id;
 
 A custom `Date` or `Date32` stores the supplied integer without automatic rescaling. Use epoch days for compatibility with the Native wire type. `toDate(ts)` returns UTC midnight in **epoch nanoseconds**. Storing that result directly in `Date` keeps the nanoseconds. Use `toRelativeDayNum` for epoch days or store midnight in `DateTime64(9)`.
 
-A zone name in a `DateTime('tz')` or `DateTime64(P, 'tz')` declaration is metadata (preserved by `DESCRIBE` and `toTypeName`). Calendar operations and timestamp storage use UTC. Some functions ignore an extra zone argument and the week functions reject it. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
+A zone name in a `DateTime('tz')` or `DateTime64(P, 'tz')` declaration is metadata (preserved by `DESCRIBE` and `toTypeName`). Calendar operations and timestamp storage use UTC. Explicit UTC zone arguments (`'UTC'`, `'Etc/UTC'`) are accepted; non-UTC zone arguments in temporal conversion, formatting, bucketing, and extraction functions return an error. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
 
 **ClickHouse Native Wire & Zone Semantics:**
 

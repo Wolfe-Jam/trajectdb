@@ -4410,8 +4410,18 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             {
                 // Validate literal DATE_TRUNC units up front so 0-row tables fail closed (`TRA-10`).
                 trunc_ns_by_unit_checked(0, &unit.to_ascii_lowercase())?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                ) {
+                    validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
+                }
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
+            } else if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+            ) && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
+            {
+                validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
             } else if matches!(name.as_str(), "DATEDIFF" | "DATE_DIFF")
                 && let Some(Expr::Literal(Literal::Str(unit))) = args.first()
             {
@@ -52991,7 +53001,26 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
         }
         Expr::CountDistinct(_) | Expr::Lambda { .. } => JsonValue::Null,
-        Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
+        Expr::Function { name, args } => {
+            let fn_upper = name.to_ascii_uppercase();
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+            ) && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
+                && let Some(tz_arg) = args.get(tz_idx)
+            {
+                let tz_val = eval_expr(tz_arg, row, ctx);
+                if !matches!(tz_val, JsonValue::Null) {
+                    let is_utc =
+                        matches!(&tz_val, JsonValue::String(s) if is_utc_timezone_name(s));
+                    if !is_utc {
+                        ctx.record_eval_error(DbError::InvalidArgument(format!(
+                            "{name} non-UTC timezone argument is not supported"
+                        )));
+                        return JsonValue::Null;
+                    }
+                }
+            }
+            match fn_upper.as_str() {
             "LOWER" | "LOWERUTF8" => args
                 .first()
                 .map(|a| {
@@ -57416,7 +57445,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or(JsonValue::Null),
             "HOSTNAME" => JsonValue::String("trajectdb-local".into()),
             _ => JsonValue::Null,
-        },
+            }
+        }
     }
 }
 
@@ -63210,8 +63240,7 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
     };
     if let Some(tz_arg) = args.get(2) {
         match tz_arg {
-            Expr::Literal(Literal::Str(tz))
-                if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("Etc/UTC") => {}
+            Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
             _ => {
                 return Err(DbError::InvalidArgument(format!(
                     "{fn_name} non-UTC timezone argument is not supported"
@@ -63220,6 +63249,104 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
         }
     }
     Ok(mode % 2 != 0)
+}
+
+#[inline]
+fn is_utc_timezone_name(tz: &str) -> bool {
+    matches!(
+        tz.trim().to_ascii_uppercase().as_str(),
+        "UTC"
+            | "ETC/UTC"
+            | "GMT"
+            | "ETC/GMT"
+            | "GMT0"
+            | "ETC/GMT0"
+            | "ETC/GMT+0"
+            | "ETC/GMT-0"
+            | "Z"
+            | "+00:00"
+            | "-00:00"
+    )
+}
+
+fn temporal_fn_tz_arg_index(fn_upper: &str, args: &[Expr]) -> Option<usize> {
+    match fn_upper {
+        "TODATETIME"
+        | "PARSEDATETIMEBESTEFFORT"
+        | "PARSEDATETIMEBESTEFFORTORNULL"
+        | "PARSEDATETIMEBESTEFFORTORZERO" => Some(1),
+        "TODATETIME64"
+        | "PARSEDATETIME64BESTEFFORT"
+        | "PARSEDATETIME64BESTEFFORTORNULL"
+        | "PARSEDATETIME64BESTEFFORTORZERO"
+        | "FORMATDATETIME"
+        | "TOSTARTOFINTERVAL"
+        | "DATE_TRUNC"
+        | "DATETRUNC" => Some(2),
+        "TODAYOFWEEK" => {
+            if args.len() >= 3 {
+                Some(2)
+            } else if args
+                .get(1)
+                .is_some_and(|a| matches!(a, Expr::Literal(Literal::Str(_))))
+            {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        "TOHOUR"
+        | "TOMINUTE"
+        | "TOSECOND"
+        | "TOYEAR"
+        | "TOMONTH"
+        | "TODAYOFMONTH"
+        | "TODAYOFYEAR"
+        | "TOQUARTER"
+        | "TOYYYYMM"
+        | "TOYYYYMMDD"
+        | "TODATE"
+        | "TODATE32"
+        | "TOMONDAY"
+        | "TOSTARTOFSECOND"
+        | "TOSTARTOFMINUTE"
+        | "TOSTARTOFFIVEMINUTES"
+        | "TOSTARTOFTENMINUTES"
+        | "TOSTARTOFFIFTEENMINUTES"
+        | "TOSTARTOFHOUR"
+        | "TOSTARTOFDAY"
+        | "TOSTARTOFMONTH"
+        | "TOSTARTOFQUARTER"
+        | "TOSTARTOFYEAR" => Some(1),
+        _ => None,
+    }
+}
+
+fn validate_temporal_fn_tz_arg_static(fn_name: &str, args: &[Expr]) -> Result<()> {
+    let fn_upper = fn_name.to_ascii_uppercase();
+    let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args) else {
+        return Ok(());
+    };
+    if args.len() > tz_idx + 1 {
+        return Err(DbError::InvalidArgument(format!(
+            "{fn_name} expects at most {} arguments, got {}",
+            tz_idx + 1,
+            args.len()
+        )));
+    }
+    if let Some(tz_arg) = args.get(tz_idx) {
+        match tz_arg {
+            Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
+            Expr::Literal(Literal::Null) => {}
+            Expr::Literal(_) => {
+                return Err(DbError::InvalidArgument(format!(
+                    "{fn_name} non-UTC timezone argument is not supported"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Floor a Unix nanosecond timestamp to UTC Sunday midnight (ClickHouse `toStartOfWeek` mode 0).
@@ -145613,6 +145740,68 @@ mod tests {
                 vec![JsonValue::String("b".into()), JsonValue::Int(1)],
             ],
             "written ordinal GROUP BY 1 must still group by output column 1"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporal_functions_reject_non_utc_timezone_argument() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tz_arg_check_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let base_ns = 1_756_857_600_000_000_000u64; // 2025-09-03 00:00:00 UTC
+        for h in 0..10u64 {
+            let s = Span {
+                trace_id: TraceId([0x41; 16]),
+                span_id: SpanId([h as u8 + 1; 8]),
+                step_index: h as u32,
+                start_ns: base_ns + h * 3_600_000_000_000,
+                end_ns: base_ns + h * 3_600_000_000_000 + 1_000,
+                name: format!("h{h}"),
+                ..Default::default()
+            };
+            db.ingest_span(s).unwrap();
+        }
+
+        // Non-UTC timezone arguments (static and dynamic) must return InvalidArgument.
+        for bad_sql in [
+            "SELECT count(), min(start_time) FROM spans WHERE start_time >= toDateTime('2025-09-03 00:00:00', 'America/New_York') AND start_time < toDateTime('2025-09-03 05:00:00', 'America/New_York')",
+            "SELECT toDateTime64('2025-09-03 00:00:00', 3, 'America/New_York')",
+            "SELECT parseDateTimeBestEffort('2025-09-03 00:00:00', 'America/New_York')",
+            "SELECT parseDateTime64BestEffort('2025-09-03 00:00:00', 3, 'America/New_York')",
+            "SELECT formatDateTime(toDateTime('2025-09-03 04:00:00'), '%H', 'America/New_York')",
+            "SELECT toHour(toDateTime('2025-09-03 04:00:00'), 'America/New_York')",
+            "SELECT toDateTime('2025-09-03 00:00:00', concat('America/', 'New_York'))",
+            "SELECT toDate(toDateTime('2025-09-03 04:00:00'), 'Asia/Tokyo')",
+        ] {
+            let err = db
+                .query(bad_sql)
+                .expect_err(&format!("non-UTC timezone must be rejected: {bad_sql}"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument for `{bad_sql}`, got {err:?}"
+            );
+        }
+
+        // Positive controls: explicit 'UTC' / 'Etc/UTC' and omitted timezone continue to succeed.
+        let ok_where = db
+            .query("SELECT count() FROM spans WHERE start_time >= toDateTime('2025-09-03 00:00:00', 'UTC') AND start_time < toDateTime('2025-09-03 05:00:00', 'Etc/UTC')")
+            .unwrap();
+        assert_eq!(ok_where.rows, vec![vec![JsonValue::Int(5)]]);
+        let ok_hour = db
+            .query("SELECT toHour(toDateTime('2025-09-03 04:00:00'), 'UTC'), formatDateTime(toDateTime('2025-09-03 04:00:00'), '%H', 'UTC')")
+            .unwrap();
+        assert_eq!(
+            ok_hour.rows,
+            vec![vec![JsonValue::Int(4), JsonValue::String("04".into())]]
         );
 
         drop(db);
