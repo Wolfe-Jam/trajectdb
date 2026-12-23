@@ -318,6 +318,57 @@ fn scheduled_refresh_select_star_handles_empty_tags_events_and_attr_types() {
     let (_, read_rows) = read_iceberg_table_to_rows(&loc, &lake_dir, None, None).unwrap();
     assert_eq!(read_rows.len(), 3);
 
+    // Explicit non-builtin column Int -> String schema widening across scheduled refresh ticks
+    // (`maybe_widen_schema_for_scheduled_rows`).
+    let custom_dir = dir.join("exports").join("lake_custom_widen");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let custom_sched = IcebergRefreshSchedule::new(
+        "custom-widen-refresh",
+        "custom_spans",
+        custom_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT span_id, attributes.custom_ver AS custom_ver FROM spans WHERE name LIKE 'widen_%'",
+        60,
+    )
+    .unwrap();
+    db.add_iceberg_refresh_schedule(custom_sched).unwrap();
+
+    let mut w1 = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "widen_1".into(),
+        start_ns: 1_760_000_000_010_000_000,
+        end_ns: 1_760_000_000_011_000_000,
+        ..Default::default()
+    };
+    w1.attributes.insert("custom_ver".into(), J::Int(7));
+    db.ingest_span(w1).unwrap();
+    let ws1 = db
+        .run_iceberg_refresh_schedule_now("custom-widen-refresh")
+        .expect("custom tick 1 (Int) must succeed");
+    assert_eq!(ws1.last_rows_exported, 1);
+
+    let mut w2 = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "widen_2".into(),
+        start_ns: 1_760_000_000_012_000_000,
+        end_ns: 1_760_000_000_013_000_000,
+        ..Default::default()
+    };
+    w2.attributes
+        .insert("custom_ver".into(), J::String("v8".into()));
+    db.ingest_span(w2).unwrap();
+    let ws2 = db
+        .run_iceberg_refresh_schedule_now("custom-widen-refresh")
+        .expect("custom tick 2 (String widening Int -> String) must succeed");
+    assert_eq!(ws2.last_error, None);
+    assert_eq!(ws2.total_rows_exported, 2);
+
+    let custom_loc = format!("file://{}", custom_dir.display());
+    let (_, widen_rows) = read_iceberg_table_to_rows(&custom_loc, &custom_dir, None, None).unwrap();
+    assert_eq!(widen_rows.len(), 2);
+
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }

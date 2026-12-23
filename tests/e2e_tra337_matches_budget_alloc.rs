@@ -169,6 +169,67 @@ fn matches_complete_index_dedups_and_bounds_repeated_and_many_operands() {
         .unwrap();
     assert_eq!(ctrl.rows[0][0].as_i64(), Some(n_spans as i64));
 
+    // In-cap deduplication & compound-prefix budgeting check: 400 repeated `status=ok` operands
+    // plus compound-prefix `entry_0*` (within the 512-operand cap) must succeed with deduplicated
+    // evaluation and stay well below the 4 MiB budget, and must enforce a tight budget when the
+    // matched working set exceeds max_query_memory_bytes.
+    let in_cap_rep = std::iter::repeat_n("status=ok", 400)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let q_in_cap = format!("SELECT count() FROM spans WHERE MATCHES '{in_cap_rep} entry_0*'");
+    let base_ic = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base_ic, Ordering::Relaxed);
+    let res_ic = db
+        .query(&q_in_cap)
+        .expect("400 repeated in-cap operands + compound prefix must succeed");
+    let peak_ic = PEAK.load(Ordering::Relaxed).saturating_sub(base_ic);
+    assert!(
+        res_ic.rows[0][0].as_i64().unwrap_or(0) > 0,
+        "in-cap repeated + compound-prefix query must return matching rows"
+    );
+    assert!(
+        peak_ic < BUDGET,
+        "400 in-cap repeated operands used {peak_ic} B peak heap (budget {BUDGET} B)"
+    );
+
+    // Tight-budget enforcement on complete-index matching_docs_budgeted (400 repeated `status=ok`
+    // + compound prefix `ok_span*` over 5,000 matching spans with 16 KiB budget must fail with
+    // max_query_memory_bytes budget rather than allocating unbudgeted Vecs).
+    let tight_root = std::env::temp_dir().join(format!(
+        "matches_complete_tight_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let mut tight_cfg = base_cfg(&tight_root);
+    tight_cfg.max_query_memory_bytes = 16 << 10;
+    let tight_db = TrajectDb::open(tight_cfg).unwrap();
+    let tight_spans: Vec<Span> = (0..n_spans)
+        .map(|n| {
+            let mut sp = Span {
+                trace_id: TraceId(((n + 1) as u128).to_be_bytes()),
+                span_id: SpanId(((n + 1) as u64).to_be_bytes()),
+                name: format!("ok_a{n}"),
+                start_ns: 1_760_000_000_000_000_000 + n as u64,
+                end_ns: 1_760_000_000_000_001_000 + n as u64,
+                output_text: format!("ok_a{n}"),
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("status".into(), JsonValue::String("ok".into()));
+            sp
+        })
+        .collect();
+    tight_db.ingest_spans(tight_spans).unwrap();
+    let q_tight = format!("SELECT count() FROM spans WHERE MATCHES '{in_cap_rep} ok_a*'");
+    let err_tight = tight_db
+        .query(&q_tight)
+        .expect_err("tight 16 KiB budget must reject 5,000-doc complete-index MATCHES working set");
+    assert!(
+        err_tight.to_string().contains("max_query_memory_bytes budget"),
+        "expected max_query_memory_bytes budget error, got: {err_tight}"
+    );
+    drop(tight_db);
+    let _ = fs::remove_dir_all(&tight_root);
+
     // Case 1: 5,000 repeated `status=ok` operands must stay bounded (either rejected by operand cap
     // or budgeted well under 4 MiB, never allocating hundreds of MiB of duplicate HashSets).
     let repeated = std::iter::repeat_n("status=ok", 5_000)

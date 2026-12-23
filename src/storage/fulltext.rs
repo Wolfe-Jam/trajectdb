@@ -416,86 +416,217 @@ impl FullTextIndex {
     /// Collect all live `doc_id`s excluded by negated terms (`-word`, `-gpt-4o`, `-api.openai.com`)
     /// and negated JSON-path predicates (`-error.code=429`) using the shared `ParsedBm25Query`.
     fn collect_excluded_from_parsed(&self, parsed: &ParsedBm25Query) -> HashSet<u32> {
+        self.collect_excluded_from_parsed_budgeted(parsed, None)
+            .map(|(set, _)| set)
+            .unwrap_or_default()
+    }
+
+    /// Budgeted variant of [`Self::collect_excluded_from_parsed`] with periodic deadline checks
+    /// and incremental memory reservation/release for both `excluded` and temporary clause sets.
+    fn collect_excluded_from_parsed_budgeted(
+        &self,
+        parsed: &ParsedBm25Query,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> crate::error::Result<(HashSet<u32>, usize)> {
         let mut excluded = HashSet::new();
+        let mut excluded_budget = QctxMemGuard::new(qctx);
+
         for (p, v) in &parsed.neg_jps {
+            if let Some(ctx) = qctx {
+                ctx.check()?;
+            }
             let exact = format!("jp:{p}={v}");
             if let Some(list) = self.postings.get(&exact) {
-                for &(doc_id, _) in list {
-                    if !self.deleted_docs.contains(&doc_id) {
-                        excluded.insert(doc_id);
+                for (i, &(doc_id, _)) in list.iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
+                    if !self.deleted_docs.contains(&doc_id) && excluded.insert(doc_id)
+                        && (excluded.len() & 255) == 0
+                    {
+                        excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
                     }
                 }
+                excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
             }
         }
+
         for group in &parsed.neg_groups {
             if group.is_empty() {
                 continue;
             }
-            let mut cur: Option<HashSet<u32>> = None;
-            for tok in group {
-                let Some(list) = self.postings.get(tok) else {
-                    cur = Some(HashSet::new());
-                    break;
-                };
-                match cur {
-                    None => {
-                        let s: HashSet<u32> = list
-                            .iter()
-                            .map(|&(id, _)| id)
-                            .filter(|id| !self.deleted_docs.contains(id))
-                            .collect();
-                        cur = Some(s);
-                    }
-                    Some(ref mut prev) => {
-                        let next: HashSet<u32> = list
-                            .iter()
-                            .map(|&(id, _)| id)
-                            .filter(|id| !self.deleted_docs.contains(id))
-                            .collect();
-                        prev.retain(|id| next.contains(id));
-                        if prev.is_empty() {
-                            break;
+            if group.len() == 1 {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
+                if let Some(list) = self.postings.get(&group[0]) {
+                    for (i, &(doc_id, _)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
+                        if !self.deleted_docs.contains(&doc_id) && excluded.insert(doc_id)
+                            && (excluded.len() & 255) == 0
+                        {
+                            excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
                         }
                     }
+                    excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
+                }
+                continue;
+            }
+            let mut cur: Option<HashSet<u32>> = None;
+            let mut cur_budget = QctxMemGuard::new(qctx);
+            for tok in group {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
+                let Some(list) = self.postings.get(tok) else {
+                    cur = None;
+                    cur_budget.release();
+                    break;
+                };
+                let mut next = HashSet::new();
+                let mut next_budget = QctxMemGuard::new(qctx);
+                for (i, &(doc_id, _)) in list.iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
+                    if !self.deleted_docs.contains(&doc_id)
+                        && cur.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                        && next.insert(doc_id)
+                        && (next.len() & 255) == 0
+                    {
+                        next_budget.sync(next.capacity().saturating_mul(8))?;
+                    }
+                }
+                next_budget.sync(next.capacity().saturating_mul(8))?;
+                cur = Some(next);
+                cur_budget.replace_with(next_budget);
+                if cur.as_ref().is_some_and(HashSet::is_empty) {
+                    break;
                 }
             }
             if let Some(docs) = cur {
-                excluded.extend(docs);
+                for (i, doc_id) in docs.into_iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
+                    if excluded.insert(doc_id) && (excluded.len() & 255) == 0 {
+                        excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
+                    }
+                }
+                excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
             }
+            cur_budget.release();
         }
+
         // Negated prefixes (`-time*`, `-gpt-4*`): exclude live docs holding every exact lead
-        // token and at least one text token starting with the prefix (`TRA-368`). JSON posting
-        // keys (`jp:...`) are skipped, matching the exact-fallback path.
+        // token and at least one text token starting with the prefix. JSON posting keys
+        // (`jp:...`) are skipped, matching the exact-fallback path.
         for (leads, pfx) in &parsed.neg_prefixes {
-            let mut docs: HashSet<u32> = HashSet::new();
-            for (term, list) in self.postings.range(pfx.clone()..) {
-                if !term.starts_with(pfx.as_str()) {
-                    break;
-                }
-                if term.starts_with("jp:") {
-                    continue;
-                }
-                for &(doc_id, _) in list {
-                    if !self.deleted_docs.contains(&doc_id) {
-                        docs.insert(doc_id);
+            if leads.is_empty() {
+                for (term, list) in self.postings.range(pfx.clone()..) {
+                    if !term.starts_with(pfx.as_str()) {
+                        break;
+                    }
+                    if term.starts_with("jp:") {
+                        continue;
+                    }
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    for (i, &(doc_id, _)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
+                        if !self.deleted_docs.contains(&doc_id) && excluded.insert(doc_id)
+                            && (excluded.len() & 255) == 0
+                        {
+                            excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
+                        }
                     }
                 }
+                excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
+                continue;
             }
+            // Intersect exact lead tokens first so the prefix range scan only checks candidate docs.
+            let mut lead_docs: Option<HashSet<u32>> = None;
+            let mut lead_budget = QctxMemGuard::new(qctx);
             for lead in leads {
-                if docs.is_empty() {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
+                let Some(list) = self.postings.get(lead) else {
+                    lead_docs = None;
+                    lead_budget.release();
+                    break;
+                };
+                let mut next = HashSet::new();
+                let mut next_budget = QctxMemGuard::new(qctx);
+                for (i, &(doc_id, _)) in list.iter().enumerate() {
+                    if (i & 1023) == 0
+                        && let Some(ctx) = qctx
+                    {
+                        ctx.check()?;
+                    }
+                    if !self.deleted_docs.contains(&doc_id)
+                        && lead_docs.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                        && next.insert(doc_id)
+                        && (next.len() & 255) == 0
+                    {
+                        next_budget.sync(next.capacity().saturating_mul(8))?;
+                    }
+                }
+                next_budget.sync(next.capacity().saturating_mul(8))?;
+                lead_docs = Some(next);
+                lead_budget.replace_with(next_budget);
+                if lead_docs.as_ref().is_some_and(HashSet::is_empty) {
                     break;
                 }
-                match self.postings.get(lead) {
-                    Some(list) => {
-                        let with_lead: HashSet<u32> = list.iter().map(|&(id, _)| id).collect();
-                        docs.retain(|id| with_lead.contains(id));
-                    }
-                    None => docs.clear(),
-                }
             }
-            excluded.extend(docs);
+            if let Some(candidates) = lead_docs
+                && !candidates.is_empty()
+            {
+                for (term, list) in self.postings.range(pfx.clone()..) {
+                    if !term.starts_with(pfx.as_str()) {
+                        break;
+                    }
+                    if term.starts_with("jp:") {
+                        continue;
+                    }
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    for (i, &(doc_id, _)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
+                        if candidates.contains(&doc_id) && excluded.insert(doc_id)
+                            && (excluded.len() & 255) == 0
+                        {
+                            excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
+                        }
+                    }
+                }
+                excluded_budget.sync(excluded.capacity().saturating_mul(8))?;
+            }
+            lead_budget.release();
         }
-        excluded
+
+        let reserved = excluded_budget.into_bytes();
+        Ok((excluded, reserved))
     }
 
     /// Execute an Okapi BM25 query.
@@ -567,21 +698,23 @@ impl FullTextIndex {
                     return Vec::new();
                 }
             }
-            let mut pfx_docs = Vec::new();
+            let mut next = HashSet::new();
             for (term, list) in self.postings.range(pfx.clone()..) {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
                 for &(doc_id, _) in list {
-                    if !self.deleted_docs.contains(&doc_id) {
-                        pfx_docs.push(doc_id);
+                    if !self.deleted_docs.contains(&doc_id)
+                        && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                    {
+                        next.insert(doc_id);
                     }
                 }
             }
-            intersect_required_ids(&mut required, pfx_docs);
-            if required.as_ref().is_some_and(HashSet::is_empty) {
+            if next.is_empty() {
                 return Vec::new();
             }
+            required = Some(next);
         }
 
         for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
@@ -775,21 +908,23 @@ impl FullTextIndex {
                     return Vec::new();
                 }
             }
-            let mut pfx_docs = Vec::new();
+            let mut next = HashSet::new();
             for (term, list) in self.postings.range(pfx.clone()..) {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
                 for &(doc_id, _) in list {
-                    if doc_is_allowed(doc_id) {
-                        pfx_docs.push(doc_id);
+                    if doc_is_allowed(doc_id)
+                        && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                    {
+                        next.insert(doc_id);
                     }
                 }
             }
-            intersect_required_ids(&mut required, pfx_docs);
-            if required.as_ref().is_some_and(HashSet::is_empty) {
+            if next.is_empty() {
                 return Vec::new();
             }
+            required = Some(next);
         }
 
         for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
@@ -967,215 +1102,178 @@ impl FullTextIndex {
         if parsed.is_empty() {
             return Ok(Vec::new());
         }
-        let excluded: HashSet<u32> = self.collect_excluded_from_parsed(&parsed);
-        let excluded_bytes = excluded.capacity().saturating_mul(8);
-        if let Some(ctx) = qctx {
-            ctx.reserve_memory(excluded_bytes)?;
-        }
+        let (excluded, excluded_bytes) = self.collect_excluded_from_parsed_budgeted(&parsed, qctx)?;
+        let _excluded_guard = QctxMemGuard::from_reserved(qctx, excluded_bytes);
 
-        let res = (|| -> crate::error::Result<Vec<(TraceId, SpanId)>> {
-            let mut required: Option<HashSet<u32>> = None;
-            let mut required_reserved = 0usize;
-            let mut update_required = |cur_req: &mut Option<HashSet<u32>>,
-                                       docs: Vec<u32>|
-             -> crate::error::Result<bool> {
+        let mut required: Option<HashSet<u32>> = None;
+        let mut required_guard = QctxMemGuard::new(qctx);
+
+        let result_ids: HashSet<u32> = 'eval: {
+            for (p, v, _) in &parsed.exact_jps {
                 if let Some(ctx) = qctx {
                     ctx.check()?;
                 }
-                match cur_req {
-                    None => {
-                        let mut set = HashSet::with_capacity(docs.len());
-                        let new_bytes = set.capacity().saturating_mul(8);
-                        if let Some(ctx) = qctx {
-                            ctx.reserve_memory(new_bytes)?;
-                        }
-                        required_reserved = new_bytes;
-                        for id in docs {
-                            set.insert(id);
-                        }
-                        let is_empty = set.is_empty();
-                        *cur_req = Some(set);
-                        Ok(!is_empty)
-                    }
-                    Some(prev) => {
-                        if prev.is_empty() {
-                            return Ok(false);
-                        }
-                        let mut next = HashSet::new();
-                        for id in docs {
-                            if prev.contains(&id) {
-                                next.insert(id);
-                            }
-                        }
-                        let new_bytes = next.capacity().saturating_mul(8);
-                        if let Some(ctx) = qctx {
-                            if new_bytes > required_reserved {
-                                ctx.reserve_memory(new_bytes - required_reserved)?;
-                            } else {
-                                ctx.release_memory(required_reserved - new_bytes);
-                            }
-                        }
-                        required_reserved = new_bytes;
-                        let is_empty = next.is_empty();
-                        *prev = next;
-                        Ok(!is_empty)
-                    }
-                }
-            };
-
-            let result_ids: HashSet<u32> = 'eval: {
-                for (p, v, _) in &parsed.exact_jps {
-                    if let Some(ctx) = qctx {
-                        ctx.check()?;
-                    }
-                    let exact = format!("jp:{p}={v}");
-                    let mut docs = Vec::new();
-                    if let Some(list) = self.postings.get(&exact) {
-                        for (i, &(doc_id, _)) in list.iter().enumerate() {
-                            if (i & 1023) == 0
-                                && let Some(ctx) = qctx
-                            {
-                                ctx.check()?;
-                            }
-                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
-                                docs.push(doc_id);
-                            }
-                        }
-                    }
-                    if !update_required(&mut required, docs)? {
-                        break 'eval HashSet::new();
-                    }
-                }
-
-                for (req_idxs, pfx) in &parsed.compound_prefixes {
-                    for &idx in req_idxs {
-                        if let Some(ctx) = qctx {
+                let exact = format!("jp:{p}={v}");
+                let mut next = HashSet::new();
+                let mut next_guard = QctxMemGuard::new(qctx);
+                if let Some(list) = self.postings.get(&exact) {
+                    for (i, &(doc_id, _)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
                             ctx.check()?;
                         }
-                        let lead = &parsed.unique_pos_terms[idx].0;
-                        let mut docs = Vec::new();
-                        if let Some(list) = self.postings.get(lead) {
-                            for (i, &(doc_id, _)) in list.iter().enumerate() {
-                                if (i & 1023) == 0
-                                    && let Some(ctx) = qctx
-                                {
-                                    ctx.check()?;
-                                }
-                                if !self.deleted_docs.contains(&doc_id)
-                                    && !excluded.contains(&doc_id)
-                                {
-                                    docs.push(doc_id);
-                                }
-                            }
-                        }
-                        if !update_required(&mut required, docs)? {
-                            break 'eval HashSet::new();
+                        if !self.deleted_docs.contains(&doc_id)
+                            && !excluded.contains(&doc_id)
+                            && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                            && next.insert(doc_id)
+                            && (next.len() & 255) == 0
+                        {
+                            next_guard.sync(next.capacity().saturating_mul(8))?;
                         }
                     }
-                    let mut pfx_docs = Vec::new();
-                    for (term, list) in self.postings.range(pfx.clone()..) {
-                        if !term.starts_with(pfx.as_str()) {
-                            break;
-                        }
-                        if let Some(ctx) = qctx {
-                            ctx.check()?;
-                        }
-                        for &(doc_id, _) in list {
-                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
-                                pfx_docs.push(doc_id);
-                            }
-                        }
-                    }
-                    if !update_required(&mut required, pfx_docs)? {
-                        break 'eval HashSet::new();
-                    }
+                    next_guard.sync(next.capacity().saturating_mul(8))?;
                 }
-
-                if let Some(req) = required.take() {
-                    break 'eval req;
+                if next.is_empty() {
+                    break 'eval HashSet::new();
                 }
-
-                let mut matched: HashSet<u32> = HashSet::new();
-                let mut matched_reserved = 0usize;
-                let mut sync_matched_charge = |set: &HashSet<u32>| -> crate::error::Result<()> {
-                    let want = set.capacity().saturating_mul(8);
-                    if want > matched_reserved {
-                        if let Some(ctx) = qctx {
-                            ctx.reserve_memory(want - matched_reserved)?;
-                        }
-                        matched_reserved = want;
-                    }
-                    Ok(())
-                };
-
-                for (pfx, _) in dedup_prefixes_with_weights(&parsed.prefixes) {
-                    for (term, list) in self.postings.range(pfx.to_string()..) {
-                        if !term.starts_with(pfx) {
-                            break;
-                        }
-                        if let Some(ctx) = qctx {
-                            ctx.check()?;
-                        }
-                        for (i, &(doc_id, _)) in list.iter().enumerate() {
-                            if (i & 1023) == 0
-                                && let Some(ctx) = qctx
-                            {
-                                ctx.check()?;
-                            }
-                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
-                                matched.insert(doc_id);
-                                if (matched.len() & 255) == 0 {
-                                    sync_matched_charge(&matched)?;
-                                }
-                            }
-                        }
-                    }
-                    sync_matched_charge(&matched)?;
-                }
-
-                for (tok, _) in &parsed.unique_pos_terms {
-                    if let Some(ctx) = qctx {
-                        ctx.check()?;
-                    }
-                    if let Some(list) = self.postings.get(tok) {
-                        for (i, &(doc_id, _)) in list.iter().enumerate() {
-                            if (i & 1023) == 0
-                                && let Some(ctx) = qctx
-                            {
-                                ctx.check()?;
-                            }
-                            if !self.deleted_docs.contains(&doc_id) && !excluded.contains(&doc_id) {
-                                matched.insert(doc_id);
-                                if (matched.len() & 255) == 0 {
-                                    sync_matched_charge(&matched)?;
-                                }
-                            }
-                        }
-                    }
-                    sync_matched_charge(&matched)?;
-                }
-                if let Some(ctx) = qctx {
-                    ctx.release_memory(matched_reserved);
-                }
-                matched
-            };
-
-            if let Some(ctx) = qctx {
-                ctx.release_memory(required_reserved);
+                required = Some(next);
+                required_guard.replace_with(next_guard);
             }
-            Ok(result_ids
-                .into_iter()
-                .map(|doc_id| {
-                    let d = &self.docs[doc_id as usize];
-                    (d.trace_id, d.span_id)
-                })
-                .collect())
-        })();
 
-        if let Some(ctx) = qctx {
-            ctx.release_memory(excluded_bytes);
-        }
-        res
+            for (req_idxs, pfx) in &parsed.compound_prefixes {
+                for &idx in req_idxs {
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    let lead = &parsed.unique_pos_terms[idx].0;
+                    let mut next = HashSet::new();
+                    let mut next_guard = QctxMemGuard::new(qctx);
+                    if let Some(list) = self.postings.get(lead) {
+                        for (i, &(doc_id, _)) in list.iter().enumerate() {
+                            if (i & 1023) == 0
+                                && let Some(ctx) = qctx
+                            {
+                                ctx.check()?;
+                            }
+                            if !self.deleted_docs.contains(&doc_id)
+                                && !excluded.contains(&doc_id)
+                                && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                                && next.insert(doc_id)
+                                && (next.len() & 255) == 0
+                            {
+                                next_guard.sync(next.capacity().saturating_mul(8))?;
+                            }
+                        }
+                        next_guard.sync(next.capacity().saturating_mul(8))?;
+                    }
+                    if next.is_empty() {
+                        break 'eval HashSet::new();
+                    }
+                    required = Some(next);
+                    required_guard.replace_with(next_guard);
+                }
+
+                let mut next = HashSet::new();
+                let mut next_guard = QctxMemGuard::new(qctx);
+                let mut scanned = 0usize;
+                for (term, list) in self.postings.range(pfx.clone()..) {
+                    if !term.starts_with(pfx.as_str()) {
+                        break;
+                    }
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    for &(doc_id, _) in list {
+                        if (scanned & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
+                        scanned = scanned.wrapping_add(1);
+                        if !self.deleted_docs.contains(&doc_id)
+                            && !excluded.contains(&doc_id)
+                            && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                            && next.insert(doc_id)
+                            && (next.len() & 255) == 0
+                        {
+                            next_guard.sync(next.capacity().saturating_mul(8))?;
+                        }
+                    }
+                }
+                next_guard.sync(next.capacity().saturating_mul(8))?;
+                if next.is_empty() {
+                    break 'eval HashSet::new();
+                }
+                required = Some(next);
+                required_guard.replace_with(next_guard);
+            }
+
+            if let Some(req) = required.take() {
+                break 'eval req;
+            }
+
+            let mut matched: HashSet<u32> = HashSet::new();
+            let mut matched_guard = QctxMemGuard::new(qctx);
+
+            for (pfx, _) in dedup_prefixes_with_weights(&parsed.prefixes) {
+                for (term, list) in self.postings.range(pfx.to_string()..) {
+                    if !term.starts_with(pfx) {
+                        break;
+                    }
+                    if let Some(ctx) = qctx {
+                        ctx.check()?;
+                    }
+                    for (i, &(doc_id, _)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
+                        if !self.deleted_docs.contains(&doc_id)
+                            && !excluded.contains(&doc_id)
+                            && matched.insert(doc_id)
+                            && (matched.len() & 255) == 0
+                        {
+                            matched_guard.sync(matched.capacity().saturating_mul(8))?;
+                        }
+                    }
+                }
+                matched_guard.sync(matched.capacity().saturating_mul(8))?;
+            }
+
+            for (tok, _) in &parsed.unique_pos_terms {
+                if let Some(ctx) = qctx {
+                    ctx.check()?;
+                }
+                if let Some(list) = self.postings.get(tok) {
+                    for (i, &(doc_id, _)) in list.iter().enumerate() {
+                        if (i & 1023) == 0
+                            && let Some(ctx) = qctx
+                        {
+                            ctx.check()?;
+                        }
+                        if !self.deleted_docs.contains(&doc_id)
+                            && !excluded.contains(&doc_id)
+                            && matched.insert(doc_id)
+                            && (matched.len() & 255) == 0
+                        {
+                            matched_guard.sync(matched.capacity().saturating_mul(8))?;
+                        }
+                    }
+                }
+                matched_guard.sync(matched.capacity().saturating_mul(8))?;
+            }
+            matched
+        };
+
+        Ok(result_ids
+            .into_iter()
+            .map(|doc_id| {
+                let d = &self.docs[doc_id as usize];
+                (d.trace_id, d.span_id)
+            })
+            .collect())
     }
 
     /// Execute Okapi BM25 strictly scoped to `allowed_scoped_ids` (`(tenant_scope, TraceId, SpanId)`),
@@ -1267,21 +1365,23 @@ impl FullTextIndex {
                     return Vec::new();
                 }
             }
-            let mut pfx_docs = Vec::new();
+            let mut next = HashSet::new();
             for (term, list) in self.postings.range(pfx.clone()..) {
                 if !term.starts_with(pfx.as_str()) {
                     break;
                 }
                 for &(doc_id, _) in list {
-                    if scoped_doc_ids.contains(&doc_id) {
-                        pfx_docs.push(doc_id);
+                    if scoped_doc_ids.contains(&doc_id)
+                        && required.as_ref().is_none_or(|prev| prev.contains(&doc_id))
+                    {
+                        next.insert(doc_id);
                     }
                 }
             }
-            intersect_required_ids(&mut required, pfx_docs);
-            if required.as_ref().is_some_and(HashSet::is_empty) {
+            if next.is_empty() {
                 return Vec::new();
             }
+            required = Some(next);
         }
 
         for (pfx, mult) in dedup_prefixes_with_weights(&parsed.prefixes) {
@@ -1883,6 +1983,65 @@ pub fn for_each_token(text: &str, mut emit: impl FnMut(&str)) {
 /// `BM25_SCORE` query string. Matches the existing 65,536-byte cap on `SEARCH MERKLE_BM25`.
 pub const MAX_FULLTEXT_QUERY_BYTES: usize = 65_536;
 pub const MAX_FULLTEXT_QUERY_OPERANDS: usize = 512;
+
+/// RAII helper that tracks and releases `QueryExecutionContext` memory reservations cleanly on
+/// scope exit or early error returns.
+struct QctxMemGuard<'a> {
+    qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+    bytes: usize,
+}
+
+impl<'a> QctxMemGuard<'a> {
+    fn new(qctx: Option<&'a crate::query::executor::QueryExecutionContext>) -> Self {
+        Self { qctx, bytes: 0 }
+    }
+
+    fn from_reserved(
+        qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+        bytes: usize,
+    ) -> Self {
+        Self { qctx, bytes }
+    }
+
+    fn sync(&mut self, want: usize) -> crate::error::Result<()> {
+        if let Some(ctx) = self.qctx {
+            if want > self.bytes {
+                ctx.reserve_memory(want - self.bytes)?;
+            } else if self.bytes > want {
+                ctx.release_memory(self.bytes - want);
+            }
+        }
+        self.bytes = want;
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if self.bytes > 0 {
+            if let Some(ctx) = self.qctx {
+                ctx.release_memory(self.bytes);
+            }
+            self.bytes = 0;
+        }
+    }
+
+    fn replace_with(&mut self, mut other: Self) {
+        self.release();
+        self.bytes = other.bytes;
+        other.bytes = 0;
+    }
+
+    fn into_bytes(mut self) -> usize {
+        let b = self.bytes;
+        self.bytes = 0;
+        b
+    }
+}
+
+impl Drop for QctxMemGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 fn intersect_required_ids(
     required: &mut Option<HashSet<u32>>,

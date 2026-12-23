@@ -851,7 +851,13 @@ fn new_data_schema(
         let inferred = infer_arrow_col_kind(rows, idx);
         let kind = if use_builtin_span_hints {
             match builtin_span_iceberg_col_kind(col) {
-                Some(hint) if rows.iter().all(|r| fits_data_type(hint, &r[idx])) => hint,
+                Some(hint)
+                    if rows
+                        .iter()
+                        .all(|r| fits_data_type(hint, r.get(idx).unwrap_or(&JsonValue::Null))) =>
+                {
+                    hint
+                }
                 _ => inferred,
             }
         } else {
