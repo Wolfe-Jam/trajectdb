@@ -2079,3 +2079,99 @@ fn test_lake_federated_join_hive_uint64_and_decimal_keys() {
     let lbl_idx = dec_inner.columns.iter().position(|c| c == "label").unwrap();
     assert_eq!(dec_inner.rows[0][lbl_idx], JsonValue::String("exact_42".into()));
 }
+
+#[test]
+fn test_lake_parquet_and_iceberg_case_distinct_columns() {
+    let tmp = TempDirGuard::new("case_distinct_cols");
+    let root = tmp.path();
+    let pq_path = root.join("mixed_case.parquet");
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ID", DataType::Int64, false),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1i64, 2, 3])),
+            Arc::new(arrow_array::Int64Array::from(vec![10i64, 20, 30])),
+        ],
+    )
+    .unwrap();
+    fs::write(&pq_path, write_arrow_parquet_bytes(schema, &batch)).unwrap();
+
+    // Positive control: single-case column queried case-insensitively still resolves.
+    let ctrl_path = root.join("single_case.parquet");
+    let ctrl_schema = Arc::new(Schema::new(vec![Field::new("Score", DataType::Int64, false)]));
+    let ctrl_batch = RecordBatch::try_new(
+        Arc::clone(&ctrl_schema),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![5i64, 8]))],
+    )
+    .unwrap();
+    fs::write(&ctrl_path, write_arrow_parquet_bytes(ctrl_schema, &ctrl_batch)).unwrap();
+
+    let db_dir = root.join("db");
+    let db = TrajectDb::open(
+        DbConfig::new(&db_dir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(root)),
+    )
+    .unwrap();
+    let pq_str = pq_path.to_string_lossy().to_string();
+    let ctrl_str = ctrl_path.to_string_lossy().to_string();
+
+    let ctrl_res = db
+        .query(&format!("SELECT score FROM parquet('{ctrl_str}') WHERE score = 5"))
+        .unwrap();
+    assert_eq!(ctrl_res.rows, vec![vec![JsonValue::Int(5)]]);
+
+    // 1. SELECT * must return distinct data for ID (1,2,3) and id (10,20,30).
+    let star = db
+        .query(&format!("SELECT * FROM parquet('{pq_str}') ORDER BY ID"))
+        .unwrap();
+    assert_eq!(star.columns, vec!["ID", "id"]);
+    assert_eq!(
+        star.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(10)],
+            vec![JsonValue::Int(2), JsonValue::Int(20)],
+            vec![JsonValue::Int(3), JsonValue::Int(30)],
+        ]
+    );
+
+    // 2. SELECT id must read lowercase `id` (10,20,30), NOT uppercase `ID` (1,2,3).
+    let lower_only = db
+        .query(&format!("SELECT id FROM parquet('{pq_str}') ORDER BY id"))
+        .unwrap();
+    assert_eq!(
+        lower_only.rows,
+        vec![
+            vec![JsonValue::Int(10)],
+            vec![JsonValue::Int(20)],
+            vec![JsonValue::Int(30)],
+        ]
+    );
+
+    // 3. SELECT ID, id must preserve both columns in projection pushdown.
+    let both_proj = db
+        .query(&format!("SELECT ID, id FROM parquet('{pq_str}') ORDER BY ID"))
+        .unwrap();
+    assert_eq!(
+        both_proj.rows,
+        vec![
+            vec![JsonValue::Int(1), JsonValue::Int(10)],
+            vec![JsonValue::Int(2), JsonValue::Int(20)],
+            vec![JsonValue::Int(3), JsonValue::Int(30)],
+        ]
+    );
+
+    // 4. WHERE ID = 1 must filter on uppercase `ID` (matching row 1,10), not lowercase `id`.
+    let filter_upper = db
+        .query(&format!("SELECT * FROM parquet('{pq_str}') WHERE ID = 1"))
+        .unwrap();
+    assert_eq!(filter_upper.rows, vec![vec![JsonValue::Int(1), JsonValue::Int(10)]]);
+
+    let filter_lower = db
+        .query(&format!("SELECT * FROM parquet('{pq_str}') WHERE id = 20"))
+        .unwrap();
+    assert_eq!(filter_lower.rows, vec![vec![JsonValue::Int(2), JsonValue::Int(20)]]);
+}

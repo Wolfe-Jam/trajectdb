@@ -126259,8 +126259,7 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
             continue;
         }
         let stripped = strip_external_col_alias(&c, stmt.from_alias.as_deref())?;
-        let low = stripped.to_ascii_lowercase();
-        if seen.insert(low) {
+        if seen.insert(stripped.clone()) {
             out.push(stripped);
         }
     }

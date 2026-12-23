@@ -3200,6 +3200,36 @@ pub fn arrow_cell_to_json(
     }
 }
 
+/// Column-name lookup for projected Arrow `RecordBatch` columns: resolves exact case first,
+/// falling back to the first ASCII case-insensitive match when no exact name matches.
+struct BatchColLookup {
+    exact: HashMap<String, usize>,
+    lower: HashMap<String, usize>,
+}
+
+impl BatchColLookup {
+    fn new(capacity: usize) -> Self {
+        Self {
+            exact: HashMap::with_capacity(capacity),
+            lower: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn insert(&mut self, name: &str, batch_ci: usize) {
+        self.exact.entry(name.to_string()).or_insert(batch_ci);
+        self.lower
+            .entry(name.to_ascii_lowercase())
+            .or_insert(batch_ci);
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        self.exact
+            .get(name)
+            .copied()
+            .or_else(|| self.lower.get(&name.to_ascii_lowercase()).copied())
+    }
+}
+
 /// Fast zero-allocation batch-level predicate evaluation directly over Arrow arrays using exact
 /// SQL 3-valued Kleene logic (`Some(true)` / `Some(false)` / `None` = UNKNOWN), keeping ONLY rows
 /// where the top-level predicate evaluates to `Some(true)` (RT4-P0-9, RT4-P1-8, RT4-P1-9).
@@ -3207,7 +3237,7 @@ pub fn arrow_cell_to_json(
 fn eval_predicate_on_record_batch(
     pred: &ExternalPredicate,
     batch: &RecordBatch,
-    batch_col_lookup: &HashMap<String, usize>,
+    batch_col_lookup: &BatchColLookup,
     partitions: &BTreeMap<String, JsonValue>,
     allow_hive_coercion: bool,
     cell_bytes_acc: &mut usize,
@@ -3229,7 +3259,7 @@ fn eval_predicate_on_record_batch(
 fn eval_predicate_on_record_batch_3vl(
     pred: &ExternalPredicate,
     batch: &RecordBatch,
-    batch_col_lookup: &HashMap<String, usize>,
+    batch_col_lookup: &BatchColLookup,
     partitions: &BTreeMap<String, JsonValue>,
     allow_hive_coercion: bool,
     cell_bytes_acc: &mut usize,
@@ -3316,8 +3346,7 @@ fn eval_predicate_on_record_batch_3vl(
                 | ExternalPredicate::IsNotNull(c) => c,
                 _ => return Ok(vec![Some(true); n]),
             };
-            let lower = col_name.to_ascii_lowercase();
-            let Some(&col_idx) = batch_col_lookup.get(&lower) else {
+            let Some(col_idx) = batch_col_lookup.get(col_name) else {
                 let (constant, is_part) = match partitions.get(col_name).or_else(|| {
                     partitions
                         .iter()
@@ -5059,12 +5088,23 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 let resolved = logical_names
                     .iter()
                     .filter_map(|o| o.as_deref())
-                    .find(|n| n.eq_ignore_ascii_case(wanted))
+                    .find(|n| *n == wanted.as_str())
+                    .or_else(|| {
+                        logical_names
+                            .iter()
+                            .filter_map(|o| o.as_deref())
+                            .find(|n| n.eq_ignore_ascii_case(wanted))
+                    })
                     .map(str::to_string)
                     .or_else(|| {
                         partitions
                             .keys()
-                            .find(|k| k.eq_ignore_ascii_case(wanted))
+                            .find(|k| k.as_str() == wanted.as_str())
+                            .or_else(|| {
+                                partitions
+                                    .keys()
+                                    .find(|k| k.eq_ignore_ascii_case(wanted))
+                            })
                             .cloned()
                     });
                 match resolved {
@@ -5219,12 +5259,11 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         .with_projection(mask)
         .with_row_groups(surviving_rgs.clone());
 
-    // Map logical column lowercase name -> batch column index (in the projected RecordBatch).
-    let mut batch_col_lookup: HashMap<String, usize> =
-        HashMap::with_capacity(needed_root_indices.len());
+    // Map logical column name -> batch column index (exact case first, ASCII case fallback).
+    let mut batch_col_lookup = BatchColLookup::new(needed_root_indices.len());
     for (batch_ci, &root_idx) in needed_root_indices.iter().enumerate() {
         if let Some(ref lname) = logical_names[root_idx] {
-            batch_col_lookup.insert(lname.to_ascii_lowercase(), batch_ci);
+            batch_col_lookup.insert(lname, batch_ci);
         }
     }
 
@@ -5236,8 +5275,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
     let out_plans: Vec<OutColPlan> = output_columns
         .iter()
         .map(|col| {
-            let lower = col.to_ascii_lowercase();
-            if let Some(&bci) = batch_col_lookup.get(&lower) {
+            if let Some(bci) = batch_col_lookup.get(col) {
                 OutColPlan::BatchCol(bci)
             } else if let Some(pv) = partitions.get(col).or_else(|| {
                 partitions
@@ -5264,8 +5302,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
             let mut col_indices = Vec::with_capacity(ed.key_columns.len());
             let mut fallback_vals = Vec::with_capacity(ed.key_columns.len());
             for kc in &ed.key_columns {
-                let lower = kc.to_ascii_lowercase();
-                if let Some(&bci) = batch_col_lookup.get(&lower) {
+                if let Some(bci) = batch_col_lookup.get(kc) {
                     col_indices.push(Some(bci));
                     fallback_vals.push(JsonValue::Null);
                 } else {
@@ -5996,7 +6033,8 @@ impl ExternalIcebergScanner {
                     for kc in &key_columns {
                         let idx = del_cols
                             .iter()
-                            .position(|c| c.eq_ignore_ascii_case(kc))
+                            .position(|c| c == kc)
+                            .or_else(|| del_cols.iter().position(|c| c.eq_ignore_ascii_case(kc)))
                             .ok_or_else(|| {
                                 DbError::Corruption(format!(
                                     "Iceberg equality delete file '{del_path}' missing required equality_ids column '{kc}'"
@@ -6044,7 +6082,12 @@ impl ExternalIcebergScanner {
                 .map(|wanted| {
                     schema_columns
                         .iter()
-                        .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                        .find(|sc| *sc == wanted)
+                        .or_else(|| {
+                            schema_columns
+                                .iter()
+                                .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                        })
                         .cloned()
                         .unwrap_or_else(|| wanted.clone())
                 })
@@ -8105,7 +8148,13 @@ impl FederatedLakeExecutor {
                     ext_res
                         .columns
                         .iter()
-                        .position(|c| c.eq_ignore_ascii_case(w))
+                        .position(|c| c == w)
+                        .or_else(|| {
+                            ext_res
+                                .columns
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(w))
+                        })
                 })
                 .collect(),
             None => (0..ext_res.columns.len()).collect(),
