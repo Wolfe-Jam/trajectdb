@@ -6743,6 +6743,7 @@ fn try_execute_multi_seg_shape_d_dict_codes_inner(
             };
             let Some(bound_keys) = bind_custom_group_keys_on_views(
                 group_keys,
+                schema,
                 col_idx_by_low,
                 &col_idx_to_view,
                 &views,

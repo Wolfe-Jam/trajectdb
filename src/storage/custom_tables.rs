@@ -7342,6 +7342,64 @@ impl CompiledRegexpReplace {
 /// Convert a signed untyped integer Unix timestamp (seconds, millis, or nanos) to Unix nanoseconds,
 /// aligned with `DATE_TRUNC` and `EXTRACT` (`0 < |v| < 1e10` -> seconds, `1e10 <= |v| < 1e13` ->
 /// milliseconds, `|v| >= 1e13` -> raw nanoseconds; `DateTime64(9)` columns bypass this helper).
+/// Fast-path timestamp tick interpretation derived from declared `CustomColType`
+/// (`Auto` preserves untyped `Int64` 3-band sec/ms/ns semantics for `DATE_TRUNC`/`EXTRACT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastTsScale {
+    Auto,
+    RawNs,
+    Prec(u8),
+}
+
+impl FastTsScale {
+    #[inline]
+    fn from_col_type(ct: &CustomColType, force_raw_ns: bool) -> Self {
+        if force_raw_ns {
+            return Self::RawNs;
+        }
+        match CtTemporalKind::from_col_type(ct) {
+            CtTemporalKind::DateTimePrec(p) if p >= 7 => Self::RawNs,
+            CtTemporalKind::DateTimePrec(p) => Self::Prec(p),
+            CtTemporalKind::None | CtTemporalKind::DateDays => Self::Auto,
+        }
+    }
+
+    #[inline(always)]
+    fn i64_to_ns(self, v: i64) -> i64 {
+        match self {
+            Self::RawNs => v,
+            Self::Prec(p) => {
+                let factor = 10i64.pow(9 - u32::from(p));
+                v.checked_mul(factor)
+                    .unwrap_or_else(|| scale_epoch_4band_signed(v))
+            }
+            Self::Auto => epoch_i64_to_i64_ns(v),
+        }
+    }
+
+    #[inline(always)]
+    fn i64_to_minute_of_hour(self, v: i64) -> i64 {
+        match self {
+            Self::Auto => epoch_i64_to_minute_of_hour(v),
+            _ => {
+                let ns = self.i64_to_ns(v);
+                ns.div_euclid(1_000_000_000).rem_euclid(3_600) / 60
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn i64_to_hour_of_day(self, v: i64) -> i64 {
+        match self {
+            Self::Auto => epoch_i64_to_hour_of_day(v),
+            _ => {
+                let ns = self.i64_to_ns(v);
+                ns.div_euclid(1_000_000_000).rem_euclid(86_400) / 3_600
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn epoch_i64_to_i64_ns(v: i64) -> i64 {
     let abs = v.unsigned_abs();
@@ -7404,10 +7462,10 @@ fn timestamp_bytes_to_minute_of_hour(
 }
 
 #[inline]
-fn json_value_to_minute_of_hour(v: &JsonValue) -> Option<i64> {
+fn json_value_to_minute_of_hour_with_scale(v: &JsonValue, scale: FastTsScale) -> Option<i64> {
     match v {
-        JsonValue::Int(i) => Some(epoch_i64_to_minute_of_hour(*i)),
-        JsonValue::Float(f) if f.is_finite() => Some(epoch_i64_to_minute_of_hour(*f as i64)),
+        JsonValue::Int(i) => Some(scale.i64_to_minute_of_hour(*i)),
+        JsonValue::Float(f) if f.is_finite() => Some(scale.i64_to_minute_of_hour(*f as i64)),
         JsonValue::String(s) => {
             let mut cache = None;
             timestamp_bytes_to_minute_of_hour(s.as_bytes(), &mut cache)
@@ -7461,10 +7519,10 @@ fn timestamp_bytes_to_hour_of_day(b: &[u8]) -> Option<i64> {
     None
 }
 
-fn json_value_to_hour_of_day(v: &JsonValue) -> Option<i64> {
+fn json_value_to_hour_of_day_with_scale(v: &JsonValue, scale: FastTsScale) -> Option<i64> {
     match v {
-        JsonValue::Int(i) => Some(epoch_i64_to_hour_of_day(*i)),
-        JsonValue::Float(f) if f.is_finite() => Some(epoch_i64_to_hour_of_day(*f as i64)),
+        JsonValue::Int(i) => Some(scale.i64_to_hour_of_day(*i)),
+        JsonValue::Float(f) if f.is_finite() => Some(scale.i64_to_hour_of_day(*f as i64)),
         JsonValue::String(s) => timestamp_bytes_to_hour_of_day(s.as_bytes()),
         _ => None,
     }
@@ -30043,9 +30101,9 @@ impl CustomTableStore {
         if !state.memtable.is_empty() {
             enum MemGroupKey<'a> {
                 Column(&'a str),
-                TimeBucketMinute(&'a str, bool),
-                ExtractMinute(&'a str),
-                ExtractHour(&'a str),
+                TimeBucketMinute(&'a str, FastTsScale),
+                ExtractMinute(&'a str, FastTsScale),
+                ExtractHour(&'a str, FastTsScale),
                 ExtractHourMicro(&'a str),
                 ConstInt(i64),
                 ConstStr(&'a str),
@@ -30077,22 +30135,30 @@ impl CustomTableStore {
                     .name
                     .as_str()
             };
+            let resolve_ts_scale = |c: &str, force_raw_ns: bool| -> FastTsScale {
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                FastTsScale::from_col_type(&state.schema.columns[ci].col_type, force_raw_ns)
+            };
             let mut mem_keys: Vec<MemGroupKey<'_>> = Vec::with_capacity(group_keys.len());
             for gk in group_keys {
                 let mk = match gk {
                     CustomGroupKey::Column(c) => MemGroupKey::Column(resolve_actual(c)),
-                    CustomGroupKey::TimeBucketMinute(c) => {
-                        MemGroupKey::TimeBucketMinute(resolve_actual(c), false)
-                    }
-                    CustomGroupKey::TimeBucketMinuteRawNs(c) => {
-                        MemGroupKey::TimeBucketMinute(resolve_actual(c), true)
-                    }
-                    CustomGroupKey::ExtractMinute(c) => {
-                        MemGroupKey::ExtractMinute(resolve_actual(c))
-                    }
-                    CustomGroupKey::ExtractHour(c) => {
-                        MemGroupKey::ExtractHour(resolve_actual(c))
-                    }
+                    CustomGroupKey::TimeBucketMinute(c) => MemGroupKey::TimeBucketMinute(
+                        resolve_actual(c),
+                        resolve_ts_scale(c, false),
+                    ),
+                    CustomGroupKey::TimeBucketMinuteRawNs(c) => MemGroupKey::TimeBucketMinute(
+                        resolve_actual(c),
+                        resolve_ts_scale(c, true),
+                    ),
+                    CustomGroupKey::ExtractMinute(c) => MemGroupKey::ExtractMinute(
+                        resolve_actual(c),
+                        resolve_ts_scale(c, false),
+                    ),
+                    CustomGroupKey::ExtractHour(c) => MemGroupKey::ExtractHour(
+                        resolve_actual(c),
+                        resolve_ts_scale(c, false),
+                    ),
                     CustomGroupKey::ExtractHourMicro(c) => {
                         MemGroupKey::ExtractHourMicro(resolve_actual(c))
                     }
@@ -30174,31 +30240,32 @@ impl CustomTableStore {
                             Some(JsonValue::String(s)) => gkey.push(CtCanonicalKey::Str(s.clone())),
                             _ => return Ok(None),
                         },
-                        MemGroupKey::TimeBucketMinute(gn, raw_ns) => {
-                            let minute_opt = if *raw_ns {
-                                row.data.get(*gn).and_then(|v| match v {
-                                    JsonValue::Int(i) => Some(
-                                        i.div_euclid(NANOS_PER_MINUTE)
-                                            .saturating_mul(NANOS_PER_MINUTE),
-                                    ),
-                                    other => json_value_to_minute_ns(other),
-                                })
-                            } else {
-                                row.data.get(*gn).and_then(json_value_to_minute_ns)
-                            };
+                        MemGroupKey::TimeBucketMinute(gn, scale) => {
+                            let minute_opt = row
+                                .data
+                                .get(*gn)
+                                .and_then(|v| json_value_to_minute_ns_with_scale(v, *scale));
                             match minute_opt {
                                 Some(m) => gkey.push(CtCanonicalKey::Int(m)),
                                 None => gkey.push(CtCanonicalKey::Null),
                             }
                         }
-                        MemGroupKey::ExtractMinute(gn) => {
-                            match row.data.get(*gn).and_then(json_value_to_minute_of_hour) {
+                        MemGroupKey::ExtractMinute(gn, scale) => {
+                            match row
+                                .data
+                                .get(*gn)
+                                .and_then(|v| json_value_to_minute_of_hour_with_scale(v, *scale))
+                            {
                                 Some(m) => gkey.push(CtCanonicalKey::Int(m)),
                                 None => gkey.push(CtCanonicalKey::Null),
                             }
                         }
-                        MemGroupKey::ExtractHour(gn) => {
-                            match row.data.get(*gn).and_then(json_value_to_hour_of_day) {
+                        MemGroupKey::ExtractHour(gn, scale) => {
+                            match row
+                                .data
+                                .get(*gn)
+                                .and_then(|v| json_value_to_hour_of_day_with_scale(v, *scale))
+                            {
                                 Some(h) => gkey.push(CtCanonicalKey::Int(h)),
                                 None => gkey.push(CtCanonicalKey::Null),
                             }
@@ -41405,7 +41472,11 @@ fn schema_minute_run_ts_col_id(schema: &CustomTableSchema) -> Option<u32> {
     None
 }
 
-fn extract_ctidx_timestamps_ns(raw: &[u8], row_count: usize) -> Result<Option<Vec<i64>>> {
+fn extract_ctidx_timestamps_ns(
+    raw: &[u8],
+    row_count: usize,
+    scale: FastTsScale,
+) -> Result<Option<Vec<i64>>> {
     if row_count == 0 {
         return Ok(None);
     }
@@ -41425,7 +41496,7 @@ fn extract_ctidx_timestamps_ns(raw: &[u8], row_count: usize) -> Result<Option<Ve
                 while done < row_count {
                     let take = (row_count - done).min(buf.len());
                     view.unpack_i64_range(done, take, &mut buf[..take]);
-                    out.extend_from_slice(&buf[..take]);
+                    out.extend(buf[..take].iter().map(|&v| scale.i64_to_ns(v)));
                     done += take;
                 }
                 return Ok(Some(out));
@@ -41435,7 +41506,7 @@ fn extract_ctidx_timestamps_ns(raw: &[u8], row_count: usize) -> Result<Option<Ve
                     let Some(f) = view.f64_at(r).filter(|f| f.is_finite()) else {
                         return Ok(None);
                     };
-                    out.push(f as i64);
+                    out.push(scale.i64_to_ns(f as i64));
                 }
                 return Ok(Some(out));
             }
@@ -41483,7 +41554,7 @@ fn extract_ctidx_timestamps_ns(raw: &[u8], row_count: usize) -> Result<Option<Ve
         DecodedColumn::Json(vals) => {
             let mut out = Vec::with_capacity(row_count);
             for v in &vals {
-                let Some(min_ns) = json_value_to_minute_ns(v) else {
+                let Some(min_ns) = json_value_to_minute_ns_with_scale(v, scale) else {
                     return Ok(None);
                 };
                 out.push(min_ns);
@@ -42008,7 +42079,13 @@ fn build_and_write_ctidx_sidecars_for_specs(
     let (timestamps_ns, effective_ts_col_id) = if let Some(tcid) = ts_col_id
         && let Some(raw_ts) = raw_blocks.get(&tcid)
     {
-        match extract_ctidx_timestamps_ns(raw_ts, row_count)? {
+        let ts_scale = schema
+            .columns
+            .iter()
+            .find(|c| c.col_id == tcid)
+            .map(|c| FastTsScale::from_col_type(&c.col_type, false))
+            .unwrap_or(FastTsScale::Auto);
+        match extract_ctidx_timestamps_ns(raw_ts, row_count, ts_scale)? {
             Some(ts) => (Some(ts), Some(tcid)),
             None => (None, None),
         }
@@ -91824,17 +91901,17 @@ fn timestamp_bytes_to_minute_ns(
 }
 
 #[inline]
-fn json_value_to_minute_ns(v: &JsonValue) -> Option<i64> {
+fn json_value_to_minute_ns_with_scale(v: &JsonValue, scale: FastTsScale) -> Option<i64> {
     match v {
         JsonValue::Int(i) => {
-            let ns = epoch_i64_to_i64_ns(*i);
+            let ns = scale.i64_to_ns(*i);
             Some(
                 ns.div_euclid(NANOS_PER_MINUTE)
                     .saturating_mul(NANOS_PER_MINUTE),
             )
         }
         JsonValue::Float(f) if f.is_finite() => {
-            let ns = epoch_i64_to_i64_ns(*f as i64);
+            let ns = scale.i64_to_ns(*f as i64);
             Some(
                 ns.div_euclid(NANOS_PER_MINUTE)
                     .saturating_mul(NANOS_PER_MINUTE),
@@ -91850,9 +91927,9 @@ fn json_value_to_minute_ns(v: &JsonValue) -> Option<i64> {
 
 enum BoundGroupKey<'a> {
     Column(usize),
-    TimeBucketMinute(usize, bool),
-    ExtractMinute(usize),
-    ExtractHour(usize),
+    TimeBucketMinute(usize, FastTsScale),
+    ExtractMinute(usize, FastTsScale),
+    ExtractHour(usize, FastTsScale),
     ExtractHourMicro(usize),
     ConstInt(i64),
     ConstStr(String),
@@ -91916,22 +91993,18 @@ fn eval_view_minute_ns<'a>(
     v: &CtBlockView<'a>,
     cur: &mut CtTileStrCursor<'a>,
     row: usize,
-    raw_ns: bool,
+    scale: FastTsScale,
     minute_cache: &mut Option<([u8; 16], i64)>,
 ) -> Result<Option<i64>> {
     Ok(match v {
         CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => v.int_at(row).map(|i| {
-            let ns = if raw_ns { i } else { epoch_i64_to_i64_ns(i) };
+            let ns = scale.i64_to_ns(i);
             ns.div_euclid(NANOS_PER_MINUTE)
                 .saturating_mul(NANOS_PER_MINUTE)
         }),
         CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => {
             v.f64_at(row).filter(|f| f.is_finite()).map(|f| {
-                let ns = if raw_ns {
-                    f as i64
-                } else {
-                    epoch_i64_to_i64_ns(f as i64)
-                };
+                let ns = scale.i64_to_ns(f as i64);
                 ns.div_euclid(NANOS_PER_MINUTE)
                     .saturating_mul(NANOS_PER_MINUTE)
             })
@@ -91954,16 +92027,17 @@ fn eval_view_extract_minute<'a>(
     v: &CtBlockView<'a>,
     cur: &mut CtTileStrCursor<'a>,
     row: usize,
+    scale: FastTsScale,
     minute_cache: &mut Option<([u8; 16], i64)>,
 ) -> Result<Option<i64>> {
     Ok(match v {
         CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
-            v.int_at(row).map(epoch_i64_to_minute_of_hour)
+            v.int_at(row).map(|i| scale.i64_to_minute_of_hour(i))
         }
         CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => v
             .f64_at(row)
             .filter(|f| f.is_finite())
-            .map(|f| epoch_i64_to_minute_of_hour(f as i64)),
+            .map(|f| scale.i64_to_minute_of_hour(f as i64)),
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
             .and_then(|b| timestamp_bytes_to_minute_of_hour(b, minute_cache)),
@@ -91982,15 +92056,16 @@ fn eval_view_extract_hour<'a>(
     v: &CtBlockView<'a>,
     cur: &mut CtTileStrCursor<'a>,
     row: usize,
+    scale: FastTsScale,
 ) -> Result<Option<i64>> {
     Ok(match v {
         CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => {
-            v.int_at(row).map(epoch_i64_to_hour_of_day)
+            v.int_at(row).map(|i| scale.i64_to_hour_of_day(i))
         }
         CtBlockView::Float64 { .. } | CtBlockView::Float64Alp(_) => v
             .f64_at(row)
             .filter(|f| f.is_finite())
-            .map(|f| epoch_i64_to_hour_of_day(f as i64)),
+            .map(|f| scale.i64_to_hour_of_day(f as i64)),
         CtBlockView::DictStr(_) | CtBlockView::DictStrFdbp(_) => v
             .dict_bytes_at(row)?
             .and_then(timestamp_bytes_to_hour_of_day),
@@ -92144,8 +92219,8 @@ fn classify_multi_int_str_bound_keys(
             BoundGroupKey::Column(gv) => views[*gv].is_int_col(),
             BoundGroupKey::ConstInt(_)
             | BoundGroupKey::IntAddConst(_, _)
-            | BoundGroupKey::ExtractMinute(_)
-            | BoundGroupKey::ExtractHour(_)
+            | BoundGroupKey::ExtractMinute(_, _)
+            | BoundGroupKey::ExtractHour(_, _)
             | BoundGroupKey::ExtractHourMicro(_)
             | BoundGroupKey::TimeBucketMinute(_, _) => true,
             _ => false,
@@ -92232,17 +92307,17 @@ fn eval_any_bound_int_key_at_cached<'v>(
         BoundGroupKey::IntAddConst(gv, delta) => Ok(i64_readers[*gv]
             .get(&views[*gv], row, row_count)
             .map(|v| v.wrapping_add(*delta))),
-        BoundGroupKey::ExtractMinute(gv) => match &views[*gv] {
+        BoundGroupKey::ExtractMinute(gv, scale) => match &views[*gv] {
             CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => Ok(i64_readers[*gv]
                 .get(&views[*gv], row, row_count)
-                .map(epoch_i64_to_minute_of_hour)),
-            _ => eval_view_extract_minute(&views[*gv], &mut curs[*gv], row, minute_cache),
+                .map(|i| scale.i64_to_minute_of_hour(i))),
+            _ => eval_view_extract_minute(&views[*gv], &mut curs[*gv], row, *scale, minute_cache),
         },
-        BoundGroupKey::ExtractHour(gv) => match &views[*gv] {
+        BoundGroupKey::ExtractHour(gv, scale) => match &views[*gv] {
             CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => Ok(i64_readers[*gv]
                 .get(&views[*gv], row, row_count)
-                .map(epoch_i64_to_hour_of_day)),
-            _ => eval_view_extract_hour(&views[*gv], &mut curs[*gv], row),
+                .map(|i| scale.i64_to_hour_of_day(i))),
+            _ => eval_view_extract_hour(&views[*gv], &mut curs[*gv], row, *scale),
         },
         BoundGroupKey::ExtractHourMicro(gv) => match &views[*gv] {
             CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => Ok(i64_readers[*gv]
@@ -92250,15 +92325,15 @@ fn eval_any_bound_int_key_at_cached<'v>(
                 .map(epoch_us_i64_to_hour_of_day)),
             _ => eval_view_extract_hour_micro(&views[*gv], &mut curs[*gv], row),
         },
-        BoundGroupKey::TimeBucketMinute(gv, raw_ns) => match &views[*gv] {
+        BoundGroupKey::TimeBucketMinute(gv, scale) => match &views[*gv] {
             CtBlockView::Int64 { .. } | CtBlockView::Int64Bp128(_) => Ok(i64_readers[*gv]
                 .get(&views[*gv], row, row_count)
                 .map(|i| {
-                    let ns = if *raw_ns { i } else { epoch_i64_to_i64_ns(i) };
+                    let ns = scale.i64_to_ns(i);
                     ns.div_euclid(NANOS_PER_MINUTE)
                         .saturating_mul(NANOS_PER_MINUTE)
                 })),
-            _ => eval_view_minute_ns(&views[*gv], &mut curs[*gv], row, *raw_ns, minute_cache),
+            _ => eval_view_minute_ns(&views[*gv], &mut curs[*gv], row, *scale, minute_cache),
         },
         _ => Ok(None),
     }
@@ -92670,20 +92745,28 @@ fn execute_segment_time_bucket_agg(
                 BoundGroupKey::Column(gv)
             }
             CustomGroupKey::TimeBucketMinute(c) => {
-                let gv = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
-                BoundGroupKey::TimeBucketMinute(gv, false)
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let gv = col_idx_to_view[&ci];
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, false);
+                BoundGroupKey::TimeBucketMinute(gv, scale)
             }
             CustomGroupKey::TimeBucketMinuteRawNs(c) => {
-                let gv = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
-                BoundGroupKey::TimeBucketMinute(gv, true)
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let gv = col_idx_to_view[&ci];
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, true);
+                BoundGroupKey::TimeBucketMinute(gv, scale)
             }
             CustomGroupKey::ExtractMinute(c) => {
-                let gv = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
-                BoundGroupKey::ExtractMinute(gv)
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let gv = col_idx_to_view[&ci];
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, false);
+                BoundGroupKey::ExtractMinute(gv, scale)
             }
             CustomGroupKey::ExtractHour(c) => {
-                let gv = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
-                BoundGroupKey::ExtractHour(gv)
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let gv = col_idx_to_view[&ci];
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, false);
+                BoundGroupKey::ExtractHour(gv, scale)
             }
             CustomGroupKey::ExtractHourMicro(c) => {
                 let gv = col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]];
@@ -93521,8 +93604,8 @@ fn execute_segment_time_bucket_agg(
         && matches!(
             bound_keys[0],
             BoundGroupKey::TimeBucketMinute(_, _)
-                | BoundGroupKey::ExtractMinute(_)
-                | BoundGroupKey::ExtractHour(_)
+                | BoundGroupKey::ExtractMinute(_, _)
+                | BoundGroupKey::ExtractHour(_, _)
                 | BoundGroupKey::ExtractHourMicro(_)
                 | BoundGroupKey::IntAddConst(_, _)
         )
@@ -93564,22 +93647,28 @@ fn execute_segment_time_bucket_agg(
                         &mut str_cursors,
                         |row, curs| {
                             let val_opt = match *bk_ref {
-                                BoundGroupKey::TimeBucketMinute(gv, raw_ns) => eval_view_minute_ns(
+                                BoundGroupKey::TimeBucketMinute(gv, scale) => eval_view_minute_ns(
                                     &views_ref[gv],
                                     &mut curs[gv],
                                     row,
-                                    raw_ns,
+                                    scale,
                                     &mut min_cache,
                                 )?,
-                                BoundGroupKey::ExtractMinute(gv) => eval_view_extract_minute(
-                                    &views_ref[gv],
-                                    &mut curs[gv],
-                                    row,
-                                    &mut min_cache,
-                                )?,
-                                BoundGroupKey::ExtractHour(gv) => {
-                                    eval_view_extract_hour(&views_ref[gv], &mut curs[gv], row)?
+                                BoundGroupKey::ExtractMinute(gv, scale) => {
+                                    eval_view_extract_minute(
+                                        &views_ref[gv],
+                                        &mut curs[gv],
+                                        row,
+                                        scale,
+                                        &mut min_cache,
+                                    )?
                                 }
+                                BoundGroupKey::ExtractHour(gv, scale) => eval_view_extract_hour(
+                                    &views_ref[gv],
+                                    &mut curs[gv],
+                                    row,
+                                    scale,
+                                )?,
                                 BoundGroupKey::ExtractHourMicro(gv) => eval_view_extract_hour_micro(
                                     &views_ref[gv],
                                     &mut curs[gv],
@@ -93630,21 +93719,22 @@ fn execute_segment_time_bucket_agg(
                     &mut str_cursors,
                     |row, curs| {
                         let val_opt = match *bk_ref {
-                            BoundGroupKey::TimeBucketMinute(gv, raw_ns) => eval_view_minute_ns(
+                            BoundGroupKey::TimeBucketMinute(gv, scale) => eval_view_minute_ns(
                                 &views[gv],
                                 &mut curs[gv],
                                 row,
-                                raw_ns,
+                                scale,
                                 &mut min_cache,
                             )?,
-                            BoundGroupKey::ExtractMinute(gv) => eval_view_extract_minute(
+                            BoundGroupKey::ExtractMinute(gv, scale) => eval_view_extract_minute(
                                 &views[gv],
                                 &mut curs[gv],
                                 row,
+                                scale,
                                 &mut min_cache,
                             )?,
-                            BoundGroupKey::ExtractHour(gv) => {
-                                eval_view_extract_hour(&views[gv], &mut curs[gv], row)?
+                            BoundGroupKey::ExtractHour(gv, scale) => {
+                                eval_view_extract_hour(&views[gv], &mut curs[gv], row, scale)?
                             }
                             BoundGroupKey::ExtractHourMicro(gv) => {
                                 eval_view_extract_hour_micro(&views[gv], &mut curs[gv], row)?
@@ -93779,7 +93869,7 @@ fn execute_segment_time_bucket_agg(
         && let Some(dict2) = views[v2].dict_entries()
         && matches!(
             bound_keys[1],
-            BoundGroupKey::ExtractMinute(_)
+            BoundGroupKey::ExtractMinute(_, _)
                 | BoundGroupKey::TimeBucketMinute(_, _)
                 | BoundGroupKey::Column(_)
         )
@@ -93832,17 +93922,20 @@ fn execute_segment_time_bucket_agg(
                                 None => (0, 1u8),
                             };
                             let k1_opt = match *k1_spec {
-                                BoundGroupKey::ExtractMinute(v1) => eval_view_extract_minute(
+                                BoundGroupKey::ExtractMinute(v1, scale) => {
+                                    eval_view_extract_minute(
+                                        &views_ref[v1],
+                                        &mut curs[v1],
+                                        row,
+                                        scale,
+                                        &mut min_cache,
+                                    )?
+                                }
+                                BoundGroupKey::TimeBucketMinute(v1, scale) => eval_view_minute_ns(
                                     &views_ref[v1],
                                     &mut curs[v1],
                                     row,
-                                    &mut min_cache,
-                                )?,
-                                BoundGroupKey::TimeBucketMinute(v1, raw_ns) => eval_view_minute_ns(
-                                    &views_ref[v1],
-                                    &mut curs[v1],
-                                    row,
-                                    raw_ns,
+                                    scale,
                                     &mut min_cache,
                                 )?,
                                 BoundGroupKey::Column(v1) => views_ref[v1].int_at(row),
@@ -93896,17 +93989,18 @@ fn execute_segment_time_bucket_agg(
                             None => (0, 1u8),
                         };
                         let k1_opt = match *k1_spec {
-                            BoundGroupKey::ExtractMinute(v1) => eval_view_extract_minute(
+                            BoundGroupKey::ExtractMinute(v1, scale) => eval_view_extract_minute(
                                 &views[v1],
                                 &mut curs[v1],
                                 row,
+                                scale,
                                 &mut min_cache,
                             )?,
-                            BoundGroupKey::TimeBucketMinute(v1, raw_ns) => eval_view_minute_ns(
+                            BoundGroupKey::TimeBucketMinute(v1, scale) => eval_view_minute_ns(
                                 &views[v1],
                                 &mut curs[v1],
                                 row,
-                                raw_ns,
+                                scale,
                                 &mut min_cache,
                             )?,
                             BoundGroupKey::Column(v1) => views[v1].int_at(row),
@@ -94401,34 +94495,36 @@ fn execute_segment_time_bucket_agg(
                         key_buf[gi] = TileGenKey::Null;
                     }
                 },
-                BoundGroupKey::TimeBucketMinute(gv, raw_ns) => {
+                BoundGroupKey::TimeBucketMinute(gv, scale) => {
                     key_buf[gi] = match eval_view_minute_ns(
                         &views[*gv],
                         &mut curs[*gv],
                         row,
-                        *raw_ns,
+                        *scale,
                         &mut minute_caches[gi],
                     )? {
                         Some(m) => TileGenKey::Int(m),
                         None => TileGenKey::Null,
                     };
                 }
-                BoundGroupKey::ExtractMinute(gv) => {
+                BoundGroupKey::ExtractMinute(gv, scale) => {
                     key_buf[gi] = match eval_view_extract_minute(
                         &views[*gv],
                         &mut curs[*gv],
                         row,
+                        *scale,
                         &mut minute_caches[gi],
                     )? {
                         Some(m) => TileGenKey::Int(m),
                         None => TileGenKey::Null,
                     };
                 }
-                BoundGroupKey::ExtractHour(gv) => {
-                    key_buf[gi] = match eval_view_extract_hour(&views[*gv], &mut curs[*gv], row)? {
-                        Some(h) => TileGenKey::Int(h),
-                        None => TileGenKey::Null,
-                    };
+                BoundGroupKey::ExtractHour(gv, scale) => {
+                    key_buf[gi] =
+                        match eval_view_extract_hour(&views[*gv], &mut curs[*gv], row, *scale)? {
+                            Some(h) => TileGenKey::Int(h),
+                            None => TileGenKey::Null,
+                        };
                 }
                 BoundGroupKey::ExtractHourMicro(gv) => {
                     key_buf[gi] =
@@ -96127,6 +96223,7 @@ fn parse_prepared_views_parallel<'a>(
 
 fn bind_custom_group_keys_on_views<'g>(
     group_keys: &'g [CustomGroupKey],
+    schema: &CustomTableSchema,
     col_idx_by_low: &CtFastHashMap<String, usize>,
     col_idx_to_view: &CtFastHashMap<usize, usize>,
     views: &[CtBlockView<'_>],
@@ -96142,20 +96239,28 @@ fn bind_custom_group_keys_on_views<'g>(
                 BoundGroupKey::Column(gv)
             }
             CustomGroupKey::TimeBucketMinute(c) => {
-                let gv = *col_idx_to_view.get(col_idx_by_low.get(&c.to_ascii_lowercase())?)?;
-                BoundGroupKey::TimeBucketMinute(gv, false)
+                let &ci = col_idx_by_low.get(&c.to_ascii_lowercase())?;
+                let gv = *col_idx_to_view.get(&ci)?;
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, false);
+                BoundGroupKey::TimeBucketMinute(gv, scale)
             }
             CustomGroupKey::TimeBucketMinuteRawNs(c) => {
-                let gv = *col_idx_to_view.get(col_idx_by_low.get(&c.to_ascii_lowercase())?)?;
-                BoundGroupKey::TimeBucketMinute(gv, true)
+                let &ci = col_idx_by_low.get(&c.to_ascii_lowercase())?;
+                let gv = *col_idx_to_view.get(&ci)?;
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, true);
+                BoundGroupKey::TimeBucketMinute(gv, scale)
             }
             CustomGroupKey::ExtractMinute(c) => {
-                let gv = *col_idx_to_view.get(col_idx_by_low.get(&c.to_ascii_lowercase())?)?;
-                BoundGroupKey::ExtractMinute(gv)
+                let &ci = col_idx_by_low.get(&c.to_ascii_lowercase())?;
+                let gv = *col_idx_to_view.get(&ci)?;
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, false);
+                BoundGroupKey::ExtractMinute(gv, scale)
             }
             CustomGroupKey::ExtractHour(c) => {
-                let gv = *col_idx_to_view.get(col_idx_by_low.get(&c.to_ascii_lowercase())?)?;
-                BoundGroupKey::ExtractHour(gv)
+                let &ci = col_idx_by_low.get(&c.to_ascii_lowercase())?;
+                let gv = *col_idx_to_view.get(&ci)?;
+                let scale = FastTsScale::from_col_type(&schema.columns[ci].col_type, false);
+                BoundGroupKey::ExtractHour(gv, scale)
             }
             CustomGroupKey::ExtractHourMicro(c) => {
                 let gv = *col_idx_to_view.get(col_idx_by_low.get(&c.to_ascii_lowercase())?)?;
@@ -105737,22 +105842,13 @@ fn execute_multi_seg_time_bucket_minute_count(
     let fb_ref = &fallback;
     let pgm_skipped = AtomicU64::new(0);
     let pgm_ref = &pgm_skipped;
-    let raw_ns = {
-        let mut base = &schema.columns[ts_col_idx].col_type;
-        while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) = base {
-            base = inner.as_ref();
-        }
-        matches!(
-            base,
-            CustomColType::DateTime64(9) | CustomColType::DateTime64Tz(9, _)
-        )
-    };
+    let ts_scale = FastTsScale::from_col_type(&schema.columns[ts_col_idx].col_type, false);
 
     #[allow(clippy::too_many_arguments)]
     fn scan_minute_tile<'a>(
         views: &[CtBlockView<'a>],
         gv: usize,
-        raw_ns: bool,
+        ts_scale: FastTsScale,
         t: usize,
         row_count: usize,
         pgm_row_window: Option<(usize, usize)>,
@@ -105794,7 +105890,7 @@ fn execute_multi_seg_time_bucket_minute_count(
                             *local_null += 1;
                             continue;
                         }
-                        let ns = if raw_ns { v } else { epoch_i64_to_i64_ns(v) };
+                        let ns = ts_scale.i64_to_ns(v);
                         let m = ns
                             .div_euclid(NANOS_PER_MINUTE)
                             .saturating_mul(NANOS_PER_MINUTE);
@@ -105810,7 +105906,7 @@ fn execute_multi_seg_time_bucket_minute_count(
                     }
                 } else {
                     for &v in &i64_buf[..take] {
-                        let ns = if raw_ns { v } else { epoch_i64_to_i64_ns(v) };
+                        let ns = ts_scale.i64_to_ns(v);
                         let m = ns
                             .div_euclid(NANOS_PER_MINUTE)
                             .saturating_mul(NANOS_PER_MINUTE);
@@ -105848,12 +105944,12 @@ fn execute_multi_seg_time_bucket_minute_count(
             |row, curs| {
                 let m_opt = if is_int_view {
                     i64_reader.get(&views[gv], row, row_count).map(|v| {
-                        let ns = if raw_ns { v } else { epoch_i64_to_i64_ns(v) };
+                        let ns = ts_scale.i64_to_ns(v);
                         ns.div_euclid(NANOS_PER_MINUTE)
                             .saturating_mul(NANOS_PER_MINUTE)
                     })
                 } else {
-                    eval_view_minute_ns(&views[gv], &mut curs[gv], row, raw_ns, minute_cache)?
+                    eval_view_minute_ns(&views[gv], &mut curs[gv], row, ts_scale, minute_cache)?
                 };
                 match m_opt {
                     None => *local_null += 1,
@@ -105986,7 +106082,7 @@ fn execute_multi_seg_time_bucket_minute_count(
                     scan_minute_tile(
                         &ps.views,
                         ps.gv,
-                        raw_ns,
+                        ts_scale,
                         t,
                         ps.row_count,
                         ps.pgm_row_window,
@@ -106087,7 +106183,7 @@ fn execute_multi_seg_time_bucket_minute_count(
                     scan_minute_tile(
                         &views,
                         gv,
-                        raw_ns,
+                        ts_scale,
                         t,
                         row_count,
                         pgm_row_window,
@@ -106316,6 +106412,7 @@ fn execute_multi_seg_shape_b_1str(
             } else if let Some(gk) = expr_key {
                 let Some(mut bks) = bind_custom_group_keys_on_views(
                     std::slice::from_ref(gk),
+                    schema,
                     col_idx_by_low,
                     &col_idx_to_view,
                     &views,
@@ -106845,6 +106942,7 @@ fn execute_multi_seg_shape_b_1str(
             } else if let Some(gk) = expr_key {
                 let Some(mut bks) = bind_custom_group_keys_on_views(
                     std::slice::from_ref(gk),
+                    schema,
                     col_idx_by_low,
                     &col_idx_to_view,
                     &views,
@@ -112649,6 +112747,7 @@ fn execute_multi_seg_shape_e_1str_mixed(
             } else if let Some(gk) = expr_key {
                 let Some(mut bks) = bind_custom_group_keys_on_views(
                     std::slice::from_ref(gk),
+                    schema,
                     col_idx_by_low,
                     &col_idx_to_view,
                     &views,
@@ -117651,41 +117750,66 @@ fn execute_multi_seg_shape_d_empty_str_radix(
     let fb_ref = &fallback;
     let next_ref = &next_seg;
 
+    #[derive(Clone, Copy)]
+    enum FastMinuteMode {
+        PosDiv(u64),
+        Exact(FastTsScale),
+    }
+
     #[inline(always)]
-    fn extract_min_fast_or_exact(v: i64, all_pos_ns: bool) -> i64 {
-        if all_pos_ns {
-            (((v as u64) / 60_000_000_000) % 60) as i64
-        } else {
-            epoch_i64_to_minute_of_hour(v)
+    fn extract_min_fast_or_exact(v: i64, mode: FastMinuteMode) -> i64 {
+        match mode {
+            FastMinuteMode::PosDiv(div) => (((v as u64) / div) % 60) as i64,
+            FastMinuteMode::Exact(scale) => scale.i64_to_minute_of_hour(v),
         }
     }
 
     #[inline(always)]
-    fn transform_minute_chunk(buf: &mut [i64], all_pos_ns: bool) {
-        if all_pos_ns {
-            for slot in buf {
-                *slot = (((*slot as u64) / 60_000_000_000) % 60) as i64;
+    fn transform_minute_chunk(buf: &mut [i64], mode: FastMinuteMode) {
+        match mode {
+            FastMinuteMode::PosDiv(div) => {
+                for slot in buf {
+                    *slot = (((*slot as u64) / div) % 60) as i64;
+                }
             }
-        } else {
-            for slot in buf {
-                *slot = epoch_i64_to_minute_of_hour(*slot);
+            FastMinuteMode::Exact(scale) => {
+                for slot in buf {
+                    *slot = scale.i64_to_minute_of_hour(*slot);
+                }
             }
         }
     }
 
-    let seg_key_all_pos_ns = |seg: &CtsegMeta, gi: usize| -> bool {
+    let seg_key_minute_mode = |seg: &CtsegMeta, gi: usize, scale: FastTsScale| -> FastMinuteMode {
         let cname = group_keys[gi].col_name();
         let Some(&ci) = col_idx_by_low.get(&cname.to_ascii_lowercase()) else {
-            return false;
+            return FastMinuteMode::Exact(scale);
         };
         let cid = schema.columns[ci].col_id;
-        seg.cols_by_id.get(&cid).is_some_and(|e| {
-            e.non_null_count > 0
-                && matches!(
-                    e.zone_map,
-                    Some(ZoneMapRange::Int { min, .. }) if min >= 10_000_000_000_000_000
-                )
-        })
+        if let Some(e) = seg.cols_by_id.get(&cid)
+            && e.non_null_count > 0
+            && let Some(ZoneMapRange::Int { min, max }) = e.zone_map
+        {
+            match scale {
+                FastTsScale::Prec(p) if min >= 0 => {
+                    let ns_factor = 10i64.pow(9 - u32::from(p));
+                    if max.checked_mul(ns_factor).is_some() {
+                        return FastMinuteMode::PosDiv(60u64 * 10u64.pow(u32::from(p)));
+                    }
+                    if min >= 10_000_000_000_000_000 {
+                        return FastMinuteMode::PosDiv(60_000_000_000);
+                    }
+                }
+                FastTsScale::RawNs if min >= 0 => {
+                    return FastMinuteMode::PosDiv(60_000_000_000);
+                }
+                FastTsScale::Auto if min >= 10_000_000_000_000_000 => {
+                    return FastMinuteMode::PosDiv(60_000_000_000);
+                }
+                _ => {}
+            }
+        }
+        FastMinuteMode::Exact(scale)
     };
 
     /// Per-worker scatter buffers with a 1-slot Run-Length Coalescer on Lane 0 (`s == ""`),
@@ -117847,7 +117971,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
         }
     }
 
-    type FastIntSpec = (usize, bool, bool); // (view_idx, is_extract_minute, all_pos_ns)
+    type FastIntSpec = (usize, bool, FastMinuteMode); // (view_idx, is_extract_minute, minute_mode)
 
     // Pass 1: Lock-free parallel scan routing empty strings -> Lane 0, non-empty/NULL -> Lane 1!
     // Flat `(seg_pos, tile_idx)` 16-core work-stealing when `2 <= active_segs.len() < workers` (`Q40`!).
@@ -117904,6 +118028,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             };
             let Some(bound_keys) = bind_custom_group_keys_on_views(
                 group_keys,
+                schema,
                 col_idx_by_low,
                 &col_idx_to_view,
                 &views,
@@ -117927,9 +118052,11 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             let dense_unfiltered = sels_ref.is_none() && bound_pred.is_empty();
             let parse_int_bk = |gi: usize| -> Option<FastIntSpec> {
                 match bound_keys[gi] {
-                    BoundGroupKey::Column(v) if views[v].is_int_col() => Some((v, false, false)),
-                    BoundGroupKey::ExtractMinute(v) if views[v].is_int_col() => {
-                        Some((v, true, seg_key_all_pos_ns(seg, gi)))
+                    BoundGroupKey::Column(v) if views[v].is_int_col() => {
+                        Some((v, false, FastMinuteMode::Exact(FastTsScale::Auto)))
+                    }
+                    BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
+                        Some((v, true, seg_key_minute_mode(seg, gi, scale)))
                     }
                     _ => None,
                 }
@@ -119372,6 +119499,7 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             };
             let Some(bound_keys) = bind_custom_group_keys_on_views(
                 group_keys,
+                schema,
                 col_idx_by_low,
                 &col_idx_to_view,
                 &views,
@@ -119411,9 +119539,11 @@ fn execute_multi_seg_shape_d_empty_str_radix(
             // 128-row bulk unpack fast path for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr or TiledZstdStr)` (`Q16`, `Q18`, `Q14`)!
             let parse_int_bk = |gi: usize| -> Option<FastIntSpec> {
                 match bound_keys[gi] {
-                    BoundGroupKey::Column(v) if views[v].is_int_col() => Some((v, false, false)),
-                    BoundGroupKey::ExtractMinute(v) if views[v].is_int_col() => {
-                        Some((v, true, seg_key_all_pos_ns(seg, gi)))
+                    BoundGroupKey::Column(v) if views[v].is_int_col() => {
+                        Some((v, false, FastMinuteMode::Exact(FastTsScale::Auto)))
+                    }
+                    BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
+                        Some((v, true, seg_key_minute_mode(seg, gi, scale)))
                     }
                     _ => None,
                 }
@@ -121123,7 +121253,11 @@ fn execute_multi_seg_shape_d_multi_int_str(
             tile_range: (usize, usize),
             phase1_sels: Option<&'a [Vec<u16>]>,
             dense_unfiltered: bool,
-            fast_int_dict_spec: Option<((usize, bool), Option<(usize, bool)>, usize)>,
+            fast_int_dict_spec: Option<(
+                (usize, Option<FastTsScale>),
+                Option<(usize, Option<FastTsScale>)>,
+                usize,
+            )>,
             dict_hashes: Vec<u64>,
         }
 
@@ -121147,6 +121281,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             };
             let Some(bound_keys) = bind_custom_group_keys_on_views(
                 group_keys,
+                schema,
                 col_idx_by_low,
                 &col_idx_to_view,
                 &views,
@@ -121167,17 +121302,20 @@ fn execute_multi_seg_shape_d_multi_int_str(
             }
             let sels_ref = rseg.phase1_sels.as_deref();
             let dense_unfiltered = sels_ref.is_none() && bound_pred.is_empty();
-            let fast_int_dict_spec: Option<((usize, bool), Option<(usize, bool)>, usize)> =
-                if (1..=2).contains(&n_ints) && n_strs == 1 {
-                    let parse_int_bk = |bk: &BoundGroupKey<'_>| -> Option<(usize, bool)> {
-                        match *bk {
-                            BoundGroupKey::Column(v) if views[v].is_int_col() => Some((v, false)),
-                            BoundGroupKey::ExtractMinute(v) if views[v].is_int_col() => {
-                                Some((v, true))
-                            }
-                            _ => None,
+            let fast_int_dict_spec: Option<(
+                (usize, Option<FastTsScale>),
+                Option<(usize, Option<FastTsScale>)>,
+                usize,
+            )> = if (1..=2).contains(&n_ints) && n_strs == 1 {
+                let parse_int_bk = |bk: &BoundGroupKey<'_>| -> Option<(usize, Option<FastTsScale>)> {
+                    match *bk {
+                        BoundGroupKey::Column(v) if views[v].is_int_col() => Some((v, None)),
+                        BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
+                            Some((v, Some(scale)))
                         }
-                    };
+                        _ => None,
+                    }
+                };
                     let sv_opt = match bound_keys[str_idxs[0]] {
                         BoundGroupKey::Column(sv) if views[sv].dict_entries().is_some() => Some(sv),
                         _ => None,
@@ -121341,16 +121479,15 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
                                 if no_int_nulls {
                                     for j in 0..take {
-                                        let v0 = if ext0 {
-                                            epoch_i64_to_minute_of_hour(i0_buf[j])
-                                        } else {
-                                            i0_buf[j]
+                                        let v0 = match ext0 {
+                                            Some(scale) => scale.i64_to_minute_of_hour(i0_buf[j]),
+                                            None => i0_buf[j],
                                         };
                                         let v1 = match i1_spec {
-                                            Some((_, true)) => {
-                                                epoch_i64_to_minute_of_hour(i1_buf[j])
+                                            Some((_, Some(scale))) => {
+                                                scale.i64_to_minute_of_hour(i1_buf[j])
                                             }
-                                            Some((_, false)) => i1_buf[j],
+                                            Some((_, None)) => i1_buf[j],
                                             None => 0,
                                         };
                                         let code = c_buf[j];
@@ -121381,8 +121518,8 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                         }) {
                                             nulls |= 1u8;
                                             0
-                                        } else if ext0 {
-                                            epoch_i64_to_minute_of_hour(i0_buf[j])
+                                        } else if let Some(scale) = ext0 {
+                                            scale.i64_to_minute_of_hour(i0_buf[j])
                                         } else {
                                             i0_buf[j]
                                         };
@@ -121393,8 +121530,8 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                                 }) {
                                                     nulls |= 2u8;
                                                     0
-                                                } else if ext1 {
-                                                    epoch_i64_to_minute_of_hour(i1_buf[j])
+                                                } else if let Some(scale) = ext1 {
+                                                    scale.i64_to_minute_of_hour(i1_buf[j])
                                                 } else {
                                                     i1_buf[j]
                                                 }
@@ -121443,13 +121580,10 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 }
                                 let mut nulls = 0u8;
                                 let v0 = match r_i0.get(&views_ref[iv0], row, row_count) {
-                                    Some(v) => {
-                                        if ext0 {
-                                            epoch_i64_to_minute_of_hour(v)
-                                        } else {
-                                            v
-                                        }
-                                    }
+                                    Some(v) => match ext0 {
+                                        Some(scale) => scale.i64_to_minute_of_hour(v),
+                                        None => v,
+                                    },
                                     None => {
                                         nulls |= 1u8;
                                         0
@@ -121458,13 +121592,10 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                 let v1 = match i1_spec {
                                     Some((iv1, ext1)) => {
                                         match r_i1.get(&views_ref[iv1], row, row_count) {
-                                            Some(v) => {
-                                                if ext1 {
-                                                    epoch_i64_to_minute_of_hour(v)
-                                                } else {
-                                                    v
-                                                }
-                                            }
+                                            Some(v) => match ext1 {
+                                                Some(scale) => scale.i64_to_minute_of_hour(v),
+                                                None => v,
+                                            },
                                             None => {
                                                 nulls |= 2u8;
                                                 0
@@ -121630,6 +121761,7 @@ fn execute_multi_seg_shape_d_multi_int_str(
             };
             let Some(bound_keys) = bind_custom_group_keys_on_views(
                 group_keys,
+                schema,
                 col_idx_by_low,
                 &col_idx_to_view,
                 &views,
@@ -121667,17 +121799,20 @@ fn execute_multi_seg_shape_d_multi_int_str(
 
             // Check 128-row bulk unpack eligibility for `(1..=2 Ints [Column|ExtractMinute], 1 DictStr)`
             // covering ClickBench `Q16`, `Q18`, and `Q14`!
-            let fast_int_dict_spec: Option<((usize, bool), Option<(usize, bool)>, usize)> =
-                if (1..=2).contains(&n_ints) && n_strs == 1 {
-                    let parse_int_bk = |bk: &BoundGroupKey<'_>| -> Option<(usize, bool)> {
-                        match *bk {
-                            BoundGroupKey::Column(v) if views[v].is_int_col() => Some((v, false)),
-                            BoundGroupKey::ExtractMinute(v) if views[v].is_int_col() => {
-                                Some((v, true))
-                            }
-                            _ => None,
+            let fast_int_dict_spec: Option<(
+                (usize, Option<FastTsScale>),
+                Option<(usize, Option<FastTsScale>)>,
+                usize,
+            )> = if (1..=2).contains(&n_ints) && n_strs == 1 {
+                let parse_int_bk = |bk: &BoundGroupKey<'_>| -> Option<(usize, Option<FastTsScale>)> {
+                    match *bk {
+                        BoundGroupKey::Column(v) if views[v].is_int_col() => Some((v, None)),
+                        BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
+                            Some((v, Some(scale)))
                         }
-                    };
+                        _ => None,
+                    }
+                };
                     let sv_opt = match bound_keys[str_idxs[0]] {
                         BoundGroupKey::Column(sv) if views[sv].dict_entries().is_some() => Some(sv),
                         _ => None,
@@ -121761,16 +121896,17 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                         .unpack_dict_codes_range(row, take, &mut c_buf[..take]);
                                     if no_int_nulls {
                                         for j in 0..take {
-                                            let v0 = if ext0 {
-                                                epoch_i64_to_minute_of_hour(i0_buf[j])
-                                            } else {
-                                                i0_buf[j]
+                                            let v0 = match ext0 {
+                                                Some(scale) => {
+                                                    scale.i64_to_minute_of_hour(i0_buf[j])
+                                                }
+                                                None => i0_buf[j],
                                             };
                                             let v1 = match i1_spec {
-                                                Some((_, true)) => {
-                                                    epoch_i64_to_minute_of_hour(i1_buf[j])
+                                                Some((_, Some(scale))) => {
+                                                    scale.i64_to_minute_of_hour(i1_buf[j])
                                                 }
-                                                Some((_, false)) => i1_buf[j],
+                                                Some((_, None)) => i1_buf[j],
                                                 None => 0,
                                             };
                                             let code = c_buf[j];
@@ -121801,8 +121937,8 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                             }) {
                                                 nulls |= 1u8;
                                                 0
-                                            } else if ext0 {
-                                                epoch_i64_to_minute_of_hour(i0_buf[j])
+                                            } else if let Some(scale) = ext0 {
+                                                scale.i64_to_minute_of_hour(i0_buf[j])
                                             } else {
                                                 i0_buf[j]
                                             };
@@ -121813,8 +121949,8 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                                     }) {
                                                         nulls |= 2u8;
                                                         0
-                                                    } else if ext1 {
-                                                        epoch_i64_to_minute_of_hour(i1_buf[j])
+                                                    } else if let Some(scale) = ext1 {
+                                                        scale.i64_to_minute_of_hour(i1_buf[j])
                                                     } else {
                                                         i1_buf[j]
                                                     }
@@ -121863,13 +121999,10 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     }
                                     let mut nulls = 0u8;
                                     let v0 = match r_i0.get(&views_ref[iv0], row, row_count) {
-                                        Some(v) => {
-                                            if ext0 {
-                                                epoch_i64_to_minute_of_hour(v)
-                                            } else {
-                                                v
-                                            }
-                                        }
+                                        Some(v) => match ext0 {
+                                            Some(scale) => scale.i64_to_minute_of_hour(v),
+                                            None => v,
+                                        },
                                         None => {
                                             nulls |= 1u8;
                                             0
@@ -121878,13 +122011,10 @@ fn execute_multi_seg_shape_d_multi_int_str(
                                     let v1 = match i1_spec {
                                         Some((iv1, ext1)) => {
                                             match r_i1.get(&views_ref[iv1], row, row_count) {
-                                                Some(v) => {
-                                                    if ext1 {
-                                                        epoch_i64_to_minute_of_hour(v)
-                                                    } else {
-                                                        v
-                                                    }
-                                                }
+                                                Some(v) => match ext1 {
+                                                    Some(scale) => scale.i64_to_minute_of_hour(v),
+                                                    None => v,
+                                                },
                                                 None => {
                                                     nulls |= 2u8;
                                                     0

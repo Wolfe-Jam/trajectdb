@@ -6269,18 +6269,43 @@ enum MinuteBand {
     PosSec,
     /// Every non-null value lies in `10_000_000_000 .. 10_000_000_000_000` (positive milliseconds).
     PosMs,
-    /// Every non-null value lies in `10_000_000_000_000 ..= i64::MAX` (positive nanoseconds).
+    /// Positive declared microsecond ticks (`DateTime64(6)` / `TIMESTAMP`).
+    PosUs,
+    /// Every non-null value is positive nanoseconds (`>= 1e13` untyped or declared `DateTime64(7..=9)`).
     PosNs,
-    /// Negative/pre-1970, mixed-band, or unverified zone map -> exact `epoch_i64_to_minute_of_hour`.
+    /// Negative/pre-1970, mixed-band, or unverified zone map for untyped columns -> exact `epoch_i64_to_minute_of_hour`.
     General,
+    /// Negative/pre-1970, mixed-band, or non-{0,3,6,9} declared precision -> exact `FastTsScale::i64_to_minute_of_hour`.
+    GeneralScale(FastTsScale),
 }
 
 #[allow(dead_code)]
 impl MinuteBand {
     #[inline]
     fn from_zone_map(zm: Option<&ZoneMapRange>) -> Self {
-        match zm {
-            Some(ZoneMapRange::Int { min, max }) if *min >= 0 => {
+        Self::from_zone_map_and_scale(zm, FastTsScale::Auto)
+    }
+
+    #[inline]
+    fn from_zone_map_and_scale(zm: Option<&ZoneMapRange>, scale: FastTsScale) -> Self {
+        match (scale, zm) {
+            (FastTsScale::Prec(p), Some(ZoneMapRange::Int { min, max })) if *min >= 0 => {
+                let ns_factor = 10i64.pow(9 - u32::from(p));
+                if max.checked_mul(ns_factor).is_some() {
+                    match p {
+                        0 => Self::PosSec,
+                        3 => Self::PosMs,
+                        6 => Self::PosUs,
+                        _ => Self::GeneralScale(scale),
+                    }
+                } else if *min >= 10_000_000_000_000_000 {
+                    Self::PosNs
+                } else {
+                    Self::GeneralScale(scale)
+                }
+            }
+            (FastTsScale::RawNs, Some(ZoneMapRange::Int { min, .. })) if *min >= 0 => Self::PosNs,
+            (FastTsScale::Auto, Some(ZoneMapRange::Int { min, max })) if *min >= 0 => {
                 if *max < 10_000_000_000 {
                     Self::PosSec
                 } else if *min >= 10_000_000_000 && *max < 10_000_000_000_000 {
@@ -6291,20 +6316,36 @@ impl MinuteBand {
                     Self::General
                 }
             }
-            _ => Self::General,
+            (FastTsScale::Auto, _) => Self::General,
+            (_, _) => Self::GeneralScale(scale),
+        }
+    }
+
+    #[inline]
+    fn ts_scale(self) -> FastTsScale {
+        match self {
+            Self::PosSec => FastTsScale::Prec(0),
+            Self::PosMs => FastTsScale::Prec(3),
+            Self::PosUs => FastTsScale::Prec(6),
+            Self::PosNs => FastTsScale::RawNs,
+            Self::General => FastTsScale::Auto,
+            Self::GeneralScale(s) => s,
         }
     }
 
     #[inline]
     fn raw_bp128_mode(self, scale: i64) -> RawMinuteMode {
         match (self, scale) {
-            (Self::PosSec, 1) | (Self::PosMs, 1_000) | (Self::PosNs, 1_000_000_000) => {
-                RawMinuteMode::RawSec
+            (Self::PosSec, 1)
+            | (Self::PosMs, 1_000)
+            | (Self::PosUs, 1_000_000)
+            | (Self::PosNs, 1_000_000_000) => RawMinuteMode::RawSec,
+            (Self::PosMs, 1) | (Self::PosUs, 1_000) | (Self::PosNs, 1_000_000) => {
+                RawMinuteMode::RawMs
             }
-            (Self::PosMs, 1) | (Self::PosNs, 1_000_000) => RawMinuteMode::RawMs,
-            (Self::PosNs, 1_000) => RawMinuteMode::RawUs,
+            (Self::PosUs, 1) | (Self::PosNs, 1_000) => RawMinuteMode::RawUs,
             (Self::PosNs, 1) => RawMinuteMode::RawNs,
-            _ => RawMinuteMode::GeneralScaled(scale),
+            _ => RawMinuteMode::GeneralScaled(scale, self.ts_scale()),
         }
     }
 }
@@ -6317,7 +6358,7 @@ enum RawMinuteMode {
     RawMs,
     RawUs,
     RawNs,
-    GeneralScaled(i64),
+    GeneralScaled(i64, FastTsScale),
 }
 
 /// 1-cycle zero-division minute window tracker: stays in registers while consecutive rows remain
@@ -6386,11 +6427,11 @@ impl FastMinuteWindow {
     }
 
     #[inline(always)]
-    fn extract_general(&mut self, v: i64) -> i32 {
+    fn extract_general(&mut self, v: i64, ts_scale: FastTsScale) -> i32 {
         if self.gen_valid && self.last_raw == v {
             return self.last_gen_min;
         }
-        let m = epoch_i64_to_minute_of_hour(v) as i32;
+        let m = ts_scale.i64_to_minute_of_hour(v) as i32;
         self.last_raw = v;
         self.last_gen_min = m;
         self.gen_valid = true;
@@ -6402,8 +6443,10 @@ impl FastMinuteWindow {
         match band {
             MinuteBand::PosSec => self.extract_const_step::<60>(v as u64) as i64,
             MinuteBand::PosMs => self.extract_const_step::<60_000>(v as u64) as i64,
+            MinuteBand::PosUs => self.extract_const_step::<60_000_000>(v as u64) as i64,
             MinuteBand::PosNs => self.extract_const_step::<60_000_000_000>(v as u64) as i64,
-            MinuteBand::General => self.extract_general(v) as i64,
+            MinuteBand::General => self.extract_general(v, FastTsScale::Auto) as i64,
+            MinuteBand::GeneralScale(s) => self.extract_general(v, s) as i64,
         }
     }
 
@@ -6420,6 +6463,11 @@ impl FastMinuteWindow {
                     *slot = self.extract_const_step::<60_000>(*slot as u64) as i64;
                 }
             }
+            MinuteBand::PosUs => {
+                for slot in buf {
+                    *slot = self.extract_const_step::<60_000_000>(*slot as u64) as i64;
+                }
+            }
             MinuteBand::PosNs => {
                 for slot in buf {
                     *slot = self.extract_const_step::<60_000_000_000>(*slot as u64) as i64;
@@ -6427,7 +6475,12 @@ impl FastMinuteWindow {
             }
             MinuteBand::General => {
                 for slot in buf {
-                    *slot = self.extract_general(*slot) as i64;
+                    *slot = self.extract_general(*slot, FastTsScale::Auto) as i64;
+                }
+            }
+            MinuteBand::GeneralScale(s) => {
+                for slot in buf {
+                    *slot = self.extract_general(*slot, s) as i64;
                 }
             }
         }
@@ -6478,10 +6531,10 @@ impl RawMinuteMode {
                 }
                 None
             }
-            Self::GeneralScaled(scale) => {
+            Self::GeneralScaled(scale, ts_scale) => {
                 if is_const {
                     let v = (meta.base_val as i64).wrapping_mul(scale);
-                    Some(epoch_i64_to_minute_of_hour(v) as i32)
+                    Some(ts_scale.i64_to_minute_of_hour(v) as i32)
                 } else {
                     None
                 }
@@ -6517,14 +6570,14 @@ impl RawMinuteMode {
                     *d = win.extract_const_step::<60_000_000_000>(r);
                 }
             }
-            Self::GeneralScaled(scale) => {
+            Self::GeneralScaled(scale, ts_scale) => {
                 if scale == 1 {
                     for (&r, d) in raw.iter().zip(dst.iter_mut()) {
-                        *d = win.extract_general(r as i64);
+                        *d = win.extract_general(r as i64, ts_scale);
                     }
                 } else {
                     for (&r, d) in raw.iter().zip(dst.iter_mut()) {
-                        *d = win.extract_general((r as i64).wrapping_mul(scale));
+                        *d = win.extract_general((r as i64).wrapping_mul(scale), ts_scale);
                     }
                 }
             }
@@ -7395,23 +7448,25 @@ fn scan_shape_d_lane1_only_for_phase2(
             };
             let has_empty0 = ctx.empty_counts[si] > 0;
             let band0 = if ctx.int_specs[0].2 {
-                let cid0 = schema.columns[ctx.int_specs[0].1].col_id;
+                let col0 = &schema.columns[ctx.int_specs[0].1];
+                let scale0 = FastTsScale::from_col_type(&col0.col_type, false);
                 seg.cols_by_id
-                    .get(&cid0)
+                    .get(&col0.col_id)
                     .filter(|e| e.non_null_count > 0)
-                    .map_or(MinuteBand::General, |e| {
-                        MinuteBand::from_zone_map(e.zone_map.as_ref())
+                    .map_or(MinuteBand::GeneralScale(scale0), |e| {
+                        MinuteBand::from_zone_map_and_scale(e.zone_map.as_ref(), scale0)
                     })
             } else {
                 MinuteBand::General
             };
             let band1 = if n_ints == 2 && ctx.int_specs[1].2 {
-                let cid1 = schema.columns[ctx.int_specs[1].1].col_id;
+                let col1 = &schema.columns[ctx.int_specs[1].1];
+                let scale1 = FastTsScale::from_col_type(&col1.col_type, false);
                 seg.cols_by_id
-                    .get(&cid1)
+                    .get(&col1.col_id)
                     .filter(|e| e.non_null_count > 0)
-                    .map_or(MinuteBand::General, |e| {
-                        MinuteBand::from_zone_map(e.zone_map.as_ref())
+                    .map_or(MinuteBand::GeneralScale(scale1), |e| {
+                        MinuteBand::from_zone_map_and_scale(e.zone_map.as_ref(), scale1)
                     })
             } else {
                 MinuteBand::General
@@ -8061,12 +8116,13 @@ where
             let mut k1_view_opt: Option<CtBlockView<'_>> = None;
             let mut str_view_opt: Option<CtBlockView<'_>> = None;
             let band1 = if let Some((k1_ci, true)) = k1_spec_opt {
-                let cid1 = schema.columns[k1_ci].col_id;
+                let col1 = &schema.columns[k1_ci];
+                let scale1 = FastTsScale::from_col_type(&col1.col_type, false);
                 seg.cols_by_id
-                    .get(&cid1)
+                    .get(&col1.col_id)
                     .filter(|e| e.non_null_count > 0)
-                    .map_or(MinuteBand::General, |e| {
-                        MinuteBand::from_zone_map(e.zone_map.as_ref())
+                    .map_or(MinuteBand::GeneralScale(scale1), |e| {
+                        MinuteBand::from_zone_map_and_scale(e.zone_map.as_ref(), scale1)
                     })
             } else {
                 MinuteBand::General
@@ -9194,17 +9250,17 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
     let fb_ref = &fallback;
     let next_ref = &next_seg;
 
-    let seg_key_minute_band = |seg: &CtsegMeta, gi: usize| -> MinuteBand {
+    let seg_key_minute_band = |seg: &CtsegMeta, gi: usize, scale: FastTsScale| -> MinuteBand {
         let cname = group_keys[gi].col_name();
         let Some(&ci) = col_idx_by_low.get(&cname.to_ascii_lowercase()) else {
-            return MinuteBand::General;
+            return MinuteBand::GeneralScale(scale);
         };
         let cid = schema.columns[ci].col_id;
         seg.cols_by_id
             .get(&cid)
             .filter(|e| e.non_null_count > 0)
-            .map_or(MinuteBand::General, |e| {
-                MinuteBand::from_zone_map(e.zone_map.as_ref())
+            .map_or(MinuteBand::GeneralScale(scale), |e| {
+                MinuteBand::from_zone_map_and_scale(e.zone_map.as_ref(), scale)
             })
     };
 
@@ -9304,6 +9360,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
             };
             let Some(bound_keys) = bind_custom_group_keys_on_views(
                 group_keys,
+                schema,
                 col_idx_by_low,
                 &col_idx_to_view,
                 &views,
@@ -9331,8 +9388,8 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                     BoundGroupKey::Column(v) if views[v].is_int_col() => {
                         Some((v, false, MinuteBand::General))
                     }
-                    BoundGroupKey::ExtractMinute(v) if views[v].is_int_col() => {
-                        Some((v, true, seg_key_minute_band(seg, gi)))
+                    BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
+                        Some((v, true, seg_key_minute_band(seg, gi, scale)))
                     }
                     _ => None,
                 }
@@ -10760,6 +10817,7 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                 };
                 let Some(bound_keys) = bind_custom_group_keys_on_views(
                     group_keys,
+                    schema,
                     col_idx_by_low,
                     &col_idx_to_view,
                     &views,
@@ -10803,8 +10861,8 @@ pub(super) fn execute_multi_seg_shape_d_empty_str_radix_v2(
                         BoundGroupKey::Column(v) if views[v].is_int_col() => {
                             Some((v, false, MinuteBand::General))
                         }
-                        BoundGroupKey::ExtractMinute(v) if views[v].is_int_col() => {
-                            Some((v, true, seg_key_minute_band(seg, gi)))
+                        BoundGroupKey::ExtractMinute(v, scale) if views[v].is_int_col() => {
+                            Some((v, true, seg_key_minute_band(seg, gi, scale)))
                         }
                         _ => None,
                     }
