@@ -30593,6 +30593,154 @@ fn substitute_expr_columns(
     }
 }
 
+fn col_has_subst_dot_prefix(low: &str, subst: &HashMap<String, Expr>) -> bool {
+    for (idx, ch) in low.char_indices() {
+        if ch == '.' && subst.contains_key(&low[..idx]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn col_name_has_unrewritable_derived_ref(
+    c: &str,
+    subst: &HashMap<String, Expr>,
+    skip_aliases: Option<&HashSet<String>>,
+) -> bool {
+    let low = c.to_ascii_lowercase();
+    if let Some(skip) = skip_aliases
+        && !c.contains('.')
+        && skip.contains(&low)
+    {
+        return false;
+    }
+    if subst.contains_key(&low) {
+        return false;
+    }
+    c.contains('.') && col_has_subst_dot_prefix(&low, subst)
+}
+
+/// Returns `true` when `expr` contains a JSON path extraction or dotted column access rooted at a
+/// derived-table projection that `substitute_expr_columns` cannot rewrite soundly into a flat
+/// expression over the inner table (for example `u->'name'` when `u` is `payload->'user'`, `CAST`,
+/// or `if()`, or `p.name` when `p` is a derived-table column).
+fn expr_has_unrewritable_derived_ref(
+    expr: &Expr,
+    subst: &HashMap<String, Expr>,
+    skip_aliases: Option<&HashSet<String>>,
+) -> bool {
+    match expr {
+        Expr::Column(c) => col_name_has_unrewritable_derived_ref(c, subst, skip_aliases),
+        Expr::JsonExtract { column, .. } => {
+            let low = column.to_ascii_lowercase();
+            if let Some(skip) = skip_aliases
+                && !column.contains('.')
+                && skip.contains(&low)
+            {
+                return false;
+            }
+            match subst.get(&low) {
+                Some(Expr::Column(rc)) => rc.contains('.'),
+                Some(_) => true,
+                None => column.contains('.') && col_has_subst_dot_prefix(&low, subst),
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_unrewritable_derived_ref(left, subst, skip_aliases)
+                || expr_has_unrewritable_derived_ref(right, subst, skip_aliases)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. } => {
+            expr_has_unrewritable_derived_ref(e, subst, skip_aliases)
+        }
+        Expr::CountDistinct(e) => expr_has_unrewritable_derived_ref(e, subst, None),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            expr_has_unrewritable_derived_ref(e, subst, skip_aliases)
+                || expr_has_unrewritable_derived_ref(low, subst, skip_aliases)
+                || expr_has_unrewritable_derived_ref(high, subst, skip_aliases)
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            let arg_skip = if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
+                None
+            } else {
+                skip_aliases
+            };
+            args.iter()
+                .any(|a| expr_has_unrewritable_derived_ref(a, subst, arg_skip))
+        }
+        Expr::Lambda { params, body } => {
+            let param_lows: HashSet<String> =
+                params.iter().map(|p| p.to_ascii_lowercase()).collect();
+            if param_lows.is_empty() || !param_lows.iter().any(|p| subst.contains_key(p)) {
+                expr_has_unrewritable_derived_ref(body, subst, skip_aliases)
+            } else {
+                let filtered_subst: HashMap<String, Expr> = subst
+                    .iter()
+                    .filter(|(k, _)| !param_lows.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                expr_has_unrewritable_derived_ref(body, &filtered_subst, skip_aliases)
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_has_unrewritable_derived_ref(o, subst, skip_aliases))
+                || branches.iter().any(|(c, v)| {
+                    expr_has_unrewritable_derived_ref(c, subst, skip_aliases)
+                        || expr_has_unrewritable_derived_ref(v, subst, skip_aliases)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_unrewritable_derived_ref(e, subst, skip_aliases))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_has_unrewritable_derived_ref(a, subst, skip_aliases))
+                || partition_by
+                    .iter()
+                    .any(|p| col_name_has_unrewritable_derived_ref(p, subst, skip_aliases))
+                || partition_by_exprs
+                    .iter()
+                    .any(|p| expr_has_unrewritable_derived_ref(p, subst, skip_aliases))
+                || order_by.iter().any(|ob| {
+                    ob.expr
+                        .as_ref()
+                        .is_some_and(|e| expr_has_unrewritable_derived_ref(e, subst, skip_aliases))
+                        || (!ob.column.is_empty()
+                            && col_name_has_unrewritable_derived_ref(
+                                &ob.column,
+                                subst,
+                                skip_aliases,
+                            ))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` when `expr` references any unqualified (bare) column name present in `names`
 /// (case-insensitively), respecting lambda parameter shadowing.
 fn expr_references_any_bare_col_in(expr: &Expr, names: &HashSet<String>) -> bool {
@@ -30898,6 +31046,51 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             .where_clause
             .as_ref()
             .is_some_and(|w| expr_references_any_bare_col_in(w, &inner_alias_overrides))
+    {
+        return false;
+    }
+
+    // Bail out when any outer clause contains a JSON path or dotted column reference rooted at a
+    // derived-table projection that cannot be flattened soundly into the inner table.
+    let pre_outer_aliases: HashSet<String> = stmt
+        .projections
+        .iter()
+        .filter_map(|p| match p {
+            SelectItem::Expr {
+                alias: Some(al), ..
+            } => Some(al.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if stmt.projections.iter().any(|p| {
+        matches!(p, SelectItem::Expr { expr, .. } if expr_has_unrewritable_derived_ref(expr, &subst, None))
+    }) || stmt
+        .where_clause
+        .as_ref()
+        .is_some_and(|w| expr_has_unrewritable_derived_ref(w, &subst, None))
+        || stmt
+            .group_by
+            .iter()
+            .any(|g| col_name_has_unrewritable_derived_ref(g, &subst, Some(&pre_outer_aliases)))
+        || stmt
+            .group_by_exprs
+            .iter()
+            .any(|ge| expr_has_unrewritable_derived_ref(ge, &subst, Some(&pre_outer_aliases)))
+        || stmt
+            .having
+            .as_ref()
+            .is_some_and(|h| expr_has_unrewritable_derived_ref(h, &subst, Some(&pre_outer_aliases)))
+        || stmt.order_by.iter().any(|ob| {
+            ob.expr.as_ref().is_some_and(|oe| {
+                expr_has_unrewritable_derived_ref(oe, &subst, Some(&pre_outer_aliases))
+            }) || (ob.expr.is_none()
+                && !ob.column.is_empty()
+                && col_name_has_unrewritable_derived_ref(
+                    &ob.column,
+                    &subst,
+                    Some(&pre_outer_aliases),
+                ))
+        })
     {
         return false;
     }
