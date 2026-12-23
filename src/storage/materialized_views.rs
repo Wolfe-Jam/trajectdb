@@ -10763,11 +10763,16 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
     }
 
     // Fallback: direct column / attribute lookup (strip optional backticks).
-    // Reject unquoted expressions containing operators, brackets, parens, quotes, or whitespace
-    // as `Unsupported` instead of silently returning `Missing`.
+    // Probe `row.get_value(col)` first so legitimate span attributes or backtick-quoted
+    // custom-table columns whose names contain spaces or brackets (e.g. `gen_ai.prompt[0]`)
+    // continue to resolve cleanly; otherwise classify unquoted expression syntax as `Unsupported`
+    // rather than silently treating it as `Missing`.
     let is_backticked =
         s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
     let col = s.trim_matches('`');
+    if let Some(v) = row.get_value(col) {
+        return MvEvalOutcome::Value(v);
+    }
     if !is_backticked
         && (col.chars().any(char::is_whitespace)
             || col.contains('[')
@@ -10780,10 +10785,7 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
     {
         return MvEvalOutcome::Unsupported(format!("unsupported MV expression '{s}'"));
     }
-    match row.get_value(col) {
-        Some(v) => MvEvalOutcome::Value(v),
-        None => MvEvalOutcome::Missing,
-    }
+    MvEvalOutcome::Missing
 }
 
 fn eval_mv_condition_outcome(
@@ -12724,16 +12726,23 @@ mod tests {
 
     #[test]
     fn mv_eval_outcome_distinguishes_unsupported_expressions_from_missing_values() {
-        let mut span = Span::default();
-        span.model = "gpt-4".into();
-        span.input_tokens = 12;
-        span.step_index = 10;
+        let mut span = Span {
+            model: "gpt-4".into(),
+            input_tokens: 12,
+            step_index: 10,
+            ..Default::default()
+        };
         span.attributes
             .insert("http_status".into(), JsonValue::String("503".into()));
         span.attributes
             .insert("score".into(), JsonValue::String("0.9".into()));
+        span.attributes
+            .insert("user name".into(), JsonValue::String("ann".into()));
+        span.attributes
+            .insert("gen_ai.prompt[0]".into(), JsonValue::String("hi".into()));
 
-        // Positive controls: supported expressions return Value, absent attributes return Missing.
+        // Positive controls: supported expressions and real attribute keys with spaces/brackets
+        // return Value, while absent plain attributes return Missing.
         assert_eq!(
             eval_mv_expr_outcome_on_span("input_tokens + 1", &span),
             MvEvalOutcome::Value(JsonValue::Float(13.0))
@@ -12741,6 +12750,14 @@ mod tests {
         assert_eq!(
             eval_mv_expr_outcome_on_span("toFloat64OrZero(score)", &span),
             MvEvalOutcome::Value(JsonValue::Float(0.9))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("user name", &span),
+            MvEvalOutcome::Value(JsonValue::String("ann".into()))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("gen_ai.prompt[0]", &span),
+            MvEvalOutcome::Value(JsonValue::String("hi".into()))
         );
         assert_eq!(
             eval_mv_expr_outcome_on_span("nonexistent_attr", &span),

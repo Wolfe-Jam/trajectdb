@@ -994,12 +994,45 @@ fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
 
     for (name, body) in bad_views {
         let sql = format!("CREATE MATERIALIZED VIEW {name} TO {name}_t POPULATE AS {body}");
-        let res = db.query(&sql);
+        let err = match db.query(&sql) {
+            Ok(ok) => panic!("{name} must be rejected at CREATE time, got Ok({ok:?}) for: {sql}"),
+            Err(err) => err,
+        };
+        let msg = err.to_string().to_lowercase();
         assert!(
-            res.is_err(),
-            "{name} must be rejected at CREATE time, got Ok({res:?}) for: {sql}"
+            msg.contains("unsupported") || msg.contains("cannot compute"),
+            "{name} must fail with an unsupported MV expression error, got: {err}"
         );
     }
+
+    // Positive control: span attributes whose keys contain spaces or brackets must still
+    // resolve cleanly at POPULATE and live ingest time.
+    let mut sp_attr = make_span(99, "gpt-4", "core", 1_700_000_000_000_000_099);
+    sp_attr.input_tokens = 5;
+    sp_attr.provider = "openai".to_string();
+    sp_attr
+        .attributes
+        .insert("user name".into(), JsonValue::String("ann".into()));
+    sp_attr
+        .attributes
+        .insert("gen_ai.prompt[0]".into(), JsonValue::String("hi".into()));
+    db.ingest_spans(vec![sp_attr])
+        .expect("ingest special-key span");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_attr_space TO mv_ok_attr_space_t POPULATE AS \
+         SELECT model, countState() AS c FROM spans \
+         WHERE attributes['user name'] = 'ann' AND attributes['gen_ai.prompt[0]'] = 'hi' \
+         GROUP BY model",
+    )
+    .expect("MV over attributes with spaces/brackets must succeed");
+    let special_rows = db
+        .query("SELECT model, countMerge(c) AS c FROM mv_ok_attr_space_t GROUP BY model")
+        .expect("query mv_ok_attr_space_t");
+    assert_eq!(
+        special_rows.rows,
+        vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+    );
 }
 
 #[test]
