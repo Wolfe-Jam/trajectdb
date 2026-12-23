@@ -1001,3 +1001,134 @@ fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
         );
     }
 }
+
+#[test]
+fn incremental_mv_custom_table_array_element_map_columns_and_aliases() {
+    let dir = TempDirGuard::new("tdb_mv_custom_map_array_elem");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).expect("open db");
+
+    db.query(
+        "CREATE TABLE ev_maps (\
+            id Int64, \
+            region String, \
+            team String, \
+            metadata Map(String, String), \
+            resource_attrs Map(String, String), \
+            attr Map(String, String), \
+            attrs_num Map(String, String), \
+            labels Map(String, String)\
+         ) ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create ev_maps");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_meta TO mv_meta_t AS \
+         SELECT metadata['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_meta");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_res_attrs TO mv_res_attrs_t AS \
+         SELECT resource_attrs['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_res_attrs");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_attr TO mv_attr_t AS \
+         SELECT attr['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_attr");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_attrs_num TO mv_attrs_num_t AS \
+         SELECT attrs_num['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_attrs_num");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_alias_labels TO mv_alias_labels_t AS \
+         SELECT e.labels['team'] AS t, countState() AS c FROM ev_maps AS e GROUP BY t",
+    )
+    .expect("create mv_alias_labels");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_alias_meta_where TO mv_alias_meta_where_t AS \
+         SELECT e.metadata['region'] AS r, countState() AS c \
+         FROM ev_maps AS e WHERE e.metadata['region'] = 'eu' GROUP BY r",
+    )
+    .expect("create mv_alias_meta_where");
+
+    db.query(
+        "INSERT INTO ev_maps VALUES \
+         (1, 'top_wrong', 'top_wrong', map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('team', 'core')), \
+         (2, 'top_wrong', 'top_wrong', map('region', 'us'), map('region', 'us'), map('region', 'us'), map('region', 'us'), map('team', 'ml')), \
+         (3, 'top_wrong', 'top_wrong', map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('team', 'core'))",
+    )
+    .expect("insert ev_maps");
+
+    let expected_regions = vec![
+        vec![JsonValue::String("eu".into()), JsonValue::Int(2)],
+        vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+    ];
+    for target in ["mv_meta_t", "mv_res_attrs_t", "mv_attr_t", "mv_attrs_num_t"] {
+        let got = db
+            .query(&format!(
+                "SELECT r, countMerge(c) FROM {target} GROUP BY r ORDER BY r"
+            ))
+            .expect("query region MV")
+            .rows;
+        assert_eq!(got, expected_regions, "{target} must read its Map column, not top-level region");
+    }
+
+    let got_labels = db
+        .query("SELECT t, countMerge(c) FROM mv_alias_labels_t GROUP BY t ORDER BY t")
+        .expect("query mv_alias_labels_t")
+        .rows;
+    assert_eq!(
+        got_labels,
+        vec![
+            vec![JsonValue::String("core".into()), JsonValue::Int(2)],
+            vec![JsonValue::String("ml".into()), JsonValue::Int(1)],
+        ],
+        "alias-qualified e.labels['team'] must read labels Map, not top-level team"
+    );
+
+    let got_where = db
+        .query("SELECT r, countMerge(c) FROM mv_alias_meta_where_t GROUP BY r ORDER BY r")
+        .expect("query mv_alias_meta_where_t")
+        .rows;
+    assert_eq!(
+        got_where,
+        vec![vec![JsonValue::String("eu".into()), JsonValue::Int(2)]],
+        "alias-qualified WHERE e.metadata['region'] = 'eu' must filter on metadata Map"
+    );
+
+    // Positive control: POPULATE over existing custom rows matches live ingest.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_meta_pop TO mv_meta_pop_t POPULATE AS \
+         SELECT e.metadata['region'] AS r, countState() AS c FROM ev_maps AS e GROUP BY r",
+    )
+    .expect("create mv_meta_pop");
+    let got_pop = db
+        .query("SELECT r, countMerge(c) FROM mv_meta_pop_t GROUP BY r ORDER BY r")
+        .expect("query mv_meta_pop_t")
+        .rows;
+    assert_eq!(got_pop, expected_regions, "POPULATE must match live ingest");
+
+    // Positive control: spans MV using arrayElement(metadata, 'env') keeps reading span attributes.
+    let mut sp = make_span(10, "gpt-4", "core", 1_700_000_000_000_000_010);
+    sp.input_tokens = 10;
+    sp.cost_usd = 1.0;
+    sp.attributes
+        .insert("env".to_string(), JsonValue::String("prod".into()));
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_span_meta TO mv_span_meta_t AS \
+         SELECT arrayElement(metadata, 'env') AS env, countState() AS c FROM spans GROUP BY env",
+    )
+    .expect("create mv_span_meta");
+    db.ingest_spans(vec![sp]).expect("ingest span");
+    let got_span = db
+        .query("SELECT env, countMerge(c) FROM mv_span_meta_t GROUP BY env ORDER BY env")
+        .expect("query mv_span_meta_t")
+        .rows;
+    assert_eq!(
+        got_span,
+        vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+        "span MV must keep reading span attributes"
+    );
+}

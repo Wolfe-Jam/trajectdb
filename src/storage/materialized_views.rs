@@ -10012,6 +10012,9 @@ trait RowAccessor {
         self.get_value(key)
     }
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool;
+    fn is_span_row(&self) -> bool {
+        false
+    }
 }
 
 struct BoundRowAccessor<'a> {
@@ -10022,6 +10025,10 @@ struct BoundRowAccessor<'a> {
 impl RowAccessor for BoundRowAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
         self.inner.matches_mv_scope(def)
+    }
+
+    fn is_span_row(&self) -> bool {
+        self.inner.is_span_row()
     }
 
     fn get_value(&self, field: &str) -> Option<JsonValue> {
@@ -10062,6 +10069,10 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
         self.inner.matches_mv_scope(def)
     }
 
+    fn is_span_row(&self) -> bool {
+        self.inner.is_span_row()
+    }
+
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         if matches!(field, "cost" | "cost_usd") {
             self.read_cost.set(true);
@@ -10079,6 +10090,9 @@ struct SpanAccessor<'a>(&'a Span);
 impl RowAccessor for SpanAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
         def.span_matches_live_scope(self.0)
+    }
+    fn is_span_row(&self) -> bool {
+        true
     }
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         let s = self.0;
@@ -10219,7 +10233,12 @@ impl RowAccessor for CustomRowAccessor<'_> {
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
-        self.0.get(field).cloned()
+        self.0.get(field).cloned().or_else(|| {
+            self.0
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(field))
+                .map(|(_, v)| v.clone())
+        })
     }
 }
 
@@ -10658,28 +10677,44 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     }
                 };
                 let col = strip_outer_parens(args[0].trim()).trim_matches('`');
-                let bare = col.rsplit('.').next().unwrap_or(col);
-                if matches!(
-                    bare.to_ascii_lowercase().as_str(),
-                    "attributes"
-                        | "attrs_string"
-                        | "attrs_num"
-                        | "attrs_bool"
-                        | "metadata"
-                        | "resource_attrs"
-                        | "attr"
-                ) {
+                let bare = col.rsplit('.').next().unwrap_or(col).trim_matches('`');
+                if row.is_span_row() {
+                    if matches!(
+                        bare.to_ascii_lowercase().as_str(),
+                        "attributes"
+                            | "attrs_string"
+                            | "attrs_num"
+                            | "attrs_bool"
+                            | "metadata"
+                            | "resource_attrs"
+                            | "attr"
+                    ) {
+                        return MvEvalOutcome::Value(
+                            row.get_attribute(key_str)
+                                .unwrap_or_else(|| JsonValue::String(String::new())),
+                        );
+                    }
+                    if let Some(JsonValue::Object(map)) = row
+                        .get_value(col)
+                        .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
+                    {
+                        return MvEvalOutcome::Value(
+                            map.get(key_str).cloned().unwrap_or(JsonValue::Null),
+                        );
+                    }
                     return MvEvalOutcome::Value(
-                        row.get_attribute(key_str)
-                            .unwrap_or_else(|| JsonValue::String(String::new())),
+                        row.get_attribute(key_str).unwrap_or(JsonValue::Null),
                     );
                 }
-                if let Some(JsonValue::Object(map)) = row.get_value(col) {
+                if let Some(JsonValue::Object(map)) = row
+                    .get_value(col)
+                    .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
+                {
                     return MvEvalOutcome::Value(
                         map.get(key_str).cloned().unwrap_or(JsonValue::Null),
                     );
                 }
-                return MvEvalOutcome::Value(row.get_attribute(key_str).unwrap_or(JsonValue::Null));
+                return MvEvalOutcome::Value(JsonValue::Null);
             }
             _ => {
                 return MvEvalOutcome::Unsupported(format!(
