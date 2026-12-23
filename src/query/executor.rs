@@ -29919,11 +29919,15 @@ fn expr_contains_volatile_function(expr: &Expr) -> bool {
         Expr::Window {
             func,
             args,
+            partition_by_exprs,
             order_by,
             ..
         } => {
             is_volatile_function_name(func)
                 || args.iter().any(expr_contains_volatile_function)
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_contains_volatile_function)
                 || order_by
                     .iter()
                     .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_volatile_function))
@@ -145177,6 +145181,68 @@ mod tests {
                 .rows,
             vec![vec![JsonValue::String("other".into())]],
             "level-1 replicated DELETE using fixed-schema aliased RLS must delete 'acme'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_partition_by_volatile_skips_cache_and_triggers_replicated_guard() {
+        for volatile_sql in [
+            "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY ts >= now()) AS n FROM audit) s WHERE n = 1)",
+            "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY rand()) AS n FROM audit) s WHERE n = 1)",
+        ] {
+            let stmt = crate::query::parser::parse_query(volatile_sql).unwrap();
+            assert!(
+                replicated_write_evaluates_volatile_function(&stmt),
+                "volatile function inside window PARTITION BY must trigger replicated write guard: {volatile_sql}"
+            );
+        }
+        // Positive control: deterministic window PARTITION BY is allowed.
+        let det_del = crate::query::parser::parse_query(
+            "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY ts >= 100) AS n FROM audit) s WHERE n = 1)",
+        )
+        .unwrap();
+        assert!(
+            !replicated_write_evaluates_volatile_function(&det_del),
+            "deterministic window PARTITION BY must pass replicated write guard"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_win_part_vol_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE events (id Int64, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO events VALUES (1, now64(9))").unwrap();
+
+        // Positive control: deterministic window query uses the query cache on repeat.
+        let det_sql =
+            "SELECT id, count(*) OVER (PARTITION BY ts >= 0) AS n FROM events ORDER BY id";
+        let _ = db.query(det_sql).unwrap();
+        let hits_before_det = db.stats().unwrap().query_cache_hits;
+        let _ = db.query(det_sql).unwrap();
+        assert_eq!(
+            db.stats().unwrap().query_cache_hits,
+            hits_before_det + 1,
+            "deterministic window query must remain cacheable"
+        );
+
+        // Volatile window PARTITION BY must never be served from the query cache.
+        let vol_sql = "SELECT id, count(*) OVER (PARTITION BY ts >= now() - INTERVAL 1 HOUR) AS n FROM events ORDER BY id";
+        let _ = db.query(vol_sql).unwrap();
+        let hits_before_vol = db.stats().unwrap().query_cache_hits;
+        let _ = db.query(vol_sql).unwrap();
+        assert_eq!(
+            db.stats().unwrap().query_cache_hits,
+            hits_before_vol,
+            "volatile function in window PARTITION BY must not hit query cache"
         );
 
         drop(db);
