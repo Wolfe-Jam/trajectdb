@@ -28,6 +28,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
@@ -67,6 +68,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
@@ -106,16 +108,16 @@ jobs:
             opt_level: "0"
             args: --lib --partition hash:2/2
           - name: platform-1
-            opt_level: "0"
+            opt_level: "1"
             args: --test suite_platform --partition hash:1/3
           - name: platform-2
-            opt_level: "0"
+            opt_level: "1"
             args: --test suite_platform --partition hash:2/3
           - name: platform-3
-            opt_level: "0"
+            opt_level: "1"
             args: --test suite_platform --partition hash:3/3
           - name: storage
-            opt_level: "0"
+            opt_level: "1"
             args: --test suite_storage
           - name: cluster
             opt_level: "0"
@@ -124,7 +126,7 @@ jobs:
             opt_level: "0"
             args: --test suite_query
           - name: security
-            opt_level: "0"
+            opt_level: "1"
             args: --test suite_security
           - name: rls-scale
             opt_level: "1"
@@ -139,6 +141,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
@@ -267,6 +270,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space
@@ -329,6 +333,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "128"
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Free runner disk space

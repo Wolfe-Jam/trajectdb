@@ -274,6 +274,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
@@ -402,6 +403,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
+      RUSTFLAGS: "-C link-arg=/STACK:16777216"
     steps:
       - name: Allow long paths in git
         # Some committed benchmark result files have paths longer than 260 characters.
@@ -498,6 +501,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "256"
       CARGO_BUILD_JOBS: "4"
+      RUST_MIN_STACK: "16777216"
+      RUSTFLAGS: "-C link-arg=/STACK:16777216"
     defaults:
       run:
         shell: bash
