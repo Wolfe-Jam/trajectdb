@@ -449,6 +449,15 @@ impl Parser<'_> {
         }
     }
 
+    fn expect_ident_only(&mut self) -> Result<String> {
+        match self.advance() {
+            Token::Ident(s) | Token::QuotedIdent(s) => Ok(s),
+            other => Err(DbError::QueryParse(format!(
+                "expected identifier, found {other:?}"
+            ))),
+        }
+    }
+
     fn expect_str_or_ident(&mut self) -> Result<String> {
         match self.advance() {
             Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => Ok(s),
@@ -2004,7 +2013,7 @@ impl Parser<'_> {
                 return Ok(Statement::AnalyzeVoice { target_id });
             }
             let _ = self.eat_kw("TABLE");
-            let (database, table_name) = self.parse_db_and_table_ident()?;
+            let (database, table_name) = self.parse_db_and_table_ident_strict()?;
             return Ok(Statement::AnalyzeTable { database, table_name });
         }
         if self.eat_kw("DETECT") {
@@ -3976,6 +3985,23 @@ impl Parser<'_> {
             Some(db) => format!("{db}.{table}"),
             None => table,
         })
+    }
+
+    fn parse_db_and_table_ident_strict(&mut self) -> Result<(Option<String>, String)> {
+        let first = self.expect_ident_only()?;
+        if first.is_empty() || first.contains('.') {
+            return Err(DbError::QueryParse("expected table or database.table".into()));
+        }
+        if matches!(self.peek(), Token::Dot) {
+            self.advance();
+            let table = self.expect_ident_only()?;
+            if table.is_empty() || table.contains('.') {
+                return Err(DbError::QueryParse("expected database.table".into()));
+            }
+            Ok((Some(first), table))
+        } else {
+            Ok((None, first))
+        }
     }
 
     fn parse_db_and_table_ident(&mut self) -> Result<(Option<String>, String)> {

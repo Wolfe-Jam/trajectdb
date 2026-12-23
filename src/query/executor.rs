@@ -4841,6 +4841,19 @@ fn enforce_statement_privileges(
             }
             return Ok(());
         }
+        Statement::AnalyzeTable { table_name, .. } => {
+            if !role.can_admin {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+                )));
+            }
+            if !role.allows_table(table_name) {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied for role '{role_name}' on table '{table_name}'"
+                )));
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -7850,20 +7863,34 @@ fn enforce_explain_table_access(
             .is_some_and(|rl| role.allowed_tables.contains(rl))
         || (matches!(tref, TableRef::QueryLog)
             && (role.allowed_tables.contains("query_log")
-                || role.allowed_tables.contains("system.query_log")));
+                || role.allowed_tables.contains("system.query_log")))
+        || (matches!(tref, TableRef::TableStats)
+            && (role.allowed_tables.contains("table_stats")
+                || role.allowed_tables.contains("pg_stats")
+                || role.allowed_tables.contains("system.table_stats")));
     if role.can_admin
         && !has_explicit_tbl_grant
         && !crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
         )
-        && (matches!(tref, TableRef::QueryLog)
+        && (matches!(tref, TableRef::QueryLog | TableRef::TableStats)
             || matches!(
                 effective_lower,
-                "query_log" | "system.query_log" | "system.processes"
+                "query_log"
+                    | "system.query_log"
+                    | "system.processes"
+                    | "table_stats"
+                    | "pg_stats"
+                    | "system.table_stats"
             )
             || matches!(
                 table_lower.as_str(),
-                "query_log" | "system.query_log" | "system.processes"
+                "query_log"
+                    | "system.query_log"
+                    | "system.processes"
+                    | "table_stats"
+                    | "pg_stats"
+                    | "system.table_stats"
             ))
         && guard
             .all_policies_effective()?
@@ -11599,8 +11626,11 @@ fn execute_statement_inner_body(
                 extra_json: None,
             })
         }
-        Statement::AnalyzeTable { table_name, .. } => {
-            let stats = db.analyze_table(&table_name)?;
+        Statement::AnalyzeTable {
+            database,
+            table_name,
+        } => {
+            let stats = db.analyze_table_as_role(database.as_deref(), &table_name, active_role)?;
             let rows = stats
                 .into_iter()
                 .map(|s| {
@@ -40178,17 +40208,26 @@ fn execute_select_leaf_inner(
         let has_explicit_tbl_grant = role.allowed_tables.contains(&table_name_lower)
             || (matches!(&stmt.from, TableRef::QueryLog)
                 && (role.allowed_tables.contains("query_log")
-                    || role.allowed_tables.contains("system.query_log")));
+                    || role.allowed_tables.contains("system.query_log")))
+            || (matches!(&stmt.from, TableRef::TableStats)
+                && (role.allowed_tables.contains("table_stats")
+                    || role.allowed_tables.contains("pg_stats")
+                    || role.allowed_tables.contains("system.table_stats")));
         if !role.is_superuser
             && role.can_admin
             && !has_explicit_tbl_grant
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             )
-            && (matches!(&stmt.from, TableRef::QueryLog)
+            && (matches!(&stmt.from, TableRef::QueryLog | TableRef::TableStats)
                 || matches!(
                     table_name_lower.as_str(),
-                    "query_log" | "system.query_log" | "system.processes"
+                    "query_log"
+                        | "system.query_log"
+                        | "system.processes"
+                        | "table_stats"
+                        | "pg_stats"
+                        | "system.table_stats"
                 ))
             && guard
                 .all_policies_effective()?
@@ -145900,6 +145939,157 @@ mod tests {
             format!("{:?}", ok.rows[0]).contains("tenant-b-transcript"),
             "unscoped admin must receive the trigger event"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_table_enforces_caller_role_grants_identifier_and_table_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_analyze_rls_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE payroll (id Int64, secret String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO payroll VALUES (1, 'top-secret')").unwrap();
+
+        for (idx, proj, user) in [(1u8, "acme", "alice"), (2u8, "other", "bob")] {
+            let mut s = Span {
+                trace_id: TraceId([idx; 16]),
+                span_id: SpanId([idx; 8]),
+                step_index: 0,
+                start_ns: 1_700_000_000_000_000_000 + u64::from(idx) * 1_000,
+                end_ns: 1_700_000_000_000_001_000 + u64::from(idx) * 1_000,
+                name: format!("span-{proj}"),
+                user_id: user.into(),
+                ..Default::default()
+            };
+            s.attributes
+                .insert("project_id".into(), JsonValue::String(proj.into()));
+            db.ingest_span(s).unwrap();
+        }
+
+        db.create_role(crate::security::RoleDef {
+            role_name: "acme_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["spans".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_acme_spans".into(),
+            table_name: "*".into(),
+            role_name: "acme_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        // 1. ANALYZE TABLE spans under acme_admin must only see acme's 1 row, not other's row.
+        let analyzed = db
+            .query_as_role("ANALYZE TABLE spans", Some("acme_admin"))
+            .unwrap();
+        let name_row = analyzed
+            .rows
+            .iter()
+            .find(|r| r.get(1) == Some(&JsonValue::String("name".into())))
+            .expect("name column stat present");
+        assert_eq!(
+            name_row[2],
+            JsonValue::Int(1),
+            "ANALYZE TABLE spans for policy-bound admin must count only visible tenant rows"
+        );
+        assert_eq!(name_row[5], JsonValue::String("span-acme".into()));
+        assert_eq!(name_row[6], JsonValue::String("span-acme".into()));
+
+        // 2. ANALYZE TABLE on a table without SELECT grant must be denied.
+        let denied_tbl = db
+            .query_as_role("ANALYZE TABLE payroll", Some("acme_admin"))
+            .expect_err("ANALYZE TABLE without table grant must fail");
+        assert!(
+            matches!(
+                denied_tbl,
+                DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+            ),
+            "unexpected error for ungranted ANALYZE TABLE: {denied_tbl:?}"
+        );
+
+        // 3. String literal table name in ANALYZE TABLE must be rejected at parse time.
+        let lit_err = db
+            .query_as_role(
+                "ANALYZE TABLE 'spans WHERE user_id = ''bob'' LIMIT 1'",
+                Some("acme_admin"),
+            )
+            .expect_err("string literal table name in ANALYZE TABLE must be rejected");
+        assert!(
+            matches!(lit_err, DbError::QueryParse(_)),
+            "expected QueryParse for string literal table name, got {lit_err:?}"
+        );
+
+        // 4. Superuser ANALYZE populates table_stats (positive control), while policy-bound admin
+        //    reading table_stats (direct or subquery) is refused.
+        let su_analyzed = db.query("ANALYZE TABLE spans").unwrap();
+        let su_name_row = su_analyzed
+            .rows
+            .iter()
+            .find(|r| r.get(1) == Some(&JsonValue::String("name".into())))
+            .expect("superuser name stat present");
+        assert_eq!(su_name_row[2], JsonValue::Int(2));
+        let su_ts = db.query("SELECT * FROM table_stats").unwrap();
+        assert!(!su_ts.rows.is_empty());
+
+        db.create_role(crate::security::RoleDef {
+            role_name: "acme_wildcard_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_acme_wildcard".into(),
+            table_name: "*".into(),
+            role_name: "acme_wildcard_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        for ts_sql in [
+            "SELECT * FROM table_stats",
+            "SELECT * FROM (SELECT * FROM table_stats) s",
+        ] {
+            let rls_ts_err = db
+                .query_as_role(ts_sql, Some("acme_wildcard_admin"))
+                .expect_err(&format!("policy-bound admin must be refused `{ts_sql}`"));
+            assert!(
+                matches!(rls_ts_err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied for `{ts_sql}`, got {rls_ts_err:?}"
+            );
+            let scoped_ts_err = db
+                .query_as_role(ts_sql, Some("acme_admin"))
+                .expect_err(&format!("ungranted role must be refused `{ts_sql}`"));
+            assert!(
+                matches!(
+                    scoped_ts_err,
+                    DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+                ),
+                "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
+            );
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
