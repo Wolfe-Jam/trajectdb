@@ -18799,6 +18799,7 @@ impl TrajectDb {
         db.wal
             .append(WalRecordType::RlGeneration, &generation.encode_bin())?;
         db.eval_lsm.put_generation(&generation)?;
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -18827,6 +18828,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.wal.append(WalRecordType::RlSignal, &sig.encode_bin())?;
             db.eval_lsm.put_rl_signal(&sig)?;
+            db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
         self.index_live_rl_signal(&sig);
         Ok(())
@@ -18852,6 +18854,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             db.wal.append(WalRecordType::RlSignal, &sig.encode_bin())?;
             db.eval_lsm.put_rl_signal(&sig)?;
+            db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
         if !sig.signal_id.is_empty() {
             let snap = {
@@ -19491,6 +19494,7 @@ impl TrajectDb {
                 db.merkle.reference_payload(hash);
             }
         }
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -22137,7 +22141,7 @@ impl TrajectDb {
             Ok(())
         };
 
-        if moved_cold > 0 || moved_tape > 0 || expired > 0 {
+        if moved_warm > 0 || moved_cold > 0 || moved_tape > 0 || expired > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
         if expired > 0 {
@@ -27480,6 +27484,7 @@ impl TrajectDb {
         db.wal
             .append(WalRecordType::SecondaryIndex, &idx.encode_bin())?;
         db.eval_lsm.put_secondary_index(&idx)?;
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -27495,6 +27500,7 @@ impl TrajectDb {
         payload.extend_from_slice(name.as_bytes());
         db.wal.append(WalRecordType::SecondaryIndexDrop, &payload)?;
         db.eval_lsm.delete_secondary_index(name, ver)?;
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -27523,6 +27529,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.table_stats
             .insert(table_name.to_ascii_lowercase(), stats.clone());
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(stats)
     }
 
@@ -28424,6 +28431,7 @@ impl TrajectDb {
             db.cached_triggers.iter().any(|t| t.table_name == "spans"),
             Ordering::Release,
         );
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -28444,6 +28452,7 @@ impl TrajectDb {
             db.cached_triggers.iter().any(|t| t.table_name == "spans"),
             Ordering::Release,
         );
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -29852,6 +29861,7 @@ impl TrajectDb {
         db.wal
             .append(WalRecordType::DatasetSnapshot, &snapshot.encode_bin())?;
         db.eval_lsm.put_dataset(&snapshot)?;
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(snapshot)
     }
 
@@ -29934,6 +29944,7 @@ impl TrajectDb {
         };
         db.wal.append(WalRecordType::DatasetSnapshot, &snap.encode_bin())?;
         db.eval_lsm.put_dataset(&snap)?;
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(snap)
     }
 
@@ -29973,6 +29984,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.wal.append(WalRecordType::Experiment, &exp.encode_bin())?;
         db.eval_lsm.put_experiment(&exp)?;
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -30645,6 +30657,7 @@ impl TrajectDb {
             .append(WalRecordType::Checkpoint, &plan.checkpoint.encode_bin())?;
         db.eval_lsm.put_checkpoint(&plan.checkpoint)?;
         db.reference_checkpoint(&plan.checkpoint);
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
     }
 
@@ -30707,6 +30720,7 @@ impl TrajectDb {
             .append(WalRecordType::Checkpoint, &plan.checkpoint.encode_bin())?;
         db.eval_lsm.put_checkpoint(&plan.checkpoint)?;
         db.reference_checkpoint(&plan.checkpoint);
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
     }
 
@@ -54794,6 +54808,7 @@ impl TrajectDb {
             .append(WalRecordType::Checkpoint, &plan.checkpoint.encode_bin())?;
         db.eval_lsm.put_checkpoint(&plan.checkpoint)?;
         db.reference_checkpoint(&plan.checkpoint);
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
     }
 
@@ -74048,6 +74063,254 @@ mod tests {
         assert!(
             deny_res.is_err(),
             "create_media_track under default-deny must reject unregistered trace"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn result_cache_invalidates_after_eval_lsm_and_table_stats_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cache_invalidation_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let now = now_unix_nanos();
+
+        let count_of = |sql: &str| -> i64 {
+            let res = db.query(sql).unwrap();
+            match res.rows.first().and_then(|r| r.first()) {
+                Some(JsonValue::Int(n)) => *n,
+                other => panic!("expected int count for `{sql}`, got {other:?}"),
+            }
+        };
+
+        // Positive control: confirm query result cache is active and serves hits when no write occurs.
+        let hits_before = db
+            .inner
+            .read()
+            .unwrap()
+            .query_cache_hits
+            .load(Ordering::Relaxed);
+        assert_eq!(count_of("SELECT count(*) AS c FROM datasets"), 0);
+        assert_eq!(count_of("SELECT count(*) AS c FROM datasets"), 0);
+        let hits_after = db
+            .inner
+            .read()
+            .unwrap()
+            .query_cache_hits
+            .load(Ordering::Relaxed);
+        assert!(
+            hits_after > hits_before,
+            "query result cache must be active for repeated SELECTs"
+        );
+
+        // 1. put_dataset
+        db.put_dataset(DatasetSnapshot {
+            name: "g1".into(),
+            version: 0,
+            parent_version: None,
+            description: "first".into(),
+            created_ns: now,
+            items: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM datasets"),
+            1,
+            "put_dataset must invalidate cached SELECT count(*) FROM datasets"
+        );
+        db.put_dataset(DatasetSnapshot {
+            name: "g2".into(),
+            version: 0,
+            parent_version: None,
+            description: "second".into(),
+            created_ns: now + 1,
+            items: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM datasets"),
+            2,
+            "second put_dataset must invalidate cached SELECT count(*) FROM datasets"
+        );
+
+        // 2. promote_dataset_with_ids / PROMOTE DATASET
+        let tid_p1 = TraceId::new_random();
+        let tid_p2 = TraceId::new_random();
+        db.ingest_spans(vec![
+            Span {
+                trace_id: tid_p1,
+                span_id: SpanId::new_random(),
+                name: "s1".into(),
+                output_text: "out1".into(),
+                start_ns: now,
+                end_ns: now + 1000,
+                ..Span::default()
+            },
+            Span {
+                trace_id: tid_p2,
+                span_id: SpanId::new_random(),
+                name: "s2".into(),
+                output_text: "out2".into(),
+                start_ns: now + 2000,
+                end_ns: now + 3000,
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.promote_traces_to_dataset("golden", &[tid_p1], "v1")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT * FROM dataset('golden')").unwrap().rows.len(),
+            1
+        );
+        db.promote_traces_to_dataset("golden", &[tid_p2], "v2")
+            .unwrap();
+        assert_eq!(
+            db.query("SELECT * FROM dataset('golden')").unwrap().rows.len(),
+            2,
+            "promote_traces_to_dataset must invalidate cached SELECT * FROM dataset('golden')"
+        );
+
+        // 3. put_experiment
+        assert_eq!(count_of("SELECT count(*) AS c FROM experiments"), 0);
+        db.put_experiment(Experiment {
+            experiment_id: "exp1".into(),
+            name: "baseline".into(),
+            dataset_name: "golden".into(),
+            dataset_version: 1,
+            agent_name: "agent".into(),
+            agent_version: "v1".into(),
+            model: "m1".into(),
+            prompt_hash: "ph".into(),
+            config: BTreeMap::new(),
+            created_ns: now,
+        })
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM experiments"),
+            1,
+            "put_experiment must invalidate cached SELECT count(*) FROM experiments"
+        );
+
+        // 4. put_generation
+        assert_eq!(count_of("SELECT count(*) AS c FROM generations"), 0);
+        db.put_generation(PolicyGeneration {
+            generation_id: "gen1".into(),
+            parent_generation_id: None,
+            model_name: "m1".into(),
+            policy_weights_sha: "sha1".into(),
+            training_method: "GRPO".into(),
+            training_dataset_ref: "golden:v1".into(),
+            notes: String::new(),
+            created_ns: now,
+        })
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM generations"),
+            1,
+            "put_generation must invalidate cached SELECT count(*) FROM generations"
+        );
+
+        // 5. put_rl_signal and put_rl_signal_for_tenant
+        assert_eq!(count_of("SELECT count(*) AS c FROM rl_signals"), 0);
+        db.put_rl_signal(RlSignal {
+            signal_id: "sig1".into(),
+            trace_id: tid_p1,
+            rollout_group_id: "grp1".into(),
+            generation_id: "gen1".into(),
+            created_ns: now,
+            ..RlSignal::default()
+        })
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM rl_signals"),
+            1,
+            "put_rl_signal must invalidate cached SELECT count(*) FROM rl_signals"
+        );
+        db.put_rl_signal_for_tenant(
+            "tenant_a",
+            RlSignal {
+                signal_id: "sig2".into(),
+                trace_id: tid_p2,
+                rollout_group_id: "grp1".into(),
+                generation_id: "gen1".into(),
+                created_ns: now + 1,
+                ..RlSignal::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM rl_signals"),
+            2,
+            "put_rl_signal_for_tenant must invalidate cached SELECT count(*) FROM rl_signals"
+        );
+
+        // 6. put_sensor_frame
+        assert_eq!(count_of("SELECT count(*) AS c FROM sensor_frames"), 0);
+        db.put_sensor_frame(SensorFrame {
+            frame_id: "frame1".into(),
+            embodiment_id: "bot1".into(),
+            episode_id: "ep1".into(),
+            trace_id: tid_p1,
+            step_index: 0,
+            timestamp_ns: now,
+            control_hz: 50.0,
+            joint_positions: vec![0.1],
+            joint_velocities: vec![0.0],
+            joint_torques: vec![0.0],
+            ee_pose: [0.0; 7],
+            action_chunk: vec![0.0],
+            modal_blob_refs: BTreeMap::new(),
+            task_instruction: "pick".into(),
+            vla_latency_ms: 10.0,
+            safety_interlock_triggered: false,
+            battery_pct: 95.0,
+            thermal_c: 35.0,
+            reward: Some(1.0),
+            is_terminal: false,
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM sensor_frames"),
+            1,
+            "put_sensor_frame must invalidate cached SELECT count(*) FROM sensor_frames"
+        );
+
+        // 7. create_replay_plan, create_replay_plan_with_ctx, and branch replay checkpoint
+        assert_eq!(count_of("SELECT count(*) AS c FROM checkpoints"), 0);
+        db.create_replay_plan(&tid_p1, 0).unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM checkpoints"),
+            1,
+            "create_replay_plan must invalidate cached SELECT count(*) FROM checkpoints"
+        );
+        db.create_replay_plan_with_ctx(&tid_p2, 0, &QueryExecutionContext::default())
+            .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM checkpoints"),
+            2,
+            "create_replay_plan_with_ctx must invalidate cached SELECT count(*) FROM checkpoints"
+        );
+        db.create_replay_plan_on_branch(&tid_p1, 0, MAIN_BRANCH, "default")
+            .unwrap();
+        assert_eq!(
+            count_of("SELECT count(*) AS c FROM checkpoints"),
+            3,
+            "create_replay_plan_on_branch must invalidate cached SELECT count(*) FROM checkpoints"
+        );
+
+        // 8. analyze_table -> table_stats
+        assert_eq!(count_of("SELECT count(*) AS c FROM table_stats"), 0);
+        db.query("ANALYZE TABLE spans").unwrap();
+        assert!(
+            count_of("SELECT count(*) AS c FROM table_stats") > 0,
+            "ANALYZE TABLE must invalidate cached SELECT count(*) FROM table_stats"
         );
 
         drop(db);
