@@ -9362,9 +9362,10 @@ fn validate_enum_value_for_type(
             }
             Ok(())
         }
-        CustomColType::Map(_, vty) => {
+        CustomColType::Map(kty, vty) => {
             if let JsonValue::Object(map) = val {
-                for item in map.values() {
+                for (k, item) in map {
+                    validate_enum_value_for_type(col_name, kty, &JsonValue::String(k.clone()))?;
                     validate_enum_value_for_type(col_name, vty, item)?;
                 }
             }

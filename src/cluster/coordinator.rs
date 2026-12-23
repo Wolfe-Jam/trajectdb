@@ -21917,6 +21917,36 @@ fn scatter_gather_clickhouse(
                     ch_col_types,
                 )
                 .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
+            } else if canon_fmt == "Native" {
+                match crate::server::clickhouse_tcp::try_encode_http_native_block_rows_with_hints_and_rev(
+                    &merged.columns,
+                    &rows_pos,
+                    &ch_col_types,
+                    native_rev,
+                ) {
+                    Ok(mut body) => {
+                        if native_compress {
+                            let method =
+                                parse_query_param(&req.query, "network_compression_method")
+                                    .or_else(|| parse_query_param(&req.query, "compression"))
+                                    .unwrap_or_else(|| "lz4".into());
+                            body =
+                                crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                                    &body, &method,
+                                );
+                        }
+                        HttpResponse::bytes(200, "application/octet-stream", body)
+                    }
+                    Err(e) => {
+                        return HttpResponse::bytes(
+                            500,
+                            "text/plain; charset=utf-8",
+                            format!("Code: 36. DB::Exception: {e}\n").into_bytes(),
+                        )
+                        .with_header("X-ClickHouse-Exception-Code", "36")
+                        .with_header("X-ClickHouse-Format", "TabSeparated");
+                    }
+                }
             } else if let Some((ct, mut body)) =
                 crate::server::ch_http_format::encode_positional_rows_with_options_and_native_rev(
                     canon_fmt,
@@ -31919,7 +31949,14 @@ fn build_dremel_plan_with_dialect_full(
             }
             projected_gb_sqls.push(gb_low);
         }
-        gb_sql_items.push(gb_sql);
+        // Parenthesize positive integer literal GROUP BY expressions so shards re-parse them as
+        // constant literals rather than positional GROUP BY ordinals.
+        let gb_clause_sql = match &resolved {
+            Expr::Literal(crate::query::ast::Literal::Int(i)) if *i >= 1 => format!("({i})"),
+            Expr::Literal(crate::query::ast::Literal::UInt(u)) if *u >= 1 => format!("({u})"),
+            _ => gb_sql,
+        };
+        gb_sql_items.push(gb_clause_sql);
     }
 
     if let Some(ref hav) = sel.having {
@@ -54223,5 +54260,32 @@ mod route_fence_cutover_tests {
         )));
         assert!(json_val_is_truthy(&JsonValue::UInt(u64::MAX)));
         assert!(!json_val_is_truthy(&JsonValue::UInt(0)));
+    }
+
+    #[test]
+    fn coordinator_dremel_group_by_constant_integer_preserves_literal_across_reparse() {
+        use crate::query::ast::{Expr, Literal, Statement};
+
+        let sql = "SELECT count(*) AS c FROM spans GROUP BY (1)";
+        let Statement::Select(sel) = crate::query::parser::parse_query(sql).expect("parse query")
+        else {
+            panic!("expected select");
+        };
+        let plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+        assert!(
+            plan.map_sql.contains("GROUP BY (1)"),
+            "expected parenthesized literal in Dremel map_sql, got: {}",
+            plan.map_sql
+        );
+        let Statement::Select(reparsed) =
+            crate::query::parser::parse_query(&plan.map_sql).expect("reparse map_sql")
+        else {
+            panic!("expected reparsed select");
+        };
+        assert_eq!(
+            reparsed.group_by_exprs,
+            vec![Expr::Literal(Literal::Int(1))],
+            "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
+        );
     }
 }

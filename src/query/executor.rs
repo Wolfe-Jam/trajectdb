@@ -4841,13 +4841,21 @@ fn enforce_statement_privileges(
             }
             return Ok(());
         }
-        Statement::AnalyzeTable { table_name, .. } => {
+        Statement::AnalyzeTable {
+            database,
+            table_name,
+            ..
+        } => {
             if !role.can_admin {
                 return Err(DbError::InvalidArgument(format!(
                     "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
                 )));
             }
-            if !role.allows_table(table_name) {
+            let allowed = role.allows_table(table_name)
+                || database
+                    .as_deref()
+                    .is_some_and(|db_name| role.allows_table(&format!("{db_name}.{table_name}")));
+            if !allowed {
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied for role '{role_name}' on table '{table_name}'"
                 )));
