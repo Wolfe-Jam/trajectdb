@@ -23,7 +23,8 @@ use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
     Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeListArray, LargeStringArray,
-    ListArray, RecordBatch, StringArray, StringViewArray, StructArray, Time32MillisecondArray,
+    ListArray, MapArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    Time32MillisecondArray,
     Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
@@ -6285,6 +6286,52 @@ fn arrow_cell_to_json(
                     max_cell_bytes,
                 )?;
                 m.insert(field.name().clone(), val);
+            }
+            Ok(JsonValue::Object(m))
+        }
+        DataType::Map(_, _) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| DbError::Codec("Arrow MapArray downcast failed".into()))?;
+            let entries = a.value(row_idx);
+            if entries.num_columns() < 2 {
+                return Err(DbError::Codec(
+                    "Arrow MapArray entries struct missing key/value columns".into(),
+                ));
+            }
+            let keys = entries.column(0);
+            let vals = entries.column(1);
+            let mut m = BTreeMap::new();
+            if entries.is_empty() {
+                charge(cell_bytes_acc, 1)?;
+            }
+            for i in 0..entries.len() {
+                if entries.is_null(i) {
+                    continue;
+                }
+                let key_val = arrow_cell_to_json(
+                    keys.as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                )?;
+                let key_str = match key_val {
+                    JsonValue::String(s) => s,
+                    JsonValue::Int(n) => n.to_string(),
+                    JsonValue::UInt(n) => n.to_string(),
+                    JsonValue::Float(f) => f.to_string(),
+                    JsonValue::Bool(b) => b.to_string(),
+                    JsonValue::Null => "null".to_string(),
+                    other => other.to_canonical_string(),
+                };
+                let val = arrow_cell_to_json(
+                    vals.as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                )?;
+                m.insert(key_str, val);
             }
             Ok(JsonValue::Object(m))
         }

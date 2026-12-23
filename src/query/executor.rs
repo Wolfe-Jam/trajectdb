@@ -56029,18 +56029,29 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     .get(2)
                     .map(|a| eval_expr(a, row, ctx))
                     .unwrap_or(JsonValue::Null);
+                let idx_pos = match &idx_v {
+                    JsonValue::Int(i) if *i >= 1 => Some(*i as usize),
+                    JsonValue::UInt(u) if *u >= 1 => usize::try_from(*u).ok(),
+                    _ => None,
+                };
                 match (&base, &idx_v) {
                     (JsonValue::Array(items), _) => {
-                        if let Some(i) = idx_v.as_i64()
-                            && i >= 1
-                        {
-                            items.get((i - 1) as usize).cloned().unwrap_or(default_v)
+                        if let Some(pos) = idx_pos {
+                            items.get(pos - 1).cloned().unwrap_or(default_v)
                         } else {
                             default_v
                         }
                     }
                     (JsonValue::Object(map), JsonValue::String(k)) => {
                         map.get(k).cloned().unwrap_or(default_v)
+                    }
+                    (JsonValue::Object(map), _) => {
+                        if let Some(pos) = idx_pos {
+                            let key = format!("_{pos}");
+                            map.get(&key).cloned().unwrap_or(default_v)
+                        } else {
+                            default_v
+                        }
                     }
                     _ => default_v,
                 }

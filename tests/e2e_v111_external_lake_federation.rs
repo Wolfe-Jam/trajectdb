@@ -2796,3 +2796,199 @@ fn test_lake_iceberg_export_appends_to_uuid_named_metadata_table() {
     .unwrap();
     assert_eq!(remote_rows.len(), 3);
 }
+
+#[test]
+fn test_lake_parquet_and_iceberg_map_and_tuple_roundtrip() {
+    use trajectdb::storage::iceberg_catalog::read_iceberg_table_to_rows;
+
+    let tmp = TempDirGuard::new("map_tuple_roundtrip");
+    let root = tmp.path();
+    let db_dir = root.join("db");
+    let db = TrajectDb::open(
+        DbConfig::new(&db_dir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(root)),
+    )
+    .unwrap();
+
+    db.query("CREATE TABLE m (id Int64, tags Map(String, String), p Tuple(Int64, String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO m VALUES (1, map('a','b','k2','v2'), (7, 'x'))")
+        .unwrap();
+    db.query("INSERT INTO m VALUES (2, map(), (NULL, 'y'))")
+        .unwrap();
+
+    // Export using the exact streaming v2 Parquet export path used by POST /api/v1/export/parquet.
+    let mut exported = Vec::new();
+    for chunk in db
+        .stream_query_to_parquet_zstd_as_role("SELECT id, tags, p FROM m ORDER BY id", None)
+        .unwrap()
+    {
+        exported.extend_from_slice(&chunk.unwrap());
+    }
+    let pq_path = root.join("m.parquet");
+    fs::write(&pq_path, &exported).unwrap();
+    let pq_str = pq_path.to_string_lossy().to_string();
+
+    // 1. SELECT * must succeed on Map columns and preserve map contents.
+    let star = db
+        .query(&format!("SELECT * FROM parquet('{pq_str}') ORDER BY id"))
+        .expect("SELECT * from Parquet with Map column must succeed");
+    assert_eq!(star.rows.len(), 2);
+    let mut expected_tags = BTreeMap::new();
+    expected_tags.insert("a".to_string(), JsonValue::String("b".into()));
+    expected_tags.insert("k2".to_string(), JsonValue::String("v2".into()));
+    assert_eq!(star.rows[0][1], JsonValue::Object(expected_tags));
+    assert_eq!(star.rows[1][1], JsonValue::Object(BTreeMap::new()));
+
+    // 2. Tuple element indexing p.1 / p.2 and map lookup must return real values, not NULL.
+    let elems = db
+        .query(&format!(
+            "SELECT id, tags['a'], p.1, p.2, tupleElement(p, 3, 'fallback') FROM parquet('{pq_str}') ORDER BY id"
+        ))
+        .expect("SELECT p.1 / p.2 from exported Parquet must succeed");
+    assert_eq!(
+        elems.rows,
+        vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::String("b".into()),
+                JsonValue::Int(7),
+                JsonValue::String("x".into()),
+                JsonValue::String("fallback".into()),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::String("y".into()),
+                JsonValue::String("fallback".into()),
+            ],
+        ]
+    );
+
+    // 3. NULL Map and NULL Tuple cells remain NULL (positive control).
+    let entry_struct_fields = arrow_schema::Fields::from(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("value", DataType::Utf8, true),
+    ]);
+    let map_field = Field::new(
+        "tags",
+        DataType::Map(
+            Arc::new(Field::new("entries", DataType::Struct(entry_struct_fields), false)),
+            false,
+        ),
+        true,
+    );
+    let tup_fields = arrow_schema::Fields::from(vec![
+        Field::new("_1", DataType::Int64, true),
+        Field::new("_2", DataType::Utf8, true),
+    ]);
+    let tup_field = Field::new("p", DataType::Struct(tup_fields.clone()), true);
+    let null_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        map_field,
+        tup_field,
+    ]));
+    let mut map_b = arrow_array::builder::MapBuilder::new(
+        None,
+        StringBuilder::new(),
+        StringBuilder::new(),
+    );
+    map_b.keys().append_value("k");
+    map_b.values().append_value("v");
+    map_b.append(true).unwrap();
+    map_b.append(false).unwrap(); // NULL map on row 2
+    let mut sb = arrow_array::builder::StructBuilder::from_fields(tup_fields, 2);
+    sb.field_builder::<Int64Builder>(0).unwrap().append_value(9);
+    sb.field_builder::<StringBuilder>(1).unwrap().append_value("z");
+    sb.append(true);
+    sb.field_builder::<Int64Builder>(0).unwrap().append_null();
+    sb.field_builder::<StringBuilder>(1).unwrap().append_null();
+    sb.append(false);
+    let struct_arr = sb.finish();
+    let null_batch = RecordBatch::try_new(
+        Arc::clone(&null_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1i64, 2])),
+            Arc::new(map_b.finish()),
+            Arc::new(struct_arr),
+        ],
+    )
+    .unwrap();
+    let null_pq = root.join("null_map_tup.parquet");
+    let null_pq_bytes = write_arrow_parquet_bytes(null_schema, &null_batch);
+    fs::write(&null_pq, &null_pq_bytes).unwrap();
+    let null_res = db
+        .query(&format!(
+            "SELECT id, tags, p.1 FROM parquet('{}') ORDER BY id",
+            null_pq.display()
+        ))
+        .unwrap();
+    assert_eq!(null_res.rows[0][2], JsonValue::Int(9));
+    assert_eq!(null_res.rows[1][1], JsonValue::Null);
+    assert_eq!(null_res.rows[1][2], JsonValue::Null);
+
+    // 4. Sibling Iceberg reader (`iceberg()` and `read_iceberg_table_to_rows` in iceberg_catalog.rs) with Map column.
+    let ice_tbl = root.join("ice_map");
+    fs::create_dir_all(ice_tbl.join("data")).unwrap();
+    fs::create_dir_all(ice_tbl.join("metadata")).unwrap();
+    let ice_data = ice_tbl.join("data/part-0.parquet");
+    fs::write(&ice_data, &exported).unwrap();
+    let mf_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"}]}}]}"#;
+    let mut e = Vec::new();
+    lake_avro_int(1, &mut e);
+    lake_avro_long(1, &mut e);
+    lake_avro_long(1, &mut e);
+    lake_avro_long(1, &mut e);
+    lake_avro_long(1, &mut e);
+    lake_avro_int(0, &mut e);
+    lake_avro_str(&format!("file://{}", ice_data.display()), &mut e);
+    lake_avro_str("PARQUET", &mut e);
+    lake_avro_long(2, &mut e);
+    lake_avro_long(exported.len() as i64, &mut e);
+    let mf_p = ice_tbl.join("metadata/m0.avro");
+    fs::write(&mf_p, lake_avro_ocf(mf_schema, &[e])).unwrap();
+    let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let mut ml_e = Vec::new();
+    lake_avro_str(&format!("file://{}", mf_p.display()), &mut ml_e);
+    lake_avro_long(fs::metadata(&mf_p).unwrap().len() as i64, &mut ml_e);
+    lake_avro_int(0, &mut ml_e);
+    lake_avro_int(0, &mut ml_e);
+    lake_avro_long(1, &mut ml_e);
+    let ml_p = ice_tbl.join("metadata/snap-1.avro");
+    fs::write(&ml_p, lake_avro_ocf(ml_schema, &[ml_e])).unwrap();
+    let ice_meta = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "ice-map-test",
+  "location": "file://{}",
+  "last-sequence-number": 1,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"tags","required":false,"type":"string"}},
+    {{"id":3,"name":"p","required":false,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 1,
+  "snapshots": [{{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        ice_tbl.display(),
+        ml_p.display()
+    );
+    fs::write(ice_tbl.join("metadata/v1.metadata.json"), ice_meta).unwrap();
+
+    let ice_sql = db
+        .query(&format!(
+            "SELECT id, tags['a'], p.1 FROM iceberg('{}') ORDER BY id",
+            ice_tbl.display()
+        ))
+        .expect("iceberg() with Map and Tuple columns must succeed");
+    assert_eq!(ice_sql.rows[0], vec![JsonValue::Int(1), JsonValue::String("b".into()), JsonValue::Int(7)]);
+
+    let (_, legacy_rows) =
+        read_iceberg_table_to_rows(ice_tbl.to_str().unwrap(), root, None, None)
+            .expect("read_iceberg_table_to_rows must support Map columns");
+    assert_eq!(legacy_rows.len(), 2);
+}
