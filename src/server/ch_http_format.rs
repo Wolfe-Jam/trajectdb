@@ -819,18 +819,18 @@ pub(crate) fn stream_positional_rows_with_options(
             if batch.is_empty() {
                 if !emitted_any {
                     emitted_any = true;
-                    return Some(Ok(crate::server::clickhouse_tcp::encode_http_native_chunk(
-                        &col_specs,
-                        &[],
-                    )));
+                    return Some(
+                        crate::server::clickhouse_tcp::try_encode_http_native_chunk(&col_specs, &[])
+                            .map_err(|e| crate::error::DbError::InvalidArgument(e.to_string())),
+                    );
                 }
                 return None;
             }
             emitted_any = true;
-            Some(Ok(crate::server::clickhouse_tcp::encode_http_native_chunk(
-                &col_specs,
-                &batch,
-            )))
+            Some(
+                crate::server::clickhouse_tcp::try_encode_http_native_chunk(&col_specs, &batch)
+                    .map_err(|e| crate::error::DbError::InvalidArgument(e.to_string())),
+            )
         });
         return Some(HttpResponse::chunked(
             200,

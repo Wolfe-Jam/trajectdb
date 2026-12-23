@@ -181,7 +181,7 @@ SELECT event_date, created_at FROM audit_events;
 - Accepts either the string label (`'PENDING'`) or the numeric value (`1`) on insert.
 - Declared labels serialize as compact 1-byte (`Int8`) or 2-byte (`Int16`) integers over ClickHouse Native TCP `:9000`.
 
-Custom tables translate recognized numeric codes to labels. Enum membership is **not validated**. An undeclared label survives as text, as does an unrecognized numeric code converted to a string. Check labels before insertion, especially if exporting through a numeric enum wire type.
+Custom tables translate recognized numeric codes to labels and reject undeclared labels or numeric codes on insert and update. When encoding `Enum8` or `Enum16` columns for ClickHouse Native TCP or HTTP `FORMAT Native`, any undeclared value returns an error naming the value instead of writing code `0`.
 
 <!-- test -->
 ```sql
