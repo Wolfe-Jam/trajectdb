@@ -9105,6 +9105,17 @@ fn contains_ieee_float_col(ty: &CustomColType) -> bool {
 }
 
 #[inline]
+fn is_decimal_col(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_decimal_col(inner)
+        }
+        CustomColType::Decimal { .. } => true,
+        _ => false,
+    }
+}
+
+#[inline]
 fn order_by_col_may_coerce_ieee_float(ty: &CustomColType) -> bool {
     match ty {
         CustomColType::Nullable(inner)
@@ -60201,6 +60212,19 @@ impl<'a> CtBlockView<'a> {
                 .iter()
                 .find(|c| c.col_id == col_id)
                 .is_some_and(|c| contains_ieee_float_col(&c.col_type))
+        {
+            return Ok(None);
+        }
+        // Decline fast typed columnar views when a Decimal column block is stored in a string/JSON
+        // encoding (for example, >15-digit Decimal text preserved losslessly as JsonValue::String),
+        // so join, window, filter, and aggregate fast paths expecting Float64 views fall back to
+        // the exact row path instead of reading NULL from `f64_at`.
+        if raw_block_may_hold_string_values(raw)
+            && schema
+                .columns
+                .iter()
+                .find(|c| c.col_id == col_id)
+                .is_some_and(|c| is_decimal_col(&c.col_type))
         {
             return Ok(None);
         }

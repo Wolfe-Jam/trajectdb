@@ -145434,6 +145434,86 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn long_decimal_row_number_and_star_join_after_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_long_dec_rn_join_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE dec_t (id Int64, amt Decimal(38, 18)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO dec_t VALUES (1, '1.234567890123456789'), (1, '2.345678901234567891')",
+        )
+        .unwrap();
+        db.query("CREATE TABLE dec_d (id Int64, name String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dec_d VALUES (1, 'alpha')").unwrap();
+
+        let rn2_sql = "SELECT id, amt FROM (SELECT id, amt, ROW_NUMBER() OVER (PARTITION BY id ORDER BY amt DESC) AS rn FROM dec_t) x WHERE rn <= 2";
+        let rn3_sql = "SELECT id, amt FROM (SELECT id, amt, ROW_NUMBER() OVER (PARTITION BY id ORDER BY amt DESC) AS rn FROM dec_t) x WHERE rn <= 3";
+        let join_sql = "SELECT d.name, sum(f.amt) AS total FROM dec_t f JOIN dec_d d ON f.id = d.id GROUP BY d.name";
+        let join_filter_sql = "SELECT count() FROM dec_t f JOIN dec_d d ON f.id = d.id WHERE f.amt > 1";
+
+        let pre_rn2 = db.query(rn2_sql).unwrap().rows;
+        let pre_rn3 = db.query(rn3_sql).unwrap().rows;
+        let pre_join = db.query(join_sql).unwrap().rows;
+        assert_eq!(pre_rn2, pre_rn3, "pre-flush rn <= 2 must match rn <= 3");
+        assert!(
+            !matches!(pre_rn2[0][1], JsonValue::Null),
+            "pre-flush amt must not be NULL"
+        );
+        assert!(
+            !matches!(pre_join[0][1], JsonValue::Null),
+            "pre-flush join sum must not be NULL"
+        );
+
+        db.query("FLUSH").unwrap();
+
+        let post_rn2 = db.query(rn2_sql).unwrap().rows;
+        let post_rn3 = db.query(rn3_sql).unwrap().rows;
+        let post_join = db.query(join_sql).unwrap().rows;
+        let post_filter = db.query(join_filter_sql).unwrap().rows;
+        assert_eq!(
+            post_rn2, post_rn3,
+            "post-flush ROW_NUMBER() <= 2 must match rn <= 3 without turning long decimals into NULL"
+        );
+        assert_eq!(
+            post_rn2, pre_rn2,
+            "post-flush ROW_NUMBER() <= 2 must match pre-flush values"
+        );
+        assert!(
+            !matches!(post_join[0][1], JsonValue::Null),
+            "post-flush star-join sum(f.amt) must not be NULL: got {post_join:?}"
+        );
+        assert_eq!(
+            post_filter,
+            vec![vec![JsonValue::Int(2)]],
+            "post-flush join filter f.amt > 1 must keep both long decimal rows"
+        );
+
+        // Positive control: mixed short + long decimal segment stays exact.
+        db.query("INSERT INTO dec_t VALUES (2, 1.5), (2, '3.123456789012345678')")
+            .unwrap();
+        db.query("FLUSH").unwrap();
+        let mixed_rn2 = db.query(rn2_sql).unwrap().rows;
+        assert_eq!(mixed_rn2.len(), 4);
+        assert!(
+            mixed_rn2.iter().all(|r| !matches!(r[1], JsonValue::Null)),
+            "mixed short+long decimal segments must produce no NULLs"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 #[cfg(test)]
 mod policy_comparisons;
