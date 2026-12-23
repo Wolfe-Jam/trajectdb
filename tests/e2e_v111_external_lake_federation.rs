@@ -2638,3 +2638,89 @@ fn test_lake_iceberg_and_parquet_percent_encoded_slash_paths() {
         .expect("parquet() URI containing %2F must scan");
     assert_eq!(pq_direct.rows.len(), 2);
 }
+
+#[test]
+fn test_lake_hive_partition_percent_decoding_and_pruning() {
+    let tmp = TempDirGuard::new("hive_pct_decode");
+    let root = tmp.path();
+
+    let p_openai = root.join("events/model=openai%2Fgpt-4o/part-0.parquet");
+    let p_claude = root.join("events/model=anthropic%2Fclaude/part-0.parquet");
+    let p_ts = root.join("events_ts/ts=2026-12-01 10%3A00%3A00/part-0.parquet");
+    let p_plus = root.join("events_plus/tag=gpt-4+mini/part-0.parquet");
+    for p in [&p_openai, &p_claude, &p_ts, &p_plus] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let b2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![1i64, 2]))],
+    )
+    .unwrap();
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![3i64]))],
+    )
+    .unwrap();
+    fs::write(&p_openai, write_arrow_parquet_bytes(Arc::clone(&schema), &b2)).unwrap();
+    fs::write(&p_claude, write_arrow_parquet_bytes(Arc::clone(&schema), &b1)).unwrap();
+    fs::write(&p_ts, write_arrow_parquet_bytes(Arc::clone(&schema), &b1)).unwrap();
+    fs::write(&p_plus, write_arrow_parquet_bytes(schema, &b1)).unwrap();
+
+    let db_dir = root.join("db");
+    let db = TrajectDb::open(
+        DbConfig::new(&db_dir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(root)),
+    )
+    .unwrap();
+
+    let ev_dir = root.join("events").to_string_lossy().to_string();
+    let ts_dir = root.join("events_ts").to_string_lossy().to_string();
+    let plus_dir = root.join("events_plus").to_string_lossy().to_string();
+
+    let cnt = db
+        .query(&format!(
+            "SELECT count(*) FROM parquet('{ev_dir}') WHERE model = 'openai/gpt-4o'"
+        ))
+        .unwrap();
+    assert_eq!(cnt.rows, vec![vec![JsonValue::Int(2)]]);
+
+    let distinct = db
+        .query(&format!("SELECT DISTINCT model FROM parquet('{ev_dir}') ORDER BY model"))
+        .unwrap();
+    assert_eq!(
+        distinct.rows,
+        vec![
+            vec![JsonValue::String("anthropic/claude".into())],
+            vec![JsonValue::String("openai/gpt-4o".into())],
+        ]
+    );
+
+    let ts_cnt = db
+        .query(&format!(
+            "SELECT count(*) FROM parquet('{ts_dir}') WHERE ts = '2026-12-01 10:00:00'"
+        ))
+        .unwrap();
+    assert_eq!(ts_cnt.rows, vec![vec![JsonValue::Int(1)]]);
+
+    // Literal `+` in Hive partition values must remain `+` (not converted to space).
+    let plus_res = db
+        .query(&format!("SELECT tag FROM parquet('{plus_dir}')"))
+        .unwrap();
+    assert_eq!(plus_res.rows, vec![vec![JsonValue::String("gpt-4+mini".into())]]);
+
+    // Positive control: non-matching decoded value still prunes all files cleanly.
+    let scanner = ExternalParquetScanner::new(ExternalAccessPolicy::with_local_root(root));
+    let pruned = scanner
+        .scan(
+            &ev_dir,
+            &ExternalScanOptions::full().with_predicate(ExternalPredicate::Eq(
+                "model".into(),
+                JsonValue::String("other/model".into()),
+            )),
+        )
+        .unwrap();
+    assert_eq!(pruned.rows.len(), 0);
+    assert_eq!(pruned.stats.files_pruned_by_partition, 2);
+}

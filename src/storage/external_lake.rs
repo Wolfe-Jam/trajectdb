@@ -1942,8 +1942,42 @@ fn glob_match_segment(pat: &str, txt: &str) -> bool {
     pi == p.len()
 }
 
+/// Percent-decode a single Hive partition key or value component (matching Hive/Spark
+/// `unescapePathName`). Leaves literal `+` untouched and preserves invalid `%` escapes or
+/// non-UTF-8 byte sequences verbatim. The decoded value is used strictly as a column value,
+/// never as a filesystem path or object-store key.
+fn percent_decode_hive_component(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 /// Extract Hive-style `key=value` partition columns from directory segments of a path
-/// (excluding the leaf filename).
+/// (excluding the leaf filename), percent-decoding keys and values after splitting on `/` and `=`.
 pub fn extract_hive_partitions(rel_path: &str) -> BTreeMap<String, JsonValue> {
     let mut out = BTreeMap::new();
     let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -1954,13 +1988,19 @@ pub fn extract_hive_partitions(rel_path: &str) -> BTreeMap<String, JsonValue> {
         if seg.starts_with('.') || seg.starts_with('_') {
             continue;
         }
-        if let Some((k, v)) = seg.split_once('=')
-            && is_valid_hive_partition_key(k)
-        {
-            if v == "__HIVE_DEFAULT_PARTITION__" {
-                out.insert(k.to_string(), JsonValue::Null);
-            } else {
-                out.insert(k.to_string(), JsonValue::String(v.to_string()));
+        if let Some((raw_k, raw_v)) = seg.split_once('=') {
+            let k = percent_decode_hive_component(raw_k);
+            if is_valid_hive_partition_key(&k) {
+                if raw_v == "__HIVE_DEFAULT_PARTITION__" {
+                    out.insert(k, JsonValue::Null);
+                } else {
+                    let v = percent_decode_hive_component(raw_v);
+                    if v == "__HIVE_DEFAULT_PARTITION__" {
+                        out.insert(k, JsonValue::Null);
+                    } else {
+                        out.insert(k, JsonValue::String(v));
+                    }
+                }
             }
         }
     }
