@@ -21748,17 +21748,14 @@ impl TrajectDb {
         // the apply level and replicated-apply state (`halt_on_read`), never on whether this
         // replica's local segment layout happens to have a branch-pinned segment. Level-1
         // replicated apply keeps the earlier `dev` branches untouched. Outside replicated apply
-        // (single-node), pinned segments still propagate read errors so they are never silently
-        // soft-deleted.
+        // (single-node), any segment read/decode error while retention rules are active fails
+        // closed so protected traces are never expired on a read failure.
         let in_replicated = crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let halt_on_read = !legacy_branch_pinned_retention
             && crate::cluster::apply_level::replicated_node_local_halt_active();
-        let has_pinned_rule_eval = !in_replicated
-            && !legacy_branch_pinned_retention
-            && rule_eval_expire_sids
-                .iter()
-                .any(|&sid| self.branches.is_segment_pinned(sid));
+        let halt_on_rule_read =
+            halt_on_read || (!in_replicated && !legacy_branch_pinned_retention);
         let mut trace_matched_rules: HashMap<TraceId, Vec<bool>> = HashMap::new();
         let mut trace_max_start: HashMap<TraceId, u64> = HashMap::new();
         if !rule_eval_expire_sids.is_empty() && !policy.rules.is_empty() {
@@ -21791,7 +21788,7 @@ impl TrajectDb {
                             observe_trace_span(sp, seg_max_ts);
                         }
                     }
-                    Err(err) if halt_on_read || has_pinned_rule_eval => {
+                    Err(err) if halt_on_rule_read => {
                         return Err(map_replicated_retention_read_error(err));
                     }
                     Err(_) => {}
@@ -21858,7 +21855,7 @@ impl TrajectDb {
                 Ok(())
             });
             if let Err(err) = eval_res {
-                if halt_on_read || (!in_replicated && is_pinned && !legacy_branch_pinned_retention) {
+                if halt_on_rule_read {
                     return Err(map_replicated_retention_read_error(err));
                 }
                 expire_sids.push(sid);
@@ -21962,7 +21959,7 @@ impl TrajectDb {
                 if halt_on_read
                     || (!in_replicated
                         && !legacy_branch_pinned_retention
-                        && self.branches.is_segment_pinned(sid))
+                        && (self.branches.is_segment_pinned(sid) || !policy.rules.is_empty()))
                 {
                     visit_res.map_err(map_replicated_retention_read_error)?;
                 } else if need_ivf_ids {
@@ -74312,6 +74309,278 @@ mod tests {
             count_of("SELECT count(*) AS c FROM table_stats") > 0,
             "ANALYZE TABLE must invalidate cached SELECT count(*) FROM table_stats"
         );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retention_with_rules_preserves_protected_segments_on_read_error() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+        use std::sync::Mutex;
+
+        struct FaultingStore {
+            inner: InMemoryObjectStore,
+            fault: Mutex<Option<(String, Option<usize>)>>,
+        }
+
+        impl FaultingStore {
+            fn new() -> Self {
+                Self {
+                    inner: InMemoryObjectStore::new(),
+                    fault: Mutex::new(None),
+                }
+            }
+            fn set_fault(&self, key_substr: &str, count: Option<usize>) {
+                *self.fault.lock().unwrap() = Some((key_substr.to_string(), count));
+            }
+            fn clear_fault(&self) {
+                *self.fault.lock().unwrap() = None;
+            }
+            fn maybe_fail(&self, key: &str) -> Result<()> {
+                let mut g = self.fault.lock().unwrap();
+                if let Some((ref pat, ref mut rem)) = *g
+                    && key.contains(pat.as_str())
+                {
+                    match rem {
+                        None => {
+                            return Err(DbError::Io(std::io::Error::other(format!(
+                                "injected object store read error for {key}"
+                            ))));
+                        }
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            return Err(DbError::Io(std::io::Error::other(format!(
+                                "injected transient object store read error for {key}"
+                            ))));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        impl ObjectStore for FaultingStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.maybe_fail(key)?;
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.maybe_fail(key)?;
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ret_rule_read_err_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let now = now_unix_nanos();
+        let day_ns = 86_400u64 * 1_000_000_000;
+        let old_ns = now.saturating_sub(400 * day_ns);
+        let recent_ns = now.saturating_sub(day_ns);
+
+        let store = Arc::new(FaultingStore::new());
+        let mut cfg = DbConfig::new(&dir);
+        cfg.cold_store = Some(store.clone());
+        cfg.object_store_primary = true;
+        cfg.block_cache_bytes = 0;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let hold_trace = TraceId::new_random();
+        let mut hold_span = Span {
+            trace_id: hold_trace,
+            span_id: SpanId::new_random(),
+            name: "protected_span".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            ..Span::default()
+        };
+        hold_span.attributes.insert(
+            "retention_tag".into(),
+            JsonValue::String("legal_hold".into()),
+        );
+        db.ingest_spans(vec![hold_span]).unwrap();
+        db.flush().unwrap();
+
+        let (seg1_id, seg1_cold_key) = {
+            let inner = db.inner.read().unwrap();
+            let seg = inner.columnar.segments[0].clone();
+            let sid = seg.zonemap.segment_id;
+            let cold_key = seg
+                .remote_key
+                .clone()
+                .expect("object_store_primary flush must publish remote segment key");
+            (sid, cold_key)
+        };
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "legal_hold_policy".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "hold_rule".into(),
+                match_field: "retention_tag".into(),
+                match_value: Some("legal_hold".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        // Case A: transient failure on first read pass only (precompute fails, subsequent reads succeed).
+        store.set_fault(&seg1_cold_key, Some(1));
+        let res_a = db.apply_retention(None, None, Some(now));
+        assert!(
+            res_a.is_err(),
+            "Case A: transient read error during retention rule precompute must fail closed: {res_a:?}"
+        );
+        assert!(
+            store.exists(&seg1_cold_key).unwrap(),
+            "Case A: protected remote segment must not be deleted on transient read error"
+        );
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == seg1_id),
+            "Case A: protected segment must remain registered"
+        );
+
+        // Case B: persistent failure on every read of the segment.
+        store.set_fault(&seg1_cold_key, None);
+        let res_b = db.apply_retention(None, None, Some(now));
+        assert!(
+            res_b.is_err(),
+            "Case B: persistent read error during retention rule eval must fail closed: {res_b:?}"
+        );
+        assert!(
+            store.exists(&seg1_cold_key).unwrap(),
+            "Case B: protected remote segment must not be deleted on persistent read error"
+        );
+        store.clear_fault();
+
+        // Case C: old span in readable segment protected by recent sibling span carrying
+        // legal_hold in a second segment whose read fails.
+        let sib_trace = TraceId::new_random();
+        let sib_old = Span {
+            trace_id: sib_trace,
+            span_id: SpanId::new_random(),
+            name: "sib_old".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sib_old]).unwrap();
+        db.flush().unwrap();
+        let mut sib_new = Span {
+            trace_id: sib_trace,
+            span_id: SpanId::new_random(),
+            name: "sib_hold".into(),
+            start_ns: recent_ns,
+            end_ns: recent_ns + 1_000_000,
+            ..Span::default()
+        };
+        sib_new.attributes.insert(
+            "retention_tag".into(),
+            JsonValue::String("legal_hold".into()),
+        );
+        db.ingest_spans(vec![sib_new]).unwrap();
+        db.flush().unwrap();
+
+        let (sib_old_sid, sib_new_key) = {
+            let inner = db.inner.read().unwrap();
+            let segs = inner.columnar.segments.clone();
+            let old_s = segs
+                .iter()
+                .find(|s| s.zonemap.segment_id != seg1_id && s.zonemap.max_start_ns < recent_ns)
+                .unwrap()
+                .clone();
+            let new_s = segs
+                .iter()
+                .find(|s| s.zonemap.max_start_ns >= recent_ns)
+                .unwrap()
+                .clone();
+            let new_key = new_s
+                .remote_key
+                .clone()
+                .expect("object_store_primary flush must publish sibling remote segment key");
+            (old_s.zonemap.segment_id, new_key)
+        };
+
+        store.set_fault(&sib_new_key, None);
+        let res_c = db.apply_retention(None, None, Some(now));
+        assert!(
+            res_c.is_err(),
+            "Case C: unreadable sibling segment during rule precompute must fail closed: {res_c:?}"
+        );
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == sib_old_sid),
+            "Case C: old span segment protected by unreadable sibling must survive"
+        );
+        store.clear_fault();
+
+        // Positive control: with faults cleared, an unprotected old segment expires normally
+        // while both legal_hold traces survive.
+        let unprot_trace = TraceId::new_random();
+        db.ingest_spans(vec![Span {
+            trace_id: unprot_trace,
+            span_id: SpanId::new_random(),
+            name: "unprotected_old".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            ..Span::default()
+        }])
+        .unwrap();
+        db.flush().unwrap();
+
+        let ok_res = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(
+            ok_res.get("expired").and_then(JsonValue::as_i64),
+            Some(1),
+            "positive control: unprotected old segment must expire when reads succeed"
+        );
+        assert_eq!(db.get_trace_spans(&hold_trace).unwrap().len(), 1);
+        assert_eq!(db.get_trace_spans(&sib_trace).unwrap().len(), 2);
+        assert!(db.get_trace_spans(&unprot_trace).unwrap().is_empty());
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
