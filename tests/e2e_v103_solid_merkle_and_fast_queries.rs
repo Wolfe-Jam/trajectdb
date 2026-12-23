@@ -319,3 +319,168 @@ fn test_v103_partitioned_fst_streaming_search_text_and_start_time_topk() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_v103_zdf2_corrupted_toc_entry_is_rejected_not_served_as_wrong_bytes() {
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let dst_path = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &dst_path);
+            } else {
+                fs::copy(entry.path(), dst_path).unwrap();
+            }
+        }
+    }
+
+    let src_dir = temp_test_dir("zdf2_toc_src");
+    let mut spans = Vec::new();
+    let mut expected_outputs = Vec::new();
+    for i in 0..48usize {
+        let mut sp = make_span(&format!("zdf2_toc_step_{i}"));
+        sp.kind = SpanKind::Llm;
+        sp.model = "gpt-4o".into();
+        sp.status = SpanStatus::Ok;
+        sp.input_messages.push(ChatMessage::new(
+            "system",
+            "Shared system prompt context for seekable dictionary solid block testing. ".repeat(30),
+        ));
+        let out = format!(
+            "Unique output #{i:03}: {}",
+            "structured reasoning output payload ".repeat(120)
+        );
+        sp.output_text = out.clone();
+        expected_outputs.push((sp.trace_id, out));
+        spans.push(sp);
+    }
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&src_dir)).unwrap();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+    }
+
+    // Find the ZDF2 solid block inside chunks/pack_*.pak.
+    let merkle_dir = src_dir.join("chunks");
+    let mut zdf2_pack_rel: Option<(String, usize, usize, usize)> = None;
+    for entry in fs::read_dir(&merkle_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".pak") {
+            continue;
+        }
+        let bytes = fs::read(entry.path()).unwrap();
+        let mut pos = 0usize;
+        while pos + 44 <= bytes.len() {
+            let comp_len =
+                u32::from_le_bytes(bytes[pos + 36..pos + 40].try_into().unwrap()) as usize;
+            let end = pos + 44 + comp_len;
+            if end > bytes.len() {
+                break;
+            }
+            let payload = &bytes[pos + 44..end];
+            if payload.len() >= 60 && &payload[0..4] == b"ZDF2" {
+                let toc_rel_off =
+                    u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                let toc_count = u32::from_le_bytes(
+                    payload[toc_rel_off..toc_rel_off + 4].try_into().unwrap(),
+                ) as usize;
+                if toc_count >= 10 {
+                    zdf2_pack_rel = Some((name, pos + 44 + toc_rel_off, toc_count, comp_len));
+                    break;
+                }
+            }
+            pos = end;
+        }
+        if zdf2_pack_rel.is_some() {
+            break;
+        }
+    }
+    let (pack_name, toc_abs_off, toc_count, _) =
+        zdf2_pack_rel.expect("fixture must produce a ZDF2 solid block with >= 10 TOC entries");
+
+    // Pick a middle TOC entry corresponding to one of our span output_text chunks.
+    let pack_bytes = fs::read(merkle_dir.join(&pack_name)).unwrap();
+    let mut target_idx_and_span: Option<(usize, usize)> = None;
+    for entry_i in 1..(toc_count - 1) {
+        let off = toc_abs_off + 4 + entry_i * 40;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&pack_bytes[off..off + 32]);
+        let inner_off = u32::from_le_bytes(pack_bytes[off + 32..off + 36].try_into().unwrap());
+        let chunk_raw = u32::from_le_bytes(pack_bytes[off + 36..off + 40].try_into().unwrap());
+        if inner_off < 8 || chunk_raw < 16 {
+            continue;
+        }
+        // Match against BLAKE3(0x00 || output_text) to locate a real span output chunk.
+        for (si, (_, out)) in expected_outputs.iter().enumerate() {
+            let mut hasher = trajectdb::crypto::blake3::Blake3Hasher::new();
+            hasher.update(&[0x00]);
+            hasher.update(out.as_bytes());
+            if hasher.finalize() == h {
+                target_idx_and_span = Some((entry_i, si));
+                break;
+            }
+        }
+        if target_idx_and_span.is_some() {
+            break;
+        }
+    }
+    let (target_toc_idx, target_span_idx) =
+        target_idx_and_span.expect("must locate a span output_text chunk in ZDF2 TOC");
+    let (target_tid, ref target_expected_out) = expected_outputs[target_span_idx];
+    let (control_tid, ref control_expected_out) =
+        expected_outputs[(target_span_idx + 1) % expected_outputs.len()];
+    let entry_abs = toc_abs_off + 4 + target_toc_idx * 40;
+
+    // Variant 1: flip low bit of inner_off (byte +32).
+    // Variant 2: flip low bit of raw_len (byte +36).
+    // Variant 3: flip low bit of 32-byte hash (byte +0).
+    for (variant, byte_delta) in [
+        ("flip_inner_off", 32usize),
+        ("flip_raw_len", 36usize),
+        ("flip_hash", 0usize),
+    ] {
+        let test_dir = temp_test_dir(&format!("zdf2_toc_{variant}"));
+        copy_dir_recursive(&src_dir, &test_dir);
+        let p = test_dir.join("chunks").join(&pack_name);
+        let mut data = fs::read(&p).unwrap();
+        data[entry_abs + byte_delta] ^= 0x01;
+        fs::write(&p, &data).unwrap();
+
+        let db = TrajectDb::open(DbConfig::new(&test_dir)).unwrap();
+        let read_res = db.get_trace_spans_hydrated(&target_tid);
+        match read_res {
+            Ok(got) => {
+                panic!(
+                    "{variant}: corrupted ZDF2 TOC entry must not succeed; got output len={} matches_expected={}",
+                    got.first().map(|s| s.output_text.len()).unwrap_or(0),
+                    got.first().is_some_and(|s| s.output_text == *target_expected_out)
+                );
+            }
+            Err(e) => {
+                assert!(
+                    matches!(e, trajectdb::error::DbError::Corruption(_)),
+                    "{variant}: expected Corruption error for corrupted ZDF2 TOC entry, got: {e:?}"
+                );
+            }
+        }
+
+        // Positive control: an uncorrupted chunk in the same ZDF2 block remains bit-exact readable.
+        let ctrl_got = db
+            .get_trace_spans_hydrated(&control_tid)
+            .unwrap_or_else(|e| panic!("{variant}: healthy sibling chunk failed to read: {e:?}"));
+        assert_eq!(ctrl_got.len(), 1);
+        assert_eq!(
+            ctrl_got[0].output_text, *control_expected_out,
+            "{variant}: healthy sibling chunk content mismatch"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    let _ = fs::remove_dir_all(&src_dir);
+}

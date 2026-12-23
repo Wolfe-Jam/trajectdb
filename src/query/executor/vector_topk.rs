@@ -832,7 +832,15 @@ impl Snapshot {
         }
         let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
-        let (hits, _) = ivf.search_with_prefilter_stats(qvec, count, 0, None, None, 4)?;
+        let (hits, _) = ivf.search_with_prefilter_stats_budgeted(
+            qvec,
+            count,
+            0,
+            None,
+            None,
+            4,
+            Some(qctx),
+        )?;
         if hits.len() < k {
             return Ok(None);
         }
@@ -970,10 +978,21 @@ impl Snapshot {
                     ok
                 };
                 if visible {
-                    let old = acc.prefix_dfs.len();
-                    accumulate(p, acc, &sp);
-                    acc.matches.clear();
-                    qctx.reserve_memory((acc.prefix_dfs.len() - old) * 96)?;
+                    let retained = if let Some(col) = &column {
+                        let text = span_bm25_column_text(&sp, col, extensions);
+                        p.accumulate_document_stats(acc, &[text.as_ref()], &[])
+                    } else {
+                        accumulate_span_bm25_stats(
+                            p,
+                            acc,
+                            &sp,
+                            linked_map.get(&(sp.trace_id, sp.span_id)),
+                            &mut Vec::new(),
+                        )
+                    };
+                    if retained > 0 {
+                        qctx.reserve_memory(retained)?;
+                    }
                 }
                 qctx.release_memory(bytes);
                 Ok(())

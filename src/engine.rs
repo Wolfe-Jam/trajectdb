@@ -31553,7 +31553,15 @@ impl TrajectDb {
         tenant_id: Option<&str>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let k = k.min(10_000);
-        let (hits, stats) = index.search_with_stats(query_vec, k, nprobe, tenant_id)?;
+        let qctx = self.inner.read().ok().map(|db| {
+            crate::query::executor::QueryExecutionContext::new(
+                db.config.max_query_ms,
+                db.config.max_query_memory_bytes,
+                None,
+            )
+        });
+        let (hits, stats) =
+            index.search_with_stats_budgeted(query_vec, k, nprobe, tenant_id, qctx.as_ref())?;
         let mut delta_hits = self.ivf_delta_hits(index, query_vec, k, tenant_id)?;
         self.attach_span_raw_ids_to_vector_hits(&mut delta_hits);
         let mut merged = ivf_delta::merge(hits, delta_hits, k);
@@ -40524,6 +40532,8 @@ impl TrajectDb {
                     );
                 });
         }
+        let use_builtin_span_hints =
+            is_plain_spans || sched.table_name.eq_ignore_ascii_case("spans");
         let report_res: Result<IcebergSnapshotReport> = if sched.use_object_store {
             let store = {
                 let db = self
@@ -40536,20 +40546,22 @@ impl TrajectDb {
                     )
                 })?
             };
-            crate::storage::iceberg::append_iceberg_v2_data_object_store(
+            crate::storage::iceberg::append_iceberg_v2_scheduled_object_store(
                 &store,
                 &sched.target,
                 &sched.table_name,
                 &res.columns,
                 &rows_to_export,
+                use_builtin_span_hints,
             )
         } else {
             let validated_dir = self.validate_local_admin_path(&sched.target, true)?;
-            crate::storage::iceberg::append_iceberg_v2_data_local(
+            crate::storage::iceberg::append_iceberg_v2_scheduled_local(
                 validated_dir.to_string_lossy().as_ref(),
                 &sched.table_name,
                 &res.columns,
                 &rows_to_export,
+                use_builtin_span_hints,
             )
         };
         match report_res {

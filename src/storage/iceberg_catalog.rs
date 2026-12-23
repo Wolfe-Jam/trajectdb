@@ -275,35 +275,77 @@ pub fn resolve_snapshot_from_metadata(
             Ok(Some(build_resolved(snap, Some(name.clone()), Some(ref_type))?))
         }
         IcebergReadTarget::TimestampMs(target_ts_ms) => {
-            // Walk snapshot-log first (canonical main history timeline), falling back to snapshots array.
-            let mut best: Option<(i64, usize, &JsonValue)> = None;
-            if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array()) {
+            // Walk snapshot-log first (canonical main history timeline). Pick the last log entry
+            // at or before `target_ts_ms` BEFORE checking `snapshots` so an expired snapshot in
+            // that window returns NotFound rather than silently falling back to an older snapshot.
+            if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array())
+                && !log.is_empty()
+            {
+                let mut best_entry: Option<(i64, usize, i64)> = None;
                 for (ord, entry) in log.iter().enumerate() {
                     let ts = entry.get("timestamp-ms").and_then(|v| v.as_i64());
                     let sid = entry.get("snapshot-id").and_then(|v| v.as_i64());
                     if let (Some(ts), Some(sid)) = (ts, sid)
                         && ts <= *target_ts_ms
-                        && let Some(snap) = snapshots
-                            .iter()
-                            .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
-                        && best
+                        && best_entry
                             .as_ref()
                             .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
                     {
-                        best = Some((ts, ord, snap));
+                        best_entry = Some((ts, ord, sid));
                     }
                 }
+                let Some((_, _, sid)) = best_entry else {
+                    return Err(DbError::NotFound(format!(
+                        "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
+                    )));
+                };
+                let snap = snapshots
+                    .iter()
+                    .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!(
+                            "Iceberg snapshot {sid} at or before timestamp {target_ts_ms} ms is no longer available"
+                        ))
+                    })?;
+                return Ok(Some(build_resolved(snap, None, None)?));
             }
-            if best.is_none() {
-                for (ord, snap) in snapshots.iter().enumerate() {
-                    if let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
-                        && ts <= *target_ts_ms
-                        && best
-                            .as_ref()
-                            .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
-                    {
-                        best = Some((ts, ord, snap));
-                    }
+            // Only when `snapshot-log` is absent or empty, fall back to `snapshots` restricted
+            // strictly to `main`'s ancestor chain (never snapshots from another branch).
+            let main_head = metadata
+                .get("refs")
+                .and_then(|r| r.get("main"))
+                .and_then(|m| m.get("snapshot-id"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    metadata
+                        .get("current-snapshot-id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id > 0)
+                });
+            let mut main_ancestors: HashSet<i64> = HashSet::new();
+            let mut cur_opt = main_head;
+            while let Some(cur_id) = cur_opt {
+                if !main_ancestors.insert(cur_id) {
+                    break;
+                }
+                cur_opt = snapshots
+                    .iter()
+                    .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(cur_id))
+                    .and_then(|s| s.get("parent-snapshot-id"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&pid| pid > 0);
+            }
+            let mut best: Option<(i64, usize, &JsonValue)> = None;
+            for (ord, snap) in snapshots.iter().enumerate() {
+                if let Some(sid) = snap.get("snapshot-id").and_then(|v| v.as_i64())
+                    && main_ancestors.contains(&sid)
+                    && let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
+                    && ts <= *target_ts_ms
+                    && best
+                        .as_ref()
+                        .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                {
+                    best = Some((ts, ord, snap));
                 }
             }
             let Some((_, _, snap)) = best else {
@@ -2879,6 +2921,7 @@ impl IcebergRestCatalog {
 
         // 1. Validate ALL requirements atomically against existing table metadata.
         let mut req_ref_names: Vec<String> = Vec::new();
+        let mut has_assert_table_uuid = false;
         for req in requirements {
             let Some(req_type) = req.get("type").and_then(|v| v.as_str()) else {
                 return iceberg_error(
@@ -2917,6 +2960,7 @@ impl IcebergRestCatalog {
                             ),
                         );
                     }
+                    has_assert_table_uuid = true;
                 }
                 "assert-ref-snapshot-id" => {
                     let ref_name = req
@@ -3134,7 +3178,7 @@ impl IcebergRestCatalog {
         let mut last_added_schema_id: Option<i64> = None;
         let mut last_added_spec_id: Option<i64> = None;
         let mut last_added_sort_order_id: Option<i64> = None;
-        let mut added_snapshots: Vec<(i64, i64)> = Vec::new();
+        let mut added_snapshots: Vec<(i64, i64, Option<i64>)> = Vec::new();
         let mut explicitly_ref_targeted_snaps: HashSet<i64> = HashSet::new();
 
         // 2. Apply every update in order.
@@ -3635,6 +3679,11 @@ impl IcebergRestCatalog {
                         .and_then(|v| v.as_i64())
                         .unwrap_or(cur_schema_id);
 
+                    let explicit_parent_snap_id = match snap.get("parent-snapshot-id") {
+                        Some(JsonValue::Null) => None,
+                        Some(v) => v.as_i64().filter(|&id| id >= 0),
+                        None => None,
+                    };
                     let parent_snap_id = match snap.get("parent-snapshot-id") {
                         Some(JsonValue::Null) => None,
                         Some(v) => v.as_i64().filter(|&id| id >= 0),
@@ -3691,7 +3740,7 @@ impl IcebergRestCatalog {
                     snapshots.push(JsonValue::Object(snap_obj));
                     updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
                     updated_meta.insert("last-sequence-number".into(), JsonValue::Int(new_seq));
-                    added_snapshots.push((sid, snap_ts));
+                    added_snapshots.push((sid, snap_ts, explicit_parent_snap_id));
                 }
                 "set-snapshot-ref" => {
                     let Some(ref_name) = u.get("ref-name").and_then(|v| v.as_str()) else {
@@ -3813,8 +3862,8 @@ impl IcebergRestCatalog {
                             .unwrap_or_default();
                         let snap_ts = added_snapshots
                             .iter()
-                            .find(|(id, _)| *id == sid)
-                            .map(|(_, ts)| *ts)
+                            .find(|(id, _, _)| *id == sid)
+                            .map(|(_, ts, _)| *ts)
                             .unwrap_or(now_ms);
                         let mut log_entry = BTreeMap::new();
                         log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
@@ -3902,7 +3951,27 @@ impl IcebergRestCatalog {
                             .and_then(|v| v.as_i64())
                             .is_none_or(|id| !to_remove.contains(&id))
                     });
+                    let live_ids: HashSet<i64> = snapshots
+                        .iter()
+                        .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
+                        .collect();
                     updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
+                    if let Some(log) = updated_meta
+                        .get("snapshot-log")
+                        .and_then(|v| v.as_array())
+                        .map(<[JsonValue]>::to_vec)
+                    {
+                        let last_missing = log.iter().rposition(|entry| {
+                            entry
+                                .get("snapshot-id")
+                                .and_then(|v| v.as_i64())
+                                .is_some_and(|sid| !live_ids.contains(&sid))
+                        });
+                        if let Some(cut) = last_missing {
+                            let trimmed = log.into_iter().skip(cut + 1).collect();
+                            updated_meta.insert("snapshot-log".into(), JsonValue::Array(trimmed));
+                        }
+                    }
                 }
                 "set-statistics" | "add-statistics" => {
                     if let Some(stats_val) = u.get("statistics") {
@@ -3966,13 +4035,27 @@ impl IcebergRestCatalog {
             }
         }
 
-        // 3. Backwards compatibility: if a caller sent `add-snapshot` without an explicit
-        // `set-snapshot-ref`, advance the target ref (from single `assert-ref-snapshot-id` or `main`).
-        for &(sid, snap_ts) in &added_snapshots {
-            if explicitly_ref_targeted_snaps.contains(&sid) {
+        // 3. Backwards compatibility: advance the target ref ONLY for legacy callers that did not
+        // send `set-snapshot-ref` and are not issuing a standard Iceberg REST staged commit
+        // (`assert-table-uuid` without `assert-ref-snapshot-id`). Also never silently rewind an
+        // existing ref to a snapshot whose explicit `parent-snapshot-id` does not match the
+        // current ref head.
+        let is_staged_rest_commit = has_assert_table_uuid && req_ref_names.is_empty();
+        for &(sid, snap_ts, explicit_parent) in &added_snapshots {
+            if explicitly_ref_targeted_snaps.contains(&sid) || is_staged_rest_commit {
                 continue;
             }
             let target_ref = default_fallback_ref.as_str();
+            if req_ref_names.is_empty()
+                && let Some(pid) = explicit_parent
+                && let Some(cur_head) = extract_current_snapshot_id(
+                    &JsonValue::Object(updated_meta.clone()),
+                    target_ref,
+                )
+                && cur_head != pid
+            {
+                continue;
+            }
             let mut refs = updated_meta
                 .get("refs")
                 .and_then(|v| v.as_object())
@@ -4050,7 +4133,7 @@ impl IcebergRestCatalog {
         };
         if next_ver > final_seq {
             let delta = next_ver - final_seq;
-            let added_ids: HashSet<i64> = added_snapshots.iter().map(|(id, _)| *id).collect();
+            let added_ids: HashSet<i64> = added_snapshots.iter().map(|(id, _, _)| *id).collect();
             if !added_ids.is_empty()
                 && let Some(JsonValue::Array(snaps)) = updated_meta.get_mut("snapshots")
             {
