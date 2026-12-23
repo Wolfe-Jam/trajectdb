@@ -44660,7 +44660,14 @@ fn execute_select_leaf_inner(
                     r.insert("llm_model".into(), JsonValue::String(s.llm_model));
                     r.insert("tts_provider".into(), JsonValue::String(s.tts_provider));
                     r.insert("voice_id".into(), JsonValue::String(s.voice_id));
-                    r.insert("language".into(), JsonValue::String(s.language));
+                    r.insert(
+                        "language".into(),
+                        if s.language.is_empty() {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::String(s.language)
+                        },
+                    );
                     r.insert("start_ns".into(), JsonValue::Int(s.start_ns as i64));
                     r.insert("end_ns".into(), JsonValue::Int(s.end_ns as i64));
                     r.insert("duration_ms".into(), JsonValue::Int(s.duration_ms as i64));
@@ -44677,16 +44684,48 @@ fn execute_select_leaf_inner(
                     );
                     r.insert(
                         "packet_loss_pct".into(),
-                        JsonValue::Float(s.packet_loss_pct),
+                        if s.packet_loss_pct.is_finite() {
+                            JsonValue::Float(s.packet_loss_pct)
+                        } else {
+                            JsonValue::Null
+                        },
                     );
-                    r.insert("jitter_ms".into(), JsonValue::Float(s.jitter_ms));
-                    r.insert("rtt_ms".into(), JsonValue::Float(s.rtt_ms));
+                    r.insert(
+                        "jitter_ms".into(),
+                        if s.jitter_ms.is_finite() {
+                            JsonValue::Float(s.jitter_ms)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
+                    r.insert(
+                        "rtt_ms".into(),
+                        if s.rtt_ms.is_finite() {
+                            JsonValue::Float(s.rtt_ms)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
                     r.insert(
                         "mos_score".into(),
                         s.mos_score.map(JsonValue::Float).unwrap_or(JsonValue::Null),
                     );
-                    r.insert("snr_db".into(), JsonValue::Float(s.snr_db));
-                    r.insert("hangup_reason".into(), JsonValue::String(s.hangup_reason));
+                    r.insert(
+                        "snr_db".into(),
+                        if s.snr_db.is_finite() {
+                            JsonValue::Float(s.snr_db)
+                        } else {
+                            JsonValue::Null
+                        },
+                    );
+                    r.insert(
+                        "hangup_reason".into(),
+                        if s.hangup_reason.is_empty() {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::String(s.hangup_reason)
+                        },
+                    );
                     r.insert("total_cost_usd".into(), JsonValue::Float(s.total_cost_usd));
                     r.insert("attributes".into(), JsonValue::Object(s.attributes));
                     r
@@ -44738,6 +44777,12 @@ fn execute_select_leaf_inner(
                 .map(|t| {
                     let unspoken = t.unspoken_tail_chars() as i64;
                     let wcnt = t.words.len() as i64;
+                    let vad_eou = t.known_vad_eou_ms();
+                    let stt_lat = t.known_stt_latency_ms();
+                    let llm_ttft = t.known_llm_ttft_ms();
+                    let tts_ttfb = t.known_tts_ttfb_ms();
+                    let v2v_lat = t.known_v2v_latency_ms();
+                    let asr_conf = t.known_asr_confidence();
                     let mut r = BTreeMap::new();
                     r.insert("turn_id".into(), JsonValue::String(t.turn_id));
                     r.insert("session_id".into(), JsonValue::String(t.session_id));
@@ -44762,11 +44807,26 @@ fn execute_select_leaf_inner(
                         "speech_end_ns".into(),
                         JsonValue::Int(t.speech_end_ns as i64),
                     );
-                    r.insert("vad_eou_ms".into(), JsonValue::Float(t.vad_eou_ms));
-                    r.insert("stt_latency_ms".into(), JsonValue::Float(t.stt_latency_ms));
-                    r.insert("llm_ttft_ms".into(), JsonValue::Float(t.llm_ttft_ms));
-                    r.insert("tts_ttfb_ms".into(), JsonValue::Float(t.tts_ttfb_ms));
-                    r.insert("v2v_latency_ms".into(), JsonValue::Float(t.v2v_latency_ms));
+                    r.insert(
+                        "vad_eou_ms".into(),
+                        vad_eou.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                    );
+                    r.insert(
+                        "stt_latency_ms".into(),
+                        stt_lat.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                    );
+                    r.insert(
+                        "llm_ttft_ms".into(),
+                        llm_ttft.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                    );
+                    r.insert(
+                        "tts_ttfb_ms".into(),
+                        tts_ttfb.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                    );
+                    r.insert(
+                        "v2v_latency_ms".into(),
+                        v2v_lat.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                    );
                     r.insert("duration_ms".into(), JsonValue::Float(t.duration_ms));
                     r.insert("interrupted".into(), JsonValue::Bool(t.interrupted));
                     r.insert(
@@ -44777,12 +44837,22 @@ fn execute_select_leaf_inner(
                     r.insert("unspoken_tail_chars".into(), JsonValue::Int(unspoken));
                     r.insert("spoken_text".into(), JsonValue::String(t.spoken_text));
                     r.insert("generated_text".into(), JsonValue::String(t.generated_text));
-                    r.insert("asr_confidence".into(), JsonValue::Float(t.asr_confidence));
+                    r.insert(
+                        "asr_confidence".into(),
+                        asr_conf.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                    );
                     r.insert(
                         "wer_estimate".into(),
                         t.wer_estimate.map(JsonValue::Float).unwrap_or(JsonValue::Null),
                     );
-                    r.insert("emotion".into(), JsonValue::String(t.emotion));
+                    r.insert(
+                        "emotion".into(),
+                        if t.emotion.is_empty() {
+                            JsonValue::Null
+                        } else {
+                            JsonValue::String(t.emotion)
+                        },
+                    );
                     r.insert(
                         "sentiment_score".into(),
                         JsonValue::Float(t.sentiment_score),
