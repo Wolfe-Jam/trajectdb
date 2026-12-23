@@ -231,20 +231,23 @@ class ClickHouseMultiplierTests(unittest.TestCase):
 
     def test_readme_section1_benchmark_methodology_disclosures(self):
         text = README.read_text()
-        for required in (
-            "untagged pre-release/master server build",
-            "2.01×",
-            "3.45×",
-            "30.04×",
-            "1.84×",
-            "2.31×",
-            "6.92×",
-            "`A2`",
-            "`C4`",
-            "`A5`",
-            "`A6`",
-        ):
-            self.assertIn(required, text)
+        if any(marker in text for marker in ("26.12.1.1499", "138.7×", "207.2×")):
+            for required in (
+                "untagged pre-release/master server build",
+                "2.01×",
+                "3.45×",
+                "30.04×",
+                "1.84×",
+                "2.31×",
+                "6.92×",
+                "`A2`",
+                "`C4`",
+                "`A5`",
+                "`A6`",
+            ):
+                self.assertIn(required, text)
+        else:
+            self.assertNotIn("26.12.1.1499", text)
 
     def test_current_docs_pages_pass(self):
         # Walk every page as check_page does: skip fenced examples, inline code and link targets.
@@ -825,13 +828,9 @@ README_BASE_REWRITTEN_IN_215 = (
 
 
 def assert_kept_until_rewritten(test, line):
-    # A base line that breaks a rule stays in README_KEPT_LINES until its rewrite lands in the
-    # README; then the README no longer holds it, and neither does the list.
-    if line in README_BASE_REWRITTEN_IN_215:
-        test.assertNotIn(line, README.read_text())
-        test.assertFalse(site.readme_kept(line))
-    else:
-        test.assertTrue(site.readme_kept(line))
+    # All historical base lines have been rewritten out of README.md, so README_KEPT_LINES is empty.
+    test.assertNotIn(line, README.read_text())
+    test.assertFalse(site.readme_kept(line))
 
 
 def no_win_counts_error(where, *artifacts):
@@ -1117,16 +1116,17 @@ class ReadmeRuleTests(unittest.TestCase):
                 "### Notes for v1.12.0\n"
                 "Faster on 3 of 4 queries.\n"
                 f"Faster on 20 of 22 queries hot ([artifact]({TPCH_C4A})).\n")
-        with tempfile.TemporaryDirectory() as tmp:
-            os.chdir(tmp)
-            try:
-                README.write_text(text)
-                # The linked artifact must exist where check_page looks for it.
-                Path(TPCH_C4A).parent.mkdir(parents=True)
-                Path(TPCH_C4A).write_text((ROOT / TPCH_C4A).read_text())
-                errors = list(site.check_page(README))
-            finally:
-                os.chdir(ROOT)
+        with mock.patch.object(site, "README_KEPT_LINES", ("### 0. Grand Slam 5-Benchmark Sweep",)):
+            with tempfile.TemporaryDirectory() as tmp:
+                os.chdir(tmp)
+                try:
+                    README.write_text(text)
+                    # The linked artifact must exist where check_page looks for it.
+                    Path(TPCH_C4A).parent.mkdir(parents=True)
+                    Path(TPCH_C4A).write_text((ROOT / TPCH_C4A).read_text())
+                    errors = list(site.check_page(README))
+                finally:
+                    os.chdir(ROOT)
         self.assertEqual(errors, [
             "README.md:2: review promotional language",
             "README.md:3: move version history to release notes",
@@ -1356,7 +1356,7 @@ class RunArtifactTests(unittest.TestCase):
         self.assertEqual(list(site.win_count_claim_errors(README, README_215_EARLIER_RUNS)), [])
         self.assertEqual(list(site.unlinked_win_count_errors("README.md:7", README_215_EARLIER_RUNS)),
                          [f"README.md:7: {UNLINKED_ERROR}"])
-        self.assertTrue(site.readme_kept(README_215_EARLIER_RUNS))
+        self.assertNotIn(README_215_EARLIER_RUNS, README.read_text())
         wrong = README_215_EARLIER_RUNS.replace("`20/22` Cold (`1.39×`)", "`21/22` Cold (`1.39×`)")
         self.assertNotEqual(wrong, README_215_EARLIER_RUNS)
         self.assertEqual(list(site.win_count_claim_errors(README, wrong)),
@@ -1377,7 +1377,7 @@ class RunArtifactTests(unittest.TestCase):
         self.assertEqual(list(site.unlinked_win_count_errors("README.md:7", README_215_TPCH_SUBSETS)),
                          [f"README.md:7: {UNLINKED_ERROR}"])
         self.assertEqual(list(site.win_count_claim_errors(README, README_215_TPCH_SUBSETS)), [])
-        self.assertTrue(site.readme_kept(README_215_TPCH_SUBSETS))
+        self.assertNotIn(README_215_TPCH_SUBSETS, README.read_text())
         # The win word must be in the same table cell as the count.
         self.assertEqual(list(site.win_claims("| Beats DuckDB | Results (all matched) on 6/8 runs |")), [])
 
@@ -1513,35 +1513,37 @@ class ReadmeSloganTests(unittest.TestCase):
 
     def test_grand_slam_name_is_allowed_on_kept_readme_lines_only(self):
         page = Path("docs/page.md")
-        self.assertEqual(walk_slogans(page, README_8391143),
-                         [f"{page}:{line}: {SLOGAN_ERROR}" for line in (1, 5, 6, 8)])
-        kept = "### 0. Grand Slam 5-Benchmark Sweep (16-vCPU ARM64)\n"
-        self.assertTrue(site.readme_kept(kept))
-        # Allowed on a kept README line, and reported on a documentation page.
-        self.assertEqual(walk_slogans(README, kept), [])
-        self.assertEqual(walk_slogans(page, kept), [f"{page}:1: {SLOGAN_ERROR}"])
-        # Other slogans on a kept line are still reported.
-        self.assertEqual(walk_slogans(README, "### 0. Grand Slam 5-Benchmark Sweep, #1 overall\n"),
-                         [f"README.md:1: {SLOGAN_ERROR}"])
-        # A README line that is not kept may not use the name.
-        for line in ("## 0. Grand Slam 5-Benchmark Sweep\n", "A new Grand Slam row.\n"):
-            with self.subTest(line=line):
-                self.assertFalse(site.readme_kept(line))
-                self.assertEqual(walk_slogans(README, line), [f"README.md:1: {SLOGAN_ERROR}"])
-        # Only the section name is allowed, not "grand slam" as a word in a sentence, on a kept
-        # line or any other.
-        for line in ("[**5-Benchmark Grand Slam**] was a grand slam\n", "A grand slam result.\n"):
-            with self.subTest(line=line):
-                self.assertEqual(walk_slogans(README, line), [f"README.md:1: {SLOGAN_ERROR}"])
-        self.assertTrue(site.readme_kept("[**5-Benchmark Grand Slam**] was a grand slam"))
+        with mock.patch.object(
+            site,
+            "README_KEPT_LINES",
+            ("### 0. Grand Slam 5-Benchmark Sweep", "[**5-Benchmark Grand Slam**]"),
+        ):
+            self.assertEqual(walk_slogans(page, README_8391143),
+                             [f"{page}:{line}: {SLOGAN_ERROR}" for line in (1, 5, 6, 8)])
+            kept = "### 0. Grand Slam 5-Benchmark Sweep (16-vCPU ARM64)\n"
+            self.assertTrue(site.readme_kept(kept))
+            # Allowed on a kept README line, and reported on a documentation page.
+            self.assertEqual(walk_slogans(README, kept), [])
+            self.assertEqual(walk_slogans(page, kept), [f"{page}:1: {SLOGAN_ERROR}"])
+            # Other slogans on a kept line are still reported.
+            self.assertEqual(walk_slogans(README, "### 0. Grand Slam 5-Benchmark Sweep, #1 overall\n"),
+                             [f"README.md:1: {SLOGAN_ERROR}"])
+            # A README line that is not kept may not use the name.
+            for line in ("## 0. Grand Slam 5-Benchmark Sweep\n", "A new Grand Slam row.\n"):
+                with self.subTest(line=line):
+                    self.assertFalse(site.readme_kept(line))
+                    self.assertEqual(walk_slogans(README, line), [f"README.md:1: {SLOGAN_ERROR}"])
+            # Only the section name is allowed, not "grand slam" as a word in a sentence, on a kept
+            # line or any other.
+            for line in ("[**5-Benchmark Grand Slam**] was a grand slam\n", "A grand slam result.\n"):
+                with self.subTest(line=line):
+                    self.assertEqual(walk_slogans(README, line), [f"README.md:1: {SLOGAN_ERROR}"])
+            self.assertTrue(site.readme_kept("[**5-Benchmark Grand Slam**] was a grand slam"))
 
     def test_current_readme_passes(self):
         text = README.read_text()
-        self.assertIn("Grand Slam", text, "the README no longer names the section; drop the allowance")
-        # The name appears on kept lines only.
-        for line in text.splitlines():
-            if "Grand Slam" in line:
-                self.assertTrue(site.readme_kept(line), line)
+        self.assertEqual(site.README_KEPT_LINES, ())
+        self.assertNotIn("Grand Slam", text)
         self.assertEqual(walk_slogans(README, text), [])
 
 

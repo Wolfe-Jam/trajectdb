@@ -62,34 +62,7 @@ README = Path("README.md")
 # The base is the owner-reviewed README of PR #215, in which every figure names its run, its
 # reference and its raw report. That README keeps the wording of each line below until a
 # reviewed rewrite; the line numbers are those of PR #215.
-README_KEPT_LINES = (
-    # README.md:23: "Grand Slam" is promotional.
-    "[**5-Benchmark Grand Slam**]",
-    # README.md:55: "Grand Slam" is promotional, and the SearchBench, TPC-H and JSONBench counts of
-    # the cell link no JSON artifact. The phrase starts the cell, so it does not name README.md:23.
-    "| **5-Benchmark Grand Slam",
-    # README.md:67: "Grand Slam" is promotional.
-    "### 0. Grand Slam 5-Benchmark Sweep",
-    # README.md:73: the counts link only the scorecard. The SearchBench artifact holds no Datadog
-    # times, so no committed JSON artifact gives these counts.
-    "**[SearchBench 1B](benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)**",
-    # README.md:74: the counts link only the scorecard, not the JSON artifact of the run.
-    "**[ClickBench 100M](benchmarks/clickbench/SCORECARD_100M_GCP.md)**",
-    # README.md:76: the counts link only the scorecard, and no committed JSON artifact holds the
-    # published ClickHouse per-query times behind the ClickHouse counts.
-    "**[JSONBench 100M](benchmarks/jsonbench/SCORECARD_100M_GCP.md)**",
-    # README.md:85: the counts of the second earlier c4a run come from its console excerpt; its
-    # JSON reports were not copied off the VM, so no JSON artifact backs them.
-    "TrajectDB was faster Hot on `22/22` queries",
-    # README.md:97 and :109: version history in a heading.
-    "### 1. Head-to-Head: TrajectDB `v1.4.0`",
-    "### 2. `v1.12.0` / `v1.11.0` SQL Hot-Path",
-    # README.md:113: the linked raw report gives no win counts.
-    "faster cold on ALL `8/8` queries",
-    # README.md:129: "Beats" marks the count, which links no JSON artifact, only the raw text
-    # report tpch_sf02.txt. PR #215 keeps the wording.
-    "cold on **`6/8`**",
-)
+README_KEPT_LINES = ()
 
 
 def pages(items):
