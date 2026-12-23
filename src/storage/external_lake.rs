@@ -1497,11 +1497,43 @@ fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
     }
 }
 
+fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    if b < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    // `2^64` is exactly `18_446_744_073_709_551_616.0` in IEEE 754 f64.
+    if b >= 18_446_744_073_709_551_616.0 {
+        return Some(Ordering::Less);
+    }
+    let trunc = b.trunc() as u64;
+    Some(a.cmp(&trunc).then_with(|| {
+        if b.fract() > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        }
+    }))
+}
+
 /// Exact total-order comparison for comparable `JsonValue` scalars (returning `None` for Null,
 /// NaN, or mismatched scalar families).
 fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
     match (a, b) {
         (JsonValue::Int(x), JsonValue::Int(y)) => Some(x.cmp(y)),
+        (JsonValue::UInt(x), JsonValue::UInt(y)) => Some(x.cmp(y)),
+        (JsonValue::UInt(x), JsonValue::Int(y)) => Some(if *y < 0 {
+            Ordering::Greater
+        } else {
+            x.cmp(&(*y as u64))
+        }),
+        (JsonValue::Int(x), JsonValue::UInt(y)) => Some(if *x < 0 {
+            Ordering::Less
+        } else {
+            (*x as u64).cmp(y)
+        }),
         (JsonValue::Float(x), JsonValue::Float(y)) => {
             if x.is_nan() || y.is_nan() {
                 None
@@ -1511,6 +1543,8 @@ fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
         }
         (JsonValue::Int(x), JsonValue::Float(y)) => cmp_i64_f64(*x, *y),
         (JsonValue::Float(x), JsonValue::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
+        (JsonValue::UInt(x), JsonValue::Float(y)) => cmp_u64_f64(*x, *y),
+        (JsonValue::Float(x), JsonValue::UInt(y)) => cmp_u64_f64(*y, *x).map(Ordering::reverse),
         (JsonValue::String(x), JsonValue::String(y)) => Some(x.cmp(y)),
         (JsonValue::Bool(x), JsonValue::Bool(y)) => Some(x.cmp(y)),
         _ => None,
@@ -1537,6 +1571,25 @@ fn coerce_hive_string_for_literal<'a>(
         JsonValue::String(_) => Some(Cow::Borrowed(val)),
         JsonValue::Int(_) => {
             if let Ok(i) = trimmed.parse::<i64>() {
+                Some(Cow::Owned(JsonValue::Int(i)))
+            } else if let Ok(u) = trimmed.parse::<u64>() {
+                Some(Cow::Owned(JsonValue::UInt(u)))
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                Some(Cow::Owned(JsonValue::Float(f)))
+            } else {
+                None
+            }
+        }
+        JsonValue::UInt(_) => {
+            if let Ok(u) = trimmed.parse::<u64>() {
+                Some(Cow::Owned(if u <= i64::MAX as u64 {
+                    JsonValue::Int(u as i64)
+                } else {
+                    JsonValue::UInt(u)
+                }))
+            } else if let Ok(i) = trimmed.parse::<i64>() {
                 Some(Cow::Owned(JsonValue::Int(i)))
             } else if let Ok(f) = trimmed.parse::<f64>()
                 && f.is_finite()
@@ -3609,6 +3662,23 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
             (!a.is_null(i)).then(|| a.value(i))
         });
     }
+    if let Some(a) = array.as_any().downcast_ref::<UInt64Array>() {
+        return Ok((0..n)
+            .map(|i| {
+                if a.is_null(i) {
+                    None
+                } else {
+                    let v = a.value(i);
+                    let jv = if v <= i64::MAX as u64 {
+                        JsonValue::Int(v as i64)
+                    } else {
+                        JsonValue::UInt(v)
+                    };
+                    eval_predicate_on_known_value_3vl(leaf, &jv, false)
+                }
+            })
+            .collect());
+    }
     if let Some(a) = array.as_any().downcast_ref::<BooleanArray>() {
         return Ok((0..n)
             .map(|i| {
@@ -4637,12 +4707,97 @@ enum CanonicalScalarKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     FloatBits(u64),
     FloatNaN,
     FloatPosInf,
     FloatNegInf,
     Str(String),
     Json(String),
+}
+
+/// Exact canonical numeric key (`(-1)^neg * digits * 10^exp10`) for cross-type equijoins
+/// across `Int`, `UInt` above `i64::MAX`, finite `Float`, Parquet `Decimal128` display text,
+/// and Hive numeric partition strings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExactNumericJoinKey {
+    neg: bool,
+    digits: String,
+    exp10: i32,
+}
+
+impl ExactNumericJoinKey {
+    fn parse_str(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let (mantissa, exp_base) = match rest.split_once(['e', 'E']) {
+            Some((m, e)) => {
+                let parsed_e = e.parse::<i32>().ok()?;
+                (m, parsed_e)
+            }
+            None => (rest, 0i32),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => {
+                if f.contains('.') {
+                    return None;
+                }
+                (i, f)
+            }
+            None => (mantissa, ""),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return None;
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let frac_len = i32::try_from(frac_part.len()).ok()?;
+        let mut exp10 = exp_base.checked_sub(frac_len)?;
+        let mut combined = String::with_capacity(int_part.len() + frac_part.len());
+        combined.push_str(int_part);
+        combined.push_str(frac_part);
+        let trimmed_lead = combined.trim_start_matches('0');
+        if trimmed_lead.is_empty() {
+            return Some(Self {
+                neg: false,
+                digits: "0".to_string(),
+                exp10: 0,
+            });
+        }
+        let trimmed = trimmed_lead.trim_end_matches('0');
+        let trailing_zeros = i32::try_from(trimmed_lead.len() - trimmed.len()).ok()?;
+        exp10 = exp10.checked_add(trailing_zeros)?;
+        Some(Self {
+            neg,
+            digits: trimmed.to_string(),
+            exp10,
+        })
+    }
+
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        match v {
+            JsonValue::Int(i) => Self::parse_str(&i.to_string()),
+            JsonValue::UInt(u) => Self::parse_str(&u.to_string()),
+            JsonValue::Float(f) if f.is_finite() => Self::parse_str(&f.to_string()),
+            JsonValue::String(s) => Self::parse_str(s),
+            _ => None,
+        }
+    }
 }
 
 impl CanonicalScalarKey {
@@ -4678,6 +4833,13 @@ impl CanonicalScalarKey {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
             JsonValue::Int(i) => Self::Int(*i),
+            JsonValue::UInt(u) => {
+                if *u <= i64::MAX as u64 {
+                    Self::Int(*u as i64)
+                } else {
+                    Self::UInt(*u)
+                }
+            }
             JsonValue::Float(f) => Self::from_f64(*f),
             JsonValue::String(s) => Self::Str(s.clone()),
             other => Self::Json(other.to_canonical_string()),
@@ -4707,6 +4869,19 @@ impl CanonicalScalarKey {
             return Ok(Self::Null);
         }
         match array.data_type() {
+            DataType::UInt64 => {
+                let a = array
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| DbError::Codec("Arrow UInt64Array downcast failed".into()))?;
+                charge(cell_bytes_acc, 8)?;
+                let v = a.value(row_idx);
+                if v <= i64::MAX as u64 {
+                    Ok(Self::Int(v as i64))
+                } else {
+                    Ok(Self::UInt(v))
+                }
+            }
             DataType::Float16 => {
                 let a = array
                     .as_any()
@@ -7949,8 +8124,13 @@ impl FederatedLakeExecutor {
         }
 
         // Build hash index over external scan rows (ignoring NULL join keys per SQL equijoin semantics).
+        // Index exact canonical keys alongside exact numeric and boolean domains so numeric/boolean
+        // hot keys match Hive partition strings, UInt64 values above i64::MAX, and Decimal128 text
+        // without conflating distinct string keys (e.g. "0042" vs "42").
         let mut ext_hash: HashMap<CanonicalScalarKey, Vec<usize>> =
             HashMap::with_capacity(ext_res.rows.len());
+        let mut ext_numeric_hash: HashMap<ExactNumericJoinKey, Vec<usize>> = HashMap::new();
+        let mut ext_bool_hash: HashMap<bool, Vec<usize>> = HashMap::new();
         if let Some(eki) = ext_key_idx {
             for (ri, erow) in ext_res.rows.iter().enumerate() {
                 if let Some(kv) = erow.get(eki)
@@ -7960,6 +8140,23 @@ impl FederatedLakeExecutor {
                         .entry(CanonicalScalarKey::from_json(kv))
                         .or_default()
                         .push(ri);
+                    if let Some(nk) = ExactNumericJoinKey::from_json(kv) {
+                        ext_numeric_hash.entry(nk).or_default().push(ri);
+                    }
+                    match kv {
+                        JsonValue::Bool(b) => {
+                            ext_bool_hash.entry(*b).or_default().push(ri);
+                        }
+                        JsonValue::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.eq_ignore_ascii_case("true") {
+                                ext_bool_hash.entry(true).or_default().push(ri);
+                            } else if trimmed.eq_ignore_ascii_case("false") {
+                                ext_bool_hash.entry(false).or_default().push(ri);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -7971,10 +8168,17 @@ impl FederatedLakeExecutor {
 
         for hrow in hot_rows {
             let hkey = &hrow[hot_key_idx];
-            let matches_opt = if matches!(hkey, JsonValue::Null) {
-                None
-            } else {
-                ext_hash.get(&CanonicalScalarKey::from_json(hkey))
+            let matches_opt = match hkey {
+                JsonValue::Null => None,
+                JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
+                    if let Some(nk) = ExactNumericJoinKey::from_json(hkey) {
+                        ext_numeric_hash.get(&nk)
+                    } else {
+                        ext_hash.get(&CanonicalScalarKey::from_json(hkey))
+                    }
+                }
+                JsonValue::Bool(b) => ext_bool_hash.get(b),
+                _ => ext_hash.get(&CanonicalScalarKey::from_json(hkey)),
             };
 
             if let Some(matched_indices) = matches_opt {
@@ -8054,6 +8258,16 @@ fn build_semi_join_predicate(
                     distinct_vals.push(v.clone());
                     if distinct_vals.len() > DEFAULT_MAX_SEMI_JOIN_KEYS {
                         // Too many distinct keys for an IN(...) pushdown list -> fall back to user_pred.
+                        return user_pred.cloned();
+                    }
+                }
+            }
+            JsonValue::UInt(u) if *u <= i64::MAX as u64 => {
+                let as_int = JsonValue::Int(*u as i64);
+                let ck = CanonicalScalarKey::from_json(&as_int);
+                if seen.insert(ck) {
+                    distinct_vals.push(as_int);
+                    if distinct_vals.len() > DEFAULT_MAX_SEMI_JOIN_KEYS {
                         return user_pred.cloned();
                     }
                 }

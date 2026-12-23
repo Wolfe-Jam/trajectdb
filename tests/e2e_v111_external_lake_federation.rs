@@ -1908,3 +1908,174 @@ fn test_lake_iceberg_latest_and_branch_use_current_schema_after_evolution() {
     .unwrap();
     assert_eq!(eng_snap_cols, vec!["id", "a", "legacy_col"]);
 }
+
+#[test]
+fn test_lake_federated_join_hive_uint64_and_decimal_keys() {
+    let tmp = TempDirGuard::new("fed_join_keys");
+    let root = tmp.path();
+    let exec = FederatedLakeExecutor::new(ExternalAccessPolicy::with_local_root(root));
+
+    // Positive control: plain Int64 matches Int(42), and String("0042") does NOT match String("42").
+    let ctrl_pq = root.join("ctrl.parquet");
+    let ctrl_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("code", DataType::Utf8, false),
+        Field::new("val", DataType::Utf8, false),
+    ]));
+    let ctrl_batch = RecordBatch::try_new(
+        Arc::clone(&ctrl_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![42i64, 99])),
+            Arc::new(arrow_array::StringArray::from(vec!["42", "99"])),
+            Arc::new(arrow_array::StringArray::from(vec!["hit", "miss"])),
+        ],
+    )
+    .unwrap();
+    fs::write(&ctrl_pq, write_arrow_parquet_bytes(ctrl_schema, &ctrl_batch)).unwrap();
+
+    let ctrl_ok = exec
+        .federated_join_with_hot_rows(
+            &["id".to_string()],
+            &[vec![JsonValue::Int(42)]],
+            &FederatedJoinSpec::inner_parquet(ctrl_pq.to_string_lossy().to_string(), "id", "id"),
+        )
+        .unwrap();
+    assert_eq!(ctrl_ok.matched_hot_rows, 1);
+
+    let ctrl_str_no_match = exec
+        .federated_join_with_hot_rows(
+            &["code".to_string()],
+            &[vec![JsonValue::String("0042".into())]],
+            &FederatedJoinSpec::inner_parquet(ctrl_pq.to_string_lossy().to_string(), "code", "code"),
+        )
+        .unwrap();
+    assert_eq!(ctrl_str_no_match.matched_hot_rows, 0);
+
+    // Case A: Hive integer partition `user_id=42/part.parquet` joined against hot Int(42).
+    let hive_dir = root.join("hive_tbl");
+    fs::create_dir_all(hive_dir.join("user_id=42")).unwrap();
+    fs::create_dir_all(hive_dir.join("user_id=99")).unwrap();
+    let payload_schema = Arc::new(Schema::new(vec![Field::new("plan", DataType::Utf8, false)]));
+    let b42 = RecordBatch::try_new(
+        Arc::clone(&payload_schema),
+        vec![Arc::new(arrow_array::StringArray::from(vec!["pro"]))],
+    )
+    .unwrap();
+    let b99 = RecordBatch::try_new(
+        Arc::clone(&payload_schema),
+        vec![Arc::new(arrow_array::StringArray::from(vec!["free"]))],
+    )
+    .unwrap();
+    fs::write(
+        hive_dir.join("user_id=42/part.parquet"),
+        write_arrow_parquet_bytes(Arc::clone(&payload_schema), &b42),
+    )
+    .unwrap();
+    fs::write(
+        hive_dir.join("user_id=99/part.parquet"),
+        write_arrow_parquet_bytes(payload_schema, &b99),
+    )
+    .unwrap();
+
+    let hive_inner = exec
+        .federated_join_with_hot_rows(
+            &["user_id".to_string()],
+            &[vec![JsonValue::Int(42)]],
+            &FederatedJoinSpec::inner_parquet(
+                hive_dir.to_string_lossy().to_string(),
+                "user_id",
+                "user_id",
+            ),
+        )
+        .unwrap();
+    assert_eq!(hive_inner.matched_hot_rows, 1, "Hive integer partition key must match hot Int(42)");
+    assert_eq!(hive_inner.rows.len(), 1);
+    let plan_idx = hive_inner.columns.iter().position(|c| c == "plan").unwrap();
+    assert_eq!(hive_inner.rows[0][plan_idx], JsonValue::String("pro".into()));
+
+    let hive_left = exec
+        .federated_join_with_hot_rows(
+            &["user_id".to_string()],
+            &[vec![JsonValue::Int(42)]],
+            &FederatedJoinSpec::left_parquet(
+                hive_dir.to_string_lossy().to_string(),
+                "user_id",
+                "user_id",
+            ),
+        )
+        .unwrap();
+    assert_eq!(hive_left.matched_hot_rows, 1);
+
+    // Case B: Parquet UInt64 above i64::MAX joined against hot JsonValue::UInt(u64::MAX).
+    let u64_pq = root.join("u64_tbl.parquet");
+    let u64_schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::UInt64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let u64_batch = RecordBatch::try_new(
+        Arc::clone(&u64_schema),
+        vec![
+            Arc::new(arrow_array::UInt64Array::from(vec![u64::MAX, u64::MAX - 1])),
+            Arc::new(arrow_array::StringArray::from(vec!["max_row", "prev_row"])),
+        ],
+    )
+    .unwrap();
+    fs::write(&u64_pq, write_arrow_parquet_bytes(u64_schema, &u64_batch)).unwrap();
+
+    let u64_inner = exec
+        .federated_join_with_hot_rows(
+            &["uid".to_string()],
+            &[vec![JsonValue::UInt(u64::MAX)]],
+            &FederatedJoinSpec::inner_parquet(u64_pq.to_string_lossy().to_string(), "uid", "uid"),
+        )
+        .unwrap();
+    assert_eq!(u64_inner.matched_hot_rows, 1, "UInt64 above i64::MAX must match hot UInt");
+    assert_eq!(u64_inner.rows.len(), 1);
+    let tag_idx = u64_inner.columns.iter().position(|c| c == "tag").unwrap();
+    assert_eq!(u64_inner.rows[0][tag_idx], JsonValue::String("max_row".into()));
+
+    // Positive control for Case B: hot String(u64::MAX.to_string()) still matches.
+    let u64_str = exec
+        .federated_join_with_hot_rows(
+            &["uid".to_string()],
+            &[vec![JsonValue::String(u64::MAX.to_string())]],
+            &FederatedJoinSpec::inner_parquet(u64_pq.to_string_lossy().to_string(), "uid", "uid"),
+        )
+        .unwrap();
+    assert_eq!(u64_str.matched_hot_rows, 1);
+
+    // Case C: Parquet Decimal128(10, 2) holding 42.00 joined against hot Int(42).
+    let dec_pq = root.join("dec_tbl.parquet");
+    let dec_schema = Arc::new(Schema::new(vec![
+        Field::new("amount", DataType::Decimal128(10, 2), false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let mut dec_b = Decimal128Builder::with_capacity(2).with_data_type(DataType::Decimal128(10, 2));
+    dec_b.append_value(4200);
+    dec_b.append_value(4201);
+    let dec_batch = RecordBatch::try_new(
+        Arc::clone(&dec_schema),
+        vec![
+            Arc::new(dec_b.finish()),
+            Arc::new(arrow_array::StringArray::from(vec!["exact_42", "frac_42_01"])),
+        ],
+    )
+    .unwrap();
+    fs::write(&dec_pq, write_arrow_parquet_bytes(dec_schema, &dec_batch)).unwrap();
+
+    let dec_inner = exec
+        .federated_join_with_hot_rows(
+            &["amount".to_string()],
+            &[vec![JsonValue::Int(42)]],
+            &FederatedJoinSpec::inner_parquet(
+                dec_pq.to_string_lossy().to_string(),
+                "amount",
+                "amount",
+            ),
+        )
+        .unwrap();
+    assert_eq!(dec_inner.matched_hot_rows, 1, "Decimal128(10,2) 42.00 must match hot Int(42)");
+    assert_eq!(dec_inner.rows.len(), 1);
+    let lbl_idx = dec_inner.columns.iter().position(|c| c == "label").unwrap();
+    assert_eq!(dec_inner.rows[0][lbl_idx], JsonValue::String("exact_42".into()));
+}
