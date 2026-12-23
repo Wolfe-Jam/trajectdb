@@ -348,34 +348,6 @@ fn encode_iceberg_v2_manifest_entries_avro(
     encode_avro_ocf_records(MANIFEST_ENTRY_AVRO_SCHEMA, &extra, &datums, sync_seed)
 }
 
-/// Build an Apache Iceberg v2 Avro **Manifest File** (`manifest_entry` v2 schema) with 1 DATA file.
-fn encode_iceberg_v2_manifest_avro(
-    schema_json: &str,
-    snapshot_id: i64,
-    sequence_number: i64,
-    data_uri: &str,
-    record_count: i64,
-    file_size_in_bytes: i64,
-) -> Vec<u8> {
-    let entry = IcebergManifestEntrySpec {
-        status: 1, // ADDED
-        snapshot_id,
-        sequence_number,
-        file_sequence_number: sequence_number,
-        content: ICEBERG_CONTENT_DATA,
-        file_path: data_uri.to_string(),
-        record_count,
-        file_size_in_bytes,
-        equality_ids: None,
-    };
-    encode_iceberg_v2_manifest_entries_avro(
-        schema_json,
-        false,
-        &[entry],
-        format!("manifest:{snapshot_id}:{sequence_number}:{data_uri}").as_bytes(),
-    )
-}
-
 /// Build an Apache Iceberg v2 Avro **Manifest List** (`manifest_file` v2 schema) containing one or
 /// more Data Manifests (`content = 0`) and/or Delete Manifests (`content = 1`).
 fn encode_iceberg_v2_manifest_list_entries_avro(
@@ -413,37 +385,6 @@ fn encode_iceberg_v2_manifest_list_entries_avro(
         ("format-version", "2"),
     ];
     encode_avro_ocf_records(MANIFEST_LIST_AVRO_SCHEMA, &extra, &datums, sync_seed)
-}
-
-/// Build an Apache Iceberg v2 Avro **Manifest List** (`manifest_file` v2 schema) with 1 DATA manifest.
-fn encode_iceberg_v2_manifest_list_avro(
-    manifest_uri: &str,
-    manifest_length: i64,
-    snapshot_id: i64,
-    sequence_number: i64,
-    record_count: i64,
-) -> Vec<u8> {
-    let entry = IcebergManifestListEntrySpec {
-        manifest_path: manifest_uri.to_string(),
-        manifest_length,
-        partition_spec_id: 0,
-        content: ICEBERG_MANIFEST_CONTENT_DATA,
-        sequence_number,
-        min_sequence_number: sequence_number,
-        added_snapshot_id: snapshot_id,
-        added_files_count: 1,
-        existing_files_count: 0,
-        deleted_files_count: 0,
-        added_rows_count: record_count,
-        existing_rows_count: 0,
-        deleted_rows_count: 0,
-    };
-    encode_iceberg_v2_manifest_list_entries_avro(
-        snapshot_id,
-        sequence_number,
-        &[entry],
-        format!("manifest-list:{snapshot_id}:{sequence_number}:{manifest_uri}").as_bytes(),
-    )
 }
 
 fn iceberg_parquet_writer_props() -> Result<WriterProperties> {
@@ -899,8 +840,11 @@ fn new_data_schema(
     columns: &[String],
     rows: &[Vec<JsonValue>],
     use_builtin_span_hints: bool,
+    enforce_http_row_cap: bool,
 ) -> Result<(JsonValue, i64)> {
-    check_parquet_row_limit(rows, MAX_HTTP_EXPORT_ROWS)?;
+    if enforce_http_row_cap {
+        check_parquet_row_limit(rows, MAX_HTTP_EXPORT_ROWS)?;
+    }
     let mut last_id = columns.len() as i64;
     let mut fields = Vec::with_capacity(columns.len());
     for (idx, col) in columns.iter().enumerate() {
@@ -953,12 +897,15 @@ fn fits_data_type(kind: ArrowColKind, value: &JsonValue) -> bool {
     }
 }
 
-fn encode_iceberg_data(
+fn encode_iceberg_data_chunks(
     schema: &JsonValue,
     columns: &[String],
     rows: &[Vec<JsonValue>],
-) -> Result<Vec<u8>> {
-    check_parquet_row_limit(rows, MAX_HTTP_EXPORT_ROWS)?;
+    allow_multi_file: bool,
+) -> Result<Vec<(usize, Vec<u8>)>> {
+    if !allow_multi_file {
+        check_parquet_row_limit(rows, MAX_HTTP_EXPORT_ROWS)?;
+    }
     let fields = schema
         .get("fields")
         .and_then(JsonValue::as_array)
@@ -1049,12 +996,48 @@ fn encode_iceberg_data(
         }
         tagged.push(tag(field, id));
     }
-    encode_zstd_parquet_with_schema(
-        Arc::new(Schema::new(tagged)),
-        &kinds,
-        rows,
-        MAX_HTTP_EXPORT_BYTES,
-    )
+    let arrow_schema = Arc::new(Schema::new(tagged));
+
+    if !allow_multi_file || rows.is_empty() {
+        let pq = encode_zstd_parquet_with_schema(
+            arrow_schema,
+            &kinds,
+            rows,
+            MAX_HTTP_EXPORT_BYTES,
+        )?;
+        return Ok(vec![(rows.len(), pq)]);
+    }
+
+    // Split large scheduled refresh batches across multiple Parquet data files, each within
+    // MAX_HTTP_EXPORT_ROWS and MAX_HTTP_EXPORT_BYTES (halving adaptively if a row-capped chunk
+    // compresses larger than MAX_HTTP_EXPORT_BYTES).
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < rows.len() {
+        let end = (start + MAX_HTTP_EXPORT_ROWS).min(rows.len());
+        pending.push((start, end));
+        start = end;
+    }
+    pending.reverse();
+    while let Some((lo, hi)) = pending.pop() {
+        let slice = &rows[lo..hi];
+        match encode_zstd_parquet_with_schema(
+            Arc::clone(&arrow_schema),
+            &kinds,
+            slice,
+            MAX_HTTP_EXPORT_BYTES,
+        ) {
+            Ok(pq) => out.push((slice.len(), pq)),
+            Err(e) if slice.len() > 1 && e.to_string().contains("exceeds") => {
+                let mid = lo + slice.len() / 2;
+                pending.push((mid, hi));
+                pending.push((lo, mid));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn build_uuid_v4_deterministic(seed: &[u8]) -> String {
@@ -1081,7 +1064,7 @@ pub(crate) fn build_uuid_v4_deterministic(seed: &[u8]) -> String {
 }
 
 struct IcebergV2Bundle {
-    data_rel: String,
+    data_rels: Vec<String>,
     manifest_rel: String,
     manifest_list_rel: String,
     metadata_rel: String,
@@ -1096,40 +1079,74 @@ fn build_iceberg_v2_bundle(
     table_name: &str,
     schema: JsonValue,
     last_column_id: i64,
-    rows: &[Vec<JsonValue>],
-    parquet_bytes_len: u64,
+    file_specs: &[(usize, u64)],
     snapshot_id: i64,
     sequence_number: i64,
     timestamp_ms: i64,
 ) -> IcebergV2Bundle {
-    let data_rel = format!("data/part-{snapshot_id:016x}-zstd.parquet");
+    let data_rels: Vec<String> = if file_specs.len() <= 1 {
+        vec![format!("data/part-{snapshot_id:016x}-zstd.parquet")]
+    } else {
+        (0..file_specs.len())
+            .map(|i| format!("data/part-{snapshot_id:016x}-p{i:04}-zstd.parquet"))
+            .collect()
+    };
     let manifest_rel = format!("metadata/manifest-{snapshot_id:016x}-m0.avro");
     let manifest_list_rel = format!("metadata/snap-{snapshot_id:016x}-1-v{sequence_number}.avro");
     let metadata_rel = format!("metadata/v{sequence_number}.metadata.json");
 
     let base = table_location.trim_end_matches('/');
-    let data_uri = format!("{base}/{data_rel}");
     let manifest_uri = format!("{base}/{manifest_rel}");
     let manifest_list_uri = format!("{base}/{manifest_list_rel}");
 
     let table_uuid = build_uuid_v4_deterministic(format!("{table_location}:{table_name}").as_bytes());
-
     let schema_json_str = schema.to_canonical_string();
 
-    let manifest_avro = encode_iceberg_v2_manifest_avro(
+    let total_rows: usize = file_specs.iter().map(|(r, _)| *r).sum();
+    let total_bytes: u64 = file_specs.iter().map(|(_, b)| *b).sum();
+    let file_count = file_specs.len().max(1);
+
+    let manifest_entries: Vec<IcebergManifestEntrySpec> = data_rels
+        .iter()
+        .zip(file_specs.iter())
+        .map(|(rel, &(row_cnt, byte_len))| IcebergManifestEntrySpec {
+            status: 1,
+            snapshot_id,
+            sequence_number,
+            file_sequence_number: sequence_number,
+            content: ICEBERG_CONTENT_DATA,
+            file_path: format!("{base}/{rel}"),
+            record_count: row_cnt as i64,
+            file_size_in_bytes: byte_len as i64,
+            equality_ids: None,
+        })
+        .collect();
+    let manifest_avro = encode_iceberg_v2_manifest_entries_avro(
         &schema_json_str,
-        snapshot_id,
-        sequence_number,
-        &data_uri,
-        rows.len() as i64,
-        parquet_bytes_len as i64,
+        false,
+        &manifest_entries,
+        format!("manifest:{snapshot_id}:{sequence_number}:{}", data_rels[0]).as_bytes(),
     );
-    let manifest_list_avro = encode_iceberg_v2_manifest_list_avro(
-        &manifest_uri,
-        manifest_avro.len() as i64,
+    let ml_entry = IcebergManifestListEntrySpec {
+        manifest_path: manifest_uri.clone(),
+        manifest_length: manifest_avro.len() as i64,
+        partition_spec_id: 0,
+        content: ICEBERG_MANIFEST_CONTENT_DATA,
+        sequence_number,
+        min_sequence_number: sequence_number,
+        added_snapshot_id: snapshot_id,
+        added_files_count: file_count as i32,
+        existing_files_count: 0,
+        deleted_files_count: 0,
+        added_rows_count: total_rows as i64,
+        existing_rows_count: 0,
+        deleted_rows_count: 0,
+    };
+    let manifest_list_avro = encode_iceberg_v2_manifest_list_entries_avro(
         snapshot_id,
         sequence_number,
-        rows.len() as i64,
+        &[ml_entry],
+        format!("manifest-list:{snapshot_id}:{sequence_number}:{manifest_uri}").as_bytes(),
     );
 
     let mut pspec = BTreeMap::new();
@@ -1142,20 +1159,26 @@ fn build_iceberg_v2_bundle(
 
     let mut summary = BTreeMap::new();
     summary.insert("operation".into(), JsonValue::String("append".into()));
-    summary.insert("added-data-files".into(), JsonValue::String("1".into()));
+    summary.insert(
+        "added-data-files".into(),
+        JsonValue::String(file_count.to_string()),
+    );
     summary.insert(
         "added-records".into(),
-        JsonValue::String(rows.len().to_string()),
+        JsonValue::String(total_rows.to_string()),
     );
     summary.insert(
         "added-files-size".into(),
-        JsonValue::String(parquet_bytes_len.to_string()),
+        JsonValue::String(total_bytes.to_string()),
     );
     summary.insert(
         "total-records".into(),
-        JsonValue::String(rows.len().to_string()),
+        JsonValue::String(total_rows.to_string()),
     );
-    summary.insert("total-data-files".into(), JsonValue::String("1".into()));
+    summary.insert(
+        "total-data-files".into(),
+        JsonValue::String(file_count.to_string()),
+    );
     summary.insert(
         "engine".into(),
         JsonValue::String(format!("TrajectDB {}", env!("CARGO_PKG_VERSION"))),
@@ -1227,7 +1250,7 @@ fn build_iceberg_v2_bundle(
     meta.insert("refs".into(), JsonValue::Object(refs));
 
     IcebergV2Bundle {
-        data_rel,
+        data_rels,
         manifest_rel,
         manifest_list_rel,
         metadata_rel,
@@ -1272,10 +1295,17 @@ fn create_iceberg_v2_local(
     columns: &[String],
     rows: &[Vec<JsonValue>],
     use_builtin_span_hints: bool,
+    allow_multi_file: bool,
 ) -> Result<IcebergSnapshotReport> {
     let meta_dir = dir.join("metadata");
-    let (schema, last_column_id) = new_data_schema(columns, rows, use_builtin_span_hints)?;
-    let pq_bytes = encode_iceberg_data(&schema, columns, rows)?;
+    let (schema, last_column_id) =
+        new_data_schema(columns, rows, use_builtin_span_hints, !allow_multi_file)?;
+    let pq_chunks = encode_iceberg_data_chunks(&schema, columns, rows, allow_multi_file)?;
+    let file_specs: Vec<(usize, u64)> = pq_chunks
+        .iter()
+        .map(|(rc, b)| (*rc, b.len() as u64))
+        .collect();
+    let total_pq_bytes: u64 = file_specs.iter().map(|(_, b)| *b).sum();
 
     let now_ns = now_unix_nanos();
     let ts_ms = (now_ns / 1_000_000) as i64;
@@ -1288,41 +1318,46 @@ fn create_iceberg_v2_local(
         table_name,
         schema,
         last_column_id,
-        rows,
-        pq_bytes.len() as u64,
+        &file_specs,
         snapshot_id,
         seq,
         ts_ms,
     );
 
-    let data_path = dir.join(&bundle.data_rel);
+    let data_paths: Vec<PathBuf> = bundle.data_rels.iter().map(|rel| dir.join(rel)).collect();
     let manifest_path = dir.join(&bundle.manifest_rel);
     let manifest_list_path = dir.join(&bundle.manifest_list_rel);
     let metadata_path = dir.join(&bundle.metadata_rel);
     let version_hint = meta_dir.join("version-hint.text");
+
+    let mut artifacts: Vec<(&Path, &[u8])> = Vec::with_capacity(data_paths.len() + 2);
+    for (p, (_, bytes)) in data_paths.iter().zip(pq_chunks.iter()) {
+        artifacts.push((p.as_path(), bytes.as_slice()));
+    }
+    artifacts.push((manifest_path.as_path(), bundle.manifest_avro.as_slice()));
+    artifacts.push((
+        manifest_list_path.as_path(),
+        bundle.manifest_list_avro.as_slice(),
+    ));
 
     commit_local_snapshot(
         &metadata_path,
         bundle.metadata_json.as_bytes(),
         &version_hint,
         seq,
-        [
-            (&data_path, &pq_bytes),
-            (&manifest_path, &bundle.manifest_avro),
-            (&manifest_list_path, &bundle.manifest_list_avro),
-        ],
+        artifacts,
     )?;
 
     Ok(IcebergSnapshotReport {
         table_location: location,
         snapshot_id,
         sequence_number: seq,
-        data_file_path: data_path.to_string_lossy().into_owned(),
+        data_file_path: data_paths[0].to_string_lossy().into_owned(),
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         manifest_list_path: manifest_list_path.to_string_lossy().into_owned(),
         metadata_path: metadata_path.to_string_lossy().into_owned(),
         rows_exported: rows.len(),
-        parquet_bytes: pq_bytes.len() as u64,
+        parquet_bytes: total_pq_bytes,
     })
 }
 
@@ -1344,9 +1379,16 @@ fn create_iceberg_v2_object_store(
     columns: &[String],
     rows: &[Vec<JsonValue>],
     use_builtin_span_hints: bool,
+    allow_multi_file: bool,
 ) -> Result<IcebergSnapshotReport> {
-    let (schema, last_column_id) = new_data_schema(columns, rows, use_builtin_span_hints)?;
-    let pq_bytes = encode_iceberg_data(&schema, columns, rows)?;
+    let (schema, last_column_id) =
+        new_data_schema(columns, rows, use_builtin_span_hints, !allow_multi_file)?;
+    let pq_chunks = encode_iceberg_data_chunks(&schema, columns, rows, allow_multi_file)?;
+    let file_specs: Vec<(usize, u64)> = pq_chunks
+        .iter()
+        .map(|(rc, b)| (*rc, b.len() as u64))
+        .collect();
+    let total_pq_bytes: u64 = file_specs.iter().map(|(_, b)| *b).sum();
     let now_ns = now_unix_nanos();
     let ts_ms = (now_ns / 1_000_000) as i64;
     let snapshot_id = next_unique_snapshot_id(None);
@@ -1359,17 +1401,30 @@ fn create_iceberg_v2_object_store(
         table_name,
         schema,
         last_column_id,
-        rows,
-        pq_bytes.len() as u64,
+        &file_specs,
         snapshot_id,
         seq,
         ts_ms,
     );
 
-    let data_key = format!("{table_prefix}/{}", bundle.data_rel);
+    let data_keys: Vec<String> = bundle
+        .data_rels
+        .iter()
+        .map(|rel| format!("{table_prefix}/{rel}"))
+        .collect();
     let manifest_key = format!("{table_prefix}/{}", bundle.manifest_rel);
     let manifest_list_key = format!("{table_prefix}/{}", bundle.manifest_list_rel);
     let metadata_key = format!("{table_prefix}/{}", bundle.metadata_rel);
+
+    let mut artifacts: Vec<(&str, &[u8])> = Vec::with_capacity(data_keys.len() + 2);
+    for (k, (_, bytes)) in data_keys.iter().zip(pq_chunks.iter()) {
+        artifacts.push((k.as_str(), bytes.as_slice()));
+    }
+    artifacts.push((manifest_key.as_str(), bundle.manifest_avro.as_slice()));
+    artifacts.push((
+        manifest_list_key.as_str(),
+        bundle.manifest_list_avro.as_slice(),
+    ));
 
     commit_object_snapshot(
         store,
@@ -1377,23 +1432,19 @@ fn create_iceberg_v2_object_store(
         bundle.metadata_json.as_bytes(),
         &hint_key,
         seq,
-        [
-            (&data_key, &pq_bytes),
-            (&manifest_key, &bundle.manifest_avro),
-            (&manifest_list_key, &bundle.manifest_list_avro),
-        ],
+        artifacts,
     )?;
 
     Ok(IcebergSnapshotReport {
         table_location: location,
         snapshot_id,
         sequence_number: seq,
-        data_file_path: data_key,
+        data_file_path: data_keys[0].clone(),
         manifest_path: manifest_key,
         manifest_list_path: manifest_list_key,
         metadata_path: metadata_key,
         rows_exported: rows.len(),
-        parquet_bytes: pq_bytes.len() as u64,
+        parquet_bytes: total_pq_bytes,
     })
 }
 
@@ -2090,7 +2141,14 @@ fn append_iceberg_v2_data_local_impl(
     ensure_non_symlink_dir(&dir.join("data"))?;
     ensure_non_symlink_dir(&meta_dir)?;
     let Some(prev_meta_path) = resolve_local_latest_metadata_path(&meta_dir)? else {
-        return create_iceberg_v2_local(dir, table_name, columns, rows, use_builtin_span_hints);
+        return create_iceberg_v2_local(
+            dir,
+            table_name,
+            columns,
+            rows,
+            use_builtin_span_hints,
+            widen_schema,
+        );
     };
     let prev_meta_bytes = read_local_iceberg_artifact_bounded(
         &prev_meta_path.to_string_lossy(),
@@ -2122,7 +2180,9 @@ fn append_iceberg_v2_data_local_impl(
         decode_manifest_list_entries_from_avro(&ml_bytes)?
     };
 
-    let pq_bytes = encode_iceberg_data(schema, columns, rows)?;
+    let pq_chunks = encode_iceberg_data_chunks(schema, columns, rows, widen_schema)?;
+    let total_pq_bytes: u64 = pq_chunks.iter().map(|(_, b)| b.len() as u64).sum();
+    let file_count = pq_chunks.len().max(1);
     let now_ns = now_unix_nanos();
     let ts_ms = (now_ns / 1_000_000) as i64;
     let snapshot_id = next_unique_snapshot_id(prev_snap_id);
@@ -2134,23 +2194,41 @@ fn append_iceberg_v2_data_local_impl(
         .unwrap_or_else(|| local_file_uri(dir));
     let base = location.trim_end_matches('/');
 
-    let data_rel = format!("data/part-{snapshot_id:016x}-s{new_seq}-zstd.parquet");
+    let data_rels: Vec<String> = if pq_chunks.len() <= 1 {
+        vec![format!("data/part-{snapshot_id:016x}-s{new_seq}-zstd.parquet")]
+    } else {
+        (0..pq_chunks.len())
+            .map(|i| format!("data/part-{snapshot_id:016x}-s{new_seq}-p{i:04}-zstd.parquet"))
+            .collect()
+    };
     let manifest_rel = format!("metadata/manifest-{snapshot_id:016x}-s{new_seq}-m0.avro");
     let manifest_list_rel = format!("metadata/snap-{snapshot_id:016x}-1-v{new_seq}.avro");
     let version = next_metadata_version(&prev_meta_path, new_seq)?;
     let metadata_rel = format!("metadata/v{version}.metadata.json");
 
-    let data_uri = format!("{base}/{data_rel}");
     let manifest_uri = format!("{base}/{manifest_rel}");
     let manifest_list_uri = format!("{base}/{manifest_list_rel}");
 
-    let manifest_avro = encode_iceberg_v2_manifest_avro(
+    let manifest_entries: Vec<IcebergManifestEntrySpec> = data_rels
+        .iter()
+        .zip(pq_chunks.iter())
+        .map(|(rel, (rc, bytes))| IcebergManifestEntrySpec {
+            status: 1,
+            snapshot_id,
+            sequence_number: new_seq,
+            file_sequence_number: new_seq,
+            content: ICEBERG_CONTENT_DATA,
+            file_path: format!("{base}/{rel}"),
+            record_count: *rc as i64,
+            file_size_in_bytes: bytes.len() as i64,
+            equality_ids: None,
+        })
+        .collect();
+    let manifest_avro = encode_iceberg_v2_manifest_entries_avro(
         &schema_json_str,
-        snapshot_id,
-        new_seq,
-        &data_uri,
-        rows.len() as i64,
-        pq_bytes.len() as i64,
+        false,
+        &manifest_entries,
+        format!("manifest:{snapshot_id}:{new_seq}:{}", data_rels[0]).as_bytes(),
     );
     prior_manifests.push(IcebergManifestListEntrySpec {
         manifest_path: manifest_uri,
@@ -2160,7 +2238,7 @@ fn append_iceberg_v2_data_local_impl(
         sequence_number: new_seq,
         min_sequence_number: new_seq,
         added_snapshot_id: snapshot_id,
-        added_files_count: 1,
+        added_files_count: file_count as i32,
         existing_files_count: 0,
         deleted_files_count: 0,
         added_rows_count: rows.len() as i64,
@@ -2176,21 +2254,25 @@ fn append_iceberg_v2_data_local_impl(
 
     let prev_snap_obj = Some(prev_snap);
     let total_records = summary_u64(prev_snap_obj, "total-records").saturating_add(rows.len() as u64);
-    let total_data_files = summary_u64(prev_snap_obj, "total-data-files").saturating_add(1);
+    let total_data_files =
+        summary_u64(prev_snap_obj, "total-data-files").saturating_add(file_count as u64);
     let total_delete_files = summary_u64(prev_snap_obj, "total-delete-files");
     let total_pos_deletes = summary_u64(prev_snap_obj, "total-position-deletes");
     let total_eq_deletes = summary_u64(prev_snap_obj, "total-equality-deletes");
 
     let mut summary = BTreeMap::new();
     summary.insert("operation".into(), JsonValue::String("append".into()));
-    summary.insert("added-data-files".into(), JsonValue::String("1".into()));
+    summary.insert(
+        "added-data-files".into(),
+        JsonValue::String(file_count.to_string()),
+    );
     summary.insert(
         "added-records".into(),
         JsonValue::String(rows.len().to_string()),
     );
     summary.insert(
         "added-files-size".into(),
-        JsonValue::String(pq_bytes.len().to_string()),
+        JsonValue::String(total_pq_bytes.to_string()),
     );
     summary.insert(
         "total-records".into(),
@@ -2227,34 +2309,37 @@ fn append_iceberg_v2_data_local_impl(
         summary,
     )?;
 
-    let data_path = dir.join(&data_rel);
+    let data_paths: Vec<PathBuf> = data_rels.iter().map(|rel| dir.join(rel)).collect();
     let manifest_path = dir.join(&manifest_rel);
     let manifest_list_path = dir.join(&manifest_list_rel);
     let metadata_path = dir.join(&metadata_rel);
     let version_hint = meta_dir.join("version-hint.text");
+
+    let mut artifacts: Vec<(&Path, &[u8])> = Vec::with_capacity(data_paths.len() + 2);
+    for (p, (_, bytes)) in data_paths.iter().zip(pq_chunks.iter()) {
+        artifacts.push((p.as_path(), bytes.as_slice()));
+    }
+    artifacts.push((manifest_path.as_path(), manifest_avro.as_slice()));
+    artifacts.push((manifest_list_path.as_path(), manifest_list_avro.as_slice()));
 
     commit_local_snapshot(
         &metadata_path,
         new_meta_json.as_bytes(),
         &version_hint,
         version,
-        [
-            (&data_path, &pq_bytes),
-            (&manifest_path, &manifest_avro),
-            (&manifest_list_path, &manifest_list_avro),
-        ],
+        artifacts,
     )?;
 
     Ok(IcebergSnapshotReport {
         table_location: location,
         snapshot_id,
         sequence_number: new_seq,
-        data_file_path: data_path.to_string_lossy().into_owned(),
+        data_file_path: data_paths[0].to_string_lossy().into_owned(),
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         manifest_list_path: manifest_list_path.to_string_lossy().into_owned(),
         metadata_path: metadata_path.to_string_lossy().into_owned(),
         rows_exported: rows.len(),
-        parquet_bytes: pq_bytes.len() as u64,
+        parquet_bytes: total_pq_bytes,
     })
 }
 
@@ -2313,6 +2398,7 @@ fn append_iceberg_v2_data_object_store_impl(
             columns,
             rows,
             use_builtin_span_hints,
+            widen_schema,
         );
     };
     let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
@@ -2339,29 +2425,49 @@ fn append_iceberg_v2_data_object_store_impl(
         decode_manifest_list_entries_from_avro(&ml_bytes)?
     };
 
-    let pq_bytes = encode_iceberg_data(schema, columns, rows)?;
+    let pq_chunks = encode_iceberg_data_chunks(schema, columns, rows, widen_schema)?;
+    let total_pq_bytes: u64 = pq_chunks.iter().map(|(_, b)| b.len() as u64).sum();
+    let file_count = pq_chunks.len().max(1);
     let now_ns = now_unix_nanos();
     let ts_ms = (now_ns / 1_000_000) as i64;
     let snapshot_id = next_unique_snapshot_id(prev_snap_id);
     let base = location.trim_end_matches('/');
 
-    let data_rel = format!("data/part-{snapshot_id:016x}-s{new_seq}-zstd.parquet");
+    let data_rels: Vec<String> = if pq_chunks.len() <= 1 {
+        vec![format!("data/part-{snapshot_id:016x}-s{new_seq}-zstd.parquet")]
+    } else {
+        (0..pq_chunks.len())
+            .map(|i| format!("data/part-{snapshot_id:016x}-s{new_seq}-p{i:04}-zstd.parquet"))
+            .collect()
+    };
     let manifest_rel = format!("metadata/manifest-{snapshot_id:016x}-s{new_seq}-m0.avro");
     let manifest_list_rel = format!("metadata/snap-{snapshot_id:016x}-1-v{new_seq}.avro");
     let version = next_metadata_version(Path::new(&prev_meta_key), new_seq)?;
     let metadata_rel = format!("metadata/v{version}.metadata.json");
 
-    let data_uri = format!("{base}/{data_rel}");
     let manifest_uri = format!("{base}/{manifest_rel}");
     let manifest_list_uri = format!("{base}/{manifest_list_rel}");
 
-    let manifest_avro = encode_iceberg_v2_manifest_avro(
+    let manifest_entries: Vec<IcebergManifestEntrySpec> = data_rels
+        .iter()
+        .zip(pq_chunks.iter())
+        .map(|(rel, (rc, bytes))| IcebergManifestEntrySpec {
+            status: 1,
+            snapshot_id,
+            sequence_number: new_seq,
+            file_sequence_number: new_seq,
+            content: ICEBERG_CONTENT_DATA,
+            file_path: format!("{base}/{rel}"),
+            record_count: *rc as i64,
+            file_size_in_bytes: bytes.len() as i64,
+            equality_ids: None,
+        })
+        .collect();
+    let manifest_avro = encode_iceberg_v2_manifest_entries_avro(
         &schema_json_str,
-        snapshot_id,
-        new_seq,
-        &data_uri,
-        rows.len() as i64,
-        pq_bytes.len() as i64,
+        false,
+        &manifest_entries,
+        format!("manifest:{snapshot_id}:{new_seq}:{}", data_rels[0]).as_bytes(),
     );
     prior_manifests.push(IcebergManifestListEntrySpec {
         manifest_path: manifest_uri,
@@ -2371,7 +2477,7 @@ fn append_iceberg_v2_data_object_store_impl(
         sequence_number: new_seq,
         min_sequence_number: new_seq,
         added_snapshot_id: snapshot_id,
-        added_files_count: 1,
+        added_files_count: file_count as i32,
         existing_files_count: 0,
         deleted_files_count: 0,
         added_rows_count: rows.len() as i64,
@@ -2387,21 +2493,25 @@ fn append_iceberg_v2_data_object_store_impl(
 
     let prev_snap_obj = Some(prev_snap);
     let total_records = summary_u64(prev_snap_obj, "total-records").saturating_add(rows.len() as u64);
-    let total_data_files = summary_u64(prev_snap_obj, "total-data-files").saturating_add(1);
+    let total_data_files =
+        summary_u64(prev_snap_obj, "total-data-files").saturating_add(file_count as u64);
     let total_delete_files = summary_u64(prev_snap_obj, "total-delete-files");
     let total_pos_deletes = summary_u64(prev_snap_obj, "total-position-deletes");
     let total_eq_deletes = summary_u64(prev_snap_obj, "total-equality-deletes");
 
     let mut summary = BTreeMap::new();
     summary.insert("operation".into(), JsonValue::String("append".into()));
-    summary.insert("added-data-files".into(), JsonValue::String("1".into()));
+    summary.insert(
+        "added-data-files".into(),
+        JsonValue::String(file_count.to_string()),
+    );
     summary.insert(
         "added-records".into(),
         JsonValue::String(rows.len().to_string()),
     );
     summary.insert(
         "added-files-size".into(),
-        JsonValue::String(pq_bytes.len().to_string()),
+        JsonValue::String(total_pq_bytes.to_string()),
     );
     summary.insert(
         "total-records".into(),
@@ -2438,10 +2548,20 @@ fn append_iceberg_v2_data_object_store_impl(
         summary,
     )?;
 
-    let data_key = format!("{table_prefix}/{data_rel}");
+    let data_keys: Vec<String> = data_rels
+        .iter()
+        .map(|rel| format!("{table_prefix}/{rel}"))
+        .collect();
     let manifest_key = format!("{table_prefix}/{manifest_rel}");
     let manifest_list_key = format!("{table_prefix}/{manifest_list_rel}");
     let metadata_key = format!("{table_prefix}/{metadata_rel}");
+
+    let mut artifacts: Vec<(&str, &[u8])> = Vec::with_capacity(data_keys.len() + 2);
+    for (k, (_, bytes)) in data_keys.iter().zip(pq_chunks.iter()) {
+        artifacts.push((k.as_str(), bytes.as_slice()));
+    }
+    artifacts.push((manifest_key.as_str(), manifest_avro.as_slice()));
+    artifacts.push((manifest_list_key.as_str(), manifest_list_avro.as_slice()));
 
     commit_object_snapshot(
         store,
@@ -2449,23 +2569,19 @@ fn append_iceberg_v2_data_object_store_impl(
         new_meta_json.as_bytes(),
         &hint_key,
         version,
-        [
-            (&data_key, &pq_bytes),
-            (&manifest_key, &manifest_avro),
-            (&manifest_list_key, &manifest_list_avro),
-        ],
+        artifacts,
     )?;
 
     Ok(IcebergSnapshotReport {
         table_location: location,
         snapshot_id,
         sequence_number: new_seq,
-        data_file_path: data_key,
+        data_file_path: data_keys[0].clone(),
         manifest_path: manifest_key,
         manifest_list_path: manifest_list_key,
         metadata_path: metadata_key,
         rows_exported: rows.len(),
-        parquet_bytes: pq_bytes.len() as u64,
+        parquet_bytes: total_pq_bytes,
     })
 }
 
@@ -3346,12 +3462,12 @@ fn create_local(path: &Path, bytes: &[u8]) -> Result<()> {
     publish_local(path, bytes, false)
 }
 
-fn commit_local_snapshot(
+fn commit_local_snapshot<P: AsRef<Path>, B: AsRef<[u8]>>(
     path: &Path,
     bytes: &[u8],
     hint: &Path,
     version: i64,
-    artifacts: [(&Path, &[u8]); 3],
+    artifacts: impl IntoIterator<Item = (P, B)>,
 ) -> Result<()> {
     // Avoid staging on a known conflict. The create-only metadata write
     // remains the arbiter when another writer races this check.
@@ -3359,7 +3475,7 @@ fn commit_local_snapshot(
         return Err(commit_conflict(&path.to_string_lossy()));
     }
     for (artifact, data) in artifacts {
-        create_local(artifact, data)?;
+        create_local(artifact.as_ref(), data.as_ref())?;
     }
     // Keep the durability error if directory sync fails after hard_link. The
     // next operation discovers the linked file even without a newer hint.
@@ -3370,19 +3486,19 @@ fn commit_local_snapshot(
     Ok(())
 }
 
-fn commit_object_snapshot(
+fn commit_object_snapshot<K: AsRef<str>, B: AsRef<[u8]>>(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     bytes: &[u8],
     hint: &str,
     version: i64,
-    artifacts: [(&str, &[u8]); 3],
+    artifacts: impl IntoIterator<Item = (K, B)>,
 ) -> Result<()> {
     if store.exists(key)? {
         return Err(commit_conflict(key));
     }
     for (artifact, data) in artifacts {
-        create_object(store, artifact, data)?;
+        create_object(store, artifact.as_ref(), data.as_ref())?;
     }
     match store.put_if_none_match(key, bytes) {
         Ok(true) => {}

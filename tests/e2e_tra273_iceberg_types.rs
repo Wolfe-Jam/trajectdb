@@ -322,3 +322,84 @@ fn scheduled_refresh_select_star_handles_empty_tags_events_and_attr_types() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[test]
+fn scheduled_refresh_splits_backlog_above_http_export_cap() {
+    use trajectdb::engine::{DbConfig, TrajectDb};
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::Span;
+    use trajectdb::storage::iceberg::IcebergRefreshSchedule;
+
+    let dir = temp_dir();
+    let lake_dir = dir.join("exports").join("lake_backlog");
+    fs::create_dir_all(&lake_dir).unwrap();
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.enable_query_cache = false;
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024 * 1024;
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Ingest and flush 250,001 minimal spans so the backlog exceeds MAX_HTTP_EXPORT_ROWS (250,000).
+    let total_spans = 250_001usize;
+    let chunk_size = 50_000usize;
+    let mut idx = 0usize;
+    while idx < total_spans {
+        let end = (idx + chunk_size).min(total_spans);
+        let batch: Vec<Span> = (idx..end)
+            .map(|n| Span {
+                trace_id: TraceId(((n + 1) as u128).to_be_bytes()),
+                span_id: SpanId(((n + 1) as u64).to_be_bytes()),
+                name: "b".into(),
+                start_ns: 1_760_000_000_000_000_000 + n as u64,
+                end_ns: 1_760_000_000_000_001_000 + n as u64,
+                ..Default::default()
+            })
+            .collect();
+        db.ingest_spans(batch).unwrap();
+        idx = end;
+    }
+    db.flush().unwrap();
+
+    let sched = IcebergRefreshSchedule::new(
+        "large-backlog-refresh",
+        "spans",
+        lake_dir.to_string_lossy().as_ref(),
+        false,
+        "SELECT trace_id, span_id FROM spans",
+        3600,
+    )
+    .unwrap();
+    db.add_iceberg_refresh_schedule(sched).unwrap();
+
+    let after = db
+        .run_iceberg_refresh_schedule_now("large-backlog-refresh")
+        .expect("scheduled refresh must split >250,000 rows into multiple data files");
+    assert_eq!(after.last_error, None);
+    assert_eq!(after.last_rows_exported, total_spans);
+    assert!(after.watermark_lsn > 0, "watermark must advance after backlog export");
+
+    let data_files: Vec<_> = fs::read_dir(lake_dir.join("data"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        data_files.len() >= 2,
+        "expected >= 2 Parquet data files for 250,001 rows, found {}",
+        data_files.len()
+    );
+
+    // Positive control: one-shot HTTP export still enforces the 250,000-row cap.
+    let one_shot_dir = dir.join("exports").join("one_shot_cap");
+    let cols = vec!["id".to_string()];
+    let rows: Vec<Vec<J>> = (0..250_001i64).map(|i| vec![J::Int(i)]).collect();
+    let err = export_iceberg_v2_local(&one_shot_dir, "cap", &cols, &rows).unwrap_err();
+    assert!(
+        err.to_string().contains("413") || err.to_string().contains("250000"),
+        "one-shot export must preserve HTTP row cap, got: {err}"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
