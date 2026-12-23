@@ -3646,12 +3646,13 @@ pub fn spawn_coordinator_with_config(
         api_key_hashes: cfg.api_key_hashes,
         admin_api_key_hash_set: cfg.admin_api_key_hashes.iter().copied().collect(),
         admin_api_key_hashes: cfg.admin_api_key_hashes,
-        api_key_policy_index: cfg
-            .api_key_policies
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.key_hash, i))
-            .collect(),
+        api_key_policy_index: {
+            let mut idx = HashMap::with_capacity(cfg.api_key_policies.len());
+            for (i, p) in cfg.api_key_policies.iter().enumerate() {
+                idx.entry(p.key_hash).or_insert(i);
+            }
+            idx
+        },
         api_key_policies: cfg.api_key_policies,
         oidc_enabled: cfg.oidc_enabled,
         oidc_verifier: cfg.oidc_verifier,

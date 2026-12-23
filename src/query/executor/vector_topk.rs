@@ -75,6 +75,7 @@ pub(super) struct Snapshot {
     key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
+    has_other_vector_widths: bool,
 }
 
 #[derive(Clone)]
@@ -691,6 +692,13 @@ impl Snapshot {
         } else {
             None
         };
+        let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
+            guard.config.disable_inmem_secondary_indexes
+                || guard.indexes.read().ok().is_some_and(|idx| {
+                    idx.vector_partitions.keys().any(|&d| d != qv.len())
+                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+                })
+        });
         Ok(Self {
             segments,
             mem,
@@ -700,6 +708,7 @@ impl Snapshot {
             key_ring,
             eval_lsm_snap,
             ivf,
+            has_other_vector_widths,
         })
     }
 
@@ -1079,6 +1088,19 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
+            if visible_matched_width.get() == 0 && !visible_mismatched_widths.borrow().is_empty() {
+                let dims_list: Vec<String> = visible_mismatched_widths
+                    .borrow()
+                    .iter()
+                    .map(usize::to_string)
+                    .collect();
+                qctx.release_memory(fusion.charged());
+                return Err(DbError::InvalidArgument(format!(
+                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                    qvec.len(),
+                    dims_list.join(", ")
+                )));
+            }
             if fusion.needs_count() {
                 record_width_stats.set(false);
                 fusion.start_count(qctx)?;
@@ -1114,7 +1136,8 @@ impl Snapshot {
             let mut lexical = BinaryHeap::new();
             let mut vectors_charged = 0usize;
             let mut lexical_charged = 0usize;
-            let mut restrict = if !nulls_first
+            let mut restrict = if !self.has_other_vector_widths
+                && !nulls_first
                 && stmt.where_clause.is_none()
                 && policies.is_empty()
                 && stmt.order_by.len() == 1
@@ -1948,6 +1971,136 @@ mod rrf_window_tests {
             .hits;
         assert_eq!(hits_v2.len(), 1, "768D voice turn must survive restart");
         drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windowed_rrf_errors_when_lexical_hits_lack_embeddings_and_mixed_store_reports_coverage_with_ivf() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rrf_win_ivf_cov_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Insert 20 spans matching BM25 "needle" with NO embedding, plus 20 spans with 4D
+        // embeddings that do NOT match "needle".
+        for i in 0..20usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("lex_only_{i}");
+            sp.output_text = format!("needle document number {i}");
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            db.ingest_span(sp).unwrap();
+        }
+        for i in 0..20usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("vec4_{i}");
+            sp.output_text = format!("unrelated text {i}");
+            sp.start_ns = 1_700_000_000_100_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            sp.embedding = Some(vec![1.0, (i as f32) * 0.05, 0.0, 0.0]);
+            db.ingest_span(sp).unwrap();
+        }
+
+        // Force windowed RRF with a tight memory budget (full_legs_may_exceed_budget = true).
+        let sql_wrong_rrf =
+            "SELECT name FROM spans ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) DESC LIMIT 2";
+        let stmt = match crate::query::parser::parse_query(sql_wrong_rrf).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("RRF query must plan on vector_topk");
+        let qctx = QueryExecutionContext::new(None, 24 * 1024, None);
+        let snap = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx).unwrap()
+        };
+        assert!(
+            full_legs_may_exceed_budget(snap.stored_rows(), &qctx),
+            "test must force windowed RRF path"
+        );
+        let mut eval_ctx = EvalContext::default();
+        let err_rrf = snap.query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx, Instant::now());
+        assert!(
+            matches!(err_rrf, Err(DbError::InvalidArgument(ref msg)) if msg.contains("dimension 8") && msg.contains("[4]")),
+            "windowed RRF with wrong width must return InvalidArgument listing [4], got {err_rrf:?}"
+        );
+
+        // Add 20 spans with 8D embeddings, flush, and build IVF on 8D so `restrict` / index-first
+        // would fire; mixed-width store must still report `vector_leg_coverage` in `extra_json`.
+        let mut ivf_items = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("vec8_{i}");
+            sp.output_text = format!("needle eight dim {i}");
+            sp.start_ns = 1_700_000_000_200_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            let emb = vec![1.0, (i as f32) * 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            ivf_items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                vector: emb.clone(),
+                tenant_id: String::new(),
+            });
+            sp.embedding = Some(emb);
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+        let _ = db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                nlist: 4,
+                ..IvfBuildConfig::default()
+            },
+        );
+
+        // 1. Vector-only SQL query via vector_topk (where IVF restrict would otherwise run).
+        let mixed_vec = db
+            .query("SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+            .unwrap();
+        assert_eq!(mixed_vec.rows.len(), 5);
+        let cov = mixed_vec
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("vector_leg_coverage"))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            cov,
+            Some("vector leg covered 20 of 40 rows"),
+            "mixed-width store with IVF must still populate vector_leg_coverage, got {:?}",
+            mixed_vec.extra_json
+        );
+
+        // 2. Hybrid RRF SQL query via CBO / vector_topk must also populate vector_leg_coverage.
+        let mixed_rrf = db
+            .query("SELECT name FROM spans ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) DESC LIMIT 5")
+            .unwrap();
+        assert_eq!(mixed_rrf.rows.len(), 5);
+        let cov_rrf = mixed_rrf
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("vector_leg_coverage"))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            cov_rrf,
+            Some("vector leg covered 20 of 40 rows"),
+            "mixed-width RRF query must populate vector_leg_coverage, got {:?}",
+            mixed_rrf.extra_json
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

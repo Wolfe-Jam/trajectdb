@@ -53,6 +53,14 @@ fn known_finite_f64(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// Returns `true` when Multi-Raft level-1 replicated apply must preserve legacy voice defaults
+/// (e.g., `speaker = AGENT`, `language = "en-US"`, `0.0` stage latencies) during a rolling
+/// upgrade. Direct calls and level-2+ replicated apply use `VoiceSpeaker::Unknown` and `NULL`.
+#[inline]
+pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
+    crate::cluster::apply_level::replicated_apply_below(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceSpeaker {
     User,
@@ -260,6 +268,7 @@ impl VoiceSession {
     }
 
     pub fn to_json(&self) -> JsonValue {
+        let legacy = legacy_voice_telemetry_defaults_active();
         let mut m = BTreeMap::new();
         m.insert(
             "session_id".into(),
@@ -296,7 +305,11 @@ impl VoiceSession {
         m.insert(
             "language".into(),
             if self.language.is_empty() {
-                JsonValue::Null
+                if legacy {
+                    JsonValue::String("en-US".into())
+                } else {
+                    JsonValue::Null
+                }
             } else {
                 JsonValue::String(self.language.clone())
             },
@@ -321,19 +334,37 @@ impl VoiceSession {
             "packet_loss_pct".into(),
             known_finite_f64(self.packet_loss_pct)
                 .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+                .unwrap_or_else(|| {
+                    if legacy {
+                        JsonValue::Float(0.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }),
         );
         m.insert(
             "jitter_ms".into(),
             known_finite_f64(self.jitter_ms)
                 .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+                .unwrap_or_else(|| {
+                    if legacy {
+                        JsonValue::Float(0.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }),
         );
         m.insert(
             "rtt_ms".into(),
             known_finite_f64(self.rtt_ms)
                 .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+                .unwrap_or_else(|| {
+                    if legacy {
+                        JsonValue::Float(0.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }),
         );
         if let Some(mos) = self.mos_score {
             m.insert("mos_score".into(), JsonValue::Float(mos));
@@ -342,12 +373,22 @@ impl VoiceSession {
             "snr_db".into(),
             known_finite_f64(self.snr_db)
                 .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+                .unwrap_or_else(|| {
+                    if legacy {
+                        JsonValue::Float(25.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }),
         );
         m.insert(
             "hangup_reason".into(),
             if self.hangup_reason.is_empty() {
-                JsonValue::Null
+                if legacy {
+                    JsonValue::String("completed".into())
+                } else {
+                    JsonValue::Null
+                }
             } else {
                 JsonValue::String(self.hangup_reason.clone())
             },
@@ -366,6 +407,7 @@ impl VoiceSession {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let legacy = legacy_voice_telemetry_defaults_active();
         let now = now_unix_nanos();
         let trace_id = match v.get("trace_id").and_then(|x| x.as_str()) {
             Some(s) if !s.is_empty() => TraceId::parse_flexible(s)?,
@@ -447,7 +489,7 @@ impl VoiceSession {
             language: v
                 .get("language")
                 .and_then(|x| x.as_str())
-                .unwrap_or("")
+                .unwrap_or(if legacy { "en-US" } else { "" })
                 .to_string(),
             start_ns,
             end_ns,
@@ -462,24 +504,24 @@ impl VoiceSession {
             packet_loss_pct: v
                 .get("packet_loss_pct")
                 .and_then(|x| x.as_f64())
-                .unwrap_or(f64::NAN),
+                .unwrap_or(if legacy { 0.0 } else { f64::NAN }),
             jitter_ms: v
                 .get("jitter_ms")
                 .and_then(|x| x.as_f64())
-                .unwrap_or(f64::NAN),
+                .unwrap_or(if legacy { 0.0 } else { f64::NAN }),
             rtt_ms: v
                 .get("rtt_ms")
                 .and_then(|x| x.as_f64())
-                .unwrap_or(f64::NAN),
+                .unwrap_or(if legacy { 0.0 } else { f64::NAN }),
             mos_score: v.get("mos_score").and_then(|x| x.as_f64()),
             snr_db: v
                 .get("snr_db")
                 .and_then(|x| x.as_f64())
-                .unwrap_or(f64::NAN),
+                .unwrap_or(if legacy { 25.0 } else { f64::NAN }),
             hangup_reason: v
                 .get("hangup_reason")
                 .and_then(|x| x.as_str())
-                .unwrap_or("")
+                .unwrap_or(if legacy { "completed" } else { "" })
                 .to_string(),
             total_cost_usd: v
                 .get("total_cost_usd")
@@ -687,32 +729,25 @@ impl VoiceTurn {
     }
 
     pub fn has_out_of_order_timestamps(&self) -> bool {
-        if let Some(eou) = self.eou_detected_ns
-            && self.speech_end_ns > 0
-            && eou < self.speech_end_ns
+        // Verify non-decreasing monotonicity across all present pipeline stage timestamps,
+        // including non-adjacent pairs when an intermediate timestamp is omitted.
+        let mut prev: Option<u64> = (self.speech_end_ns > 0).then_some(self.speech_end_ns);
+        for ts in [
+            self.eou_detected_ns,
+            self.stt_final_ns,
+            self.llm_first_token_ns,
+            self.tts_first_audio_ns,
+            self.playback_end_ns,
+        ]
+        .into_iter()
+        .flatten()
         {
-            return true;
-        }
-        if let (Some(eou), Some(stt)) = (self.eou_detected_ns, self.stt_final_ns)
-            && stt < eou
-        {
-            return true;
-        }
-        if let (Some(stt), Some(llm)) = (self.stt_final_ns, self.llm_first_token_ns)
-            && llm < stt
-        {
-            return true;
-        }
-        if let (Some(llm), Some(tts)) = (self.llm_first_token_ns, self.tts_first_audio_ns)
-            && tts < llm
-        {
-            return true;
-        }
-        if let Some(tts) = self.tts_first_audio_ns
-            && self.speech_end_ns > 0
-            && tts < self.speech_end_ns
-        {
-            return true;
+            if let Some(p) = prev
+                && ts < p
+            {
+                return true;
+            }
+            prev = Some(ts);
         }
         false
     }
@@ -760,6 +795,11 @@ impl VoiceTurn {
                 if tts > self.speech_end_ns && self.speech_end_ns > 0 {
                     self.v2v_latency_ms = (tts - self.speech_end_ns) as f64 / 1e6;
                 }
+            } else if legacy_voice_telemetry_defaults_active() {
+                let sum = self.vad_eou_ms + self.stt_latency_ms + self.llm_ttft_ms + self.tts_ttfb_ms;
+                if sum > 0.0 {
+                    self.v2v_latency_ms = sum;
+                }
             } else if let (Some(v), Some(s), Some(l), Some(t)) = (
                 self.known_vad_eou_ms(),
                 self.known_stt_latency_ms(),
@@ -802,6 +842,7 @@ impl VoiceTurn {
     }
 
     pub fn to_json(&self) -> JsonValue {
+        let legacy = legacy_voice_telemetry_defaults_active();
         let mut m = BTreeMap::new();
         m.insert("turn_id".into(), JsonValue::String(self.turn_id.clone()));
         m.insert(
@@ -816,7 +857,13 @@ impl VoiceTurn {
         m.insert("turn_index".into(), JsonValue::Int(self.turn_index as i64));
         m.insert(
             "speaker".into(),
-            JsonValue::String(self.speaker.as_str().into()),
+            JsonValue::String(
+                if legacy && self.speaker == VoiceSpeaker::Unknown {
+                    "AGENT".into()
+                } else {
+                    self.speaker.as_str().into()
+                },
+            ),
         );
         m.insert(
             "speech_start_ns".into(),
@@ -841,35 +888,25 @@ impl VoiceTurn {
         if let Some(v) = self.playback_end_ns {
             m.insert("playback_end_ns".into(), JsonValue::Int(v as i64));
         }
-        m.insert(
-            "vad_eou_ms".into(),
-            self.known_vad_eou_ms()
-                .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
-        );
+        let stage_val = |known: Option<f64>| {
+            known.map(JsonValue::Float).unwrap_or_else(|| {
+                if legacy {
+                    JsonValue::Float(0.0)
+                } else {
+                    JsonValue::Null
+                }
+            })
+        };
+        m.insert("vad_eou_ms".into(), stage_val(self.known_vad_eou_ms()));
         m.insert(
             "stt_latency_ms".into(),
-            self.known_stt_latency_ms()
-                .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+            stage_val(self.known_stt_latency_ms()),
         );
-        m.insert(
-            "llm_ttft_ms".into(),
-            self.known_llm_ttft_ms()
-                .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
-        );
-        m.insert(
-            "tts_ttfb_ms".into(),
-            self.known_tts_ttfb_ms()
-                .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
-        );
+        m.insert("llm_ttft_ms".into(), stage_val(self.known_llm_ttft_ms()));
+        m.insert("tts_ttfb_ms".into(), stage_val(self.known_tts_ttfb_ms()));
         m.insert(
             "v2v_latency_ms".into(),
-            self.known_v2v_latency_ms()
-                .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+            stage_val(self.known_v2v_latency_ms()),
         );
         m.insert("duration_ms".into(), JsonValue::Float(self.duration_ms));
         m.insert("interrupted".into(), JsonValue::Bool(self.interrupted));
@@ -897,7 +934,13 @@ impl VoiceTurn {
             "asr_confidence".into(),
             self.known_asr_confidence()
                 .map(JsonValue::Float)
-                .unwrap_or(JsonValue::Null),
+                .unwrap_or_else(|| {
+                    if legacy {
+                        JsonValue::Float(1.0)
+                    } else {
+                        JsonValue::Null
+                    }
+                }),
         );
         if let Some(w) = self.wer_estimate {
             m.insert("wer_estimate".into(), JsonValue::Float(w));
@@ -905,7 +948,11 @@ impl VoiceTurn {
         m.insert(
             "emotion".into(),
             if self.emotion.is_empty() {
-                JsonValue::Null
+                if legacy {
+                    JsonValue::String("neutral".into())
+                } else {
+                    JsonValue::Null
+                }
             } else {
                 JsonValue::String(self.emotion.clone())
             },
@@ -962,6 +1009,7 @@ impl VoiceTurn {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let legacy = legacy_voice_telemetry_defaults_active();
         let now = now_unix_nanos();
         let trace_id = match v.get("trace_id").and_then(|x| x.as_str()) {
             Some(s) if !s.is_empty() => TraceId::parse_flexible(s)?,
@@ -1004,8 +1052,19 @@ impl VoiceTurn {
             speaker: v
                 .get("speaker")
                 .and_then(|x| x.as_str())
-                .map(VoiceSpeaker::from_str_loose)
-                .unwrap_or(VoiceSpeaker::Unknown),
+                .map(|s| {
+                    let sp = VoiceSpeaker::from_str_loose(s);
+                    if legacy && sp == VoiceSpeaker::Unknown {
+                        VoiceSpeaker::Agent
+                    } else {
+                        sp
+                    }
+                })
+                .unwrap_or(if legacy {
+                    VoiceSpeaker::Agent
+                } else {
+                    VoiceSpeaker::Unknown
+                }),
             speech_start_ns: v
                 .get("speech_start_ns")
                 .and_then(|x| x.as_u64())
@@ -1054,12 +1113,12 @@ impl VoiceTurn {
             asr_confidence: v
                 .get("asr_confidence")
                 .and_then(|x| x.as_f64())
-                .unwrap_or(f64::NAN),
+                .unwrap_or(if legacy { 1.0 } else { f64::NAN }),
             wer_estimate: v.get("wer_estimate").and_then(|x| x.as_f64()),
             emotion: v
                 .get("emotion")
                 .and_then(|x| x.as_str())
-                .unwrap_or("")
+                .unwrap_or(if legacy { "neutral" } else { "" })
                 .to_string(),
             sentiment_score: v
                 .get("sentiment_score")
@@ -1108,12 +1167,12 @@ pub struct VoiceDiagnosticsReport {
     pub total_turns: usize,
     pub agent_turns: usize,
     pub user_turns: usize,
-    pub p50_v2v_ms: f64,
-    pub p95_v2v_ms: f64,
-    pub avg_vad_eou_ms: f64,
-    pub avg_stt_ms: f64,
-    pub avg_llm_ttft_ms: f64,
-    pub avg_tts_ttfb_ms: f64,
+    pub p50_v2v_ms: Option<f64>,
+    pub p95_v2v_ms: Option<f64>,
+    pub avg_vad_eou_ms: Option<f64>,
+    pub avg_stt_ms: Option<f64>,
+    pub avg_llm_ttft_ms: Option<f64>,
+    pub avg_tts_ttfb_ms: Option<f64>,
     pub primary_bottleneck: String,
     pub barge_in_count: usize,
     pub false_interruption_count: usize,
@@ -1122,10 +1181,10 @@ pub struct VoiceDiagnosticsReport {
     pub total_unspoken_tail_chars: usize,
     pub longest_dead_air_ms: u64,
     pub talk_to_listen_ratio: f64,
-    pub avg_asr_confidence: f64,
+    pub avg_asr_confidence: Option<f64>,
     pub total_clipping_samples: u64,
     pub mos_score: Option<f64>,
-    pub packet_loss_pct: f64,
+    pub packet_loss_pct: Option<f64>,
     pub anomalies: Vec<String>,
 }
 
@@ -1136,17 +1195,41 @@ impl VoiceDiagnosticsReport {
         m.insert("total_turns".into(), JsonValue::Int(self.total_turns as i64));
         m.insert("agent_turns".into(), JsonValue::Int(self.agent_turns as i64));
         m.insert("user_turns".into(), JsonValue::Int(self.user_turns as i64));
-        m.insert("p50_v2v_ms".into(), JsonValue::Float(self.p50_v2v_ms));
-        m.insert("p95_v2v_ms".into(), JsonValue::Float(self.p95_v2v_ms));
-        m.insert("avg_vad_eou_ms".into(), JsonValue::Float(self.avg_vad_eou_ms));
-        m.insert("avg_stt_ms".into(), JsonValue::Float(self.avg_stt_ms));
+        m.insert(
+            "p50_v2v_ms".into(),
+            self.p50_v2v_ms
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "p95_v2v_ms".into(),
+            self.p95_v2v_ms
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "avg_vad_eou_ms".into(),
+            self.avg_vad_eou_ms
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "avg_stt_ms".into(),
+            self.avg_stt_ms
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
+        );
         m.insert(
             "avg_llm_ttft_ms".into(),
-            JsonValue::Float(self.avg_llm_ttft_ms),
+            self.avg_llm_ttft_ms
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
         );
         m.insert(
             "avg_tts_ttfb_ms".into(),
-            JsonValue::Float(self.avg_tts_ttfb_ms),
+            self.avg_tts_ttfb_ms
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
         );
         m.insert(
             "primary_bottleneck".into(),
@@ -1179,7 +1262,9 @@ impl VoiceDiagnosticsReport {
         );
         m.insert(
             "avg_asr_confidence".into(),
-            JsonValue::Float(self.avg_asr_confidence),
+            self.avg_asr_confidence
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
         );
         m.insert(
             "total_clipping_samples".into(),
@@ -1192,7 +1277,9 @@ impl VoiceDiagnosticsReport {
         }
         m.insert(
             "packet_loss_pct".into(),
-            JsonValue::Float(self.packet_loss_pct),
+            self.packet_loss_pct
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null),
         );
         m.insert(
             "anomalies".into(),
@@ -1207,13 +1294,13 @@ impl VoiceDiagnosticsReport {
     }
 }
 
-fn percentile_sorted(vals: &mut [f64], p: f64) -> f64 {
+fn percentile_sorted(vals: &mut [f64], p: f64) -> Option<f64> {
     if vals.is_empty() {
-        return 0.0;
+        return None;
     }
     vals.sort_by(|a, b| a.total_cmp(b));
     let idx = ((vals.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
-    vals[idx.min(vals.len() - 1)]
+    Some(vals[idx.min(vals.len() - 1)])
 }
 
 /// Analyze a voice session & its turns to pinpoint latency bottlenecks, barge-in storms,
@@ -1266,8 +1353,9 @@ pub fn analyze_voice_session(
                 if let Some(v) = t.known_v2v_latency_ms() {
                     if v > 60_000.0 {
                         extreme_jump_turns += 1;
+                    } else {
+                        v2v.push(v);
                     }
-                    v2v.push(v);
                 }
                 if let Some(v) = t.known_vad_eou_ms() {
                     vad_sum += v;
@@ -1334,22 +1422,22 @@ pub fn analyze_voice_session(
 
     let p50_v2v_ms = percentile_sorted(&mut v2v, 0.50);
     let p95_v2v_ms = percentile_sorted(&mut v2v, 0.95);
-    let avg_vad_eou_ms = if vad_n > 0 { vad_sum / (vad_n as f64) } else { 0.0 };
-    let avg_stt_ms = if stt_n > 0 { stt_sum / (stt_n as f64) } else { 0.0 };
-    let avg_llm_ttft_ms = if llm_n > 0 { llm_sum / (llm_n as f64) } else { 0.0 };
-    let avg_tts_ttfb_ms = if tts_n > 0 { tts_sum / (tts_n as f64) } else { 0.0 };
+    let avg_vad_eou_ms = (vad_n > 0).then(|| vad_sum / (vad_n as f64));
+    let avg_stt_ms = (stt_n > 0).then(|| stt_sum / (stt_n as f64));
+    let avg_llm_ttft_ms = (llm_n > 0).then(|| llm_sum / (llm_n as f64));
+    let avg_tts_ttfb_ms = (tts_n > 0).then(|| tts_sum / (tts_n as f64));
 
     let components = [
-        ("VAD_EOU", avg_vad_eou_ms, vad_n),
-        ("STT", avg_stt_ms, stt_n),
-        ("LLM_TTFT", avg_llm_ttft_ms, llm_n),
-        ("TTS_TTFB", avg_tts_ttfb_ms, tts_n),
+        ("VAD_EOU", avg_vad_eou_ms),
+        ("STT", avg_stt_ms),
+        ("LLM_TTFT", avg_llm_ttft_ms),
+        ("TTS_TTFB", avg_tts_ttfb_ms),
     ];
     let primary_bottleneck = components
         .iter()
-        .filter(|(_, v, n)| *n > 0 && *v > 0.0)
+        .filter_map(|(k, v)| v.filter(|x| *x > 0.0).map(|x| (*k, x)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(k, _, _)| (*k).to_string())
+        .map(|(k, _)| k.to_string())
         .unwrap_or_else(|| "NONE".into());
 
     let barge_in_rate = if agent_turns == 0 {
@@ -1357,15 +1445,9 @@ pub fn analyze_voice_session(
     } else {
         (barge_in_count as f64) / (agent_turns as f64)
     };
-    let avg_asr_confidence = if asr_n == 0 {
-        0.0
-    } else {
-        asr_sum / (asr_n as f64)
-    };
+    let avg_asr_confidence = (asr_n > 0).then(|| asr_sum / (asr_n as f64));
     let mos_score = session.and_then(|s| s.mos_score);
-    let packet_loss_pct = session
-        .and_then(|s| known_finite_f64(s.packet_loss_pct))
-        .unwrap_or(0.0);
+    let packet_loss_pct = session.and_then(|s| known_finite_f64(s.packet_loss_pct));
 
     let mut anomalies = Vec::new();
     if out_of_order_turns > 0 {
@@ -1374,9 +1456,11 @@ pub fn analyze_voice_session(
     if extreme_jump_turns > 0 {
         anomalies.push(format!("EXTREME_LATENCY_JUMP(count={extreme_jump_turns})"));
     }
-    if p95_v2v_ms > 1200.0 {
+    if let Some(p95) = p95_v2v_ms
+        && p95 > 1200.0
+    {
         anomalies.push(format!(
-            "HIGH_V2V_LATENCY(p95={p95_v2v_ms:.0}ms,bottleneck={primary_bottleneck})"
+            "HIGH_V2V_LATENCY(p95={p95:.0}ms,bottleneck={primary_bottleneck})"
         ));
     }
     if barge_in_rate >= 0.4 && barge_in_count >= 2 {
@@ -1409,19 +1493,20 @@ pub fn analyze_voice_session(
     {
         anomalies.push(format!("LOW_SNR({snr:.1}dB)"));
     }
-    if session
-        .and_then(|s| known_finite_f64(s.packet_loss_pct))
-        .is_some_and(|loss| loss >= 2.0)
+    if let Some(loss) = packet_loss_pct
+        && loss >= 2.0
     {
-        anomalies.push(format!("HIGH_PACKET_LOSS({packet_loss_pct:.1}%)"));
+        anomalies.push(format!("HIGH_PACKET_LOSS({loss:.1}%)"));
     }
     if let Some(mos) = mos_score
         && mos < 3.5
     {
         anomalies.push(format!("LOW_MOS({mos:.2})"));
     }
-    if asr_n > 0 && avg_asr_confidence < 0.75 {
-        anomalies.push(format!("LOW_ASR_CONFIDENCE({avg_asr_confidence:.2})"));
+    if let Some(conf) = avg_asr_confidence
+        && conf < 0.75
+    {
+        anomalies.push(format!("LOW_ASR_CONFIDENCE({conf:.2})"));
     }
 
     VoiceDiagnosticsReport {
@@ -1510,7 +1595,7 @@ mod tests {
 
         let diag = analyze_voice_session("call_001", Some(&sess), &[t1, t2]);
         assert_eq!(diag.primary_bottleneck, "LLM_TTFT");
-        assert!(diag.p95_v2v_ms >= 1700.0);
+        assert!(diag.p95_v2v_ms.is_some_and(|v| v >= 1700.0));
         assert!(diag.anomalies.iter().any(|a| a.starts_with("HIGH_V2V_LATENCY")));
         assert!(diag.anomalies.iter().any(|a| a.starts_with("DEAD_AIR_DETECTED")));
         assert!(diag.anomalies.iter().any(|a| a.starts_with("UNSPOKEN_CONTEXT_DESYNC")));
@@ -1655,10 +1740,89 @@ mod tests {
         // Zero-filling would give avg_tts_ttfb_ms = 20.0ms instead of 200.0ms!
         let diag = analyze_voice_session("s_ok", None, &turns);
         assert!(
-            (diag.avg_tts_ttfb_ms - 200.0).abs() < 1.0,
-            "avg_tts_ttfb_ms must average only known values (~200ms), got {}",
+            diag.avg_tts_ttfb_ms.is_some_and(|v| (v - 200.0).abs() < 1.0),
+            "avg_tts_ttfb_ms must average only known values (~200ms), got {:?}",
             diag.avg_tts_ttfb_ms
         );
+
+        // Non-adjacent out-of-order timestamps (missing eou_detected_ns with stt_final_ns < speech_end_ns,
+        // and playback_end_ns < tts_first_audio_ns) must be detected.
+        let non_adj_bad = VoiceTurn {
+            speech_end_ns: t0 + 2_000_000_000,
+            eou_detected_ns: None,
+            stt_final_ns: Some(t0 + 1_500_000_000),
+            ..VoiceTurn::default()
+        };
+        assert!(
+            non_adj_bad.has_out_of_order_timestamps(),
+            "missing eou_detected_ns with stt_final_ns < speech_end_ns must flag out-of-order"
+        );
+        let playback_bad = VoiceTurn {
+            speech_end_ns: t0 + 1_000_000_000,
+            tts_first_audio_ns: Some(t0 + 2_000_000_000),
+            playback_end_ns: Some(t0 + 1_900_000_000),
+            ..VoiceTurn::default()
+        };
+        assert!(
+            playback_bad.has_out_of_order_timestamps(),
+            "playback_end_ns < tts_first_audio_ns must flag out-of-order"
+        );
+
+        // EXTREME_LATENCY_JUMP (> 60s) must be flagged AND excluded from v2v percentiles.
+        let mut jump_turns = turns.clone();
+        jump_turns.push(VoiceTurn {
+            turn_id: "vt_jump".into(),
+            session_id: "s_ok".into(),
+            speaker: VoiceSpeaker::Agent,
+            v2v_latency_ms: 200_000.0,
+            ..VoiceTurn::default()
+        });
+        let diag_jump = analyze_voice_session("s_ok", None, &jump_turns);
+        assert!(
+            diag_jump
+                .anomalies
+                .iter()
+                .any(|a| a.starts_with("EXTREME_LATENCY_JUMP")),
+            "200s jump must be flagged in anomalies: {:?}",
+            diag_jump.anomalies
+        );
+        assert!(
+            diag_jump.p95_v2v_ms.is_some_and(|v| v <= 1500.0),
+            "200s latency jump must be excluded from p95_v2v_ms, got {:?}",
+            diag_jump.p95_v2v_ms
+        );
+
+        // When no turns have known stage timings, diagnostics report None / JSON Null (never 0.0).
+        let diag_empty = analyze_voice_session("s_empty", None, std::slice::from_ref(&empty_turn));
+        assert_eq!(diag_empty.p50_v2v_ms, None);
+        assert_eq!(diag_empty.p95_v2v_ms, None);
+        assert_eq!(diag_empty.avg_vad_eou_ms, None);
+        assert_eq!(diag_empty.avg_stt_ms, None);
+        assert_eq!(diag_empty.avg_llm_ttft_ms, None);
+        assert_eq!(diag_empty.avg_tts_ttfb_ms, None);
+        assert_eq!(diag_empty.avg_asr_confidence, None);
+        assert_eq!(diag_empty.packet_loss_pct, None);
+        let diag_empty_json = diag_empty.to_json();
+        assert_eq!(diag_empty_json.get("p50_v2v_ms"), Some(&JsonValue::Null));
+        assert_eq!(diag_empty_json.get("avg_stt_ms"), Some(&JsonValue::Null));
+
+        // Level-1 replicated apply preserves legacy defaults during mixed-version rolling upgrades.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_MIN,
+            );
+            let l1_turn = VoiceTurn::from_json(&json::parse("{}").unwrap()).unwrap();
+            assert_eq!(l1_turn.speaker, VoiceSpeaker::Agent);
+            let l1_tj = l1_turn.to_json();
+            assert_eq!(l1_tj.get("speaker").and_then(|v| v.as_str()), Some("AGENT"));
+            assert_eq!(l1_tj.get("asr_confidence").and_then(|v| v.as_f64()), Some(1.0));
+            assert_eq!(l1_tj.get("stt_latency_ms").and_then(|v| v.as_f64()), Some(0.0));
+            let l1_sess = VoiceSession::from_json(&json::parse("{}").unwrap()).unwrap();
+            let l1_sj = l1_sess.to_json();
+            assert_eq!(l1_sj.get("language").and_then(|v| v.as_str()), Some("en-US"));
+            assert_eq!(l1_sj.get("hangup_reason").and_then(|v| v.as_str()), Some("completed"));
+            assert_eq!(l1_sj.get("snr_db").and_then(|v| v.as_f64()), Some(25.0));
+        });
 
         // SQL queries over voice_turns and voice_sessions must also return NULL for unknown fields.
         let dir = std::env::temp_dir().join(format!(
@@ -1683,9 +1847,9 @@ mod tests {
             .query("SELECT language, hangup_reason, snr_db, packet_loss_pct, jitter_ms, rtt_ms FROM voice_sessions")
             .unwrap();
         assert_eq!(q_sess.rows.len(), 1);
-        for col_idx in 0..6 {
+        for (col_idx, cell) in q_sess.rows[0].iter().enumerate().take(6) {
             assert_eq!(
-                q_sess.rows[0][col_idx],
+                *cell,
                 JsonValue::Null,
                 "voice_sessions unknown col {col_idx} must be NULL"
             );

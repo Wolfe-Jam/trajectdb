@@ -407,9 +407,15 @@ def main() -> None:
         client.append_media_chunk("opus_reject", 0, 1000, b"OggS")
         try:
             client.slice_audio_wav("opus_reject", 0, 1000)
-            raise AssertionError("opus WAV slice must fail instead of returning compressed bytes")
-        except Exception:
-            pass
+        except Exception as exc:
+            err_msg = str(exc)
+            assert "400" in err_msg or "WAV export" in err_msg, (
+                f"unexpected error for opus WAV slice: {exc!r}"
+            )
+        else:
+            raise AssertionError(
+                "opus WAV slice must fail instead of returning compressed bytes"
+            )
         listed = client.query("SELECT track_id FROM media_tracks ORDER BY track_id")
         assert [r["track_id"] for r in listed["rows"]] == [
             "a+b",

@@ -1202,4 +1202,81 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn decode_alaw_to_pcm16_matches_itu_g711_and_slices_wav() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        // ITU-T G.711 A-law known codewords:
+        // 0xD5 -> quietest positive (+8), 0x55 -> quietest negative (-8)
+        // 0xAA -> peak positive (+32256), 0x2A -> peak negative (-32256)
+        assert_eq!(decode_alaw_sample(0xD5), 8);
+        assert_eq!(decode_alaw_sample(0x55), -8);
+        assert_eq!(decode_alaw_sample(0xAA), 32256);
+        assert_eq!(decode_alaw_sample(0x2A), -32256);
+        // Exact sign symmetry across all 256 codewords (bit 7 flips sign).
+        for code in 0u8..=255 {
+            assert_eq!(
+                decode_alaw_sample(code),
+                -decode_alaw_sample(code ^ 0x80),
+                "A-law sign symmetry broken for codeword 0x{code:02X}"
+            );
+        }
+        let encoded = [0xD5u8, 0x55, 0xAA, 0x2A];
+        let pcm = decode_alaw_to_pcm16(&encoded);
+        assert_eq!(pcm.len(), encoded.len() * 2);
+        let samples: Vec<i16> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        assert_eq!(samples, vec![8, -8, 32256, -32256]);
+
+        // End-to-end A-law track WAV slicing at 8 kHz mono.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_audio_alaw_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+        db.create_media_track(MediaTrack {
+            track_id: "trk_alaw".into(),
+            trace_id: tid,
+            session_id: "s1".into(),
+            user_id: "u1".into(),
+            track_name: "trk_alaw".into(),
+            modality: "AUDIO".into(),
+            codec: "alaw".into(),
+            sample_rate_hz: Some(8_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+        let mut alaw_bytes = vec![0xD5u8; 4_000];
+        alaw_bytes.extend(std::iter::repeat_n(0xAAu8, 4_000));
+        db.append_media_chunk("trk_alaw", 0, 1000, &alaw_bytes, None, None)
+            .unwrap();
+        let wav = db.slice_media_track_wav("trk_alaw", 500, 1000).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(wav.len(), 44 + 8_000);
+        assert_eq!(i16::from_le_bytes([wav[44], wav[45]]), 32256);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

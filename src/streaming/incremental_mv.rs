@@ -47,10 +47,10 @@ pub const MAX_SNAPSHOT_VIEWS: usize = 4_096;
 pub const MAX_VIEWS_PER_TENANT: usize = MAX_SNAPSHOT_VIEWS;
 /// Hard decode guardrail on total views across all tenants in one snapshot file.
 const MAX_SNAPSHOT_TOTAL_VIEWS: usize = 262_144;
-/// Default memory byte budget per rollup view for active group state.
-pub const DEFAULT_MAX_GROUP_BYTES_PER_VIEW: usize = 32 * 1024 * 1024;
-/// Aggregate memory byte budget per tenant across all active rollup views.
-pub const MAX_GROUP_BYTES_PER_TENANT: usize = 64 * 1024 * 1024;
+/// Default memory byte budget per rollup view for active group state (256 MiB).
+pub const DEFAULT_MAX_GROUP_BYTES_PER_VIEW: usize = 256 * 1024 * 1024;
+/// Aggregate memory byte budget per tenant across all active rollup views (512 MiB).
+pub const MAX_GROUP_BYTES_PER_TENANT: usize = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_BUCKETS_PER_VIEW: usize = 1_000_000;
 const MAX_SNAPSHOT_GROUPS_PER_BUCKET: usize = 2_000_000;
 const MAX_SNAPSHOT_METRICS_PER_VIEW: usize = 128;
@@ -1700,6 +1700,14 @@ impl RollupSeenRecord {
         }
     }
 
+    /// Approximate resident heap size of this record's variable-length fields plus fixed body.
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.group_key.len())
+            .saturating_add(self.contribs.len().saturating_mul(std::mem::size_of::<Option<f64>>()))
+    }
+
     /// Whether this record carries metadata (`pricing_hash` or non-`Legacy` provenance on an
     /// empty-contribution filtered-out record) that requires the 18-byte run-file extension.
     #[inline]
@@ -1838,6 +1846,8 @@ struct ViewMutableState {
     /// to bound memory: a save moves large sets of hot records to on-disk runs, and only
     /// records of buckets before `retained_from_bucket_ns` are reclaimed, during a full merge.
     seen: KeyedRecordStore<RollupSeenRecord>,
+    /// Approximate resident bytes held in `seen`'s hot in-memory map (LWW keys + record payloads).
+    hot_seen_bytes: usize,
     /// Names this view's record runs (`rv<id>.<seq>.rrun`). Assigned at the first spill.
     records_id: Option<u64>,
     /// Set when a record run cannot be read. Reads fail until the view is recreated, because
@@ -1871,6 +1881,53 @@ struct ViewMutableState {
     /// The aggregate pages that hold `buckets` once they did not fit the snapshot. A view
     /// keeps its buckets in pages until it is dropped or rebuilt.
     agg_pages: Option<AggregatePages>,
+}
+
+impl ViewMutableState {
+    fn insert_seen(&mut self, lk: Vec<u8>, rec: RollupSeenRecord) {
+        let new_bytes = rec.approx_bytes();
+        if let Some(prev) = self.seen.get(&lk) {
+            let old_bytes = prev.approx_bytes();
+            self.hot_seen_bytes = self
+                .hot_seen_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        } else {
+            self.hot_seen_bytes = self
+                .hot_seen_bytes
+                .saturating_add(lk.len().saturating_add(32))
+                .saturating_add(new_bytes);
+        }
+        self.seen.insert(lk, rec);
+    }
+
+    fn recompute_hot_seen_bytes(&mut self) {
+        self.hot_seen_bytes = self
+            .seen
+            .hot_iter()
+            .map(|(k, v)| k.len().saturating_add(32).saturating_add(v.approx_bytes()))
+            .sum();
+    }
+
+    /// Release `group_key` and `contribs` buffers from hot records belonging to buckets before
+    /// `retained_from_bucket_ns`. Evicted buckets can never be retracted from `buckets`, while
+    /// keeping the lightweight version/tombstone header preserves exact LWW replay protection.
+    fn clear_evicted_seen_payloads(&mut self, retained_from_bucket_ns: u64) {
+        let empty_key: Arc<[u8]> = Arc::from([] as [u8; 0]);
+        let mut freed = 0usize;
+        for rec in self.seen.hot_values_mut() {
+            if rec.bucket_start_ns < retained_from_bucket_ns
+                && (!rec.group_key.is_empty() || !rec.contribs.is_empty())
+            {
+                let before = rec.approx_bytes();
+                rec.group_key = Arc::clone(&empty_key);
+                rec.contribs.clear();
+                rec.contribs.shrink_to_fit();
+                freed = freed.saturating_add(before.saturating_sub(rec.approx_bytes()));
+            }
+        }
+        self.hot_seen_bytes = self.hot_seen_bytes.saturating_sub(freed);
+    }
 }
 
 struct CompiledRollupView {
@@ -2282,7 +2339,7 @@ impl CompiledRollupView {
 
         if in_del {
             if let Some(lk) = lww_key {
-                st.seen.insert(
+                st.insert_seen(
                     lk,
                     RollupSeenRecord::without_contribution(in_ver, true, marker_bucket),
                 );
@@ -2302,7 +2359,7 @@ impl CompiledRollupView {
                                 | crate::model::span::CostProvenance::OmittedLevel2
                         ));
                 if record_filtered && let Some(lk) = lww_key {
-                    st.seen.insert(
+                    st.insert_seen(
                         lk,
                         RollupSeenRecord::without_contribution_with_cost_meta(
                             in_ver,
@@ -2337,7 +2394,7 @@ impl CompiledRollupView {
                 contribs.push(acc.update_returning_contrib(cm, span));
             }
             if let Some(lk) = lww_key {
-                st.seen.insert(
+                st.insert_seen(
                     lk,
                     RollupSeenRecord {
                         version: in_ver,
@@ -2389,12 +2446,16 @@ impl CompiledRollupView {
                 st.active_group_bytes = st.active_group_bytes.saturating_sub(evicted_bytes);
                 release_tenant_bytes(&self.tenant_group_bytes, evicted_bytes);
                 let new_rf = oldest_ts.saturating_add(self.def.time_bucket_ns);
-                st.retained_from_bucket_ns = Some(
-                    st.retained_from_bucket_ns
-                        .map_or(new_rf, |cur| cur.max(new_rf)),
-                );
-                // Records of the evicted bucket stay until a full run merge reclaims them:
-                // dropping a newer in-memory record here could expose an older run record.
+                let updated_rf = st
+                    .retained_from_bucket_ns
+                    .map_or(new_rf, |cur| cur.max(new_rf));
+                st.retained_from_bucket_ns = Some(updated_rf);
+                // Records of the evicted bucket keep their LWW version metadata until a full run
+                // merge reclaims them, but their large `group_key` and `contribs` payloads can no
+                // longer be retracted from an evicted bucket and are cleared to bound hot memory.
+                if st.hot_seen_bytes >= 1024 * 1024 {
+                    st.clear_evicted_seen_payloads(updated_rf);
+                }
             }
             if oldest_ts == bucket_start_ns {
                 // Late key targeted the oldest bucket while full with multiple buckets:
@@ -2441,7 +2502,7 @@ impl CompiledRollupView {
             },
         );
         if let Some(lk) = lww_key {
-            st.seen.insert(
+            st.insert_seen(
                 lk,
                 RollupSeenRecord {
                     version: in_ver,
@@ -2485,7 +2546,10 @@ impl CompiledRollupView {
         }
         let keys = spans.filter(|s| is_trackable(s)).map(encode_rollup_lww_key);
         match st.seen.lookup(keys).read::<RollupSeenRecord>(kr) {
-            Ok(found) => st.seen.promote(found),
+            Ok(found) => {
+                st.seen.promote(found);
+                st.recompute_hot_seen_bytes();
+            }
             Err(e) => self.mark_records_unreadable(st, &e),
         }
     }
@@ -2516,9 +2580,13 @@ impl CompiledRollupView {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let hot_before = st.seen.hot_len();
+        let hot_bytes_before = st.hot_seen_bytes;
         match prefetched {
             Some((epoch, read)) if epoch == st.seen.epoch() => match read {
-                Ok(found) => st.seen.promote(found),
+                Ok(found) => {
+                    st.seen.promote(found);
+                    st.recompute_hot_seen_bytes();
+                }
                 Err(e) => self.mark_records_unreadable(&mut st, &e),
             },
             // No runs were read, or a save moved records between runs and memory while they
@@ -2530,14 +2598,15 @@ impl CompiledRollupView {
             self.ingest_one_locked(&mut st, sp, &mut scratch);
         }
         // Ask once per threshold crossed, so a failing save is not retried on every batch.
-        // Also request an early spill when active group bytes are high and hot seen records
-        // accumulate, keeping resident key memory bounded.
+        // Trigger spill on both hot record count and hot record bytes (independent of active
+        // group bytes, so rolling small-group views with large keys still spill promptly).
         let hot_after = st.seen.hot_len();
+        let hot_bytes_after = st.hot_seen_bytes;
         let count_crossed = hot_after / ROLLUP_RECORD_SPILL_THRESHOLD
             > hot_before / ROLLUP_RECORD_SPILL_THRESHOLD;
-        let large_key_spill =
-            st.active_group_bytes >= MAX_INLINE_RECORD_BYTES && hot_after / 256 > hot_before / 256;
-        Ok(count_crossed || large_key_spill)
+        let bytes_crossed =
+            hot_bytes_after / MAX_INLINE_RECORD_BYTES > hot_bytes_before / MAX_INLINE_RECORD_BYTES;
+        Ok(count_crossed || bytes_crossed)
     }
 }
 
@@ -2555,7 +2624,7 @@ fn keep_replacement(
     if (replaced_bucket.is_some() || version > 0)
         && let Some(lk) = lww_key
     {
-        st.seen.insert(
+        st.insert_seen(
             lk.clone(),
             RollupSeenRecord::without_contribution(version, false, bucket_start_ns),
         );
@@ -4230,7 +4299,7 @@ impl IncrementalRollupEngine {
                         rec.contribs[slot] = Some(1.0);
                     }
                 }
-                st.seen.insert(lk, rec);
+                st.insert_seen(lk, rec);
                 downgraded += 1;
             }
         }
@@ -4470,6 +4539,7 @@ impl IncrementalRollupEngine {
                 if st.seen.has_runs() || st.seen.hot_len() > 0 {
                     st.seen.discard_runs();
                     st.seen.discard_hot();
+                    st.hot_seen_bytes = 0;
                 }
             } else {
                 // Runs in another directory (a save to a new path) are rewritten into this one.
@@ -4480,6 +4550,7 @@ impl IncrementalRollupEngine {
                     .any(|r| r.path().parent() != Some(runs_dir));
                 if moved
                     || st.seen.hot_len() >= ROLLUP_RECORD_SPILL_THRESHOLD
+                    || st.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
                     || (force_spill && st.seen.hot_len() > 0)
                     || st.seen.needs_reencrypt(keyring)
                 {
@@ -4532,6 +4603,7 @@ impl IncrementalRollupEngine {
                         // Replaced runs stay on disk until a snapshot that no longer lists
                         // them is in place.
                         let _ = st.seen.finish_spill(done);
+                        st.recompute_hot_seen_bytes();
                     }
                     // A merge input run cannot be read. Only this view loses its records: it
                     // refuses reads until it is recreated, the damaged run is never merged
@@ -4541,11 +4613,13 @@ impl IncrementalRollupEngine {
                         view.mark_records_unreadable(&mut st, &e);
                         st.seen.discard_runs();
                         st.seen.discard_hot();
+                        st.hot_seen_bytes = 0;
                     }
                     // The output run cannot be written, for example on a full disk. Every
                     // record stays in memory and a later save retries.
                     Err(e) => {
                         st.seen.abort_spill();
+                        st.recompute_hot_seen_bytes();
                         return Err(e);
                     }
                 }
@@ -4976,6 +5050,7 @@ impl IncrementalRollupEngine {
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
                 st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+                st.recompute_hot_seen_bytes();
             }
 
             // Optional `RLWW03` trailer: real flags and the record runs of each view.
@@ -5049,6 +5124,7 @@ impl IncrementalRollupEngine {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     st.seen = KeyedRecordStore::from_parts(hot, runs, next_seq);
+                    st.recompute_hot_seen_bytes();
                 }
 
                 // Optional `RAGP01` section: the aggregate pages of views whose buckets did
@@ -5626,6 +5702,7 @@ mod record_store_tests {
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
                 st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+                st.recompute_hot_seen_bytes();
             }
         }
 
@@ -7126,15 +7203,15 @@ mod rollup_quota_and_budget_tests {
         assert_eq!(st_small.cardinality_overflow_drops, 0);
 
         // High-width view: 32 distinct 4 KiB attributes (~256 KiB per group).
-        // 500 distinct groups would consume ~128 MiB without a byte budget; the per-view budget
-        // must bound active groups well below 500 and record overflow drops.
+        // 1,200 distinct groups would consume ~300 MiB without a byte budget; the 256 MiB
+        // per-view budget must bound active groups well below 1,200 and record overflow drops.
         let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
             .map(|i| format!("attributes.k{i}"))
             .collect();
         eng.create_view(mk_view_def("tenant_heavy", "v_heavy_0", fields_32.clone()))
             .unwrap();
         let pad = "a".repeat(MAX_DIM_VALUE_BYTES - 16);
-        for i in 1..=500u64 {
+        for i in 1..=1_200u64 {
             let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
                 .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
                 .collect();
@@ -7143,15 +7220,15 @@ mod rollup_quota_and_budget_tests {
         }
         let st0 = eng.view_stats("v_heavy_0", "tenant_heavy").unwrap();
         assert!(
-            st0.cardinality_overflow_drops > 0 && st0.active_groups < 300,
+            st0.cardinality_overflow_drops > 0 && st0.active_groups < 1_100,
             "per-view byte budget must cap large-key groups (got active_groups={}, drops={})",
             st0.active_groups,
             st0.cardinality_overflow_drops
         );
 
-        // Multiple heavy views for the same tenant must share a per-tenant byte budget,
+        // Multiple heavy views for the same tenant must share the 512 MiB per-tenant byte budget,
         // without blocking a separate tenant from creating and populating its own view.
-        for v_idx in 1..=4 {
+        for v_idx in 1..=2 {
             eng.create_view(mk_view_def(
                 "tenant_heavy",
                 &format!("v_heavy_{v_idx}"),
@@ -7159,24 +7236,24 @@ mod rollup_quota_and_budget_tests {
             ))
             .unwrap();
         }
-        for i in 501..=800u64 {
+        for i in 1_201..=2_400u64 {
             let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
                 .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
                 .collect();
             let sp = mk_span_with_attrs("tenant_heavy", i, attrs);
             eng.ingest_span(&sp).unwrap();
         }
-        let total_heavy_groups: usize = (0..=4)
+        let total_heavy_groups: usize = (0..=2)
             .map(|v_idx| {
                 eng.view_stats(&format!("v_heavy_{v_idx}"), "tenant_heavy")
                     .unwrap()
                     .active_groups
             })
             .sum();
-        // With 5 views of 32 MiB each, per-tenant budget (64 MiB) must hold total groups well
-        // below 5 * per_view_groups (~5 * 125 = 625).
+        // With 3 views of 256 MiB each, the 512 MiB per-tenant budget must hold total groups well
+        // below 3 * ~1,000 (~3,000).
         assert!(
-            total_heavy_groups < 350,
+            total_heavy_groups < 2_200,
             "per-tenant byte budget must cap aggregate group memory across views (total_heavy_groups={total_heavy_groups})"
         );
 
@@ -7241,5 +7318,83 @@ mod rollup_quota_and_budget_tests {
         assert_eq!(b_views.len(), 1);
         assert_eq!(b_views[0].name, "v_b_0");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rollup_rolling_buckets_bound_hot_seen_bytes_and_trigger_spill() {
+        let eng = IncrementalRollupEngine::new();
+        let mut def = mk_view_def(
+            "tenant_roll",
+            "v_roll",
+            (0..8).map(|i| format!("attributes.k{i}")).collect(),
+        );
+        def.time_bucket_ns = 1_000_000_000; // 1s rolling buckets
+        def.max_groups_per_view = 2; // tiny active group cap, so active_group_bytes stays small
+        eng.create_view(def).unwrap();
+
+        // Ingest 600 spans across 600 distinct 1s buckets, each with 8 * 4 KiB = 32 KiB group keys.
+        // Without clearing evicted group keys, st.seen would accumulate ~19+ MiB in hot memory
+        // despite active_group_bytes staying tiny (~128 KiB).
+        for i in 1..=600u64 {
+            let mut sp = mk_span_with_attrs(
+                "tenant_roll",
+                i,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("r{i:06}_{k}_{}", "x".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = 1_700_000_000_000_000_000 + i * 1_000_000_000;
+            sp.end_ns = sp.start_ns + 1_000;
+            eng.ingest_span(&sp).unwrap();
+        }
+        let view = eng
+            .registry
+            .read()
+            .unwrap()
+            .views
+            .get(&("tenant_roll".to_string(), "v_roll".to_string()))
+            .cloned()
+            .unwrap();
+        let st = view.state.read().unwrap();
+        assert!(
+            st.active_groups <= 2,
+            "active_groups must respect max_groups_per_view=2, got {}",
+            st.active_groups
+        );
+        assert!(
+            st.hot_seen_bytes < 2 * 1024 * 1024,
+            "evicted rolling buckets must release large group_key payloads from st.seen (got hot_seen_bytes={})",
+            st.hot_seen_bytes
+        );
+        drop(st);
+
+        // Separately verify that a single non-evicted bucket with large keys triggers an early
+        // spill signal once hot_seen_bytes crosses MAX_INLINE_RECORD_BYTES, even when hot_len is
+        // far below ROLLUP_RECORD_SPILL_THRESHOLD (65,536) and active_group_bytes is small.
+        let mut def_single = mk_view_def(
+            "tenant_spill",
+            "v_spill",
+            (0..8).map(|i| format!("attributes.k{i}")).collect(),
+        );
+        def_single.time_bucket_ns = 86_400_000_000_000;
+        def_single.max_groups_per_view = 16;
+        eng.create_view(def_single).unwrap();
+
+        let shared_attrs: Vec<(String, String)> = (0..8)
+            .map(|k| (format!("k{k}"), format!("same_{k}_{}", "y".repeat(3800))))
+            .collect();
+        let mut spill_requested = false;
+        for i in 1..=600u64 {
+            let sp = mk_span_with_attrs("tenant_spill", i, shared_attrs.clone());
+            eng.ingest_span(&sp).unwrap();
+            if eng.record_spill_wanted() {
+                spill_requested = true;
+                break;
+            }
+        }
+        assert!(
+            spill_requested,
+            "hot st.seen bytes crossing MAX_INLINE_RECORD_BYTES must request early spill independent of active_group_bytes"
+        );
     }
 }

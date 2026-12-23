@@ -1372,6 +1372,14 @@ pub(crate) fn extract_multimodal_tenant_tags(
     tags
 }
 
+#[inline]
+fn is_pcm16_codec_alias(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_lowercase().as_str(),
+        "pcm16" | "pcm_s16le" | "s16le" | "l16" | "pcm"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_multimodal_vector_for_dim(
     trace_id: TraceId,
@@ -1388,12 +1396,24 @@ pub(crate) fn insert_multimodal_vector_for_dim(
     {
         return false;
     }
+    if let Some(&prev_dim) = vector_partition_dims.get(&(trace_id, span_id))
+        && prev_dim != emb.len()
+    {
+        vector_partition_dims.remove(&(trace_id, span_id));
+        if let Some(prev_part) = vector_partitions.get_mut(&prev_dim) {
+            let _ = prev_part.remove(trace_id, span_id);
+            if prev_part.is_empty() {
+                vector_partitions.remove(&prev_dim);
+            }
+        }
+    }
     if emb.len() == vector.dim() {
         vector.insert(trace_id, span_id, emb);
         true
     } else if vector_partitions.contains_key(&emb.len())
         || vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
     {
+        let _ = vector.remove(trace_id, span_id);
         let part = vector_partitions.entry(emb.len()).or_insert_with(|| {
             let mut h = HnswIndex::new(emb.len(), DistanceMetric::Cosine);
             h.set_compression_profile(compression_profile);
@@ -1811,6 +1831,9 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
             removed = true;
         }
         if idx.remove_span_vector_identity(tid, sid) {
+            removed = true;
+        }
+        if idx.multimodal_vector_tenants.remove(&(tid, sid)).is_some() {
             removed = true;
         }
     }
@@ -7586,8 +7609,8 @@ impl TrajectDb {
                             fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
                             indexes_dirty = true;
                         }
-                        if let Some(ref emb) = vt.embedding
-                            && insert_multimodal_vector_for_dim(
+                        let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                            insert_multimodal_vector_for_dim(
                                 vt.trace_id,
                                 sid,
                                 emb,
@@ -7596,7 +7619,18 @@ impl TrajectDb {
                                 &mut vector_partition_dims,
                                 config.compression_profile,
                             )
-                        {
+                        });
+                        if indexed_emb {
+                            if vt.span_id.is_some() {
+                                linked_vector_ids.insert((vt.trace_id, sid));
+                            }
+                            indexes_dirty = true;
+                        } else if config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                            let emb = embed_text_sketch(&txt, vector.dim());
+                            vector.insert(vt.trace_id, sid, &emb);
+                            if vt.span_id.is_some() {
+                                linked_vector_ids.insert((vt.trace_id, sid));
+                            }
                             indexes_dirty = true;
                         }
                     }
@@ -20431,8 +20465,8 @@ impl TrajectDb {
         let chunk_index = db.eval_lsm.next_media_chunk_index(track_id)?;
         let ts_ns = track.start_ns.saturating_add(start_ms.saturating_mul(1_000_000));
         let raw_len = raw_bytes.len() as u64;
-        let is_pcm16_audio =
-            track.modality.eq_ignore_ascii_case("AUDIO") && track.codec.eq_ignore_ascii_case("pcm16");
+        let is_pcm16_audio = track.modality.eq_ignore_ascii_case("AUDIO")
+            && is_pcm16_codec_alias(&track.codec);
         let is_visual = track.modality.eq_ignore_ascii_case("VIDEO")
             || track.modality.eq_ignore_ascii_case("SCREEN");
 
@@ -20878,15 +20912,20 @@ impl TrajectDb {
             )));
         }
         let codec_low = track.codec.trim().to_ascii_lowercase();
-        let wav_codec = match codec_low.as_str() {
-            "pcm16" | "pcm_s16le" | "s16le" | "l16" | "pcm" => WavSourceCodec::Pcm16,
-            "mulaw" | "mu-law" | "ulaw" | "u-law" | "pcmu" | "g711_ulaw" => WavSourceCodec::Mulaw,
-            "alaw" | "a-law" | "pcma" | "g711_alaw" => WavSourceCodec::Alaw,
-            _ => {
-                return Err(DbError::InvalidArgument(format!(
-                    "WAV export is not supported for audio codec '{}' on track '{track_id}'; use format=json for raw chunks",
-                    track.codec
-                )));
+        let wav_codec = if is_pcm16_codec_alias(&codec_low) {
+            WavSourceCodec::Pcm16
+        } else {
+            match codec_low.as_str() {
+                "mulaw" | "mu-law" | "ulaw" | "u-law" | "pcmu" | "g711_ulaw" => {
+                    WavSourceCodec::Mulaw
+                }
+                "alaw" | "a-law" | "pcma" | "g711_alaw" => WavSourceCodec::Alaw,
+                _ => {
+                    return Err(DbError::InvalidArgument(format!(
+                        "WAV export is not supported for audio codec '{}' on track '{track_id}'; use format=json for raw chunks",
+                        track.codec
+                    )));
+                }
             }
         };
 
@@ -29297,8 +29336,8 @@ impl TrajectDb {
                                 );
                                 idx_ref.dirty = true;
                             }
-                            if let Some(ref emb) = vt.embedding
-                                && insert_multimodal_vector_for_dim(
+                            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                                insert_multimodal_vector_for_dim(
                                     vt.trace_id,
                                     sid,
                                     emb,
@@ -29307,14 +29346,31 @@ impl TrajectDb {
                                     &mut idx_ref.vector_partition_dims,
                                     profile,
                                 )
-                            {
+                            });
+                            if indexed_emb {
+                                if vt.span_id.is_some() {
+                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                }
+                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                if !tags.is_empty() {
+                                    idx_ref
+                                        .multimodal_vector_tenants
+                                        .insert((vt.trace_id, sid), tags);
+                                }
                                 idx_ref.dirty = true;
-                            }
-                            let tags = extract_multimodal_tenant_tags(&vt.attributes);
-                            if !tags.is_empty() {
-                                idx_ref
-                                    .multimodal_vector_tenants
-                                    .insert((vt.trace_id, sid), tags);
+                            } else if db.config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                                let emb = embed_text_sketch(&txt, idx_ref.vector.dim());
+                                idx_ref.vector.insert(vt.trace_id, sid, &emb);
+                                if vt.span_id.is_some() {
+                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                }
+                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                if !tags.is_empty() {
+                                    idx_ref
+                                        .multimodal_vector_tenants
+                                        .insert((vt.trace_id, sid), tags);
+                                }
+                                idx_ref.dirty = true;
                             }
                         }
                         applied += 1;
@@ -46799,6 +46855,8 @@ fn prune_secondary_indexes_for_erasure(
             idx.vector_partitions.retain(|_, p| !p.is_empty());
             idx.vector_partition_dims
                 .retain(|(tid, _), _| !excluded_traces.contains(tid));
+            idx.multimodal_vector_tenants
+                .retain(|(tid, _), _| !excluded_traces.contains(tid));
             idx.ivf_delta.retain(|packed| {
                 let mut tid = [0u8; 16];
                 tid.copy_from_slice(&packed[0..16]);
@@ -46878,6 +46936,36 @@ fn prune_secondary_indexes_for_erasure(
                     profile,
                     auto_sketch,
                 );
+                for vt in &surviving_voices {
+                    let sid = vt
+                        .span_id
+                        .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                    if excluded_traces.contains(&vt.trace_id)
+                        || removed_pairs.contains(&(vt.trace_id, sid))
+                    {
+                        let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                        if !tags.is_empty() {
+                            idx.multimodal_vector_tenants
+                                .insert((vt.trace_id, sid), tags);
+                        }
+                    }
+                }
+                for (trace_id, track_id, chunk) in &surviving_chunks {
+                    let sid = synthetic_multimodal_span_id(
+                        "chunk",
+                        &format!("{track_id}:{}", chunk.chunk_index),
+                    );
+                    if (excluded_traces.contains(trace_id)
+                        || removed_pairs.contains(&(*trace_id, sid)))
+                        && let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id)
+                    {
+                        let tags = extract_multimodal_tenant_tags(&track.attributes);
+                        if !tags.is_empty() {
+                            idx.multimodal_vector_tenants
+                                .insert((*trace_id, sid), tags);
+                        }
+                    }
+                }
                 db.indexer.fulltext_full.store(
                     idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
                     Ordering::Relaxed,

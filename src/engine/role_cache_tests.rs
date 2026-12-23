@@ -735,3 +735,58 @@ fn policy_index_performs_zero_policy_decodes_per_tenant_query() {
         "warm per-role policy index must perform zero policy decodes across repeated queries"
     );
 }
+
+#[test]
+fn policy_index_tombstone_blocks_older_version_write() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let make_pol = |ver: u64| RlsPolicy {
+        policy_name: "pol_lww".into(),
+        role_name: "role_lww".into(),
+        table_name: "spans".into(),
+        filter_column: "project_id".into(),
+        filter_value: "org-lww".into(),
+        created_ns: ver,
+    };
+
+    // 1. In-memory warm index: write v=100, delete v=200, then apply an older v=150 write.
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.eval_lsm.put_policy(&make_pol(100)).unwrap();
+        // Warm the lazy per-role policy index.
+        assert_eq!(inner.eval_lsm.policies_for_role("role_lww").unwrap().len(), 1);
+        assert!(inner.eval_lsm.has_any_policy().unwrap());
+
+        inner.eval_lsm.delete_policy("pol_lww", 200).unwrap();
+        assert!(inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty());
+        assert!(!inner.eval_lsm.has_policy_for_role("role_lww").unwrap());
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        // Older out-of-order write after tombstone must not resurrect the policy.
+        inner.eval_lsm.put_policy(&make_pol(150)).unwrap();
+        assert!(
+            inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty(),
+            "older write after tombstone must not resurrect policy in memtable"
+        );
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        // 2. Flush tombstone to SST, reload lazy index, and send another older write v=175.
+        inner.eval_lsm.flush().unwrap();
+        inner.eval_lsm.invalidate_inventory_cache();
+        assert!(inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty());
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        inner.eval_lsm.put_policy(&make_pol(175)).unwrap();
+        assert!(
+            inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty(),
+            "older write after flushed SST tombstone must not resurrect policy"
+        );
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        // Positive control: a strictly newer write v=300 restores the policy cleanly.
+        inner.eval_lsm.put_policy(&make_pol(300)).unwrap();
+        assert_eq!(inner.eval_lsm.policies_for_role("role_lww").unwrap().len(), 1);
+        assert!(inner.eval_lsm.has_policy_for_role("role_lww").unwrap());
+        assert!(inner.eval_lsm.has_any_policy().unwrap());
+    }
+}

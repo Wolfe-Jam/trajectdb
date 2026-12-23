@@ -2108,53 +2108,71 @@ pub(crate) fn eval_lsm_policy_decode_count() -> u64 {
 
 #[derive(Default)]
 struct PolicyRoleIndex {
-    /// Lowercase policy name -> `(version_ns, RlsPolicy)`.
-    by_name: HashMap<String, (u64, RlsPolicy)>,
+    /// Lowercase policy name -> `(version_ns, Option<RlsPolicy>)`.
+    /// Tombstones are retained as `None` with their `version_ns` so an older out-of-order
+    /// write arriving after a newer delete never resurrects a deleted policy in memory.
+    by_name: HashMap<String, (u64, Option<RlsPolicy>)>,
     /// Lowercase role name -> lowercase policy names owned by that role.
     by_role: HashMap<String, Vec<String>>,
+    /// Number of live (non-tombstone) policies currently indexed.
+    live_count: usize,
 }
 
 impl PolicyRoleIndex {
     fn upsert(&mut self, key_low: String, version_ns: u64, policy: RlsPolicy) {
-        if let Some((old_ver, old_pol)) = self.by_name.get(&key_low) {
+        if let Some((old_ver, old_pol_opt)) = self.by_name.get(&key_low) {
             if version_ns < *old_ver {
                 return;
             }
-            let old_role = old_pol.role_name.to_ascii_lowercase();
             let new_role = policy.role_name.to_ascii_lowercase();
-            if old_role != new_role {
-                if let Some(list) = self.by_role.get_mut(&old_role) {
-                    list.retain(|k| k != &key_low);
-                    if list.is_empty() {
-                        self.by_role.remove(&old_role);
+            match old_pol_opt {
+                Some(old_pol) => {
+                    let old_role = old_pol.role_name.to_ascii_lowercase();
+                    if old_role != new_role {
+                        if let Some(list) = self.by_role.get_mut(&old_role) {
+                            list.retain(|k| k != &key_low);
+                            if list.is_empty() {
+                                self.by_role.remove(&old_role);
+                            }
+                        }
+                        self.by_role.entry(new_role).or_default().push(key_low.clone());
                     }
                 }
-                self.by_role.entry(new_role).or_default().push(key_low.clone());
+                None => {
+                    self.by_role.entry(new_role).or_default().push(key_low.clone());
+                    self.live_count += 1;
+                }
             }
-            self.by_name.insert(key_low, (version_ns, policy));
+            self.by_name.insert(key_low, (version_ns, Some(policy)));
         } else {
             let role_low = policy.role_name.to_ascii_lowercase();
             self.by_role
                 .entry(role_low)
                 .or_default()
                 .push(key_low.clone());
-            self.by_name.insert(key_low, (version_ns, policy));
+            self.by_name.insert(key_low, (version_ns, Some(policy)));
+            self.live_count += 1;
         }
     }
 
     fn remove(&mut self, key_low: &str, version_ns: u64) {
-        let should_remove = self
-            .by_name
-            .get(key_low)
-            .is_some_and(|(old_ver, _)| version_ns >= *old_ver);
-        if should_remove && let Some((_, old_pol)) = self.by_name.remove(key_low) {
-            let role_low = old_pol.role_name.to_ascii_lowercase();
-            if let Some(list) = self.by_role.get_mut(&role_low) {
-                list.retain(|k| k != key_low);
-                if list.is_empty() {
-                    self.by_role.remove(&role_low);
-                }
+        if let Some((old_ver, old_pol_opt)) = self.by_name.get(key_low) {
+            if version_ns < *old_ver {
+                return;
             }
+            if let Some(old_pol) = old_pol_opt {
+                let role_low = old_pol.role_name.to_ascii_lowercase();
+                if let Some(list) = self.by_role.get_mut(&role_low) {
+                    list.retain(|k| k != key_low);
+                    if list.is_empty() {
+                        self.by_role.remove(&role_low);
+                    }
+                }
+                self.live_count = self.live_count.saturating_sub(1);
+            }
+            self.by_name.insert(key_low.to_string(), (version_ns, None));
+        } else {
+            self.by_name.insert(key_low.to_string(), (version_ns, None));
         }
     }
 
@@ -2164,7 +2182,7 @@ impl PolicyRoleIndex {
         };
         let mut out = Vec::with_capacity(names.len());
         for name in names {
-            if let Some((_, pol)) = self.by_name.get(name) {
+            if let Some((_, Some(pol))) = self.by_name.get(name) {
                 out.push(pol.clone());
             }
         }
@@ -2462,7 +2480,7 @@ impl EvalLsmStore {
     }
 
     #[inline]
-    fn invalidate_inventory_cache(&mut self) {
+    pub(crate) fn invalidate_inventory_cache(&mut self) {
         self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
@@ -6938,10 +6956,11 @@ impl EvalLsmStore {
         let ns_strip = format!("{}:", LsmNamespace::RlsPolicy as u8);
         let mut idx = PolicyRoleIndex::default();
         for (ck, entry) in merged {
+            let key_low = ck.strip_prefix(&ns_strip).unwrap_or(&ck).to_ascii_lowercase();
             if entry.deleted {
+                idx.remove(&key_low, entry.version_ns);
                 continue;
             }
-            let key_low = ck.strip_prefix(&ns_strip).unwrap_or(&ck).to_ascii_lowercase();
             let pol = RlsPolicy::decode_bin(&entry.payload)?;
             POLICY_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
             idx.upsert(key_low, entry.version_ns, pol);
@@ -6967,7 +6986,7 @@ impl EvalLsmStore {
 
     /// O(1) check whether any durable RLS policy exists in the store.
     pub fn has_any_policy(&self) -> Result<bool> {
-        self.with_policy_index(|idx| !idx.by_name.is_empty())
+        self.with_policy_index(|idx| idx.live_count > 0)
     }
 
     pub fn all_policies(&self) -> Result<Vec<RlsPolicy>> {

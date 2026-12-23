@@ -14726,25 +14726,29 @@ fn execute_statement_inner_body(
         }
         Statement::AnalyzeVoice { target_id } => {
             let rep = db.analyze_voice(&target_id)?;
+            let fmt_ms = |v: Option<f64>| {
+                v.map(|x| format!("{x:.1}ms"))
+                    .unwrap_or_else(|| "N/A".into())
+            };
             let summary_txt = format!(
                 "=== TrajectDB Voice Diagnostics: {} ===\n\
                  Turns: {} (user={}, agent={})\n\
-                 Voice-to-Voice Latency: P50={:.1}ms | P95={:.1}ms | Bottleneck={}\n\
-                 Waterfall Avg: VAD/EOU={:.1}ms | STT={:.1}ms | LLM_TTFT={:.1}ms | TTS_TTFB={:.1}ms\n\
+                 Voice-to-Voice Latency: P50={} | P95={} | Bottleneck={}\n\
+                 Waterfall Avg: VAD/EOU={} | STT={} | LLM_TTFT={} | TTS_TTFB={}\n\
                  Barge-Ins: {} (rate={:.1}%, false={}, overlap={}ms, unspoken_tail={} chars)\n\
-                 Dead-Air Max: {}ms | Talk/Listen={:.2}x | ASR Conf={:.2} | Clipping={} | MOS={} | Loss={:.1}%\n\
+                 Dead-Air Max: {}ms | Talk/Listen={:.2}x | ASR Conf={} | Clipping={} | MOS={} | Loss={}\n\
                  Anomalies: {}",
                 rep.target_id,
                 rep.total_turns,
                 rep.user_turns,
                 rep.agent_turns,
-                rep.p50_v2v_ms,
-                rep.p95_v2v_ms,
+                fmt_ms(rep.p50_v2v_ms),
+                fmt_ms(rep.p95_v2v_ms),
                 rep.primary_bottleneck,
-                rep.avg_vad_eou_ms,
-                rep.avg_stt_ms,
-                rep.avg_llm_ttft_ms,
-                rep.avg_tts_ttfb_ms,
+                fmt_ms(rep.avg_vad_eou_ms),
+                fmt_ms(rep.avg_stt_ms),
+                fmt_ms(rep.avg_llm_ttft_ms),
+                fmt_ms(rep.avg_tts_ttfb_ms),
                 rep.barge_in_count,
                 rep.barge_in_rate * 100.0,
                 rep.false_interruption_count,
@@ -14752,12 +14756,16 @@ fn execute_statement_inner_body(
                 rep.total_unspoken_tail_chars,
                 rep.longest_dead_air_ms,
                 rep.talk_to_listen_ratio,
-                rep.avg_asr_confidence,
+                rep.avg_asr_confidence
+                    .map(|c| format!("{c:.2}"))
+                    .unwrap_or_else(|| "N/A".into()),
                 rep.total_clipping_samples,
                 rep.mos_score
                     .map(|m| format!("{m:.2}"))
                     .unwrap_or_else(|| "N/A".into()),
-                rep.packet_loss_pct,
+                rep.packet_loss_pct
+                    .map(|l| format!("{l:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
                 if rep.anomalies.is_empty() {
                     "NONE".to_string()
                 } else {
@@ -14778,8 +14786,12 @@ fn execute_statement_inner_body(
                 ],
                 rows: vec![vec![
                     JsonValue::String(rep.target_id.clone()),
-                    JsonValue::Float(rep.p50_v2v_ms),
-                    JsonValue::Float(rep.p95_v2v_ms),
+                    rep.p50_v2v_ms
+                        .map(JsonValue::Float)
+                        .unwrap_or(JsonValue::Null),
+                    rep.p95_v2v_ms
+                        .map(JsonValue::Float)
+                        .unwrap_or(JsonValue::Null),
                     JsonValue::String(rep.primary_bottleneck.clone()),
                     JsonValue::Int(rep.barge_in_count as i64),
                     JsonValue::Int(rep.total_unspoken_tail_chars as i64),
@@ -44660,10 +44672,16 @@ fn execute_select_leaf_inner(
                     r.insert("llm_model".into(), JsonValue::String(s.llm_model));
                     r.insert("tts_provider".into(), JsonValue::String(s.tts_provider));
                     r.insert("voice_id".into(), JsonValue::String(s.voice_id));
+                    let legacy_voice =
+                        crate::multimodal::voice::legacy_voice_telemetry_defaults_active();
                     r.insert(
                         "language".into(),
                         if s.language.is_empty() {
-                            JsonValue::Null
+                            if legacy_voice {
+                                JsonValue::String("en-US".into())
+                            } else {
+                                JsonValue::Null
+                            }
                         } else {
                             JsonValue::String(s.language)
                         },
@@ -44686,6 +44704,8 @@ fn execute_select_leaf_inner(
                         "packet_loss_pct".into(),
                         if s.packet_loss_pct.is_finite() {
                             JsonValue::Float(s.packet_loss_pct)
+                        } else if legacy_voice {
+                            JsonValue::Float(0.0)
                         } else {
                             JsonValue::Null
                         },
@@ -44694,6 +44714,8 @@ fn execute_select_leaf_inner(
                         "jitter_ms".into(),
                         if s.jitter_ms.is_finite() {
                             JsonValue::Float(s.jitter_ms)
+                        } else if legacy_voice {
+                            JsonValue::Float(0.0)
                         } else {
                             JsonValue::Null
                         },
@@ -44702,6 +44724,8 @@ fn execute_select_leaf_inner(
                         "rtt_ms".into(),
                         if s.rtt_ms.is_finite() {
                             JsonValue::Float(s.rtt_ms)
+                        } else if legacy_voice {
+                            JsonValue::Float(0.0)
                         } else {
                             JsonValue::Null
                         },
@@ -44714,6 +44738,8 @@ fn execute_select_leaf_inner(
                         "snr_db".into(),
                         if s.snr_db.is_finite() {
                             JsonValue::Float(s.snr_db)
+                        } else if legacy_voice {
+                            JsonValue::Float(25.0)
                         } else {
                             JsonValue::Null
                         },
@@ -44721,7 +44747,11 @@ fn execute_select_leaf_inner(
                     r.insert(
                         "hangup_reason".into(),
                         if s.hangup_reason.is_empty() {
-                            JsonValue::Null
+                            if legacy_voice {
+                                JsonValue::String("completed".into())
+                            } else {
+                                JsonValue::Null
+                            }
                         } else {
                             JsonValue::String(s.hangup_reason)
                         },
@@ -44775,6 +44805,8 @@ fn execute_select_leaf_inner(
             let rows = turns
                 .into_iter()
                 .map(|t| {
+                    let legacy_voice =
+                        crate::multimodal::voice::legacy_voice_telemetry_defaults_active();
                     let unspoken = t.unspoken_tail_chars() as i64;
                     let wcnt = t.words.len() as i64;
                     let vad_eou = t.known_vad_eou_ms();
@@ -44783,6 +44815,15 @@ fn execute_select_leaf_inner(
                     let tts_ttfb = t.known_tts_ttfb_ms();
                     let v2v_lat = t.known_v2v_latency_ms();
                     let asr_conf = t.known_asr_confidence();
+                    let stage_val = |v: Option<f64>| {
+                        v.map(JsonValue::Float).unwrap_or_else(|| {
+                            if legacy_voice {
+                                JsonValue::Float(0.0)
+                            } else {
+                                JsonValue::Null
+                            }
+                        })
+                    };
                     let mut r = BTreeMap::new();
                     r.insert("turn_id".into(), JsonValue::String(t.turn_id));
                     r.insert("session_id".into(), JsonValue::String(t.session_id));
@@ -44797,7 +44838,15 @@ fn execute_select_leaf_inner(
                     r.insert("turn_index".into(), JsonValue::Int(t.turn_index as i64));
                     r.insert(
                         "speaker".into(),
-                        JsonValue::String(t.speaker.as_str().into()),
+                        JsonValue::String(
+                            if legacy_voice
+                                && t.speaker == crate::multimodal::voice::VoiceSpeaker::Unknown
+                            {
+                                "AGENT".into()
+                            } else {
+                                t.speaker.as_str().into()
+                            },
+                        ),
                     );
                     r.insert(
                         "speech_start_ns".into(),
@@ -44807,26 +44856,11 @@ fn execute_select_leaf_inner(
                         "speech_end_ns".into(),
                         JsonValue::Int(t.speech_end_ns as i64),
                     );
-                    r.insert(
-                        "vad_eou_ms".into(),
-                        vad_eou.map(JsonValue::Float).unwrap_or(JsonValue::Null),
-                    );
-                    r.insert(
-                        "stt_latency_ms".into(),
-                        stt_lat.map(JsonValue::Float).unwrap_or(JsonValue::Null),
-                    );
-                    r.insert(
-                        "llm_ttft_ms".into(),
-                        llm_ttft.map(JsonValue::Float).unwrap_or(JsonValue::Null),
-                    );
-                    r.insert(
-                        "tts_ttfb_ms".into(),
-                        tts_ttfb.map(JsonValue::Float).unwrap_or(JsonValue::Null),
-                    );
-                    r.insert(
-                        "v2v_latency_ms".into(),
-                        v2v_lat.map(JsonValue::Float).unwrap_or(JsonValue::Null),
-                    );
+                    r.insert("vad_eou_ms".into(), stage_val(vad_eou));
+                    r.insert("stt_latency_ms".into(), stage_val(stt_lat));
+                    r.insert("llm_ttft_ms".into(), stage_val(llm_ttft));
+                    r.insert("tts_ttfb_ms".into(), stage_val(tts_ttfb));
+                    r.insert("v2v_latency_ms".into(), stage_val(v2v_lat));
                     r.insert("duration_ms".into(), JsonValue::Float(t.duration_ms));
                     r.insert("interrupted".into(), JsonValue::Bool(t.interrupted));
                     r.insert(
@@ -44839,7 +44873,13 @@ fn execute_select_leaf_inner(
                     r.insert("generated_text".into(), JsonValue::String(t.generated_text));
                     r.insert(
                         "asr_confidence".into(),
-                        asr_conf.map(JsonValue::Float).unwrap_or(JsonValue::Null),
+                        asr_conf.map(JsonValue::Float).unwrap_or_else(|| {
+                            if legacy_voice {
+                                JsonValue::Float(1.0)
+                            } else {
+                                JsonValue::Null
+                            }
+                        }),
                     );
                     r.insert(
                         "wer_estimate".into(),
@@ -44848,7 +44888,11 @@ fn execute_select_leaf_inner(
                     r.insert(
                         "emotion".into(),
                         if t.emotion.is_empty() {
-                            JsonValue::Null
+                            if legacy_voice {
+                                JsonValue::String("neutral".into())
+                            } else {
+                                JsonValue::Null
+                            }
                         } else {
                             JsonValue::String(t.emotion)
                         },
@@ -129809,14 +129853,15 @@ fn try_execute_cbo_hybrid_search(
     let mut final_rows: Vec<RowMap> = Vec::new();
     let mut rrf_score_map: HashMap<(String, String), f64> = HashMap::new();
     let mut bm25_score_map: HashMap<(String, String), f64> = HashMap::new();
+    let mut cbo_extra_json: Option<JsonValue> = None;
 
     let run_prefilter_rank = |allowed_map: HashMap<(TraceId, SpanId), (Span, RowMap)>,
                               uncovered_ids: &HashSet<(TraceId, SpanId)>,
                               rrf_out: &mut HashMap<(String, String), f64>,
                               bm25_out: &mut HashMap<(String, String), f64>|
-     -> Result<Vec<RowMap>> {
+     -> Result<(Vec<RowMap>, Option<JsonValue>)> {
         if allowed_map.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let allowed_ids_bytes = allowed_map.len().saturating_mul(64);
         qctx.reserve_memory(allowed_ids_bytes)?;
@@ -129906,6 +129951,7 @@ fn try_execute_cbo_hybrid_search(
 
         // 2. Vector leg
         let mut vec_hits: Vec<(TraceId, SpanId, f32)> = Vec::new();
+        let mut prefilter_extra_json: Option<JsonValue> = None;
         if let (Some(qvec), Some(metric)) = (&spec.query_vector, spec.vector_metric) {
             if let Some(ivf) = ivf_usable(qvec, metric)
                 && !lww_dedup
@@ -130004,12 +130050,14 @@ fn try_execute_cbo_hybrid_search(
             // Reject wrong-width ranking queries when visible rows have stored embeddings but
             // none match the query width, computing available dimensions strictly from visible rows.
             let mut visible_matched_w = 0usize;
+            let mut visible_mismatched_rows = 0usize;
             let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
             for (sp, _) in allowed_map.values() {
                 if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
                     if emb.len() == qvec.len() {
                         visible_matched_w += 1;
                     } else {
+                        visible_mismatched_rows += 1;
                         visible_mismatched_dims.insert(emb.len());
                     }
                 }
@@ -130025,6 +130073,29 @@ fn try_execute_cbo_hybrid_search(
                     qvec.len(),
                     dims_list.join(", ")
                 )));
+            }
+            if visible_matched_w > 0 && visible_mismatched_rows > 0 {
+                let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
+                let mut meta = std::collections::BTreeMap::new();
+                meta.insert(
+                    "vector_leg_matched_rows".into(),
+                    JsonValue::Int(visible_matched_w as i64),
+                );
+                meta.insert(
+                    "vector_leg_total_rows".into(),
+                    JsonValue::Int(total_with_vec as i64),
+                );
+                meta.insert(
+                    "vector_leg_mismatched_rows".into(),
+                    JsonValue::Int(visible_mismatched_rows as i64),
+                );
+                meta.insert(
+                    "vector_leg_coverage".into(),
+                    JsonValue::String(format!(
+                        "vector leg covered {visible_matched_w} of {total_with_vec} rows"
+                    )),
+                );
+                prefilter_extra_json = Some(JsonValue::Object(meta));
             }
         }
 
@@ -130124,8 +130195,15 @@ fn try_execute_cbo_hybrid_search(
             }
         }
         qctx.release_memory(allowed_ids_bytes.saturating_add(hits_bytes));
-        Ok(rows_out)
+        Ok((rows_out, prefilter_extra_json))
     };
+
+    let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
+        indexes_arc.read().ok().is_some_and(|idx| {
+            idx.vector_partitions.keys().any(|&d| d != qv.len())
+                || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+        })
+    });
 
     // Disable IndexFirst (fall back to prefilter scan) when:
     // - `needed_k > DEFAULT_HYBRID_MAX_OVERFETCH` (fixes `OFFSET >= 8192`)
@@ -130134,7 +130212,9 @@ fn try_execute_cbo_hybrid_search(
     // - RLS / non-admin caller has a BM25 leg (prevents cross-tenant IDF side-channel & starvation!)
     // - In-memory FullTextIndex is incomplete (`!ft_is_complete`: capped > 250k, field truncated > 2 KiB,
     //   multi-message span, or doc_count != corpus_rows — `TRA-11`)!
+    // - Mixed vector widths are present so exact `vector_leg_coverage` metadata is computed!
     let use_index_first = !hp.push_prefilter
+        && !has_other_vector_widths
         && !matches!(hp.strategy, HybridSearchStrategy::FullScanFallback)
         && needed_k <= DEFAULT_HYBRID_MAX_OVERFETCH
         && !lww_dedup
@@ -130536,12 +130616,14 @@ fn try_execute_cbo_hybrid_search(
             }
         } else {
             let (allowed_map, uncovered_ids) = run_prefilter_scan(ctx)?;
-            final_rows = run_prefilter_rank(
+            let (ranked_rows, ranked_extra) = run_prefilter_rank(
                 allowed_map,
                 &uncovered_ids,
                 &mut rrf_score_map,
                 &mut bm25_score_map,
             )?;
+            final_rows = ranked_rows;
+            cbo_extra_json = ranked_extra;
         }
     }
 
@@ -130597,7 +130679,7 @@ fn try_execute_cbo_hybrid_search(
         segments_scanned: segs_scanned,
         segments_pruned: total_segs.saturating_sub(segs_scanned),
         text_output: None,
-        extra_json: None,
+        extra_json: cbo_extra_json,
     })))
 }
 
