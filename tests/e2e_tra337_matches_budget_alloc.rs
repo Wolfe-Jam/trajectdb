@@ -216,3 +216,75 @@ fn matches_complete_index_dedups_and_bounds_repeated_and_many_operands() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn exact_bm25_prefix_scan_enforces_query_memory_budget() {
+    let root = std::env::temp_dir().join(format!(
+        "bm25_prefix_budget_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let n_spans = 3_000usize;
+    {
+        let db = TrajectDb::open(base_cfg(&root)).unwrap();
+        let letters = b"abcdefghijklmnopqrstuvwxyz";
+        let spans: Vec<Span> = (0..n_spans)
+            .map(|n| {
+                let mut text = String::with_capacity(1024);
+                for w in 0..100usize {
+                    let ch = letters[w % letters.len()] as char;
+                    text.push(ch);
+                    text.push_str(&format!("tok_{n}_{w} "));
+                }
+                Span {
+                    trace_id: TraceId(((n + 1) as u128).to_be_bytes()),
+                    span_id: SpanId(((n + 1) as u64).to_be_bytes()),
+                    name: "bm25_pfx".into(),
+                    start_ns: 1_760_000_000_000_000_000 + n as u64,
+                    end_ns: 1_760_000_000_000_001_000 + n as u64,
+                    output_text: text,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+    }
+
+    let query = "SELECT span_id FROM spans ORDER BY BM25_SCORE('a* b* c* d* e* f* g* h* i* j* k* l* m* n* o* p* q* r* s* t* u* v* w* x* y* z*') DESC LIMIT 10";
+
+    // Reopen with tight 2 MiB budget so in-memory index is incomplete and exact BM25 scan runs.
+    let tight_budget = 2 << 20;
+    let mut cfg = base_cfg(&root);
+    cfg.max_query_memory_bytes = tight_budget;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let base = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let res = db.query(query);
+    let peak_growth = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    match res {
+        Ok(r) => {
+            assert_eq!(r.rows.len(), 10);
+            assert!(
+                peak_growth <= tight_budget * 2,
+                "exact BM25 prefix scan succeeded while exceeding budget: peak_growth={peak_growth} B vs budget={tight_budget} B"
+            );
+        }
+        Err(err) => {
+            assert!(
+                err.to_string().contains("max_query_memory_bytes budget"),
+                "expected max_query_memory_bytes budget error, got: {err}"
+            );
+        }
+    }
+    drop(db);
+
+    // Positive control: with a generous budget (128 MiB), the same query succeeds and returns 10 rows.
+    let mut cfg_ok = base_cfg(&root);
+    cfg_ok.max_query_memory_bytes = 128 << 20;
+    let db_ok = TrajectDb::open(cfg_ok).unwrap();
+    let ok_res = db_ok.query(query).expect("generous budget must succeed");
+    assert_eq!(ok_res.rows.len(), 10);
+
+    drop(db_ok);
+    let _ = fs::remove_dir_all(&root);
+}

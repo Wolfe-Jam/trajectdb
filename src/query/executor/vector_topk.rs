@@ -978,10 +978,21 @@ impl Snapshot {
                     ok
                 };
                 if visible {
-                    let old = acc.prefix_dfs.len();
-                    accumulate(p, acc, &sp);
-                    acc.matches.clear();
-                    qctx.reserve_memory((acc.prefix_dfs.len() - old) * 96)?;
+                    let retained = if let Some(col) = &column {
+                        let text = span_bm25_column_text(&sp, col, extensions);
+                        p.accumulate_document_stats(acc, &[text.as_ref()], &[])
+                    } else {
+                        accumulate_span_bm25_stats(
+                            p,
+                            acc,
+                            &sp,
+                            linked_map.get(&(sp.trace_id, sp.span_id)),
+                            &mut Vec::new(),
+                        )
+                    };
+                    if retained > 0 {
+                        qctx.reserve_memory(retained)?;
+                    }
                 }
                 qctx.release_memory(bytes);
                 Ok(())

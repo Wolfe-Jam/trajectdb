@@ -2182,7 +2182,8 @@ impl ParsedBm25Query {
     }
 
     /// Stream one hydrated document into `accum`, computing exact `dl`, exact corpus `df` counts,
-    /// and exact per-document term frequencies.
+    /// and exact per-document term frequencies. Returns the newly retained heap bytes added to
+    /// `accum` (`prefix_dfs` keys and any appended [`ExactBm25DocMatch`]).
     pub fn accumulate_document(
         &self,
         accum: &mut ExactBm25PartitionAccum,
@@ -2191,25 +2192,128 @@ impl ParsedBm25Query {
         text_chunks: &[&str],
         json_paths: &[(String, String)],
         record_tfs_for_bm25: bool,
-    ) {
-        let n_pos = self.unique_pos_terms.len();
-        let n_jp = self.exact_jps.len();
-        let mut stack_pos = [0u32; 16];
-        let mut heap_pos: Vec<u32> = if n_pos > 16 { vec![0; n_pos] } else { Vec::new() };
-        let pos_counts: &mut [u32] = if n_pos > 16 {
-            &mut heap_pos
-        } else {
-            &mut stack_pos[..n_pos]
-        };
+    ) -> usize {
+        self.accumulate_document_inner(
+            accum,
+            trace_id,
+            span_id,
+            text_chunks,
+            json_paths,
+            record_tfs_for_bm25,
+            true,
+        )
+    }
 
-        let mut stack_jp = [0u32; 8];
-        let mut heap_jp: Vec<u32> = if n_jp > 8 { vec![0; n_jp] } else { Vec::new() };
-        let jp_counts: &mut [u32] = if n_jp > 8 {
-            &mut heap_jp
-        } else {
-            &mut stack_jp[..n_jp]
-        };
+    /// Pass-1 corpus-statistics-only variant of [`Self::accumulate_document`]: updates
+    /// `doc_count`, `total_tokens`, `pos_dfs`, `jp_dfs`, and `prefix_dfs` without retaining
+    /// per-document match vectors. Returns newly retained heap bytes added to `accum.prefix_dfs`.
+    pub(crate) fn accumulate_document_stats(
+        &self,
+        accum: &mut ExactBm25PartitionAccum,
+        text_chunks: &[&str],
+        json_paths: &[(String, String)],
+    ) -> usize {
+        self.accumulate_document_inner(
+            accum,
+            TraceId::ZERO,
+            SpanId::ZERO,
+            text_chunks,
+            json_paths,
+            true,
+            false,
+        )
+    }
 
+    /// Merge partition-level corpus statistics (`doc_count`, `total_tokens`, `pos_dfs`, `jp_dfs`,
+    /// `prefix_dfs`) for two-pass BM25 scoring.
+    pub(crate) fn merge_stats(
+        &self,
+        parts: Vec<ExactBm25PartitionAccum>,
+    ) -> ExactBm25PartitionAccum {
+        let mut merged = self.new_accum();
+        for p in parts {
+            merged.doc_count = merged.doc_count.saturating_add(p.doc_count);
+            merged.total_tokens = merged.total_tokens.saturating_add(p.total_tokens);
+            for (dst, src) in merged.pos_dfs.iter_mut().zip(p.pos_dfs) {
+                *dst = dst.saturating_add(src);
+            }
+            for (dst, src) in merged.jp_dfs.iter_mut().zip(p.jp_dfs) {
+                *dst = dst.saturating_add(src);
+            }
+            for (k, v) in p.prefix_dfs {
+                *merged.prefix_dfs.entry(k).or_insert(0) += v;
+            }
+        }
+        merged
+    }
+
+    /// Stream one hydrated document against precomputed corpus statistics `corpus` and return its
+    /// exact Okapi BM25 score if it matches, without retaining any match state across documents.
+    pub(crate) fn score_document_against_stats(
+        &self,
+        corpus: &ExactBm25PartitionAccum,
+        text_chunks: &[&str],
+        json_paths: &[(String, String)],
+    ) -> Option<f64> {
+        if corpus.doc_count == 0 || self.is_empty() {
+            return None;
+        }
+        let (dl, any_hit, excluded, all_jps_matched, pos_counts, jp_counts, prefix_map) =
+            self.scan_document_counts(text_chunks, json_paths);
+        if !(any_hit && !excluded && all_jps_matched) {
+            return None;
+        }
+        let n = corpus.doc_count as f64;
+        let avgdl = (corpus.total_tokens as f64 / n).max(1.0);
+        let norm = 1.2 * (0.25 + 0.75 * dl as f64 / avgdl);
+        let term_score = |df_u: u64, tf: u32| -> f64 {
+            if df_u == 0 || tf == 0 {
+                return 0.0;
+            }
+            let df = df_u as f64;
+            let idf = (((n - df + 0.5) / (df + 0.5)) + 1.0)
+                .max(1e-12)
+                .ln()
+                .max(0.0);
+            let tf_f = tf as f64;
+            idf * (tf_f * 2.2) / (tf_f + norm)
+        };
+        let mut sum = 0.0f64;
+        for (i, &tf) in pos_counts.iter().enumerate() {
+            if tf > 0 {
+                sum += term_score(corpus.pos_dfs[i], tf) * self.unique_pos_terms[i].1 as f64;
+            }
+        }
+        for (j, &tf) in jp_counts.iter().enumerate() {
+            if tf > 0 {
+                sum += term_score(corpus.jp_dfs[j], tf) * 1.5 * self.exact_jps[j].2 as f64;
+            }
+        }
+        for (term, tf) in prefix_map {
+            if let Some(&df_u) = corpus.prefix_dfs.get(&term)
+                && df_u > 0
+            {
+                let weight = self
+                    .prefixes
+                    .iter()
+                    .filter(|s| term.starts_with(s.as_str()))
+                    .count() as f64;
+                if weight > 0.0 {
+                    sum += term_score(df_u, tf) * weight;
+                }
+            }
+        }
+        sum.is_finite().then_some(sum)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn scan_document_counts(
+        &self,
+        text_chunks: &[&str],
+        json_paths: &[(String, String)],
+    ) -> (u32, bool, bool, bool, Vec<u32>, Vec<u32>, HashMap<String, u32>) {
+        let mut pos_counts: Vec<u32> = vec![0; self.unique_pos_terms.len()];
+        let mut jp_counts: Vec<u32> = vec![0; self.exact_jps.len()];
         let mut prefix_map: HashMap<String, u32> = HashMap::new();
         let mut neg_group_seen: Vec<Vec<bool>> = self
             .neg_groups
@@ -2281,7 +2385,7 @@ impl ParsedBm25Query {
                 total_len = total_len.saturating_add(1);
                 check_token(
                     tok,
-                    pos_counts,
+                    &mut pos_counts,
                     &mut prefix_map,
                     &mut neg_group_seen,
                     &mut neg_pfx_seen,
@@ -2313,7 +2417,7 @@ impl ParsedBm25Query {
                 total_len = total_len.saturating_add(1);
                 check_token(
                     tok,
-                    pos_counts,
+                    &mut pos_counts,
                     &mut prefix_map,
                     &mut neg_group_seen,
                     &mut neg_pfx_seen,
@@ -2323,7 +2427,7 @@ impl ParsedBm25Query {
                     let field_tok = format!("jp:{p_lower}:{tok}");
                     check_token(
                         &field_tok,
-                        pos_counts,
+                        &mut pos_counts,
                         &mut prefix_map,
                         &mut neg_group_seen,
                         &mut neg_pfx_seen,
@@ -2341,25 +2445,9 @@ impl ParsedBm25Query {
         }
 
         let dl = total_len.max(1);
-        accum.doc_count = accum.doc_count.saturating_add(1);
-        accum.total_tokens = accum.total_tokens.saturating_add(dl as u64);
-
-        let mut any_hit = false;
-        for (idx, &tf) in pos_counts.iter().enumerate() {
-            if tf > 0 {
-                accum.pos_dfs[idx] = accum.pos_dfs[idx].saturating_add(1);
-                any_hit = true;
-            }
-        }
-        let mut all_jps_matched = true;
-        for (jidx, &tf) in jp_counts.iter().enumerate() {
-            if tf > 0 {
-                accum.jp_dfs[jidx] = accum.jp_dfs[jidx].saturating_add(1);
-                any_hit = true;
-            } else {
-                all_jps_matched = false;
-            }
-        }
+        let any_pos = pos_counts.iter().any(|&tf| tf > 0);
+        let any_jp = jp_counts.iter().any(|&tf| tf > 0);
+        let mut all_jps_matched = jp_counts.iter().all(|&tf| tf > 0);
         if !self.compound_prefixes.is_empty() {
             for (req_idxs, pfx) in &self.compound_prefixes {
                 let lead_ok = req_idxs.iter().all(|&i| pos_counts[i] > 0);
@@ -2369,20 +2457,59 @@ impl ParsedBm25Query {
                 }
             }
         }
-        if !prefix_map.is_empty() {
-            any_hit = true;
-            if record_tfs_for_bm25 {
-                for term in prefix_map.keys() {
-                    if let Some(c) = accum.prefix_dfs.get_mut(term) {
-                        *c = c.saturating_add(1);
-                    } else {
-                        accum.prefix_dfs.insert(term.clone(), 1);
-                    }
+        let any_hit = any_pos || any_jp || !prefix_map.is_empty();
+        (
+            dl,
+            any_hit,
+            excluded,
+            all_jps_matched,
+            pos_counts,
+            jp_counts,
+            prefix_map,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_document_inner(
+        &self,
+        accum: &mut ExactBm25PartitionAccum,
+        trace_id: TraceId,
+        span_id: SpanId,
+        text_chunks: &[&str],
+        json_paths: &[(String, String)],
+        record_tfs_for_bm25: bool,
+        record_matches: bool,
+    ) -> usize {
+        let (dl, any_hit, excluded, all_jps_matched, pos_counts, jp_counts, prefix_map) =
+            self.scan_document_counts(text_chunks, json_paths);
+
+        accum.doc_count = accum.doc_count.saturating_add(1);
+        accum.total_tokens = accum.total_tokens.saturating_add(dl as u64);
+
+        for (idx, &tf) in pos_counts.iter().enumerate() {
+            if tf > 0 {
+                accum.pos_dfs[idx] = accum.pos_dfs[idx].saturating_add(1);
+            }
+        }
+        for (jidx, &tf) in jp_counts.iter().enumerate() {
+            if tf > 0 {
+                accum.jp_dfs[jidx] = accum.jp_dfs[jidx].saturating_add(1);
+            }
+        }
+
+        let mut retained_bytes = 0usize;
+        if !prefix_map.is_empty() && record_tfs_for_bm25 {
+            for term in prefix_map.keys() {
+                if let Some(c) = accum.prefix_dfs.get_mut(term) {
+                    *c = c.saturating_add(1);
+                } else {
+                    retained_bytes = retained_bytes.saturating_add(64usize.saturating_add(term.len()));
+                    accum.prefix_dfs.insert(term.clone(), 1);
                 }
             }
         }
 
-        if any_hit && !excluded && all_jps_matched {
+        if record_matches && any_hit && !excluded && all_jps_matched {
             if record_tfs_for_bm25 {
                 let pos_tfs: Vec<(usize, u32)> = pos_counts
                     .iter()
@@ -2395,6 +2522,28 @@ impl ParsedBm25Query {
                     .filter_map(|(i, &c)| (c > 0).then_some((i, c)))
                     .collect();
                 let prefix_tfs: Vec<(String, u32)> = prefix_map.into_iter().collect();
+                let prefix_str_bytes: usize = prefix_tfs
+                    .iter()
+                    .map(|(s, _)| s.capacity())
+                    .fold(0usize, usize::saturating_add);
+                retained_bytes = retained_bytes
+                    .saturating_add(std::mem::size_of::<ExactBm25DocMatch>())
+                    .saturating_add(
+                        pos_tfs
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(usize, u32)>()),
+                    )
+                    .saturating_add(
+                        jp_tfs
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(usize, u32)>()),
+                    )
+                    .saturating_add(
+                        prefix_tfs
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(String, u32)>()),
+                    )
+                    .saturating_add(prefix_str_bytes);
                 accum.matches.push(ExactBm25DocMatch {
                     trace_id,
                     span_id,
@@ -2404,6 +2553,8 @@ impl ParsedBm25Query {
                     prefix_tfs,
                 });
             } else {
+                retained_bytes =
+                    retained_bytes.saturating_add(std::mem::size_of::<ExactBm25DocMatch>());
                 accum.matches.push(ExactBm25DocMatch {
                     trace_id,
                     span_id,
@@ -2414,6 +2565,7 @@ impl ParsedBm25Query {
                 });
             }
         }
+        retained_bytes
     }
 
     /// Score one streamed match using the first pass's visible-corpus statistics.
@@ -2426,6 +2578,9 @@ impl ParsedBm25Query {
         let avgdl = (corpus.total_tokens as f64 / n).max(1.0);
         let norm = 1.2 * (0.25 + 0.75 * doc.dl as f64 / avgdl);
         let score = |df: u64, tf: u32| {
+            if df == 0 || tf == 0 {
+                return 0.0;
+            }
             let df = df as f64;
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).max(1e-12).ln().max(0.0);
             idf * (tf as f64 * 2.2) / (tf as f64 + norm)
