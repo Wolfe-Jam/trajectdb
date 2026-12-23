@@ -275,35 +275,77 @@ pub fn resolve_snapshot_from_metadata(
             Ok(Some(build_resolved(snap, Some(name.clone()), Some(ref_type))?))
         }
         IcebergReadTarget::TimestampMs(target_ts_ms) => {
-            // Walk snapshot-log first (canonical main history timeline), falling back to snapshots array.
-            let mut best: Option<(i64, usize, &JsonValue)> = None;
-            if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array()) {
+            // Walk snapshot-log first (canonical main history timeline). Pick the last log entry
+            // at or before `target_ts_ms` BEFORE checking `snapshots` so an expired snapshot in
+            // that window returns NotFound rather than silently falling back to an older snapshot.
+            if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array())
+                && !log.is_empty()
+            {
+                let mut best_entry: Option<(i64, usize, i64)> = None;
                 for (ord, entry) in log.iter().enumerate() {
                     let ts = entry.get("timestamp-ms").and_then(|v| v.as_i64());
                     let sid = entry.get("snapshot-id").and_then(|v| v.as_i64());
                     if let (Some(ts), Some(sid)) = (ts, sid)
                         && ts <= *target_ts_ms
-                        && let Some(snap) = snapshots
-                            .iter()
-                            .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
-                        && best
+                        && best_entry
                             .as_ref()
                             .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
                     {
-                        best = Some((ts, ord, snap));
+                        best_entry = Some((ts, ord, sid));
                     }
                 }
+                let Some((_, _, sid)) = best_entry else {
+                    return Err(DbError::NotFound(format!(
+                        "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
+                    )));
+                };
+                let snap = snapshots
+                    .iter()
+                    .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!(
+                            "Iceberg snapshot {sid} at or before timestamp {target_ts_ms} ms is no longer available"
+                        ))
+                    })?;
+                return Ok(Some(build_resolved(snap, None, None)?));
             }
-            if best.is_none() {
-                for (ord, snap) in snapshots.iter().enumerate() {
-                    if let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
-                        && ts <= *target_ts_ms
-                        && best
-                            .as_ref()
-                            .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
-                    {
-                        best = Some((ts, ord, snap));
-                    }
+            // Only when `snapshot-log` is absent or empty, fall back to `snapshots` restricted
+            // strictly to `main`'s ancestor chain (never snapshots from another branch).
+            let main_head = metadata
+                .get("refs")
+                .and_then(|r| r.get("main"))
+                .and_then(|m| m.get("snapshot-id"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    metadata
+                        .get("current-snapshot-id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id > 0)
+                });
+            let mut main_ancestors: HashSet<i64> = HashSet::new();
+            let mut cur_opt = main_head;
+            while let Some(cur_id) = cur_opt {
+                if !main_ancestors.insert(cur_id) {
+                    break;
+                }
+                cur_opt = snapshots
+                    .iter()
+                    .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(cur_id))
+                    .and_then(|s| s.get("parent-snapshot-id"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&pid| pid > 0);
+            }
+            let mut best: Option<(i64, usize, &JsonValue)> = None;
+            for (ord, snap) in snapshots.iter().enumerate() {
+                if let Some(sid) = snap.get("snapshot-id").and_then(|v| v.as_i64())
+                    && main_ancestors.contains(&sid)
+                    && let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
+                    && ts <= *target_ts_ms
+                    && best
+                        .as_ref()
+                        .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                {
+                    best = Some((ts, ord, snap));
                 }
             }
             let Some((_, _, snap)) = best else {
@@ -3902,7 +3944,27 @@ impl IcebergRestCatalog {
                             .and_then(|v| v.as_i64())
                             .is_none_or(|id| !to_remove.contains(&id))
                     });
+                    let live_ids: HashSet<i64> = snapshots
+                        .iter()
+                        .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
+                        .collect();
                     updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
+                    if let Some(log) = updated_meta
+                        .get("snapshot-log")
+                        .and_then(|v| v.as_array())
+                        .map(<[JsonValue]>::to_vec)
+                    {
+                        let last_missing = log.iter().rposition(|entry| {
+                            entry
+                                .get("snapshot-id")
+                                .and_then(|v| v.as_i64())
+                                .is_some_and(|sid| !live_ids.contains(&sid))
+                        });
+                        if let Some(cut) = last_missing {
+                            let trimmed = log.into_iter().skip(cut + 1).collect();
+                            updated_meta.insert("snapshot-log".into(), JsonValue::Array(trimmed));
+                        }
+                    }
                 }
                 "set-statistics" | "add-statistics" => {
                     if let Some(stats_val) = u.get("statistics") {
