@@ -171,6 +171,11 @@ pub fn resolve_snapshot_from_metadata(
         .and_then(|v| v.as_array())
         .unwrap_or(&[]);
 
+    let current_schema_id = metadata
+        .get("current-schema-id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+
     let build_resolved = |snap: &JsonValue,
                           ref_name: Option<String>,
                           ref_type: Option<String>|
@@ -195,7 +200,11 @@ pub fn resolve_snapshot_from_metadata(
                 DbError::Corruption("Iceberg snapshot missing 'manifest-list' path".into())
             })?
             .to_string();
-        let schema_id = snap.get("schema-id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let schema_id = snap
+            .get("schema-id")
+            .and_then(|v| v.as_i64())
+            .map(|id| id as i32)
+            .unwrap_or(current_schema_id);
         Ok(IcebergResolvedSnapshot {
             snapshot_id,
             sequence_number,
@@ -7825,6 +7834,36 @@ impl IcebergSource {
     }
 }
 
+/// Select the schema id to apply for an Iceberg read target.
+///
+/// Current table reads (`Current`) and mutable branch refs read using the table's
+/// `current-schema-id` (`None`), while historical reads (`SnapshotId`, `TimestampMs`,
+/// and immutable tag refs) use the snapshot's schema id (which falls back to
+/// `current-schema-id` when the snapshot omits `schema-id`).
+pub(crate) fn target_iceberg_schema_id(
+    target: &IcebergReadTarget,
+    resolved_snap: Option<&IcebergResolvedSnapshot>,
+) -> Option<i32> {
+    let snap = resolved_snap?;
+    match target {
+        IcebergReadTarget::Current => None,
+        IcebergReadTarget::RefName(_) => {
+            if snap
+                .ref_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("tag"))
+            {
+                Some(snap.schema_id)
+            } else {
+                None
+            }
+        }
+        IcebergReadTarget::SnapshotId(_) | IcebergReadTarget::TimestampMs(_) => {
+            Some(snap.schema_id)
+        }
+    }
+}
+
 fn extract_iceberg_schema_fields(
     metadata: &JsonValue,
     explicit_schema_id: Option<i32>,
@@ -7837,13 +7876,14 @@ fn extract_iceberg_schema_fields(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0)
         });
-    let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) else {
-        return Vec::new();
+    let chosen = if let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) {
+        schemas
+            .iter()
+            .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
+            .or_else(|| schemas.first())
+    } else {
+        metadata.get("schema")
     };
-    let chosen = schemas
-        .iter()
-        .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
-        .or_else(|| schemas.first());
     let Some(schema_obj) = chosen else {
         return Vec::new();
     };
@@ -8208,7 +8248,7 @@ pub fn read_iceberg_table_at_target_bounded(
     let resolved_snap = resolve_snapshot_from_metadata(&metadata, target)?;
     let schema_fields = extract_iceberg_schema_fields(
         &metadata,
-        resolved_snap.as_ref().map(|s| s.schema_id),
+        target_iceberg_schema_id(target, resolved_snap.as_ref()),
     );
     let schema_columns: Vec<String> = schema_fields.iter().map(|(_, n)| n.clone()).collect();
     let field_id_to_name: HashMap<i32, String> = schema_fields.into_iter().collect();
@@ -8542,11 +8582,14 @@ pub fn read_iceberg_table_at_target_bounded(
                 proj.iter()
                     .map(|wanted| {
                         cols.iter()
-                            .find(|c| c.eq_ignore_ascii_case(wanted))
+                            .find(|c| *c == wanted)
+                            .or_else(|| cols.iter().find(|c| c.eq_ignore_ascii_case(wanted)))
                             .cloned()
                             .unwrap_or_else(|| wanted.clone())
                     })
                     .collect()
+            } else if !schema_columns.is_empty() {
+                schema_columns.clone()
             } else {
                 cols
             };
@@ -8585,6 +8628,11 @@ pub fn read_iceberg_table_at_target_bounded(
                 && let Some(proj) = projected_columns
             {
                 row.retain(|k, _| proj.iter().any(|p| p.eq_ignore_ascii_case(k)));
+            } else if projected_columns.is_none() && !schema_columns.is_empty() {
+                row.retain(|k, _| schema_columns.iter().any(|sc| sc == k));
+                for sc in &schema_columns {
+                    row.entry(sc.clone()).or_insert(JsonValue::Null);
+                }
             }
             if all_rows.len() >= max_rows {
                 return Err(DbError::PayloadTooLarge(format!(

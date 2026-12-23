@@ -75,7 +75,7 @@ use crate::storage::iceberg::{
 };
 use crate::storage::iceberg_catalog::{
     decode_avro_ocf, read_file_bounded_nofollow, resolve_snapshot_from_metadata,
-    validate_iceberg_ident, IcebergReadTarget, IcebergResolvedSnapshot,
+    target_iceberg_schema_id, validate_iceberg_ident, IcebergReadTarget, IcebergResolvedSnapshot,
 };
 use crate::storage::object_store::ObjectStore;
 
@@ -5457,11 +5457,11 @@ impl ExternalIcebergScanner {
         }
 
         // Reuse v1.10.0 snapshot/branch/tag/timestamp resolution!
-        let resolved_snap =
-            resolve_snapshot_from_metadata(&metadata, &time_travel.to_iceberg_read_target())?;
+        let read_target = time_travel.to_iceberg_read_target();
+        let resolved_snap = resolve_snapshot_from_metadata(&metadata, &read_target)?;
         let schema_fields = extract_iceberg_schema_fields(
             &metadata,
-            resolved_snap.as_ref().map(|s| s.schema_id),
+            target_iceberg_schema_id(&read_target, resolved_snap.as_ref()),
         );
         let schema_columns: Vec<String> = schema_fields.iter().map(|(_, n)| n.clone()).collect();
         let field_id_to_name: HashMap<i32, String> = schema_fields.into_iter().collect();
@@ -6875,13 +6875,14 @@ fn extract_iceberg_schema_fields(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0)
         });
-    let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) else {
-        return Vec::new();
+    let chosen = if let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) {
+        schemas
+            .iter()
+            .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
+            .or_else(|| schemas.first())
+    } else {
+        metadata.get("schema")
     };
-    let chosen = schemas
-        .iter()
-        .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
-        .or_else(|| schemas.first());
     let Some(schema_obj) = chosen else {
         return Vec::new();
     };

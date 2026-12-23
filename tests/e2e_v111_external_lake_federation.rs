@@ -1677,3 +1677,234 @@ fn test_adversarial_iceberg_manifest_escape_and_join_caps() {
         "federated join exceeding max_output_rows must fail closed with PayloadTooLarge, got {err_cap:?}"
     );
 }
+
+// =============================================================================
+// Lake Compatibility & Scaling Regression Suite
+// =============================================================================
+
+fn lake_avro_long(v: i64, out: &mut Vec<u8>) {
+    let mut n = ((v << 1) ^ (v >> 63)) as u64;
+    while (n & !0x7f) != 0 {
+        out.push(((n & 0x7f) as u8) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn lake_avro_int(v: i32, out: &mut Vec<u8>) {
+    lake_avro_long(i64::from(v), out);
+}
+
+fn lake_avro_bytes(b: &[u8], out: &mut Vec<u8>) {
+    lake_avro_long(b.len() as i64, out);
+    out.extend_from_slice(b);
+}
+
+fn lake_avro_str(s: &str, out: &mut Vec<u8>) {
+    lake_avro_bytes(s.as_bytes(), out);
+}
+
+fn lake_avro_ocf(schema_json: &str, datums: &[Vec<u8>]) -> Vec<u8> {
+    let sync16 = *b"0123456789abcdef";
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Obj\x01");
+    lake_avro_long(2, &mut out);
+    lake_avro_str("avro.schema", &mut out);
+    lake_avro_bytes(schema_json.as_bytes(), &mut out);
+    lake_avro_str("avro.codec", &mut out);
+    lake_avro_bytes(b"null", &mut out);
+    out.push(0x00);
+    out.extend_from_slice(&sync16);
+    if !datums.is_empty() {
+        let body_len: usize = datums.iter().map(|d| d.len()).sum();
+        lake_avro_long(datums.len() as i64, &mut out);
+        lake_avro_long(body_len as i64, &mut out);
+        for d in datums {
+            out.extend_from_slice(d);
+        }
+        out.extend_from_slice(&sync16);
+    }
+    out
+}
+
+fn write_arrow_parquet_bytes(schema: Arc<Schema>, batch: &RecordBatch) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(writer_props_small_rgs(4096)))
+        .expect("create ArrowWriter");
+    writer.write(batch).expect("write batch");
+    writer.close().expect("close ArrowWriter");
+    buf
+}
+
+#[test]
+fn test_lake_iceberg_latest_and_branch_use_current_schema_after_evolution() {
+    use trajectdb::storage::iceberg_catalog::{
+        read_iceberg_table_at_target, read_iceberg_table_to_rows, IcebergReadTarget,
+    };
+
+    let tmp = TempDirGuard::new("iceberg_cur_schema");
+    let tbl = tmp.path().join("events_evolved");
+    fs::create_dir_all(tbl.join("data")).unwrap();
+    fs::create_dir_all(tbl.join("metadata")).unwrap();
+
+    let mk_field = |id: i32, name: &str, dt: DataType, nullable: bool| {
+        let mut meta = HashMap::new();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        Field::new(name, dt, nullable).with_metadata(meta)
+    };
+    let pq_schema = Arc::new(Schema::new(vec![
+        mk_field(1, "id", DataType::Int64, false),
+        mk_field(2, "a", DataType::Utf8, false),
+        mk_field(3, "legacy_col", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&pq_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![101i64, 102])),
+            Arc::new(arrow_array::StringArray::from(vec!["alpha", "beta"])),
+            Arc::new(arrow_array::StringArray::from(vec!["old1", "old2"])),
+        ],
+    )
+    .unwrap();
+    let data_path = tbl.join("data/part-0.parquet");
+    fs::write(&data_path, write_arrow_parquet_bytes(pq_schema, &batch)).unwrap();
+
+    let mf_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"}]}}]}"#;
+    let mut entry = Vec::new();
+    lake_avro_int(1, &mut entry);
+    lake_avro_long(1, &mut entry);
+    lake_avro_long(100, &mut entry);
+    lake_avro_long(1, &mut entry);
+    lake_avro_long(1, &mut entry);
+    lake_avro_int(0, &mut entry);
+    lake_avro_str(&format!("file://{}", data_path.display()), &mut entry);
+    lake_avro_str("PARQUET", &mut entry);
+    lake_avro_long(2, &mut entry);
+    lake_avro_long(fs::metadata(&data_path).unwrap().len() as i64, &mut entry);
+    let mf_path = tbl.join("metadata/m0.avro");
+    fs::write(&mf_path, lake_avro_ocf(mf_schema, &[entry])).unwrap();
+
+    let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let mut ml_entry = Vec::new();
+    lake_avro_str(&format!("file://{}", mf_path.display()), &mut ml_entry);
+    lake_avro_long(fs::metadata(&mf_path).unwrap().len() as i64, &mut ml_entry);
+    lake_avro_int(0, &mut ml_entry);
+    lake_avro_int(0, &mut ml_entry);
+    lake_avro_long(1, &mut ml_entry);
+    let ml_path = tbl.join("metadata/snap-100.avro");
+    fs::write(&ml_path, lake_avro_ocf(ml_schema, &[ml_entry])).unwrap();
+
+    // Schema 0 had (id=1, a=2, legacy_col=3). Metadata-only evolution commits schema 1:
+    // renames a->b (same field id 2), drops legacy_col (id 3), adds note (id 4) with no new snapshot.
+    let meta_json = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "schema-evolution-test",
+  "location": "file://{}",
+  "last-sequence-number": 1,
+  "current-schema-id": 1,
+  "schemas": [
+    {{"type":"struct","schema-id":0,"fields":[
+      {{"id":1,"name":"id","required":true,"type":"long"}},
+      {{"id":2,"name":"a","required":true,"type":"string"}},
+      {{"id":3,"name":"legacy_col","required":false,"type":"string"}}
+    ]}},
+    {{"type":"struct","schema-id":1,"fields":[
+      {{"id":1,"name":"id","required":true,"type":"long"}},
+      {{"id":2,"name":"b","required":true,"type":"string"}},
+      {{"id":4,"name":"note","required":false,"type":"string"}}
+    ]}}
+  ],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 100,
+  "refs": {{
+    "main": {{"snapshot-id": 100, "type": "branch"}},
+    "staging": {{"snapshot-id": 100, "type": "branch"}},
+    "release_v0": {{"snapshot-id": 100, "type": "tag"}}
+  }},
+  "snapshots": [
+    {{"snapshot-id":100,"sequence-number":1,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}},
+    {{"snapshot-id":101,"sequence-number":1,"timestamp-ms":1750000001000,"manifest-list":"file://{}"}}
+  ]
+}}"#,
+        tbl.display(),
+        ml_path.display(),
+        ml_path.display()
+    );
+    fs::write(tbl.join("metadata/v1.metadata.json"), &meta_json).unwrap();
+    fs::write(tbl.join("metadata/version-hint.text"), "1").unwrap();
+
+    // 1. SQL iceberg('...') at latest snapshot MUST use current-schema-id=1 (b, note; no legacy_col).
+    let db_dir = tmp.path().join("db");
+    let db = TrajectDb::open(
+        DbConfig::new(&db_dir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(tmp.path())),
+    )
+    .unwrap();
+    let loc = tbl.to_string_lossy().to_string();
+
+    let proj_b = db
+        .query(&format!("SELECT b FROM iceberg('{loc}') ORDER BY b"))
+        .expect("SELECT renamed column b must succeed at latest snapshot");
+    assert_eq!(proj_b.columns, vec!["b"]);
+    assert_eq!(
+        proj_b.rows,
+        vec![
+            vec![JsonValue::String("alpha".into())],
+            vec![JsonValue::String("beta".into())],
+        ]
+    );
+
+    let full = db
+        .query(&format!("SELECT * FROM iceberg('{loc}') ORDER BY id"))
+        .expect("SELECT * must succeed");
+    assert_eq!(full.columns, vec!["id", "b", "note"]);
+    assert_eq!(
+        full.rows,
+        vec![
+            vec![JsonValue::Int(101), JsonValue::String("alpha".into()), JsonValue::Null],
+            vec![JsonValue::Int(102), JsonValue::String("beta".into()), JsonValue::Null],
+        ]
+    );
+
+    // 2. Branch ref uses current schema; SnapshotId and tag ref keep snapshot's schema-id=0 (positive control).
+    let scanner = ExternalIcebergScanner::new(ExternalAccessPolicy::with_local_root(tmp.path()));
+    let branch_res = scanner
+        .scan(&loc, &ExternalTimeTravel::RefName("staging".into()), &ExternalScanOptions::full())
+        .expect("branch read must use current schema");
+    assert_eq!(branch_res.columns, vec!["id", "b", "note"]);
+
+    let snap_res = scanner
+        .scan(&loc, &ExternalTimeTravel::SnapshotId(100), &ExternalScanOptions::full())
+        .expect("explicit snapshot time-travel must keep snapshot schema 0");
+    assert_eq!(snap_res.columns, vec!["id", "a", "legacy_col"]);
+
+    let tag_res = scanner
+        .scan(&loc, &ExternalTimeTravel::RefName("release_v0".into()), &ExternalScanOptions::full())
+        .expect("tag time-travel must keep snapshot schema 0");
+    assert_eq!(tag_res.columns, vec!["id", "a", "legacy_col"]);
+
+    // Snapshot 101 omits schema-id -> must fall back to current-schema-id=1 (not 0).
+    let no_sid_res = scanner
+        .scan(&loc, &ExternalTimeTravel::SnapshotId(101), &ExternalScanOptions::full())
+        .expect("snapshot without schema-id must fall back to current-schema-id");
+    assert_eq!(no_sid_res.columns, vec!["id", "b", "note"]);
+
+    // 3. Sibling ENGINE = Iceberg reader (`read_iceberg_table_to_rows` / `read_iceberg_table_at_target`).
+    let (eng_cols, eng_rows) = read_iceberg_table_to_rows(&loc, tmp.path(), None, None).unwrap();
+    assert_eq!(eng_cols, vec!["id", "b", "note"]);
+    assert_eq!(eng_rows.len(), 2);
+    assert!(!eng_rows[0].contains_key("legacy_col"));
+    assert_eq!(eng_rows[0].get("note"), Some(&JsonValue::Null));
+
+    let (eng_snap_cols, _) = read_iceberg_table_at_target(
+        &loc,
+        tmp.path(),
+        None,
+        None,
+        &IcebergReadTarget::SnapshotId(100),
+    )
+    .unwrap();
+    assert_eq!(eng_snap_cols, vec!["id", "a", "legacy_col"]);
+}
