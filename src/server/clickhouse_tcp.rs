@@ -5171,28 +5171,15 @@ impl ChType {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             return Ok(custom_col_type_to_ch_type(&ty));
         }
-        if let Some(inner) = strip_wrapper(s, "Decimal32") {
-            let scale = inner.trim().parse::<u8>().unwrap_or(2).min(9);
-            return Ok(ChType::Decimal(9, scale));
-        }
-        if let Some(inner) = strip_wrapper(s, "Decimal64") {
-            let scale = inner.trim().parse::<u8>().unwrap_or(4).min(18);
-            return Ok(ChType::Decimal(18, scale));
-        }
-        if let Some(inner) = strip_wrapper(s, "Decimal128") {
-            let scale = inner.trim().parse::<u8>().unwrap_or(6).min(38);
-            return Ok(ChType::Decimal(38, scale));
-        }
-        if let Some(inner) = strip_wrapper(s, "Decimal") {
-            let (p_str, s_str) = split_top_level_comma(inner).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid Decimal type '{spec}'"),
-                )
-            })?;
-            let p = p_str.trim().parse::<u8>().unwrap_or(18).clamp(1, 38);
-            let sc = s_str.trim().parse::<u8>().unwrap_or(0).min(p);
-            return Ok(ChType::Decimal(p, sc));
+        if strip_wrapper(s, "Decimal32").is_some()
+            || strip_wrapper(s, "Decimal64").is_some()
+            || strip_wrapper(s, "Decimal128").is_some()
+            || strip_wrapper(s, "Decimal256").is_some()
+            || strip_wrapper(s, "Decimal").is_some()
+        {
+            let ty = crate::storage::custom_tables::CustomColType::parse_ch_type(s)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(custom_col_type_to_ch_type(&ty));
         }
         if let Some(inner) = strip_wrapper(s, "Enum8") {
             let entries = parse_enum_entries_i8(inner)?;
@@ -5871,8 +5858,8 @@ fn read_block_inner<R: Read>(
             ));
         }
 
+        let ch_ty = ChType::parse(&col_type_str)?;
         let vals = if num_rows > 0 {
-            let ch_ty = ChType::parse(&col_type_str)?;
             read_column_state_prefix(r, &ch_ty)?;
             read_column_data(r, &ch_ty, num_rows, budget)?
         } else {
@@ -9956,5 +9943,78 @@ mod tests {
         }
         assert!(parse_ch_schema_hint_type(&deep).is_none());
         assert!(ChType::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn native_decoder_rejects_decimal_precision_above_38_and_invalid_scale() {
+        for invalid in [
+            "Decimal(76, 0)",
+            "Decimal(39, 0)",
+            "Decimal(0, 0)",
+            "Decimal(10, 12)",
+            "Decimal256(0)",
+            "Decimal32(10)",
+            "Decimal32(bad)",
+            "Decimal64(20)",
+            "Decimal128(39)",
+            "Nullable(Decimal(76, 0))",
+        ] {
+            assert!(
+                ChType::parse(invalid).is_err(),
+                "ChType::parse must reject `{invalid}`"
+            );
+        }
+
+        // Positive controls: valid Decimal types still parse with exact (precision, scale).
+        assert_eq!(
+            ChType::parse("Decimal(38, 0)").unwrap(),
+            ChType::Decimal(38, 0)
+        );
+        assert_eq!(
+            ChType::parse("Decimal(18, 4)").unwrap(),
+            ChType::Decimal(18, 4)
+        );
+        assert_eq!(
+            ChType::parse("Decimal32(2)").unwrap(),
+            ChType::Decimal(9, 2)
+        );
+        assert_eq!(
+            ChType::parse("Decimal64(4)").unwrap(),
+            ChType::Decimal(18, 4)
+        );
+        assert_eq!(
+            ChType::parse("Decimal128(6)").unwrap(),
+            ChType::Decimal(38, 6)
+        );
+
+        // Raw HTTP FORMAT Native block with Decimal(76, 0) (32-byte values 7 and 5) must fail.
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 1).unwrap();
+        write_varint(&mut blk, 2).unwrap();
+        write_ch_string(&mut blk, "d").unwrap();
+        write_ch_string(&mut blk, "Decimal(76, 0)").unwrap();
+        let mut v1 = [0u8; 32];
+        v1[0] = 7;
+        let mut v2 = [0u8; 32];
+        v2[0] = 5;
+        blk.extend_from_slice(&v1);
+        blk.extend_from_slice(&v2);
+        assert!(
+            decode_http_native_blocks(&blk).is_err(),
+            "HTTP FORMAT Native block declaring Decimal(76, 0) must be rejected"
+        );
+
+        // Positive control: valid Decimal(38, 0) (16-byte values 7 and 5) decodes cleanly.
+        let mut ok_blk = Vec::new();
+        write_varint(&mut ok_blk, 1).unwrap();
+        write_varint(&mut ok_blk, 2).unwrap();
+        write_ch_string(&mut ok_blk, "d").unwrap();
+        write_ch_string(&mut ok_blk, "Decimal(38, 0)").unwrap();
+        ok_blk.extend_from_slice(&7i128.to_le_bytes());
+        ok_blk.extend_from_slice(&5i128.to_le_bytes());
+        let (_, ok_rows) = decode_http_native_blocks(&ok_blk).unwrap();
+        assert_eq!(ok_rows.len(), 2);
+        assert_eq!(ok_rows[0].get("d"), Some(&JsonValue::Float(7.0)));
+        assert_eq!(ok_rows[1].get("d"), Some(&JsonValue::Float(5.0)));
     }
 }
