@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — Banco de dados em Rust em um único binário para trajetórias de agentes de IA, busca, vetores e OLAP" width="100%" />
+<img src="../docs/assets/hero-banner.png" alt="TrajectDB — Banco de dados em Rust em um único binário impulsionado por ATQL (Agent Trajectory Query Language)" width="100%" />
 
 <br/>
 
@@ -19,15 +19,63 @@
 
 <br/>
 
-**Um banco de dados em Rust em um único binário para trajetórias de agentes de IA, busca full-text, vetores e análise colunar.**
+**TrajectDB — o banco de dados em Rust em um único binário impulsionado por ATQL (*Agent Trajectory Query Language*).**
 
-Roda embutido na sua aplicação, como um único nó servidor ou como um cluster distribuído apoiado em S3/GCS — falando ClickHouse TCP, protocolo wire do PostgreSQL, OTLP, Arrow Flight SQL e Apache Iceberg v2 de forma nativa.
+SQL padrão ANSI PostgreSQL e ClickHouse estendido nativamente com correspondência de padrões de trajetória (`TRAJECTORY`), análise forense de execução (`SHOW TREE`, `SHOW TIMELINE`, `DIFF TRAJECTORIES`, `REPLAY`, `ANALYZE CACHE`), busca híbrida BM25 + vetorial `RRF(...)` e joins zero-ETL com Parquet/Iceberg — rodando embutido, no navegador (`< 215 KiB` WASM), como um único nó ou sobre S3/GCS.
 
 <br/>
 
-[**Instalação**](#install) · [**Início Rápido**](#quickstart) · [**Por que Um Único Binário**](#why-trajectdb) · [**Benchmarks**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**Playground WASM**](https://future-agi.github.io/trajectdb/playground/) · [**Documentação**](https://future-agi.github.io/trajectdb/)
+[**ATQL em 20 Segundos**](#atql-in-20-seconds) · [**Instalação**](#install) · [**Por que Um Único Binário**](#why-trajectdb) · [**Início Rápido**](#quickstart) · [**Benchmarks**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**Playground WASM**](https://future-agi.github.io/trajectdb/playground/) · [**Documentação**](https://future-agi.github.io/trajectdb/)
 
 </div>
+
+---
+
+## ATQL: Agent Trajectory Query Language
+
+<a id="atql-in-20-seconds"></a>
+### ATQL em 20 Segundos
+
+Consulte trajetórias de agentes em múltiplas etapas, inspecione árvores de chamadas, identifique quebras de cache de prompt, combine busca BM25 + vetorial, faça join de spans em tempo real com tabelas Parquet/Iceberg externas e aplique conformidade — tudo em um único dialeto SQL ([referência completa de ATQL](../docs/sql/atql-and-ai-queries.md)):
+
+<!-- illustrative -->
+```sql
+-- 1. Correspondência de padrões de trajetória + JOIN zero-ETL com Parquet / Apache Iceberg v2 externos
+-- Inicie o serve com --lake-local-root /data/lake (ou --lake-mount para S3/GCS)
+SELECT s.trace_id, s.model, e.score
+FROM spans AS s
+JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
+WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
+LIMIT 20;
+
+-- 2. Análise forense de traces, diagnóstico de cache de prompt via Merkle-DAG e replay determinístico
+SHOW TREE '4bf92f3577b34da6a3ce929d0e0e4736';
+ANALYZE CACHE '4bf92f3577b34da6a3ce929d0e0e4736';
+REPLAY '4bf92f3577b34da6a3ce929d0e0e4736' FROM STEP 3;
+
+-- 3. Busca híbrida BM25 + Vetorial (Reciprocal Rank Fusion)
+SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
+FROM spans
+WHERE project_id = 'prod_agent'
+ORDER BY score DESC
+LIMIT 10;
+
+-- 4. Visão de rollup incremental em streaming, residência geográfica estrita e prova de conformidade offline
+CREATE ROLLUP VIEW hourly_model_stats
+  BUCKET 1h GROUP BY model
+  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
+SELECT * FROM rollup('hourly_model_stats');
+SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
+VERIFY COMPLIANCE;
+```
+
+| Capacidade ATQL | Sintaxe | O que Faz |
+| :--- | :--- | :--- |
+| **Correspondência de Trajetórias** | `WHERE TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM'` | Correspondência estrutural de etapas (`->`, `>>`, `{>=k}`) em execuções de agentes multi-turno ([guia de ATQL](../docs/sql/atql-and-ai-queries.md)). |
+| **Forense de Traces e Replay** | `SHOW TREE` · `SHOW TIMELINE` · `DIFF TRAJECTORIES` · `REPLAY ... FROM STEP n` | Árvores de chamadas, linhas do tempo multimodais, diffs LCS de trajetórias, replay determinístico em cassete e overlays CoW com `BRANCH`. |
+| **Diagnóstico de Cache de Prompt** | `ANALYZE CACHE '<trace_id>'` · `prompt_cache_stats` | Deduplicação de prefixos via Merkle-DAG e detecção exata, turno a turno, de quebras no cache de prompt. |
+| **Busca Híbrida** | `RRF(BM25_SCORE(...), COSINE_DISTANCE(...))` · `SEARCH_TEXT` · `SIMILAR_TO` | Busca full-text `.ctidx` e recuperação vetorial RaBitQ `.tivf` com isolamento por tenant diretamente dentro do SQL. |
+| **Lakehouse, Rollups e Governança** | `JOIN parquet()` / `iceberg()` · `CREATE ROLLUP VIEW` · `VERIFY COMPLIANCE` | Joins zero-ETL com Parquet/Iceberg v2, rollups em streaming com DDSketch/HLL++, RLVR `MINE DPO PAIRS`, residência geográfica e provas pós-quânticas. |
 
 ---
 
@@ -51,7 +99,7 @@ docker run --rm -p 127.0.0.1:4318:4318 -p 127.0.0.1:5432:5432 -p 127.0.0.1:9000:
 TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 ```
 
-**SDKs e Plataformas:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.0` · [Windows, Cargo, Helm e Releases Offline](../docs/getting-started/installation.md) · [Artefatos de Release](../docs/getting-started/access.md)
+**SDKs e Plataformas:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.2` · [Windows, Cargo, Helm e Releases Offline](../docs/getting-started/installation.md) · [Artefatos de Release](../docs/getting-started/access.md)
 
 ---
 
@@ -60,7 +108,7 @@ TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 
 Aplicações de IA e plataformas de agentes normalmente precisam costurar seis sistemas distintos: um cluster OLAP para spans, um cluster de índice invertido para busca em logs, um banco vetorial para embeddings, um pipeline CDC de PostgreSQL, dumps brutos em object storage e jobs ETL em Spark/Iceberg para dados de treinamento.
 
-O TrajectDB consolida essas cargas de trabalho analíticas, de busca, vetores, trajetórias e espelhamento CDC em um único binário Rust sobre S3, GCS ou MinIO — mantendo o PostgreSQL como sua fonte da verdade OLTP por meio da replicação lógica nativa do `pg-mirror`.
+O TrajectDB unifica essas cargas de trabalho por trás do ATQL em um único binário Rust sobre S3, GCS ou MinIO — mantendo o PostgreSQL como sua fonte da verdade OLTP por meio da replicação lógica nativa do `pg-mirror`.
 
 <div align="center">
 <img src="../docs/assets/why-trajectdb-architecture.png" alt="Seis sistemas separados versus um único binário TrajectDB" width="100%" />
@@ -68,53 +116,21 @@ O TrajectDB consolida essas cargas de trabalho analíticas, de busca, vetores, t
 
 | Capacidade | O que Vem em Um Único Binário |
 | :--- | :--- |
+| **ATQL e Trajetórias de IA** | Correspondência nativa de padrões `TRAJECTORY`, `SHOW TREE`/`SHOW TIMELINE`/`REPLAY`, deduplicação de prefixos via Merkle-DAG (`ANALYZE CACHE`), branches CoW, mídia multimodal (vídeo/áudio/LiDAR) e alimentadores RLVR `DLPack` / `TDBDL1`. |
 | **OLAP Colunar e JSON** | Tabelas `.ctseg` em disco, `ALTER TABLE` online, `ASOF JOIN`, remoção por `TTL`, fragmentação recursiva de JSON e codecs SIMD exatos em bits (`BP128`, `ALP`, `ZDF3`, `FSST`). |
 | **Busca Full-Text e Vetorial** | Busca full-text invertida `.ctidx`, índice vetorial IVF/RaBitQ `.tivf` e busca híbrida em SQL `RRF(BM25_SCORE, COSINE_DISTANCE)` com isolamento por tenant. |
-| **Trajetórias de IA e RLVR** | Deduplicação de prefixos via Merkle-DAG, correspondência nativa de padrões SQL `TRAJECTORY`, branches CoW, linhagem de compactação de contexto, mídia multimodal (vídeo/áudio/LiDAR) e alimentadores `DLPack` / `TDBDL1`. |
 | **Separação Computação-Armazenamento** | Réplicas stateless `trajectdb reader` sobre S3/GCS com anéis de cache NVMe, shards Multi-Raft, replicação WAN entre regiões e políticas estritas de residência geográfica. |
 | **Compatibilidade de Protocolos e Lakehouse** | ClickHouse HTTP e Native TCP (`:9000`), protocolo wire do PostgreSQL (`:5432`), OTLP gRPC e Arrow Flight SQL (`:4317`), consumidores Kafka/NATS, CDC `pg-mirror`, MCP JSON-RPC e joins com Iceberg v2 / Parquet. |
 | **Edge, WASM e Segurança Corporativa** | Build Rust puro sem dependências `--no-default-features --features edge` (`< 215 KiB` WASM gzip), `.tdb` embutido, SDKs Swift/Kotlin/C++/ROS 2, TLS 1.3 pós-quântico (`ML-KEM-768`), KMS/HSM, TDE e `VERIFY COMPLIANCE` offline. |
 
 <div align="center">
-<img src="../docs/assets/trace-waterfall-demo.gif" alt="Demonstração do TrajectDB Trace Explorer, Trajectory SQL e Object Storage Stateless" width="96%" />
+<img src="../docs/assets/trace-waterfall-demo.gif" alt="Demonstração do TrajectDB Trace Explorer, ATQL Trajectory SQL e Object Storage Stateless" width="96%" />
 </div>
 
 ---
 
 <a id="quickstart"></a>
 ## Início Rápido
-
-### SQL em 20 Segundos
-
-O TrajectDB oferece SQL padrão junto com correspondência de padrões de trajetória, busca híbrida, joins zero-ETL com Parquet/Iceberg, visões de rollup incrementais e controles de conformidade:
-
-<!-- illustrative -->
-```sql
--- Busca híbrida BM25 + Vetorial (Reciprocal Rank Fusion)
-SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
-FROM spans
-WHERE project_id = 'prod_agent'
-ORDER BY score DESC
-LIMIT 10;
-
--- JOIN zero-ETL entre spans em tempo real e Parquet / Apache Iceberg v2 externos
--- Inicie o serve com --lake-local-root /data/lake (ou --lake-mount para S3/GCS)
-SELECT s.trace_id, s.model, e.score
-FROM spans AS s
-JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
-WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
-LIMIT 20;
-
--- Visão de rollup incremental em streaming (quantis DDSketch + traces distintos HLL++)
-CREATE ROLLUP VIEW hourly_model_stats
-  BUCKET 1h GROUP BY model
-  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
-SELECT * FROM rollup('hourly_model_stats');
-
--- Política estrita de residência geográfica e verificação de conformidade offline
-SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
-VERIFY COMPLIANCE;
-```
 
 ### Executar e Verificar Localmente (Executado no CI)
 
@@ -159,7 +175,7 @@ trajectdb backup --data-dir "$work/data" --out "$work/backup"
 trajectdb verify-backup --backup "$work/backup"
 ```
 
-**Protocolos Wire:** `:4318` HTTP / SQL / MCP · `:5432` PostgreSQL wire (`psql`, ferramentas de BI) · `:9000` ClickHouse Native TCP (`clickhouse-driver`) · `:4317` OTLP gRPC e Arrow Flight SQL. Teste o motor sem backend direto no navegador no [Playground WASM Ao Vivo](https://future-agi.github.io/trajectdb/playground/).
+**Protocolos Wire:** `:4318` HTTP / ATQL / MCP · `:5432` PostgreSQL wire (`psql`, ferramentas de BI) · `:9000` ClickHouse Native TCP (`clickhouse-driver`) · `:4317` OTLP gRPC e Arrow Flight SQL. Experimente o ATQL direto no navegador no [Playground WASM Ao Vivo](https://future-agi.github.io/trajectdb/playground/).
 
 ---
 
@@ -199,8 +215,8 @@ Navegue pelo manual completo em **[future-agi.github.io/trajectdb](https://futur
 
 | Área | Guias e Referências Principais |
 | :--- | :--- |
+| **ATQL e SQL** | [ATQL e Consultas de IA](../docs/sql/atql-and-ai-queries.md) · [Referência Rápida de ATQL](../docs/ATQL_REFERENCE.md) · [Referência SQL](../docs/guides/sql-reference.md) · [DDL](../docs/sql/statements-ddl.md) · [Motores de Tabela](../docs/reference/table-engines.md) · [Tipos de Dados](../docs/reference/data-types.md) · [Tabelas `system.*`](../docs/reference/system-tables.md) |
 | **Primeiros Passos** | [Instalação](../docs/getting-started/installation.md) · [Início Rápido](../docs/getting-started/quickstart.md) · [Conceitos Fundamentais](../docs/getting-started/concepts.md) · [SDKs e Ingestão](../docs/getting-started/sdks-and-ingestion.md) · [Playground WASM](../docs/playground.md) |
-| **SQL e Modelo de Dados** | [Referência SQL](../docs/guides/sql-reference.md) · [DDL](../docs/sql/statements-ddl.md) · [ATQL e Consultas de IA](../docs/sql/atql-and-ai-queries.md) · [Motores de Tabela](../docs/reference/table-engines.md) · [Tipos de Dados](../docs/reference/data-types.md) · [Tabelas `system.*`](../docs/reference/system-tables.md) |
 | **Protocolos e Ferramentas** | [Referência CLI](../docs/interfaces/cli-reference.md) · [HTTP, REST e MCP](../docs/interfaces/http-rest-api.md) · [ClickHouse TCP](../docs/interfaces/clickhouse-native-tcp.md) · [PGwire e Flight SQL](../docs/interfaces/pgwire-and-flight-sql.md) · [TrajectDB Studio](../docs/guides/trajectdb-studio.md) |
 | **Operações e Segurança** | [Implantação em Produção](../docs/operations/production-deployment.md) · [CDC de PostgreSQL](../docs/guides/postgresql-cdc.md) · [Migração do ClickHouse](../docs/MIGRATION_CLICKHOUSE.md) · [Backup e PITR](../docs/operations/backup-restore-pitr.md) · [Segurança Corporativa](../docs/operations/enterprise-security.md) |
 | **Arquitetura e Edge** | [Arquitetura Interna do Motor](../docs/architecture/engine-internals.md) · [Compressão Sem Perdas](../docs/architecture/lossless-compression.md) · [SDKs Edge e Mobile](../docs/getting-started/access.md) · [Guia Rápido para Desenvolvedores](../docs/guides/developer-cheatsheet.md) |

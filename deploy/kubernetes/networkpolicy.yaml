@@ -1,4 +1,4 @@
-# Least-Privilege NetworkPolicies for TrajectDB v1.12
+# Least-Privilege NetworkPolicies for TrajectDB v1.13
 # 1. Shards accept mTLS HTTP/PGwire ONLY from Coordinators (and BI tools on PGwire if explicitly enabled),
 #    and plaintext /metrics ONLY from the monitoring namespace!
 apiVersion: networking.k8s.io/v1

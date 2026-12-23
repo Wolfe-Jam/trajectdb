@@ -1,4 +1,4 @@
-// TrajectDB Edge Android Library (AAR) Gradle Manifest (v1.12.0).
+// TrajectDB Edge Android Library (AAR) Gradle Manifest (v1.13.2).
 //
 // Zero-dependency direct JNI packaging — no JNA or third-party runtime dependencies!
 // Build native shared libraries into `src/main/jniLibs/<abi>/libtrajectdb.so` via:
@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "ai.futureagi"
-version = "1.12.0"
+version = "1.13.2"
 
 android {
     namespace = "ai.futureagi.trajectdb"

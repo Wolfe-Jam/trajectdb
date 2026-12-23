@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — AI エージェントのトラジェクトリ、全文検索、ベクトル、OLAP 向けシングルバイナリ Rust データベース" width="100%" />
+<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL（Agent Trajectory Query Language）搭載のシングルバイナリ Rust データベース" width="100%" />
 
 <br/>
 
@@ -19,15 +19,63 @@
 
 <br/>
 
-**AI エージェントのトラジェクトリ、全文検索、ベクトル検索、カラムナ分析のためのシングルバイナリ Rust データベース。**
+**TrajectDB — ATQL（*Agent Trajectory Query Language*）搭載のシングルバイナリ Rust データベース。**
 
-アプリへの組み込み、単一サーバーノード、あるいは S3/GCS をバックエンドとした分散クラスターとして動作します。ClickHouse TCP、PostgreSQL ワイヤプロトコル、OTLP、Arrow Flight SQL、Apache Iceberg v2 に標準対応しています。
+標準の ANSI PostgreSQL および ClickHouse SQL をネイティブに拡張し、トラジェクトリ・パターンマッチング（`TRAJECTORY`）、実行フォレンジック（`SHOW TREE`、`SHOW TIMELINE`、`DIFF TRAJECTORIES`、`REPLAY`、`ANALYZE CACHE`）、BM25 + ベクトルのハイブリッド検索 `RRF(...)`、ゼロ ETL の Parquet/Iceberg 結合を統合。組み込み実行、ブラウザ内実行（`< 215 KiB` WASM）、単一ノード、あるいは S3/GCS 上で動作します。
 
 <br/>
 
-[**インストール**](#install) · [**クイックスタート**](#quickstart) · [**シングルバイナリを選ぶ理由**](#why-trajectdb) · [**ベンチマーク**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**WASM プレイグラウンド**](https://future-agi.github.io/trajectdb/playground/) · [**ドキュメント**](https://future-agi.github.io/trajectdb/)
+[**20 秒で体験する ATQL**](#atql-in-20-seconds) · [**インストール**](#install) · [**シングルバイナリを選ぶ理由**](#why-trajectdb) · [**クイックスタート**](#quickstart) · [**ベンチマーク**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**WASM プレイグラウンド**](https://future-agi.github.io/trajectdb/playground/) · [**ドキュメント**](https://future-agi.github.io/trajectdb/)
 
 </div>
+
+---
+
+## ATQL：Agent Trajectory Query Language
+
+<a id="atql-in-20-seconds"></a>
+### 20 秒で体験する ATQL
+
+マルチステップのエージェント・トラジェクトリ検索、コールツリーの検査、プロンプトキャッシュ失効箇所の特定、BM25 + ベクトル検索の融合、ライブスパンと外部 Parquet/Iceberg テーブルの結合、コンプライアンス制御までをすべて単一の SQL 方言で実行できます（[ATQL リファレンス全文](../docs/sql/atql-and-ai-queries.md)）：
+
+<!-- illustrative -->
+```sql
+-- 1. トラジェクトリ・パターンマッチング + 外部 Parquet / Apache Iceberg v2 とのゼロ ETL 結合
+-- serve 起動時に --lake-local-root /data/lake（S3/GCS の場合は --lake-mount）を指定
+SELECT s.trace_id, s.model, e.score
+FROM spans AS s
+JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
+WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
+LIMIT 20;
+
+-- 2. トレース・フォレンジック、Merkle-DAG プロンプトキャッシュ診断、決定論的リプレイ
+SHOW TREE '4bf92f3577b34da6a3ce929d0e0e4736';
+ANALYZE CACHE '4bf92f3577b34da6a3ce929d0e0e4736';
+REPLAY '4bf92f3577b34da6a3ce929d0e0e4736' FROM STEP 3;
+
+-- 3. BM25 + ベクトルハイブリッド検索（Reciprocal Rank Fusion）
+SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
+FROM spans
+WHERE project_id = 'prod_agent'
+ORDER BY score DESC
+LIMIT 10;
+
+-- 4. インクリメンタルなストリーミング・ロールアップビュー、厳格なデータレジデンシー、オフライン・コンプライアンス証明
+CREATE ROLLUP VIEW hourly_model_stats
+  BUCKET 1h GROUP BY model
+  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
+SELECT * FROM rollup('hourly_model_stats');
+SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
+VERIFY COMPLIANCE;
+```
+
+| ATQL 機能 | 構文 | できること |
+| :--- | :--- | :--- |
+| **トラジェクトリ・マッチング** | `WHERE TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM'` | マルチターンのエージェント実行を横断した構造的ステップ照合（`->`、`>>`、`{>=k}`）（[ATQL ガイド](../docs/sql/atql-and-ai-queries.md)）。 |
+| **トレース・フォレンジック & リプレイ** | `SHOW TREE` · `SHOW TIMELINE` · `DIFF TRAJECTORIES` · `REPLAY ... FROM STEP n` | コールツリー、マルチモーダル・タイムライン、LCS トラジェクトリ差分、決定論的なカセットリプレイ、および CoW `BRANCH` オーバーレイ。 |
+| **プロンプトキャッシュ診断** | `ANALYZE CACHE '<trace_id>'` · `prompt_cache_stats` | Merkle-DAG プレフィックス重複排除と、ターン単位での正確なプロンプトキャッシュ失効検出。 |
+| **ハイブリッド検索** | `RRF(BM25_SCORE(...), COSINE_DISTANCE(...))` · `SEARCH_TEXT` · `SIMILAR_TO` | テナント分離を備えた `.ctidx` 全文検索と `.tivf` RaBitQ ベクトル検索を SQL 内で直接実行。 |
+| **レイクハウス・ロールアップ & ガバナンス** | `JOIN parquet()` / `iceberg()` · `CREATE ROLLUP VIEW` · `VERIFY COMPLIANCE` | ゼロ ETL の Parquet/Iceberg v2 結合、ストリーミング DDSketch/HLL++ ロールアップ、RLVR `MINE DPO PAIRS`、データレジデンシー、および耐量子（PQ）証明。 |
 
 ---
 
@@ -51,7 +99,7 @@ docker run --rm -p 127.0.0.1:4318:4318 -p 127.0.0.1:5432:5432 -p 127.0.0.1:9000:
 TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 ```
 
-**SDK & プラットフォーム:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.0` · [Windows・Cargo・Helm・オフラインリリース](../docs/getting-started/installation.md) · [リリース成果物](../docs/getting-started/access.md)
+**SDK & プラットフォーム:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.2` · [Windows・Cargo・Helm・オフラインリリース](../docs/getting-started/installation.md) · [リリース成果物](../docs/getting-started/access.md)
 
 ---
 
@@ -60,7 +108,7 @@ TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 
 AI アプリケーションやエージェント基盤では、通常 6 つの別々のシステムをつなぎ合わせる必要があります。スパン用の OLAP クラスター、ログ検索用の転置インデックスクラスター、埋め込み用のベクトルデータベース、PostgreSQL CDC パイプライン、オブジェクトストレージへの生データダンプ、そして学習データ生成用の Spark/Iceberg ETL ジョブです。
 
-TrajectDB は、これら分析・検索・ベクトル・トラジェクトリ・CDC ミラーリングの各ワークロードを S3、GCS、または MinIO 上で動作する 1 つの Rust バイナリに統合します。同時に、ネイティブの `pg-mirror` ロジカルレプリケーションによって PostgreSQL を OLTP の信頼できる情報源（Source of Truth）としてそのまま維持できます。
+TrajectDB は、これらすべてのワークロードを ATQL の下に統合し、S3、GCS、または MinIO 上で動作する 1 つの Rust バイナリとして提供します。同時に、ネイティブの `pg-mirror` ロジカルレプリケーションによって PostgreSQL を OLTP の信頼できる情報源（Source of Truth）としてそのまま維持できます。
 
 <div align="center">
 <img src="../docs/assets/why-trajectdb-architecture.png" alt="6 つの独立システム vs 単一の TrajectDB バイナリ" width="100%" />
@@ -68,53 +116,21 @@ TrajectDB は、これら分析・検索・ベクトル・トラジェクトリ�
 
 | 機能領域 | 1 つのバイナリに標準搭載 |
 | :--- | :--- |
+| **ATQL & AI トラジェクトリ** | ネイティブ `TRAJECTORY` パターンマッチング、`SHOW TREE`/`SHOW TIMELINE`/`REPLAY`、Merkle-DAG プレフィックス重複排除（`ANALYZE CACHE`）、CoW ブランチ、動画・音声・LiDAR のマルチモーダル対応、および `DLPack` / `TDBDL1` RLVR フィーダー。 |
 | **カラムナ OLAP & JSON** | ディスク永続化 `.ctseg` テーブル、オンライン `ALTER TABLE`、`ASOF JOIN`、`TTL` による自動削除、再帰的 JSON シュレッディング、および SIMD ビット完全可逆コーデック（`BP128`、`ALP`、`ZDF3`、`FSST`）。 |
 | **全文検索 & ベクトル検索** | `.ctidx` 転置インデックスによる全文検索、`.tivf` IVF/RaBitQ ベクトルインデックス、およびテナント分離を備えた SQL ハイブリッド検索 `RRF(BM25_SCORE, COSINE_DISTANCE)`。 |
-| **AI トラジェクトリ & RLVR** | Merkle-DAG プレフィックス重複排除、ネイティブ `TRAJECTORY` SQL パターンマッチング、CoW ブランチ、コンテキスト圧縮リネージ、動画・音声・LiDAR のマルチモーダル対応、および `DLPack` / `TDBDL1` フィーダー。 |
 | **コンピュート・ストレージ分離** | S3/GCS 上で NVMe キャッシュリングを備えたステートレスな `trajectdb reader` レプリカ、Multi-Raft シャード、リージョン間 WAN レプリケーション、厳格なデータレジデンシーポリシー。 |
 | **プロトコル互換 & レイクハウス** | ClickHouse HTTP およびネイティブ TCP（`:9000`）、PostgreSQL ワイヤプロトコル（`:5432`）、OTLP gRPC および Arrow Flight SQL（`:4317`）、Kafka/NATS コンシューマー、`pg-mirror` CDC、MCP JSON-RPC、Iceberg v2 / Parquet 結合。 |
 | **エッジ・WASM & エンタープライズセキュリティ** | 依存関係ゼロのピュア Rust `--no-default-features --features edge` ビルド（gzip 圧縮 WASM `< 215 KiB`）、組み込み `.tdb`、Swift/Kotlin/C++/ROS 2 SDK、耐量子 TLS 1.3（`ML-KEM-768`）、KMS/HSM、TDE、オフライン `VERIFY COMPLIANCE`。 |
 
 <div align="center">
-<img src="../docs/assets/trace-waterfall-demo.gif" alt="TrajectDB Trace Explorer、Trajectory SQL、ステートレスオブジェクトストレージのデモ" width="96%" />
+<img src="../docs/assets/trace-waterfall-demo.gif" alt="TrajectDB Trace Explorer、ATQL トラジェクトリ SQL、ステートレスオブジェクトストレージのデモ" width="96%" />
 </div>
 
 ---
 
 <a id="quickstart"></a>
 ## クイックスタート
-
-### 20 秒で試す SQL
-
-TrajectDB は標準 SQL に加えて、トラジェクトリのパターンマッチング、ハイブリッド検索、ゼロ ETL の Parquet/Iceberg 結合、インクリメンタルなロールアップビュー、コンプライアンス制御をネイティブにサポートしています。
-
-<!-- illustrative -->
-```sql
--- BM25 + ベクトルハイブリッド検索（Reciprocal Rank Fusion）
-SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
-FROM spans
-WHERE project_id = 'prod_agent'
-ORDER BY score DESC
-LIMIT 10;
-
--- ライブ spans と外部 Parquet / Apache Iceberg v2 のゼロ ETL JOIN
--- serve 起動時に --lake-local-root /data/lake（S3/GCS の場合は --lake-mount）を指定
-SELECT s.trace_id, s.model, e.score
-FROM spans AS s
-JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
-WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
-LIMIT 20;
-
--- インクリメンタルなストリーミング・ロールアップビュー（DDSketch 分位数 + HLL++ ユニークトレース数）
-CREATE ROLLUP VIEW hourly_model_stats
-  BUCKET 1h GROUP BY model
-  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
-SELECT * FROM rollup('hourly_model_stats');
-
--- 厳格なデータレジデンシーポリシーとオフライン・コンプライアンス検証
-SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
-VERIFY COMPLIANCE;
-```
 
 ### ローカルでの起動と検証（CI で実行済み）
 
@@ -159,7 +175,7 @@ trajectdb backup --data-dir "$work/data" --out "$work/backup"
 trajectdb verify-backup --backup "$work/backup"
 ```
 
-**ワイヤプロトコル:** `:4318` HTTP / SQL / MCP · `:5432` PostgreSQL ワイヤプロトコル（`psql`、BI ツール）· `:9000` ClickHouse ネイティブ TCP（`clickhouse-driver`）· `:4317` OTLP gRPC & Arrow Flight SQL。バックエンド不要のブラウザ版エンジンは [Live WASM プレイグラウンド](https://future-agi.github.io/trajectdb/playground/) からも試せます。
+**ワイヤプロトコル:** `:4318` HTTP / ATQL / MCP · `:5432` PostgreSQL ワイヤプロトコル（`psql`、BI ツール）· `:9000` ClickHouse ネイティブ TCP（`clickhouse-driver`）· `:4317` OTLP gRPC & Arrow Flight SQL。ブラウザから直接 ATQL を試せる [Live WASM プレイグラウンド](https://future-agi.github.io/trajectdb/playground/) もご利用いただけます。
 
 ---
 
@@ -199,8 +215,8 @@ trajectdb verify-backup --backup "$work/backup"
 
 | カテゴリ | 主要ガイド & リファレンス |
 | :--- | :--- |
+| **ATQL & SQL** | [ATQL & AI クエリ](../docs/sql/atql-and-ai-queries.md) · [ATQL クイックリファレンス](../docs/ATQL_REFERENCE.md) · [SQL リファレンス](../docs/guides/sql-reference.md) · [DDL](../docs/sql/statements-ddl.md) · [テーブルエンジン](../docs/reference/table-engines.md) · [データ型](../docs/reference/data-types.md) · [`system.*` テーブル](../docs/reference/system-tables.md) |
 | **はじめに** | [インストール](../docs/getting-started/installation.md) · [クイックスタート](../docs/getting-started/quickstart.md) · [基本コンセプト](../docs/getting-started/concepts.md) · [SDK & データ取り込み](../docs/getting-started/sdks-and-ingestion.md) · [WASM プレイグラウンド](../docs/playground.md) |
-| **SQL & データモデル** | [SQL リファレンス](../docs/guides/sql-reference.md) · [DDL](../docs/sql/statements-ddl.md) · [ATQL & AI クエリ](../docs/sql/atql-and-ai-queries.md) · [テーブルエンジン](../docs/reference/table-engines.md) · [データ型](../docs/reference/data-types.md) · [`system.*` テーブル](../docs/reference/system-tables.md) |
 | **プロトコル & ツール** | [CLI リファレンス](../docs/interfaces/cli-reference.md) · [HTTP・REST & MCP](../docs/interfaces/http-rest-api.md) · [ClickHouse TCP](../docs/interfaces/clickhouse-native-tcp.md) · [PGwire & Flight SQL](../docs/interfaces/pgwire-and-flight-sql.md) · [TrajectDB Studio](../docs/guides/trajectdb-studio.md) |
 | **運用 & セキュリティ** | [本番環境デプロイ](../docs/operations/production-deployment.md) · [PostgreSQL CDC](../docs/guides/postgresql-cdc.md) · [ClickHouse からの移行](../docs/MIGRATION_CLICKHOUSE.md) · [バックアップ & PITR](../docs/operations/backup-restore-pitr.md) · [エンタープライズセキュリティ](../docs/operations/enterprise-security.md) |
 | **アーキテクチャ & エッジ** | [エンジン内部構造](../docs/architecture/engine-internals.md) · [可逆圧縮](../docs/architecture/lossless-compression.md) · [エッジ & モバイル SDK](../docs/getting-started/access.md) · [開発者チートシート](../docs/guides/developer-cheatsheet.md) |

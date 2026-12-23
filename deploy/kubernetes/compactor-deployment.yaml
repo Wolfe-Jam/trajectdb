@@ -42,7 +42,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: compactor
-          image: ghcr.io/future-agi/trajectdb:v1.12.0
+          image: ghcr.io/future-agi/trajectdb:v1.13.2
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -139,7 +139,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: gc
-              image: ghcr.io/future-agi/trajectdb:v1.12.0
+              image: ghcr.io/future-agi/trajectdb:v1.13.2
               imagePullPolicy: IfNotPresent
               securityContext:
                 allowPrivilegeEscalation: false

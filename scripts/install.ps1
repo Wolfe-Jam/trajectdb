@@ -15,7 +15,7 @@
 #   $env:TRAJECTDB_BUILD_LOCAL = '1'; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 #
 # Environment variables (the names scripts/install.sh uses):
-#   TRAJECTDB_VERSION            Release tag. Default: v1.12.0, the same default as install.sh;
+#   TRAJECTDB_VERSION            Release tag. Default: v1.13.2, the same default as install.sh;
 #                                the tag must list a windows-amd64 archive among its assets.
 #   TRAJECTDB_REPO               GitHub owner/repository. Default: future-agi/trajectdb.
 #   TRAJECTDB_DOWNLOAD_BASE_URL  URL of the directory holding the release assets, https:// or
@@ -47,7 +47,7 @@
         return $value.Trim()
     }
 
-    $Version = Get-EnvOrDefault 'TRAJECTDB_VERSION' 'v1.12.0'
+    $Version = Get-EnvOrDefault 'TRAJECTDB_VERSION' 'v1.13.2'
     $Repo = Get-EnvOrDefault 'TRAJECTDB_REPO' 'future-agi/trajectdb'
     if ($Version -notmatch '^[A-Za-z0-9._+-]+$') {
         throw "TRAJECTDB_VERSION is not a release tag: '$Version'"

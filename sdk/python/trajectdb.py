@@ -25,6 +25,7 @@ import datetime
 import email.utils
 import functools
 import http.client
+import importlib.metadata
 import io
 import json
 import logging
@@ -42,6 +43,11 @@ import time
 import urllib.parse
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+try:
+    __version__: str = importlib.metadata.version("trajectdb")
+except importlib.metadata.PackageNotFoundError:
+    __version__ = "1.13.2"
 
 logger = logging.getLogger("trajectdb")
 

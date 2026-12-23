@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="../docs/assets/hero-banner.png" alt="TrajectDB — AI एजेंट ट्रेजेक्टरीज़, सर्च, वेक्टर और OLAP के लिए सिंगल-बाइनरी Rust डेटाबेस" width="100%" />
+<img src="../docs/assets/hero-banner.png" alt="TrajectDB — ATQL (Agent Trajectory Query Language) द्वारा संचालित सिंगल-बाइनरी Rust डेटाबेस" width="100%" />
 
 <br/>
 
@@ -19,15 +19,63 @@
 
 <br/>
 
-**AI एजेंट ट्रेजेक्टरीज़, फ़ुल-टेक्स्ट सर्च, वेक्टर और कॉलमनर एनालिटिक्स के लिए सिंगल-बाइनरी Rust डेटाबेस।**
+**TrajectDB — ATQL (*Agent Trajectory Query Language*) द्वारा संचालित सिंगल-बाइनरी Rust डेटाबेस।**
 
-आपके ऐप में एम्बेडेड, एक सर्वर नोड के रूप में, या S3/GCS आधारित डिस्ट्रिब्यूटेड क्लस्टर के रूप में चलता है — और बॉक्स से बाहर ही ClickHouse TCP, PostgreSQL wire, OTLP, Arrow Flight SQL और Apache Iceberg v2 सपोर्ट करता है।
+स्टैंडर्ड ANSI PostgreSQL और ClickHouse SQL, जिसे नेटिव रूप से ट्रेजेक्टरी पैटर्न मैचिंग (`TRAJECTORY`), एक्ज़ीक्यूशन फ़ॉरेंसिक्स (`SHOW TREE`, `SHOW TIMELINE`, `DIFF TRAJECTORIES`, `REPLAY`, `ANALYZE CACHE`), हाइब्रिड BM25 + वेक्टर `RRF(...)` और ज़ीरो-ETL Parquet/Iceberg जॉइन्स के साथ विस्तारित किया गया है — यह एम्बेडेड, ब्राउज़र में (`< 215 KiB` WASM), एकल नोड के रूप में या S3/GCS पर चलता है।
 
 <br/>
 
-[**इंस्टॉल**](#install) · [**क्विकस्टार्ट**](#quickstart) · [**एक ही बाइनरी क्यों**](#why-trajectdb) · [**बेंचमार्क**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**WASM प्लेग्राउंड**](https://future-agi.github.io/trajectdb/playground/) · [**डॉक्यूमेंटेशन**](https://future-agi.github.io/trajectdb/)
+[**20 सेकंड में ATQL**](#atql-in-20-seconds) · [**इंस्टॉल**](#install) · [**एक ही बाइनरी क्यों**](#why-trajectdb) · [**क्विकस्टार्ट**](#quickstart) · [**बेंचमार्क**](#benchmarks) · [**TrajectDB Studio**](../docs/guides/trajectdb-studio.md) · [**WASM प्लेग्राउंड**](https://future-agi.github.io/trajectdb/playground/) · [**डॉक्यूमेंटेशन**](https://future-agi.github.io/trajectdb/)
 
 </div>
+
+---
+
+## ATQL: Agent Trajectory Query Language
+
+<a id="atql-in-20-seconds"></a>
+### 20 सेकंड में ATQL
+
+मल्टी-स्टेप एजेंट ट्रेजेक्टरीज़ क्वेरी करें, कॉल ट्री की जाँच करें, प्रॉम्प्ट-कैश बस्ट का सटीक पता लगाएँ, BM25 + वेक्टर सर्च को जोड़ें, लाइव spans को बाहरी Parquet/Iceberg टेबल्स के साथ जॉइन करें और कम्प्लायंस लागू करें — सब कुछ एक ही SQL डायलेक्ट में ([पूर्ण ATQL संदर्भ](../docs/sql/atql-and-ai-queries.md)):
+
+<!-- illustrative -->
+```sql
+-- 1. ट्रेजेक्टरी पैटर्न मैचिंग + बाहरी Parquet / Apache Iceberg v2 के साथ ज़ीरो-ETL JOIN
+-- serve को --lake-local-root /data/lake (या S3/GCS के लिए --lake-mount) के साथ शुरू करें
+SELECT s.trace_id, s.model, e.score
+FROM spans AS s
+JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
+WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
+LIMIT 20;
+
+-- 2. ट्रेस फ़ॉरेंसिक्स, Merkle-DAG प्रॉम्प्ट-कैश डायग्नोस्टिक्स और डिटरमिनिस्टिक रीप्ले
+SHOW TREE '4bf92f3577b34da6a3ce929d0e0e4736';
+ANALYZE CACHE '4bf92f3577b34da6a3ce929d0e0e4736';
+REPLAY '4bf92f3577b34da6a3ce929d0e0e4736' FROM STEP 3;
+
+-- 3. हाइब्रिड BM25 + वेक्टर सर्च (Reciprocal Rank Fusion)
+SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
+FROM spans
+WHERE project_id = 'prod_agent'
+ORDER BY score DESC
+LIMIT 10;
+
+-- 4. इंक्रीमेंटल स्ट्रीमिंग रोलअप व्यू, सख़्त जियो-रेज़िडेंसी और ऑफ़लाइन कम्प्लायंस प्रमाण
+CREATE ROLLUP VIEW hourly_model_stats
+  BUCKET 1h GROUP BY model
+  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
+SELECT * FROM rollup('hourly_model_stats');
+SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
+VERIFY COMPLIANCE;
+```
+
+| ATQL क्षमता | सिंटैक्स | यह क्या करता है |
+| :--- | :--- | :--- |
+| **ट्रेजेक्टरी मैचिंग** | `WHERE TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM'` | मल्टी-टर्न एजेंट रन में संरचनात्मक चरण मैचिंग (`->`, `>>`, `{>=k}`) ([ATQL गाइड](../docs/sql/atql-and-ai-queries.md))। |
+| **ट्रेस फ़ॉरेंसिक्स और रीप्ले** | `SHOW TREE` · `SHOW TIMELINE` · `DIFF TRAJECTORIES` · `REPLAY ... FROM STEP n` | कॉल ट्री, मल्टीमोडल टाइमलाइन, LCS ट्रेजेक्टरी डिफ़, डिटरमिनिस्टिक कैसेट रीप्ले और CoW `BRANCH` ओवरलेज़। |
+| **प्रॉम्प्ट-कैश डायग्नोस्टिक्स** | `ANALYZE CACHE '<trace_id>'` · `prompt_cache_stats` | Merkle-DAG प्रीफ़िक्स डीडुप्लीकेशन और प्रॉम्प्ट-कैश बस्ट की सटीक टर्न-बाय-टर्न पहचान। |
+| **हाइब्रिड सर्च** | `RRF(BM25_SCORE(...), COSINE_DISTANCE(...))` · `SEARCH_TEXT` · `SIMILAR_TO` | सीधे SQL के अंदर टेनेंट-आइसोलेटेड `.ctidx` फ़ुल-टेक्स्ट और `.tivf` RaBitQ वेक्टर रिट्रीवल। |
+| **लेकहाउस, रोलअप्स और गवर्नेंस** | `JOIN parquet()` / `iceberg()` · `CREATE ROLLUP VIEW` · `VERIFY COMPLIANCE` | ज़ीरो-ETL Parquet/Iceberg v2 जॉइन्स, स्ट्रीमिंग DDSketch/HLL++ रोलअप्स, RLVR `MINE DPO PAIRS`, जियो-रेज़िडेंसी और PQ प्रमाण। |
 
 ---
 
@@ -51,7 +99,7 @@ docker run --rm -p 127.0.0.1:4318:4318 -p 127.0.0.1:5432:5432 -p 127.0.0.1:9000:
 TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 ```
 
-**SDKs और प्लेटफ़ॉर्म:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.0` · [Windows, Cargo, Helm और ऑफ़लाइन रिलीज़](../docs/getting-started/installation.md) · [रिलीज़ आर्टिफ़ैक्ट्स](../docs/getting-started/access.md)
+**SDKs और प्लेटफ़ॉर्म:** `pip install trajectdb` · `npm install @future-agi/trajectdb` · `npm install @future-agi/trajectdb-edge` · `go get github.com/future-agi/trajectdb/sdk/go@v1.13.2` · [Windows, Cargo, Helm और ऑफ़लाइन रिलीज़](../docs/getting-started/installation.md) · [रिलीज़ आर्टिफ़ैक्ट्स](../docs/getting-started/access.md)
 
 ---
 
@@ -60,7 +108,7 @@ TRAJECTDB_URL=http://127.0.0.1:4318 ./studio/install.sh --launch
 
 AI एप्लिकेशन और एजेंट प्लेटफ़ॉर्म को आम तौर पर छह अलग-अलग सिस्टम जोड़कर चलाना पड़ता है: spans के लिए OLAP क्लस्टर, लॉग सर्च के लिए इनवर्टेड-इंडेक्स क्लस्टर, एम्बेडिंग्स के लिए वेक्टर डेटाबेस, PostgreSQL CDC पाइपलाइन, रॉ ऑब्जेक्ट-स्टोरेज डंप्स, और ट्रेनिंग डेटा के लिए Spark/Iceberg ETL जॉब्स।
 
-TrajectDB इन सभी एनालिटिकल, सर्च, वेक्टर, ट्रेजेक्टरी और CDC मिररिंग वर्कलोड को S3, GCS या MinIO के ऊपर एक ही Rust बाइनरी में समेकित करता है — और नेटिव `pg-mirror` लॉजिकल रेप्लिकेशन के ज़रिए PostgreSQL को आपका OLTP सोर्स ऑफ़ ट्रुथ बनाए रखता है।
+TrajectDB इन सभी वर्कलोड को S3, GCS या MinIO के ऊपर एक ही Rust बाइनरी में ATQL के तहत एकीकृत करता है — और नेटिव `pg-mirror` लॉजिकल रेप्लिकेशन के ज़रिए PostgreSQL को आपका OLTP सोर्स ऑफ़ ट्रुथ बनाए रखता है।
 
 <div align="center">
 <img src="../docs/assets/why-trajectdb-architecture.png" alt="छह अलग सिस्टम बनाम एक TrajectDB बाइनरी" width="100%" />
@@ -68,53 +116,21 @@ TrajectDB इन सभी एनालिटिकल, सर्च, वेक�
 
 | क्षमता | एक ही बाइनरी में क्या मिलता है |
 | :--- | :--- |
+| **ATQL और AI ट्रेजेक्टरीज़** | नेटिव `TRAJECTORY` पैटर्न मैचिंग, `SHOW TREE`/`SHOW TIMELINE`/`REPLAY`, Merkle-DAG प्रीफ़िक्स डीडुप्लीकेशन (`ANALYZE CACHE`), CoW ब्रांचेज़, मल्टीमोडल वीडियो/ऑडियो/LiDAR, और `DLPack` / `TDBDL1` RLVR फ़ीडर्स। |
 | **कॉलमनर OLAP और JSON** | डिस्क-बैक्ड `.ctseg` टेबल्स, ऑनलाइन `ALTER TABLE`, `ASOF JOIN`, `TTL` एविक्शन, रिकर्सिव JSON श्रेडिंग और SIMD बिट-एग्ज़ैक्ट कोडेक्स (`BP128`, `ALP`, `ZDF3`, `FSST`)। |
 | **फ़ुल-टेक्स्ट और वेक्टर सर्च** | `.ctidx` इनवर्टेड फ़ुल-टेक्स्ट सर्च, `.tivf` IVF/RaBitQ वेक्टर इंडेक्स, और टेनेंट आइसोलेशन के साथ SQL हाइब्रिड `RRF(BM25_SCORE, COSINE_DISTANCE)`। |
-| **AI ट्रेजेक्टरीज़ और RLVR** | Merkle-DAG प्रीफ़िक्स डीडुप्लीकेशन, नेटिव `TRAJECTORY` SQL पैटर्न मैचिंग, CoW ब्रांचेज़, कॉन्टेक्स्ट-कॉम्पैक्शन लीनिएज, मल्टीमोडल वीडियो/ऑडियो/LiDAR, और `DLPack` / `TDBDL1` फ़ीडर्स। |
 | **कंप्यूट-स्टोरेज सेपरेशन** | NVMe कैश रिंग्स के साथ S3/GCS पर स्टेटलेस `trajectdb reader` रेप्लिकाज़, Multi-Raft शार्ड्स, क्रॉस-रीजन WAN रेप्लिकेशन और सख़्त जियो-रेज़िडेंसी नीतियाँ। |
 | **वायर पैरिटी और लेकहाउस** | ClickHouse HTTP और Native TCP (`:9000`), PostgreSQL wire (`:5432`), OTLP gRPC और Arrow Flight SQL (`:4317`), Kafka/NATS कंज्यूमर्स, `pg-mirror` CDC, MCP JSON-RPC, और Iceberg v2 / Parquet जॉइन्स। |
 | **एज, WASM और एंटरप्राइज़ सुरक्षा** | ज़ीरो-डिपेंडेंसी प्योर-Rust `--no-default-features --features edge` बिल्ड (`< 215 KiB` gzip WASM), एम्बेडेड `.tdb`, Swift/Kotlin/C++/ROS 2 SDKs, PQ TLS 1.3 (`ML-KEM-768`), KMS/HSM, TDE और ऑफ़लाइन `VERIFY COMPLIANCE`। |
 
 <div align="center">
-<img src="../docs/assets/trace-waterfall-demo.gif" alt="TrajectDB Trace Explorer, Trajectory SQL और स्टेटलेस ऑब्जेक्ट स्टोरेज डेमो" width="96%" />
+<img src="../docs/assets/trace-waterfall-demo.gif" alt="TrajectDB Trace Explorer, ATQL Trajectory SQL और स्टेटलेस ऑब्जेक्ट स्टोरेज डेमो" width="96%" />
 </div>
 
 ---
 
 <a id="quickstart"></a>
 ## क्विकस्टार्ट
-
-### 20 सेकंड में SQL
-
-TrajectDB स्टैंडर्ड SQL के साथ ट्रेजेक्टरी पैटर्न मैचिंग, हाइब्रिड सर्च, ज़ीरो-ETL Parquet/Iceberg जॉइन्स, इंक्रीमेंटल रोलअप व्यूज़ और कम्प्लायंस कंट्रोल सपोर्ट करता है:
-
-<!-- illustrative -->
-```sql
--- हाइब्रिड BM25 + वेक्टर सर्च (Reciprocal Rank Fusion)
-SELECT trace_id, name, RRF(BM25_SCORE('gateway timeout'), COSINE_DISTANCE(embedding, [0.12, 0.88, 0.05]), 60) AS score
-FROM spans
-WHERE project_id = 'prod_agent'
-ORDER BY score DESC
-LIMIT 10;
-
--- लाइव spans और बाहरी Parquet / Apache Iceberg v2 के बीच ज़ीरो-ETL JOIN
--- serve को --lake-local-root /data/lake (या S3/GCS के लिए --lake-mount) के साथ शुरू करें
-SELECT s.trace_id, s.model, e.score
-FROM spans AS s
-JOIN parquet('/data/lake/evals/') AS e ON s.trace_id = e.trace_id
-WHERE s.TRAJECTORY 'AGENT -> TOOL(ERROR) >> LLM' AND e.score >= 0.85
-LIMIT 20;
-
--- इंक्रीमेंटल स्ट्रीमिंग रोलअप व्यू (DDSketch क्वांटाइल्स + HLL++ डिस्टिंक्ट ट्रेसेज़)
-CREATE ROLLUP VIEW hourly_model_stats
-  BUCKET 1h GROUP BY model
-  METRICS COUNT(*), SUM(cost_usd), DDSKETCH(duration_ms), HLL(trace_id);
-SELECT * FROM rollup('hourly_model_stats');
-
--- सख़्त जियो-रेज़िडेंसी नीति और ऑफ़लाइन कम्प्लायंस सत्यापन
-SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
-VERIFY COMPLIANCE;
-```
 
 ### लोकल रूप से चलाएँ और सत्यापित करें (CI में निष्पादित)
 
@@ -159,7 +175,7 @@ trajectdb backup --data-dir "$work/data" --out "$work/backup"
 trajectdb verify-backup --backup "$work/backup"
 ```
 
-**वायर प्रोटोकॉल:** `:4318` HTTP / SQL / MCP · `:5432` PostgreSQL wire (`psql`, BI टूल्स) · `:9000` ClickHouse Native TCP (`clickhouse-driver`) · `:4317` OTLP gRPC और Arrow Flight SQL। बिना किसी बैकएंड के सीधे अपने ब्राउज़र में इंजन आज़माएँ: [लाइव WASM प्लेग्राउंड](https://future-agi.github.io/trajectdb/playground/)।
+**वायर प्रोटोकॉल:** `:4318` HTTP / ATQL / MCP · `:5432` PostgreSQL wire (`psql`, BI टूल्स) · `:9000` ClickHouse Native TCP (`clickhouse-driver`) · `:4317` OTLP gRPC और Arrow Flight SQL। सीधे अपने ब्राउज़र में ATQL आज़माएँ: [लाइव WASM प्लेग्राउंड](https://future-agi.github.io/trajectdb/playground/)।
 
 ---
 
@@ -199,8 +215,8 @@ trajectdb verify-backup --backup "$work/backup"
 
 | क्षेत्र | प्रमुख गाइड और संदर्भ |
 | :--- | :--- |
+| **ATQL और SQL** | [ATQL और AI क्वेरीज़](../docs/sql/atql-and-ai-queries.md) · [ATQL त्वरित संदर्भ](../docs/ATQL_REFERENCE.md) · [SQL संदर्भ](../docs/guides/sql-reference.md) · [DDL](../docs/sql/statements-ddl.md) · [टेबल इंजन](../docs/reference/table-engines.md) · [डेटा टाइप्स](../docs/reference/data-types.md) · [`system.*` टेबल्स](../docs/reference/system-tables.md) |
 | **शुरुआत करें** | [इंस्टॉलेशन](../docs/getting-started/installation.md) · [क्विकस्टार्ट](../docs/getting-started/quickstart.md) · [मुख्य अवधारणाएँ](../docs/getting-started/concepts.md) · [SDKs और इंजेशन](../docs/getting-started/sdks-and-ingestion.md) · [WASM प्लेग्राउंड](../docs/playground.md) |
-| **SQL और डेटा मॉडल** | [SQL संदर्भ](../docs/guides/sql-reference.md) · [DDL](../docs/sql/statements-ddl.md) · [ATQL और AI क्वेरीज़](../docs/sql/atql-and-ai-queries.md) · [टेबल इंजन](../docs/reference/table-engines.md) · [डेटा टाइप्स](../docs/reference/data-types.md) · [`system.*` टेबल्स](../docs/reference/system-tables.md) |
 | **प्रोटोकॉल और टूल्स** | [CLI संदर्भ](../docs/interfaces/cli-reference.md) · [HTTP, REST और MCP](../docs/interfaces/http-rest-api.md) · [ClickHouse TCP](../docs/interfaces/clickhouse-native-tcp.md) · [PGwire और Flight SQL](../docs/interfaces/pgwire-and-flight-sql.md) · [TrajectDB Studio](../docs/guides/trajectdb-studio.md) |
 | **ऑपरेशंस और सुरक्षा** | [प्रोडक्शन डिप्लॉयमेंट](../docs/operations/production-deployment.md) · [PostgreSQL CDC](../docs/guides/postgresql-cdc.md) · [ClickHouse माइग्रेशन](../docs/MIGRATION_CLICKHOUSE.md) · [बैकअप और PITR](../docs/operations/backup-restore-pitr.md) · [एंटरप्राइज़ सुरक्षा](../docs/operations/enterprise-security.md) |
 | **आर्किटेक्चर और एज** | [इंजन इंटरनल्स](../docs/architecture/engine-internals.md) · [लॉसलेस कम्प्रेशन](../docs/architecture/lossless-compression.md) · [एज और मोबाइल SDKs](../docs/getting-started/access.md) · [डेवलपर चीटशीट](../docs/guides/developer-cheatsheet.md) |
