@@ -116367,7 +116367,7 @@ pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
     }
 }
 
-fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
+pub(crate) fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return JsonValue::Null;
     }

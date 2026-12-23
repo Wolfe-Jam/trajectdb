@@ -36585,20 +36585,7 @@ fn eval_having_val_guarded(
                     JsonValue::Bool(res)
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    if let Some(wrapped) = wrapping_int64_arith(*op, &lv, &rv) {
-                        return wrapped;
-                    }
-                    let (Some(a), Some(b)) = (lv.as_f64(), rv.as_f64()) else {
-                        return JsonValue::Null;
-                    };
-                    match op {
-                        BinOp::Add => JsonValue::Float(a + b),
-                        BinOp::Sub => JsonValue::Float(a - b),
-                        BinOp::Mul => JsonValue::Float(a * b),
-                        BinOp::Div if b != 0.0 => JsonValue::Float(a / b),
-                        BinOp::Mod if b != 0.0 => JsonValue::Float(a % b),
-                        _ => JsonValue::Null,
-                    }
+                    crate::query::executor::eval_arithmetic(&lv, *op, &rv)
                 }
                 BinOp::Concat => {
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -37353,26 +37340,6 @@ fn like_escape_for_dialect(dialect: crate::query::lexer::SqlDialect) -> Option<c
     }
 }
 
-/// Int64 `+`, `-` and `*` over two Int64 values wrap on overflow, as on a single node
-/// (`TRA-164`). `None` for any other operator or operand type, which the caller computes in
-/// Float64.
-fn wrapping_int64_arith(
-    op: crate::query::ast::BinOp,
-    lv: &JsonValue,
-    rv: &JsonValue,
-) -> Option<JsonValue> {
-    use crate::query::ast::BinOp;
-    let (JsonValue::Int(a), JsonValue::Int(b)) = (lv, rv) else {
-        return None;
-    };
-    match op {
-        BinOp::Add => Some(JsonValue::Int(a.wrapping_add(*b))),
-        BinOp::Sub => Some(JsonValue::Int(a.wrapping_sub(*b))),
-        BinOp::Mul => Some(JsonValue::Int(a.wrapping_mul(*b))),
-        _ => None,
-    }
-}
-
 fn eval_derived_binop(
     op: crate::query::ast::BinOp,
     lv: JsonValue,
@@ -37425,20 +37392,7 @@ fn eval_derived_binop(
             JsonValue::Bool(if neg { !matched } else { matched })
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-            if let Some(wrapped) = wrapping_int64_arith(op, &lv, &rv) {
-                return wrapped;
-            }
-            let (Some(a), Some(b)) = (lv.as_f64(), rv.as_f64()) else {
-                return JsonValue::Null;
-            };
-            match op {
-                BinOp::Add => JsonValue::Float(a + b),
-                BinOp::Sub => JsonValue::Float(a - b),
-                BinOp::Mul => JsonValue::Float(a * b),
-                BinOp::Div if b != 0.0 => JsonValue::Float(a / b),
-                BinOp::Mod if b != 0.0 => JsonValue::Float(a % b),
-                _ => JsonValue::Null,
-            }
+            crate::query::executor::eval_arithmetic(&lv, op, &rv)
         }
         BinOp::Concat => {
             if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -54203,6 +54157,68 @@ mod route_fence_cutover_tests {
         assert_eq!(
             effective_http_host_header("10.244.0.15:4318", Some("bad\r\nhost")),
             "10.244.0.15:4318"
+        );
+    }
+
+    #[test]
+    fn coordinator_modulo_exact_int64_and_overflow_parity() {
+        let cols = vec!["x".to_string()];
+        let evaluate = |rows: &[Vec<JsonValue>], projection: &str| {
+            let sql = format!("SELECT {projection} FROM (SELECT x FROM t) AS s");
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(&sql).expect("parse derived select")
+            else {
+                panic!("expected select");
+            };
+            let (_, out) = eval_select_over_derived_table(&sel, &cols, rows)
+                .expect("evaluate derived select");
+            assert_eq!(out.len(), 1, "one row: {projection}");
+            out[0].clone()
+        };
+
+        // Above 2^53: 9007199254740993 % 10 must be exact Int(3), not Float(2.0).
+        let big_row = vec![vec![JsonValue::Int(9_007_199_254_740_993)]];
+        assert_eq!(
+            evaluate(&big_row, "x % 10 AS m, x % 0 AS z"),
+            vec![JsonValue::Int(3), JsonValue::Null]
+        );
+        assert_eq!(
+            evaluate(&big_row, "max(x) % 10 AS m, sum(x) % 10 AS s"),
+            vec![JsonValue::Int(3), JsonValue::Int(3)]
+        );
+        // Multi-row sum across 2^53 + 1 must remain exact Int(3).
+        let split_rows = vec![
+            vec![JsonValue::Int(9_007_199_254_740_992)],
+            vec![JsonValue::Int(1)],
+        ];
+        assert_eq!(
+            evaluate(&split_rows, "sum(x) % 10 AS s"),
+            vec![JsonValue::Int(3)]
+        );
+        // HAVING filter over exact Int64 modulo above 2^53.
+        let hav_sql = "SELECT max(x) % 2 AS rem FROM (SELECT x FROM t) AS s HAVING max(x) % 2 = 1";
+        let crate::query::ast::Statement::Select(hav_sel) =
+            crate::query::parser::parse_query(hav_sql).unwrap()
+        else {
+            panic!("expected select");
+        };
+        let (_, hav_out) = eval_select_over_derived_table(&hav_sel, &cols, &big_row).unwrap();
+        assert_eq!(hav_out, vec![vec![JsonValue::Int(1)]]);
+
+        // i64::MIN % -1 must return NULL (matching single-node checked_rem).
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(i64::MIN)]], "x % -1 AS m"),
+            vec![JsonValue::Null]
+        );
+        // Positive control: small integer modulo stays Int, not Float.
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(25)]], "x % 10 AS m"),
+            vec![JsonValue::Int(5)]
+        );
+        // Finite float overflow returns NULL on coordinator as on a single node.
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Float(1e308)]], "x * 10.0 AS ov"),
+            vec![JsonValue::Null]
         );
     }
 }
