@@ -20453,11 +20453,15 @@ impl TrajectDb {
         let mut encoded_bytes = 0u64;
 
         if is_pcm16_audio {
-            let sr = track.sample_rate_hz.unwrap_or(16_000);
-            let ch = track.channels.unwrap_or(1);
+            let sr = track.sample_rate_hz.unwrap_or(16_000).max(1);
+            let ch = track.channels.unwrap_or(1).max(1);
             let (analysis, peak) = analyze_pcm16_with_peak(raw_bytes, sr, ch);
-            if inferred_end_ms <= start_ms && analysis.duration_ms > 0 {
-                inferred_end_ms = start_ms + analysis.duration_ms;
+            let total_frames = (raw_bytes.len() / 2) / (ch as usize);
+            if inferred_end_ms <= start_ms && total_frames > 0 {
+                // Use ceiling milliseconds so fractional-ms chunks (e.g. 1024 frames @ 24 kHz)
+                // are not truncated during range selection and WAV export.
+                let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
+                inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
             }
             rms_dbfs = Some(analysis.rms_dbfs);
             speech_ratio = Some(analysis.speech_ratio);
@@ -20556,6 +20560,22 @@ impl TrajectDb {
                 track.last_keyframe_dhash = Some(dh);
             }
         } else {
+            if track.modality.eq_ignore_ascii_case("AUDIO") && inferred_end_ms <= start_ms {
+                let codec_low = track.codec.trim().to_ascii_lowercase();
+                if matches!(
+                    codec_low.as_str(),
+                    "mulaw" | "mu-law" | "ulaw" | "u-law" | "pcmu" | "g711_ulaw"
+                        | "alaw" | "a-law" | "pcma" | "g711_alaw"
+                ) {
+                    let sr = track.sample_rate_hz.unwrap_or(8_000).max(1);
+                    let ch = track.channels.unwrap_or(1).max(1) as usize;
+                    let total_frames = raw_bytes.len() / ch;
+                    if total_frames > 0 {
+                        let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
+                        inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
+                    }
+                }
+            }
             let (h_blob, was_dedup, phys) = db.merkle.intern_blob_with_dedup(raw_bytes)?;
             encoded_bytes = raw_len;
             encoding = ChunkEncoding::RawLz4;
@@ -20844,9 +20864,64 @@ impl TrajectDb {
             (track, selected, merkle)
         };
 
-        let sr = track.sample_rate_hz.unwrap_or(16_000);
-        let ch = track.channels.unwrap_or(1);
-        let bytes_per_frame = (ch as usize) * 2;
+        #[derive(Clone, Copy)]
+        enum WavSourceCodec {
+            Pcm16,
+            Mulaw,
+            Alaw,
+        }
+
+        if !track.modality.eq_ignore_ascii_case("AUDIO") {
+            return Err(DbError::InvalidArgument(format!(
+                "WAV export requires an AUDIO track (track '{track_id}' has modality '{}')",
+                track.modality
+            )));
+        }
+        let codec_low = track.codec.trim().to_ascii_lowercase();
+        let wav_codec = match codec_low.as_str() {
+            "pcm16" | "pcm_s16le" | "s16le" | "l16" | "pcm" => WavSourceCodec::Pcm16,
+            "mulaw" | "mu-law" | "ulaw" | "u-law" | "pcmu" | "g711_ulaw" => WavSourceCodec::Mulaw,
+            "alaw" | "a-law" | "pcma" | "g711_alaw" => WavSourceCodec::Alaw,
+            _ => {
+                return Err(DbError::InvalidArgument(format!(
+                    "WAV export is not supported for audio codec '{}' on track '{track_id}'; use format=json for raw chunks",
+                    track.codec
+                )));
+            }
+        };
+
+        let default_sr = match wav_codec {
+            WavSourceCodec::Pcm16 => 16_000,
+            WavSourceCodec::Mulaw | WavSourceCodec::Alaw => 8_000,
+        };
+        let sr = track.sample_rate_hz.unwrap_or(default_sr).max(1);
+        let ch = track.channels.unwrap_or(1).max(1);
+        let in_bytes_per_frame = match wav_codec {
+            WavSourceCodec::Pcm16 => (ch as usize) * 2,
+            WavSourceCodec::Mulaw | WavSourceCodec::Alaw => ch as usize,
+        };
+        let out_bytes_per_frame = (ch as usize) * 2;
+
+        let chunk_frame_window = |meta: &MediaChunkRef, chunk_bytes: u64| -> (usize, usize) {
+            let total_frames = (chunk_bytes as usize) / in_bytes_per_frame;
+            if meta.end_ms == meta.start_ms {
+                return (0, total_frames);
+            }
+            let s_frame = if start_ms <= meta.start_ms {
+                0
+            } else {
+                let rel_start_ms = start_ms.saturating_sub(meta.start_ms);
+                (((rel_start_ms as u128) * (sr as u128)) / 1000) as usize
+            }
+            .min(total_frames);
+            let e_frame = if end_ms >= meta.end_ms {
+                total_frames
+            } else {
+                let rel_end_ms = end_ms.saturating_sub(meta.start_ms);
+                ((((rel_end_ms as u128) * (sr as u128)) / 1000) as usize).min(total_frames)
+            };
+            (s_frame, e_frame)
+        };
 
         // Pre-flight check on stitched PCM size + 44-byte WAV header before decoding any chunk.
         let mut est_pcm_bytes: u64 = 0;
@@ -20856,21 +20931,9 @@ impl TrajectDb {
             if clip_end_ms <= clip_start_ms && meta.end_ms > meta.start_ms {
                 continue;
             }
-            let chunk_pcm_bytes = if meta.end_ms == meta.start_ms {
-                meta.raw_bytes
-            } else {
-                let rel_start_ms = clip_start_ms.saturating_sub(meta.start_ms);
-                let rel_end_ms = clip_end_ms.saturating_sub(meta.start_ms);
-                let start_frame = (rel_start_ms.saturating_mul(sr as u64)) / 1000;
-                let end_frame = (rel_end_ms.saturating_mul(sr as u64)) / 1000;
-                let b_start = start_frame
-                    .saturating_mul(bytes_per_frame as u64)
-                    .min(meta.raw_bytes);
-                let b_end = end_frame
-                    .saturating_mul(bytes_per_frame as u64)
-                    .min(meta.raw_bytes);
-                b_end.saturating_sub(b_start)
-            };
+            let (s_frame, e_frame) = chunk_frame_window(meta, meta.raw_bytes);
+            let chunk_pcm_bytes = (e_frame.saturating_sub(s_frame) as u64)
+                .saturating_mul(out_bytes_per_frame as u64);
             est_pcm_bytes = est_pcm_bytes.saturating_add(chunk_pcm_bytes);
             if est_pcm_bytes > max_pcm_bytes as u64 {
                 return Err(DbError::PayloadTooLarge(format!(
@@ -20887,7 +20950,7 @@ impl TrajectDb {
             if clip_end_ms <= clip_start_ms && meta.end_ms > meta.start_ms {
                 continue;
             }
-            let pcm = match meta.encoding {
+            let raw_chunk = match meta.encoding {
                 ChunkEncoding::SilenceDtx => vec![0u8; meta.raw_bytes as usize],
                 ChunkEncoding::Pcm16DeltaDtx => {
                     let enc = merkle.read_blob(meta.blob_hash)?;
@@ -20903,24 +20966,26 @@ impl TrajectDb {
                 }
                 ChunkEncoding::RawLz4 => merkle.read_blob(meta.blob_hash)?,
             };
-            let rel_start_ms = clip_start_ms.saturating_sub(meta.start_ms);
-            let rel_end_ms = clip_end_ms.saturating_sub(meta.start_ms);
-            let start_frame = ((rel_start_ms * sr as u64) / 1000) as usize;
-            let end_frame = ((rel_end_ms * sr as u64) / 1000) as usize;
-            let byte_start = (start_frame * bytes_per_frame).min(pcm.len());
-            let byte_end = if meta.end_ms == meta.start_ms {
-                pcm.len()
-            } else {
-                (end_frame * bytes_per_frame).min(pcm.len())
-            };
+            let (start_frame, end_frame) = chunk_frame_window(&meta, raw_chunk.len() as u64);
+            let byte_start = (start_frame * in_bytes_per_frame).min(raw_chunk.len());
+            let byte_end = (end_frame * in_bytes_per_frame).min(raw_chunk.len());
             if byte_end > byte_start {
-                let add = byte_end - byte_start;
-                if stitched.len().saturating_add(add) > max_pcm_bytes {
+                let slice = &raw_chunk[byte_start..byte_end];
+                let pcm_add = match wav_codec {
+                    WavSourceCodec::Pcm16 => std::borrow::Cow::Borrowed(slice),
+                    WavSourceCodec::Mulaw => std::borrow::Cow::Owned(
+                        crate::multimodal::stream::decode_mulaw_to_pcm16(slice),
+                    ),
+                    WavSourceCodec::Alaw => std::borrow::Cow::Owned(
+                        crate::multimodal::stream::decode_alaw_to_pcm16(slice),
+                    ),
+                };
+                if stitched.len().saturating_add(pcm_add.len()) > max_pcm_bytes {
                     return Err(DbError::PayloadTooLarge(format!(
                         "media track '{track_id}' WAV slice exceeds {max_bytes} byte cap; narrow start_ms/end_ms"
                     )));
                 }
-                stitched.extend_from_slice(&pcm[byte_start..byte_end]);
+                stitched.extend_from_slice(&pcm_add);
             }
         }
         Ok(encode_wav_pcm16(&stitched, sr, ch))
