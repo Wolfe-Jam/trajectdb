@@ -2921,6 +2921,7 @@ impl IcebergRestCatalog {
 
         // 1. Validate ALL requirements atomically against existing table metadata.
         let mut req_ref_names: Vec<String> = Vec::new();
+        let mut has_assert_table_uuid = false;
         for req in requirements {
             let Some(req_type) = req.get("type").and_then(|v| v.as_str()) else {
                 return iceberg_error(
@@ -2959,6 +2960,7 @@ impl IcebergRestCatalog {
                             ),
                         );
                     }
+                    has_assert_table_uuid = true;
                 }
                 "assert-ref-snapshot-id" => {
                     let ref_name = req
@@ -3176,7 +3178,7 @@ impl IcebergRestCatalog {
         let mut last_added_schema_id: Option<i64> = None;
         let mut last_added_spec_id: Option<i64> = None;
         let mut last_added_sort_order_id: Option<i64> = None;
-        let mut added_snapshots: Vec<(i64, i64)> = Vec::new();
+        let mut added_snapshots: Vec<(i64, i64, Option<i64>)> = Vec::new();
         let mut explicitly_ref_targeted_snaps: HashSet<i64> = HashSet::new();
 
         // 2. Apply every update in order.
@@ -3677,6 +3679,11 @@ impl IcebergRestCatalog {
                         .and_then(|v| v.as_i64())
                         .unwrap_or(cur_schema_id);
 
+                    let explicit_parent_snap_id = match snap.get("parent-snapshot-id") {
+                        Some(JsonValue::Null) => None,
+                        Some(v) => v.as_i64().filter(|&id| id >= 0),
+                        None => None,
+                    };
                     let parent_snap_id = match snap.get("parent-snapshot-id") {
                         Some(JsonValue::Null) => None,
                         Some(v) => v.as_i64().filter(|&id| id >= 0),
@@ -3733,7 +3740,7 @@ impl IcebergRestCatalog {
                     snapshots.push(JsonValue::Object(snap_obj));
                     updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
                     updated_meta.insert("last-sequence-number".into(), JsonValue::Int(new_seq));
-                    added_snapshots.push((sid, snap_ts));
+                    added_snapshots.push((sid, snap_ts, explicit_parent_snap_id));
                 }
                 "set-snapshot-ref" => {
                     let Some(ref_name) = u.get("ref-name").and_then(|v| v.as_str()) else {
@@ -3855,8 +3862,8 @@ impl IcebergRestCatalog {
                             .unwrap_or_default();
                         let snap_ts = added_snapshots
                             .iter()
-                            .find(|(id, _)| *id == sid)
-                            .map(|(_, ts)| *ts)
+                            .find(|(id, _, _)| *id == sid)
+                            .map(|(_, ts, _)| *ts)
                             .unwrap_or(now_ms);
                         let mut log_entry = BTreeMap::new();
                         log_entry.insert("timestamp-ms".into(), JsonValue::Int(snap_ts));
@@ -4028,13 +4035,27 @@ impl IcebergRestCatalog {
             }
         }
 
-        // 3. Backwards compatibility: if a caller sent `add-snapshot` without an explicit
-        // `set-snapshot-ref`, advance the target ref (from single `assert-ref-snapshot-id` or `main`).
-        for &(sid, snap_ts) in &added_snapshots {
-            if explicitly_ref_targeted_snaps.contains(&sid) {
+        // 3. Backwards compatibility: advance the target ref ONLY for legacy callers that did not
+        // send `set-snapshot-ref` and are not issuing a standard Iceberg REST staged commit
+        // (`assert-table-uuid` without `assert-ref-snapshot-id`). Also never silently rewind an
+        // existing ref to a snapshot whose explicit `parent-snapshot-id` does not match the
+        // current ref head.
+        let is_staged_rest_commit = has_assert_table_uuid && req_ref_names.is_empty();
+        for &(sid, snap_ts, explicit_parent) in &added_snapshots {
+            if explicitly_ref_targeted_snaps.contains(&sid) || is_staged_rest_commit {
                 continue;
             }
             let target_ref = default_fallback_ref.as_str();
+            if req_ref_names.is_empty()
+                && let Some(pid) = explicit_parent
+                && let Some(cur_head) = extract_current_snapshot_id(
+                    &JsonValue::Object(updated_meta.clone()),
+                    target_ref,
+                )
+                && cur_head != pid
+            {
+                continue;
+            }
             let mut refs = updated_meta
                 .get("refs")
                 .and_then(|v| v.as_object())
@@ -4112,7 +4133,7 @@ impl IcebergRestCatalog {
         };
         if next_ver > final_seq {
             let delta = next_ver - final_seq;
-            let added_ids: HashSet<i64> = added_snapshots.iter().map(|(id, _)| *id).collect();
+            let added_ids: HashSet<i64> = added_snapshots.iter().map(|(id, _, _)| *id).collect();
             if !added_ids.is_empty()
                 && let Some(JsonValue::Array(snaps)) = updated_meta.get_mut("snapshots")
             {

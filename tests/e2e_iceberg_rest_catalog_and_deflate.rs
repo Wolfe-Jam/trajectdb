@@ -2452,3 +2452,136 @@ fn test_14_as_of_timestamp_rejects_expired_and_other_branch_snapshots() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_15_staged_add_snapshot_without_set_ref_does_not_publish_to_main() {
+    let dir = fresh_temp_dir("staged_add_snapshot");
+    let cat = IcebergRestCatalog::open(&dir, local_file_uri(&dir)).expect("open cat");
+    assert_eq!(cat.create_namespace("acme", BTreeMap::new()).0, 200);
+    let schema = parse_json(
+        r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}"#,
+    );
+    let (st_c, created) = cat.create_table_from_spec(
+        "acme",
+        "staged",
+        Some(&schema),
+        None,
+        None,
+        BTreeMap::new(),
+        None,
+    );
+    assert_eq!(st_c, 200, "{created:?}");
+    let meta0 = created.get("metadata").unwrap();
+    let table_uuid = meta0.get("table-uuid").and_then(|v| v.as_str()).unwrap().to_string();
+    let tloc = meta0
+        .get("location")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .trim_end_matches('/')
+        .to_string();
+
+    // Commit S1 to main.
+    let (st1, _) = cat.commit_table_updates(
+        "acme",
+        "staged",
+        &[parse_json(&format!(
+            r#"{{"type":"assert-table-uuid","uuid":"{table_uuid}"}}"#
+        ))],
+        &[
+            parse_json(&format!(
+                r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":101,"timestamp-ms":1000,"manifest-list":"{tloc}/metadata/s101.avro","summary":{{"operation":"append"}}}}}}"#
+            )),
+            parse_json(
+                r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":101}"#,
+            ),
+        ],
+    );
+    assert_eq!(st1, 200);
+
+    // Writer B commits S3 (parent S1) to main.
+    let (st3, _) = cat.commit_table_updates(
+        "acme",
+        "staged",
+        &[
+            parse_json(&format!(
+                r#"{{"type":"assert-table-uuid","uuid":"{table_uuid}"}}"#
+            )),
+            parse_json(r#"{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":101}"#),
+        ],
+        &[
+            parse_json(&format!(
+                r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":303,"parent-snapshot-id":101,"timestamp-ms":3000,"manifest-list":"{tloc}/metadata/s303.avro","summary":{{"operation":"append"}}}}}}"#
+            )),
+            parse_json(
+                r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":303}"#,
+            ),
+        ],
+    );
+    assert_eq!(st3, 200);
+
+    // Writer A sends a staged (WAP) commit with ONLY assert-table-uuid + add-snapshot S2 (parent S1)
+    // and NO set-snapshot-ref. S2 must be staged in snapshots without moving main away from S3.
+    let (st2, resp2) = cat.commit_table_updates(
+        "acme",
+        "staged",
+        &[parse_json(&format!(
+            r#"{{"type":"assert-table-uuid","uuid":"{table_uuid}"}}"#
+        ))],
+        &[parse_json(&format!(
+            r#"{{"action":"add-snapshot","snapshot":{{"snapshot-id":202,"parent-snapshot-id":101,"timestamp-ms":2000,"manifest-list":"{tloc}/metadata/s202.avro","summary":{{"operation":"append"}}}}}}"#
+        ))],
+    );
+    assert_eq!(st2, 200, "staged add-snapshot must succeed: {resp2:?}");
+    let meta_after = resp2.get("metadata").unwrap();
+    let main_sid = meta_after
+        .get("refs")
+        .and_then(|r| r.get("main"))
+        .and_then(|m| m.get("snapshot-id"))
+        .and_then(|v| v.as_i64());
+    let cur_sid = meta_after.get("current-snapshot-id").and_then(|v| v.as_i64());
+    assert_eq!(
+        main_sid,
+        Some(303),
+        "staged add-snapshot without set-snapshot-ref must not move refs.main off S3"
+    );
+    assert_eq!(
+        cur_sid,
+        Some(303),
+        "staged add-snapshot without set-snapshot-ref must not change current-snapshot-id"
+    );
+    let snap_ids: Vec<i64> = meta_after
+        .get("snapshots")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
+        .collect();
+    assert!(
+        snap_ids.contains(&202) && snap_ids.contains(&303),
+        "staged snapshot S2 must be recorded alongside S3, got: {snap_ids:?}"
+    );
+
+    // Positive control: explicit set-snapshot-ref with matching OCC requirement publishes S2.
+    let (st_pub, resp_pub) = cat.commit_table_updates(
+        "acme",
+        "staged",
+        &[
+            parse_json(&format!(
+                r#"{{"type":"assert-table-uuid","uuid":"{table_uuid}"}}"#
+            )),
+            parse_json(r#"{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":303}"#),
+        ],
+        &[parse_json(
+            r#"{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":202}"#,
+        )],
+    );
+    assert_eq!(st_pub, 200, "explicit publish failed: {resp_pub:?}");
+    assert_eq!(
+        resp_pub
+            .get("metadata")
+            .and_then(|m| m.get("current-snapshot-id"))
+            .and_then(|v| v.as_i64()),
+        Some(202)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
