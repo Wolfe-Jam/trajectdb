@@ -55,6 +55,8 @@ pub struct FullTextIndex {
     /// `false` for indexes built with the Unicode + CJK bigram tokenizer (`TIZ4`/`TIZ5`); `true`
     /// when deserialized from legacy `TIDX`/`TIZ2`/`TIZ3` files so open triggers a rebuild.
     legacy_ascii_format: bool,
+    /// Number of full in-memory tombstone compactions performed on this index instance.
+    compaction_count: u64,
 }
 
 impl FullTextIndex {
@@ -80,9 +82,23 @@ impl FullTextIndex {
         self.deleted_docs.len()
     }
 
-    /// Returns `true` when either live documents or total allocated slots have reached `max_docs`.
+    /// Number of full in-memory tombstone compactions executed on this index instance.
+    pub fn compaction_count(&self) -> u64 {
+        self.compaction_count
+    }
+
+    /// Bounded tombstone slot headroom allowed above `max_docs` before triggering an amortized
+    /// full-index compaction on insert. Prevents single-document updates/deletes at capacity
+    /// (`max_docs = 250_000`) from rebuilding the entire index on every mutation while keeping
+    /// total allocated slots tightly bounded (`<= max_docs + 15_625`).
+    #[inline]
+    pub fn slot_headroom(max_docs: usize) -> usize {
+        (max_docs / 16).min(16_384)
+    }
+
+    /// Returns `true` when live documents have reached `max_docs`.
     pub fn is_at_capacity(&self, max_docs: usize) -> bool {
-        self.doc_count() >= max_docs || self.docs.len() >= max_docs
+        self.doc_count() >= max_docs
     }
 
     /// Compact tombstoned documents and dead postings in memory, remapping all live documents to
@@ -160,6 +176,7 @@ impl FullTextIndex {
         self.deleted_docs.shrink_to_fit();
         self.total_tokens = new_total_tokens;
         self.postings = new_postings;
+        self.compaction_count = self.compaction_count.saturating_add(1);
         reclaimed
     }
 
@@ -182,13 +199,19 @@ impl FullTextIndex {
         }
     }
 
-    /// Compact tombstones if total slots have reached `max_docs`, then report whether capacity
-    /// remains for an additional document slot.
+    /// Ensure capacity remains for an additional document slot without thrashing on every single
+    /// update or delete at `max_docs`: returns `false` immediately when live `doc_count() >=
+    /// max_docs`, and only runs full in-memory compaction once total allocated slots reach
+    /// `max_docs + slot_headroom(max_docs)` (reclaiming a full batch of tombstones in one pass).
     pub fn ensure_capacity_for_insert(&mut self, max_docs: usize) -> bool {
-        if self.docs.len() >= max_docs && !self.deleted_docs.is_empty() {
+        if self.doc_count() >= max_docs {
+            return false;
+        }
+        let slot_limit = max_docs.saturating_add(Self::slot_headroom(max_docs));
+        if self.docs.len() >= slot_limit && !self.deleted_docs.is_empty() {
             self.compact_in_memory();
         }
-        self.doc_count() < max_docs && self.docs.len() < max_docs
+        self.doc_count() < max_docs && self.docs.len() < slot_limit
     }
 
     /// Number of live primary span documents indexed via `index_document*`.
@@ -1890,6 +1913,7 @@ impl FullTextIndex {
                 total_tokens,
                 postings,
                 legacy_ascii_format,
+                compaction_count: 0,
             })
         })();
         crate::crypto::aead::zeroize_bytes(&mut raw);

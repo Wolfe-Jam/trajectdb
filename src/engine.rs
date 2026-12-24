@@ -1235,14 +1235,16 @@ impl AsyncIndexer {
                         IndexMsg::Remove(ids) => {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_remove_index_ids(&mut idx, &ids);
-                                ft_flag.store(
-                                    idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
-                                    Ordering::Relaxed,
-                                );
-                                vec_flag.store(
-                                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                                    Ordering::Relaxed,
-                                );
+                                if !disable_inmem {
+                                    ft_flag.store(
+                                        idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
+                                        Ordering::Relaxed,
+                                    );
+                                    vec_flag.store(
+                                        idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                             }
                         }
                         IndexMsg::Sync(w) => {
@@ -1843,11 +1845,6 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
         removed = true;
     }
     if removed {
-        if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
-            && idx.fulltext.deleted_doc_count() > 0
-        {
-            idx.fulltext.compact_in_memory();
-        }
         idx.dirty = true;
     }
     removed
@@ -36602,6 +36599,17 @@ impl TrajectDb {
         Ok(db.config.node_id.clone())
     }
 
+    /// Number of in-memory BM25 tombstone compaction passes run since the database was opened.
+    pub fn fulltext_compaction_count(&self) -> u64 {
+        let Ok(db) = self.inner.read() else {
+            return 0;
+        };
+        let Ok(idx) = db.indexes.read() else {
+            return 0;
+        };
+        idx.fulltext.compaction_count()
+    }
+
     pub fn stats(&self) -> Result<DbStats> {
         self.stats_with_rebalance_filter(None)
     }
@@ -47373,11 +47381,6 @@ fn prune_secondary_indexes_for_erasure(
         }
         idx.dirty = true;
         idx.has_unpersisted_erasure = true;
-        if idx.fulltext.total_slot_count() >= MAX_INMEM_FULLTEXT_DOCS
-            && idx.fulltext.deleted_doc_count() > 0
-        {
-            idx.fulltext.compact_in_memory();
-        }
         db.indexer.fulltext_full.store(
             idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
             Ordering::Relaxed,

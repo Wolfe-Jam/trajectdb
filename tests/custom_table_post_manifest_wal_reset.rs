@@ -3,17 +3,24 @@
 //! never rolls back `next_seq` below `flushed_through_seq`, so acknowledged follow-up `INSERT`s
 //! keep winning under `FINAL` and survive reopen without a flush.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardGroupStatus,
 };
+#[cfg(unix)]
 use trajectdb::cluster::raft::RaftRole;
 use trajectdb::engine::{DbConfig, TrajectDb};
 
@@ -261,6 +268,7 @@ fn delete_where_and_optimize_failed_wal_reset_preserve_followup_inserts() {
     );
 }
 
+#[cfg(unix)]
 fn peer_map_for(nodes: &[Arc<MultiRaftClusterNode>], self_id: u64) -> HashMap<u64, String> {
     nodes
         .iter()
@@ -269,6 +277,7 @@ fn peer_map_for(nodes: &[Arc<MultiRaftClusterNode>], self_id: u64) -> HashMap<u6
         .collect()
 }
 
+#[cfg(unix)]
 fn wait_for_shard_leader(
     nodes: &[Arc<MultiRaftClusterNode>],
     shard_id: u32,
@@ -411,4 +420,69 @@ fn multiraft_replacing_merge_tree_update_failed_wal_reset_preserves_replica_pari
         expected,
         "follower post-update inserts must survive reopen"
     );
+}
+
+/// Encrypted-column `ALTER TABLE` (`ADD COLUMN ... ENCRYPTED WITH KEY`) must fail instead of
+/// reporting success when resetting the pre-ALTER WAL fails, so a crash immediately after never
+/// leaves the database unable to reopen.
+#[cfg(unix)]
+#[test]
+fn encrypted_column_alter_fails_when_wal_reset_fails_and_reopens_cleanly() {
+    let g = DirGuard(temp_dir("enc_alter_wal_reset"));
+    let ct_dir = g.0.join("custom_tables");
+    let mut cfg = DbConfig::new(&g.0);
+    let kr = trajectdb::crypto::aead::KeyRing::new(1, [0x11u8; 32]);
+    kr.register_named_key("pii_k1", [0x42u8; 32]).unwrap();
+    cfg.key_ring = Some(kr);
+
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.query("CREATE TABLE enc_t (id Int64, body String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO enc_t VALUES (1, 'hello'), (2, 'world')")
+            .unwrap();
+
+        let wal_path = ct_dir.join("enc_t.wal");
+        assert!(wal_path.exists());
+        // Make `custom_tables/` read-only so `flush_state_locked` can write segments + manifest
+        // inside `custom_tables/enc_t/`, while resetting `custom_tables/enc_t.wal` fails.
+        set_dir_mode(&ct_dir, 0o555);
+        assert_dir_unwritable(&ct_dir);
+
+        let alter_res =
+            db.query("ALTER TABLE enc_t ADD COLUMN secret String ENCRYPTED WITH KEY 'pii_k1'");
+        // Restore directory permissions before checking assertions/reopening.
+        set_dir_mode(&ct_dir, 0o755);
+
+        assert!(
+            alter_res.is_err(),
+            "ALTER TABLE adding an encrypted column must fail when WAL reset fails"
+        );
+        // Drop without flushing to simulate an immediate crash after the failed ALTER.
+    }
+
+    // Reopen must succeed cleanly with all pre-ALTER rows intact and no unsealed-WAL error.
+    let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    let res = reopened
+        .query("SELECT id, body FROM enc_t ORDER BY id")
+        .unwrap();
+    assert_eq!(res.rows.len(), 2, "got {:?}", res.rows);
+    assert_eq!(res.rows[0][0].as_i64(), Some(1));
+    assert_eq!(res.rows[1][0].as_i64(), Some(2));
+
+    // Once writable again, retrying the encrypted ALTER succeeds and persists across reopen.
+    reopened
+        .query("ALTER TABLE enc_t ADD COLUMN secret String ENCRYPTED WITH KEY 'pii_k1'")
+        .unwrap();
+    reopened
+        .query("INSERT INTO enc_t (id, body, secret) VALUES (3, 'post', 'classified')")
+        .unwrap();
+    drop(reopened);
+
+    let reopened2 = TrajectDb::open(cfg).unwrap();
+    let res2 = reopened2
+        .query("SELECT id, body, secret FROM enc_t ORDER BY id")
+        .unwrap();
+    assert_eq!(res2.rows.len(), 3, "got {:?}", res2.rows);
+    assert_eq!(res2.rows[2][2].as_str(), Some("classified"));
 }

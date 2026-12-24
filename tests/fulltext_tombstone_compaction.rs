@@ -231,3 +231,160 @@ fn sql_lww_span_updates_keep_inmem_fulltext_terms_bounded() {
         span_count
     );
 }
+
+/// At `MAX_INMEM_FULLTEXT_DOCS` (250,000), single-document updates and deletes must NOT rebuild
+/// the full index on every mutation: `is_at_capacity` reflects live docs and `ensure_capacity_for_insert`
+/// uses bounded tombstone headroom before performing one amortized compaction pass.
+#[test]
+fn fulltext_250k_boundary_avoids_single_doc_rebuild_thrash() {
+    const CAP: usize = 250_000;
+    let mut idx = FullTextIndex::new();
+    for i in 1..=(CAP as u64) {
+        let (tid, sid) = make_ids(i);
+        idx.index_document_scoped("t", tid, sid, &["seed"], &[]);
+    }
+    assert_eq!(idx.doc_count(), CAP);
+    assert!(idx.is_at_capacity(CAP));
+    assert_eq!(idx.compaction_count(), 0);
+
+    // 500 single-document delete + insert cycles at 250,000 live docs must perform ZERO full
+    // index rebuilds (using bounded headroom slots in O(1)).
+    for step in 1..=500u64 {
+        let (old_tid, old_sid) = make_ids(step);
+        assert!(idx.remove_document(old_tid, old_sid));
+        assert!(
+            !idx.is_at_capacity(CAP),
+            "deleting 1 doc from 250k must clear is_at_capacity without rebuilding"
+        );
+        assert!(idx.ensure_capacity_for_insert(CAP));
+        let (new_tid, new_sid) = make_ids((CAP as u64) + step);
+        idx.index_document_scoped("t", new_tid, new_sid, &["updated"], &[]);
+    }
+    assert_eq!(
+        idx.compaction_count(),
+        0,
+        "500 single-doc updates at 250k must not thrash full-index rebuilds"
+    );
+    assert_eq!(idx.doc_count(), CAP);
+    assert_eq!(idx.deleted_doc_count(), 500);
+
+    // Continue until headroom fills (`slot_headroom(250_000) == 15_625`): exactly ONE amortized
+    // compaction runs and reclaims all accumulated tombstones.
+    let headroom = FullTextIndex::slot_headroom(CAP);
+    assert!(headroom >= 10_000);
+    for step in 501..=(headroom as u64 + 1) {
+        let (old_tid, old_sid) = make_ids(step);
+        assert!(idx.remove_document(old_tid, old_sid));
+        assert!(idx.ensure_capacity_for_insert(CAP));
+        let (new_tid, new_sid) = make_ids((CAP as u64) + step);
+        idx.index_document_scoped("t", new_tid, new_sid, &["updated"], &[]);
+    }
+    assert_eq!(
+        idx.compaction_count(),
+        1,
+        "crossing tombstone headroom should trigger exactly one amortized compaction"
+    );
+    assert_eq!(idx.doc_count(), CAP);
+    assert!(idx.total_slot_count() <= CAP + 1);
+}
+
+/// End-to-end SQL `DELETE` and `PURGE TRACE` on a full 250,000-document in-memory text index must
+/// NOT rebuild the entire full-text index under the write lock on every erasure; subsequent inserts
+/// stay indexed and searchable using bounded tombstone headroom.
+#[test]
+fn sql_delete_and_purge_on_full_250k_index_avoid_full_rebuild_thrash() {
+    const CAP: usize = 250_000;
+    let g = DirGuard(temp_dir("sql_del_purge_250k"));
+
+    // 1. Seed 10 real spans via SQL and flush so `indexes/fulltext.tidx` is persisted on disk.
+    {
+        let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+        let mut values = Vec::with_capacity(10);
+        for i in 1..=10u64 {
+            let tid = format!("{:032x}", i);
+            let sid = format!("{:016x}", i);
+            values.push(format!(
+                "('{tid}','{sid}','erasure_span_{i}','deltok{i} sharedfull')"
+            ));
+        }
+        db.query(&format!(
+            "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES {}",
+            values.join(",")
+        ))
+        .unwrap();
+        // Synchronize async indexer and flush to write `indexes/fulltext.tidx`.
+        let _ = db
+            .query("SELECT count() FROM spans WHERE MATCHES 'sharedfull'")
+            .unwrap();
+        db.flush().unwrap();
+    }
+
+    // 2. Pad the persisted `indexes/fulltext.tidx` up to exactly `MAX_INMEM_FULLTEXT_DOCS` (250,000)
+    //    so reopening loads a genuinely full 250k in-memory BM25 index alongside the 10 live spans.
+    let tidx_path = g.0.join("indexes").join("fulltext.tidx");
+    let mut ft = FullTextIndex::load(&tidx_path).unwrap();
+    let existing = ft.doc_count();
+    assert_eq!(existing, 10, "expected 10 seeded spans in fulltext.tidx");
+    for i in 100_000u64..(100_000u64 + (CAP - existing) as u64) {
+        let (tid, sid) = make_ids(i);
+        ft.index_document_scoped("", tid, sid, &["pad"], &[]);
+    }
+    assert_eq!(ft.doc_count(), CAP);
+    ft.save(&tidx_path).unwrap();
+
+    // 3. Reopen and execute multiple SQL `DELETE` and `PURGE TRACE` statements directly via
+    //    `db.query`: none may trigger a full-index rebuild under the write lock.
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    assert_eq!(db.stats().unwrap().fulltext_docs, CAP);
+    assert_eq!(db.fulltext_compaction_count(), 0);
+
+    for i in 1..=3u64 {
+        db.query(&format!("DELETE FROM spans WHERE name = 'erasure_span_{i}'"))
+            .unwrap();
+    }
+    for i in 4..=6u64 {
+        let tid = format!("{:032x}", i);
+        db.query(&format!("PURGE TRACE '{tid}'")).unwrap();
+    }
+
+    assert_eq!(
+        db.fulltext_compaction_count(),
+        0,
+        "DELETE and PURGE TRACE on a full 250k text index must not rebuild the full index per erasure"
+    );
+
+    // Erased tokens no longer match; surviving spans still match.
+    for i in 1..=6u64 {
+        let c = db
+            .query(&format!(
+                "SELECT count() FROM spans WHERE MATCHES 'deltok{i}'"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(c, 0, "erased span token deltok{i} must not match");
+    }
+    let keep_c = db
+        .query("SELECT count() FROM spans WHERE MATCHES 'deltok10'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(keep_c, 1);
+
+    // Follow-up SQL insert uses freed capacity within tombstone headroom without thrashing.
+    db.query(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES \
+         ('000000000000000000000000000000aa','00000000000000aa','post_erasure','afterdeltok')",
+    )
+    .unwrap();
+    let post_c = db
+        .query("SELECT count() FROM spans WHERE MATCHES 'afterdeltok'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(post_c, 1);
+    assert_eq!(db.fulltext_compaction_count(), 0);
+}

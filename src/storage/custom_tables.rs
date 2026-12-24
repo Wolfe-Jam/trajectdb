@@ -34924,8 +34924,9 @@ impl CustomTableStore {
             }
         };
 
-        // Flush pre-ALTER memtable so WAL & segments match exact schema versions.
-        self.flush_state_locked(table, state, false)?;
+        // Flush pre-ALTER memtable and ensure the WAL is cleanly reset BEFORE persisting a schema
+        // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
@@ -35030,7 +35031,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
@@ -35096,7 +35097,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
@@ -35189,7 +35190,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
@@ -35302,7 +35303,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let cutoff = state.next_seq;
         state
@@ -35664,8 +35665,13 @@ impl CustomTableStore {
         drop(guard);
         drop(_publish_guard);
         drop(lease);
-        if updated_count > 0 {
-            self.checkpoint_catalog_after_delta()?;
+        if updated_count > 0
+            && let Err(err) = self.checkpoint_catalog_after_delta()
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after update failed ({err}); will retry later",
+                table
+            );
         }
         Ok(updated_count)
     }
@@ -36534,12 +36540,20 @@ impl CustomTableStore {
         let report = lease.rewrite(
             table,
             |state| self.compact_snapshot(table, state, opts, shutdown_cancel),
-            || init_wal_file(&self.wal_path(table)),
+            || {
+                init_wal_file(&self.wal_path(table))?;
+                remove_file_if_exists(&self.snap_path(table))
+            },
         )?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
         drop(_publish_guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()?;
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after compaction failed ({err}); will retry later",
+                table
+            );
+        }
         Ok(report)
     }
 
@@ -40289,6 +40303,39 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
         self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        Ok(())
+    }
+
+    /// Flush any buffered memtable rows and require the table WAL file to be cleanly reset to an
+    /// empty header BEFORE persisting a schema `ALTER` (e.g. adding, renaming, or dropping an
+    /// encrypted column). If flushing committed a manifest whose WAL reset failed, or if prior
+    /// already-flushed WAL frames remain on disk, retry WAL reset strictly and return an error
+    /// without mutating the schema so crash-recovery reopen always decodes the WAL against its
+    /// matching schema.
+    fn ensure_wal_reset_for_schema_alter(
+        &self,
+        table: &str,
+        state: &mut TableState,
+    ) -> Result<()> {
+        self.flush_state_locked(table, state, false)?;
+        let wal_path = self.wal_path(table);
+        let wal_file_non_empty = wal_path
+            .metadata()
+            .is_ok_and(|m| m.len() > WAL_HEADER_LEN as u64);
+        if state.wal_reset_pending
+            || state.wal_frames > 0
+            || state.wal_bytes > WAL_HEADER_LEN as u64
+            || wal_file_non_empty
+        {
+            debug_assert!(
+                state.memtable.is_empty(),
+                "flush_state_locked must empty memtable before schema-alter WAL reset"
+            );
+            init_wal_file(&wal_path)?;
+            state.wal_reset_pending = false;
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
+        }
         Ok(())
     }
 
