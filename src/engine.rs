@@ -3250,28 +3250,46 @@ const MAX_EXPORT_SNAPSHOTS: usize = 64;
 const EXPORT_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 struct ExportSnapshotEntry {
-    created_at: Instant,
-    last_used_at: Instant,
+    last_used_ms: u64,
+    expected_live_rows: usize,
     segments: Vec<Arc<ColumnarSegment>>,
     memtable: Vec<Arc<Span>>,
 }
 
 struct ExportSnapshotMap {
+    epoch: Instant,
+    #[cfg(test)]
+    test_clock_advance_ms: u64,
     entries: HashMap<String, ExportSnapshotEntry>,
 }
 
 impl ExportSnapshotMap {
     fn new() -> Self {
         Self {
+            epoch: Instant::now(),
+            #[cfg(test)]
+            test_clock_advance_ms: 0,
             entries: HashMap::new(),
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        let base = self.epoch.elapsed().as_millis() as u64;
+        #[cfg(test)]
+        {
+            base.saturating_add(self.test_clock_advance_ms)
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
     fn evict_expired(&mut self) {
-        self.entries.retain(|_, e| {
-            e.created_at.elapsed() <= EXPORT_SNAPSHOT_TTL
-                && e.last_used_at.elapsed() <= EXPORT_SNAPSHOT_TTL
-        });
+        let now_ms = self.now_ms();
+        let ttl_ms = EXPORT_SNAPSHOT_TTL.as_millis() as u64;
+        self.entries
+            .retain(|_, e| now_ms.saturating_sub(e.last_used_ms) <= ttl_ms);
     }
 
     fn enforce_cap(&mut self) {
@@ -3279,7 +3297,7 @@ impl ExportSnapshotMap {
             let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.last_used_at)
+                .min_by_key(|(_, e)| e.last_used_ms)
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -37127,7 +37145,10 @@ impl TrajectDb {
              # TYPE trajectdb_stateless_manifest_faults_total counter\n\
              trajectdb_stateless_manifest_faults_total {}\n\
              # TYPE trajectdb_raft_snapshot_install_refused_total counter\n\
-             trajectdb_raft_snapshot_install_refused_total{{reason=\"snapshot_format_too_old\"}} {}\n",
+             trajectdb_raft_snapshot_install_refused_total{{reason=\"snapshot_format_too_old\"}} {}\n\
+             # HELP trajectdb_raft_snapshot_span_export_conflicts_total Multi-Raft snapshot span exports restarted after a snapshot pin conflict\n\
+             # TYPE trajectdb_raft_snapshot_span_export_conflicts_total counter\n\
+             trajectdb_raft_snapshot_span_export_conflicts_total {}\n",
             st.total_spans,
             st.total_traces,
             st.unique_users,
@@ -37175,6 +37196,7 @@ impl TrajectDb {
             u8::from(ingest_latched),
             manifest_faults,
             crate::cluster::multi_raft::raft_snapshot_install_refused_total(),
+            crate::cluster::multi_raft::raft_snapshot_span_export_conflicts_total(),
         );
         out.push_str(&self.rollup_durability_metrics());
         out.push_str(&self.stateless_rollup_checkpoint_metrics());
@@ -37699,67 +37721,102 @@ impl TrajectDb {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_advance_export_snapshot_clock(&self, delta: std::time::Duration) {
+        if let Ok(mut snaps) = self.rebalance_export_snaps.lock() {
+            snaps.test_clock_advance_ms = snaps
+                .test_clock_advance_ms
+                .saturating_add(delta.as_millis() as u64);
+        }
+    }
+
     /// Concurrent-safe paginated hydrated span export keyed by caller-provided `export_id`.
     /// Pins an isolated MVCC `Arc<ColumnarSegment>` + `Arc<Span>` snapshot per `export_id` on
-    /// `offset == 0` (bounded to `MAX_EXPORT_SNAPSHOTS = 64` with automatic 120s TTL cleanup
-    /// and immediate release on EOF) so concurrent exports NEVER stomp or corrupt each other's pages!
+    /// `offset == 0` (bounded to `MAX_EXPORT_SNAPSHOTS = 64` with automatic 120s idle TTL cleanup
+    /// and immediate release on EOF). Calling with `offset > 0` when the pin is missing (evicted
+    /// by an erasure, idle expiry, or the cap) returns `DbError::Conflict` rather than creating a
+    /// new pin at the old offset so callers never skip live spans.
     pub fn export_hydrated_spans_page_for(
         &self,
         export_id: &str,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Span>> {
+        self.export_hydrated_spans_page_for_with_total(export_id, offset, limit)
+            .map(|(page, _)| page)
+    }
+
+    /// Like [`Self::export_hydrated_spans_page_for`], returning `(spans, expected_live_rows)`
+    /// where `expected_live_rows` is the total live span row count recorded when the pin was
+    /// created at `offset == 0`.
+    pub fn export_hydrated_spans_page_for_with_total(
+        &self,
+        export_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<Span>, usize)> {
         let limit = limit.clamp(1, 2_000);
         let key = if export_id.is_empty() {
             "default"
         } else {
             export_id
         };
-        let cached = if offset > 0 {
+        let (segments, memtable_snap, expected_live_rows) = if offset > 0 {
             let mut snaps = self
                 .rebalance_export_snaps
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             snaps.evict_expired();
-            snaps.entries.get_mut(key).map(|entry| {
-                entry.last_used_at = Instant::now();
-                (entry.segments.clone(), entry.memtable.clone())
-            })
-        } else {
-            None
-        };
-        let (segments, memtable_snap) = match cached {
-            Some(hit) => hit,
-            None => {
-                // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) so
-                // concurrent `purge_*`/`delete_*` holding `inner.write()` never deadlock with
-                // `clear_rebalance_export_snapshots()`.
-                let db = self
-                    .inner
-                    .read()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                let segs = db.columnar.segments.clone();
-                let mem = db.snapshot_all_memtable();
-                let mut snaps = self
-                    .rebalance_export_snaps
-                    .lock()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                snaps.evict_expired();
-                if !snaps.entries.contains_key(key) {
-                    snaps.enforce_cap();
+            let now_ms = snaps.now_ms();
+            match snaps.entries.get_mut(key) {
+                Some(entry) => {
+                    entry.last_used_ms = now_ms;
+                    (
+                        entry.segments.clone(),
+                        entry.memtable.clone(),
+                        entry.expected_live_rows,
+                    )
                 }
-                let now = Instant::now();
-                snaps.entries.insert(
-                    key.to_string(),
-                    ExportSnapshotEntry {
-                        created_at: now,
-                        last_used_at: now,
-                        segments: segs.clone(),
-                        memtable: mem.clone(),
-                    },
-                );
-                (segs, mem)
+                None => {
+                    return Err(DbError::Conflict(format!(
+                        "span export snapshot pin '{key}' was invalidated or evicted before offset {offset}; restart export from offset 0"
+                    )));
+                }
             }
+        } else {
+            // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) so
+            // concurrent `purge_*`/`delete_*` holding `inner.write()` never deadlock with
+            // `clear_rebalance_export_snapshots()`.
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let segs = db.columnar.segments.clone();
+            let mem = db.snapshot_all_memtable();
+            let expected_live_rows = segs
+                .iter()
+                .map(|s| s.live_row_count() as usize)
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(mem.len());
+            let mut snaps = self
+                .rebalance_export_snaps
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            snaps.evict_expired();
+            if !snaps.entries.contains_key(key) {
+                snaps.enforce_cap();
+            }
+            let now_ms = snaps.now_ms();
+            snaps.entries.insert(
+                key.to_string(),
+                ExportSnapshotEntry {
+                    last_used_ms: now_ms,
+                    expected_live_rows,
+                    segments: segs.clone(),
+                    memtable: mem.clone(),
+                },
+            );
+            (segs, mem, expected_live_rows)
         };
         let merkle_handle = {
             let db = self
@@ -37841,7 +37898,7 @@ impl TrajectDb {
         {
             snaps.entries.remove(key);
         }
-        Ok(page)
+        Ok((page, expected_live_rows))
     }
 
     /// Version-aware Last-Write-Wins (LWW) span ingest for ClickHouse `ReplacingMergeTree` /
@@ -76559,5 +76616,297 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    fn export_pin_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_{tag}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn export_pin_evicted_by_erasures_returns_conflict() {
+        let dir = export_pin_test_dir("export_pin_evicted_by_erasures");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let traces: Vec<TraceId> = (0..60).map(|_| TraceId::new_random()).collect();
+        let mut all_spans = Vec::with_capacity(600);
+        for (ti, &tid) in traces.iter().enumerate() {
+            for si in 0..10 {
+                let start_ns = 1_700_000_000_000_000_000 + ((ti * 10 + si) as u64) * 1000;
+                all_spans.push(Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    user_id: format!("user_{ti:02}"),
+                    name: format!("span_{ti}_{si}"),
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Span::default()
+                });
+            }
+        }
+        // Split across two segments so segment merge has real work to do.
+        db.ingest_spans(all_spans[..300].to_vec()).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(all_spans[300..].to_vec()).unwrap();
+        db.flush().unwrap();
+
+        // 1. PURGE TRACE on a trace with 10 spans in page 1 -> Conflict on page 2.
+        let p0 = db.export_hydrated_spans_page_for("exp-purge", 0, 256).unwrap();
+        assert_eq!(p0.len(), 256);
+        let victim_trace = p0[0].trace_id;
+        db.query(&format!("PURGE TRACE '{}'", victim_trace.to_hex())).unwrap();
+        let err = db.export_hydrated_spans_page_for("exp-purge", 256, 256).unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "expected Conflict after PURGE TRACE, got {err:?}"
+        );
+
+        // 2. DELETE USER on a user present in page 1 -> Conflict on page 2.
+        let p0 = db.export_hydrated_spans_page_for("exp-del-user", 0, 256).unwrap();
+        assert_eq!(p0.len(), 256);
+        let victim_user = p0[0].user_id.clone();
+        db.query(&format!("DELETE USER '{victim_user}'")).unwrap();
+        let err = db.export_hydrated_spans_page_for("exp-del-user", 256, 256).unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "expected Conflict after DELETE USER, got {err:?}"
+        );
+
+        // 3. DELETE FROM spans matching spans in page 1 -> Conflict on page 2.
+        let p0 = db.export_hydrated_spans_page_for("exp-del-spans", 0, 256).unwrap();
+        assert_eq!(p0.len(), 256);
+        let victim_user2 = p0[0].user_id.clone();
+        db.query(&format!("DELETE FROM spans WHERE user_id = '{victim_user2}'")).unwrap();
+        let err = db.export_hydrated_spans_page_for("exp-del-spans", 256, 256).unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "expected Conflict after DELETE FROM spans, got {err:?}"
+        );
+
+        // 4. No-match DELETE USER after segment merge -> still evicts pin and returns Conflict!
+        let p0 = db.export_hydrated_spans_page_for("exp-nomatch", 0, 256).unwrap();
+        assert_eq!(p0.len(), 256);
+        let _ = db.compact().unwrap();
+        db.query("DELETE USER 'nonexistent_user_for_pin_check'").unwrap();
+        let err = db.export_hydrated_spans_page_for("exp-nomatch", 256, 256).unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "expected Conflict after no-match DELETE USER post-merge, got {err:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_pin_active_past_120s_stays_valid_and_idle_past_120s_conflicts() {
+        let dir = export_pin_test_dir("export_pin_idle_ttl_vs_active");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mut expected_ids = HashSet::new();
+        let mut first_span = None;
+        for batch in 0..3usize {
+            let mut spans = Vec::new();
+            let count = if batch < 2 { 250 } else { 200 };
+            for i in 0..count {
+                let start_ns = 1_700_000_000_000_000_000 + ((batch * 300 + i) as u64) * 1000;
+                let sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: format!("u_{batch}"),
+                    name: format!("b{batch}_s{i}"),
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Span::default()
+                };
+                expected_ids.insert((sp.trace_id, sp.span_id));
+                if first_span.is_none() {
+                    first_span = Some(sp.clone());
+                }
+                spans.push(sp);
+            }
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(expected_ids.len(), 700);
+
+        // Page 0 at t=0s pins the 700-span snapshot.
+        let (p0, tot0) = db
+            .export_hydrated_spans_page_for_with_total("active-long", 0, 256)
+            .unwrap();
+        assert_eq!(p0.len(), 256);
+        assert_eq!(tot0, 700);
+
+        // Advance +70s, run segment merge AND ingest new spans + LWW update to an existing span!
+        db.test_advance_export_snapshot_clock(std::time::Duration::from_secs(70));
+        let mut updated = first_span.unwrap();
+        updated.attributes.insert("_version".into(), JsonValue::Int(2));
+        updated.output_text = "updated-after-pin".into();
+        db.ingest_spans_lww(vec![updated]).unwrap();
+        let extra = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "extra-after-pin".into(),
+            start_ns: 1_700_000_100_000_000_000,
+            ..Span::default()
+        };
+        db.ingest_spans(vec![extra]).unwrap();
+        db.flush().unwrap();
+        let _ = db.compact().unwrap();
+
+        // Page 1 at t=70s refreshes last_used_ms -> succeeds cleanly!
+        let (p1, tot1) = db
+            .export_hydrated_spans_page_for_with_total("active-long", 256, 256)
+            .unwrap();
+        assert_eq!(p1.len(), 256);
+        assert_eq!(tot1, 700);
+
+        // Advance another +70s -> pin is now 140s old (>120s since creation), only 70s idle!
+        db.test_advance_export_snapshot_clock(std::time::Duration::from_secs(70));
+        let (p2, tot2) = db
+            .export_hydrated_spans_page_for_with_total("active-long", 512, 256)
+            .unwrap();
+        assert_eq!(p2.len(), 188);
+        assert_eq!(tot2, 700);
+
+        let exported_ids: HashSet<(TraceId, SpanId)> = p0
+            .iter()
+            .chain(p1.iter())
+            .chain(p2.iter())
+            .map(|s| (s.trace_id, s.span_id))
+            .collect();
+        assert_eq!(
+            exported_ids, expected_ids,
+            "actively used pin past 120s must return exact original 700 spans"
+        );
+
+        // Now test idle expiry: pin created at t=140s, idle for 121s (>120s) -> Conflict!
+        let idle_p0 = db.export_hydrated_spans_page_for("idle-expired", 0, 256).unwrap();
+        assert_eq!(idle_p0.len(), 256);
+        db.test_advance_export_snapshot_clock(std::time::Duration::from_secs(121));
+        let err = db
+            .export_hydrated_spans_page_for("idle-expired", 256, 256)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "pin idle for >120s must return Conflict, got {err:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_pin_evicted_by_cap_over_64_returns_conflict() {
+        let dir = export_pin_test_dir("export_pin_cap_64_eviction");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mut spans = Vec::with_capacity(400);
+        for i in 0..400usize {
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("cap_{i}"),
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1000,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let p0 = db.export_hydrated_spans_page_for("pin-victim", 0, 256).unwrap();
+        assert_eq!(p0.len(), 256);
+
+        // Advance logical clock by 1ms between pins so LRU eviction strictly evicts `pin-victim`.
+        for i in 0..MAX_EXPORT_SNAPSHOTS {
+            db.test_advance_export_snapshot_clock(std::time::Duration::from_millis(1));
+            let key = format!("pin-other-{i}");
+            let pg = db.export_hydrated_spans_page_for(&key, 0, 256).unwrap();
+            assert_eq!(pg.len(), 256);
+        }
+
+        let err = db
+            .export_hydrated_spans_page_for("pin-victim", 256, 256)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "pin evicted by >64 cap must return Conflict, got {err:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_pin_evicted_with_offset_past_new_end_returns_conflict_and_http_409() {
+        let dir = export_pin_test_dir("export_pin_offset_past_end_conflict");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["test-admin-key".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut spans = Vec::with_capacity(300);
+        for i in 0..300usize {
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: if i < 200 {
+                    "bulk_erased_user".into()
+                } else {
+                    "kept_user".into()
+                },
+                name: format!("past_end_{i}"),
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1000,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        // Read page 1 (256 of 300 spans) via engine API and via HTTP route.
+        let p0 = db.export_hydrated_spans_page_for("past-end-key", 0, 256).unwrap();
+        assert_eq!(p0.len(), 256);
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), "Bearer test-admin-key".into());
+        let http_p0 = crate::server::routes::handle_request(
+            &db,
+            &crate::server::http::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/internal/shard/export".into(),
+                query: "offset=0&limit=256&export_id=http-past-end".into(),
+                headers: headers.clone(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(http_p0.status, 200);
+
+        // Delete 200 spans -> only 100 remain, so offset=256 is now above the new end (100)!
+        db.query("DELETE USER 'bulk_erased_user'").unwrap();
+
+        let err = db
+            .export_hydrated_spans_page_for("past-end-key", 256, 256)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "offset above new end after pin eviction must return Conflict (not empty page), got {err:?}"
+        );
+
+        let http_p1 = crate::server::routes::handle_request(
+            &db,
+            &crate::server::http::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/internal/shard/export".into(),
+                query: "offset=256&limit=256&export_id=http-past-end".into(),
+                headers,
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(
+            http_p1.status, 409,
+            "HTTP export route must map evicted pin at offset > 0 to 409 Conflict"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

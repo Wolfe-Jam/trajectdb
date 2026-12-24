@@ -352,6 +352,16 @@ pub fn raft_snapshot_install_refused_total() -> u64 {
     MULTI_RAFT_SNAPSHOT_INSTALL_REFUSED_TOTAL.load(Ordering::Relaxed)
 }
 
+/// Process-wide counter of Multi-Raft snapshot span exports restarted after a concurrent
+/// snapshot pin invalidation or eviction, exported as
+/// `trajectdb_raft_snapshot_span_export_conflicts_total`.
+static MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn raft_snapshot_span_export_conflicts_total() -> u64 {
+    MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL.load(Ordering::Relaxed)
+}
+
 const RAFT_APPLY_STATEMENT_STRIDE: u32 = 1024;
 
 std::thread_local! {
@@ -8009,7 +8019,12 @@ pub struct ShardRaftGroup {
     /// Highest apply level already noted on `self.db` for this shard, so `apply_single_entry`
     /// avoids taking any mutex on the hot path when the entry's apply level has not increased.
     noted_db_apply_level: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    test_after_span_export_page_hook: SpanExportPageHook,
 }
+
+#[cfg(test)]
+type SpanExportPageHook = Arc<Mutex<Option<Box<dyn FnMut(usize, u32) + Send + 'static>>>>;
 
 /// Public alias matching TiKV/CockroachDB Multi-Raft terminology.
 pub type MultiRaftGroup = ShardRaftGroup;
@@ -8475,6 +8490,8 @@ impl ShardRaftGroup {
             auto_snapshot_repair_delay_ms: cfg.auto_snapshot_repair_delay_ms,
             preserve_downgrade: cfg.preserve_downgrade,
             noted_db_apply_level: std::sync::atomic::AtomicU32::new(active_apply_level),
+            #[cfg(test)]
+            test_after_span_export_page_hook: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -11884,6 +11901,8 @@ impl ShardRaftGroup {
             let shutdown = self.shutdown.clone();
             let election_timeout_ms = self.election_timeout_ms;
             let key_ring = self.key_ring.clone();
+            #[cfg(test)]
+            let test_after_page_hook = self.test_after_span_export_page_hook.clone();
             let spawn_res = std::thread::Builder::new()
                 .name(format!("raft-snap-s{shard_id}-n{node_id}"))
                 .spawn(move || {
@@ -11907,6 +11926,8 @@ impl ShardRaftGroup {
                         &shutdown,
                         election_timeout_ms,
                         key_ring.as_ref(),
+                        #[cfg(test)]
+                        &test_after_page_hook,
                     ) && !shutdown.load(Ordering::Acquire)
                     {
                         log_bg_snapshot_compaction_error(shard_id, node_id, &e);
@@ -12528,6 +12549,14 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_after_span_export_page_hook(
+        &self,
+        hook: Option<Box<dyn FnMut(usize, u32) + Send + 'static>>,
+    ) {
+        *self.test_after_span_export_page_hook.lock().unwrap() = hook;
+    }
+
     /// Force an immediate point-in-time snapshot compaction at `last_applied_index` (tests & ops).
     pub fn force_compact_snapshot(&self) -> Result<u64> {
         // First drain any pending committed entries so snapshot captures latest committed state
@@ -12543,6 +12572,8 @@ impl ShardRaftGroup {
             &self.shutdown,
             self.election_timeout_ms,
             self.key_ring.as_ref(),
+            #[cfg(test)]
+            &self.test_after_span_export_page_hook,
         )
     }
 
@@ -27773,6 +27804,10 @@ fn extract_trace_ids_from_local_http_write(
     out.into_iter().collect()
 }
 
+/// How many times one snapshot span export restarts from offset 0 when an attempt stops with
+/// `DbError::Conflict` (pinned export snapshot invalidated or evicted mid-pagination).
+const SNAPSHOT_SPAN_EXPORT_ATTEMPTS: u32 = 3;
+
 fn export_all_hydrated_spans(db: &TrajectDb) -> Result<Vec<Span>> {
     struct ExportKeyGuard<'a> {
         db: &'a TrajectDb,
@@ -27788,19 +27823,71 @@ fn export_all_hydrated_spans(db: &TrajectDb) -> Result<Vec<Span>> {
         db,
         key: key.clone(),
     };
-    let mut all = Vec::new();
-    let mut offset = 0usize;
     let page_size = 1000usize;
+    let mut attempt = 1u32;
     loop {
-        let page = db.export_hydrated_spans_page_for_key(&key, offset, page_size)?;
-        let n = page.len();
-        all.extend(page);
-        if n < page_size {
-            break;
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        let mut expected_rows: Option<usize> = None;
+        let mut restart = false;
+        loop {
+            match db.export_hydrated_spans_page_for_with_total(&key, offset, page_size) {
+                Ok((page, pin_total)) => {
+                    if let Some(prev_total) = expected_rows
+                        && prev_total != pin_total
+                    {
+                        MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL
+                            .fetch_add(1, Ordering::Relaxed);
+                        db.release_export_snapshot(&key);
+                        if attempt < SNAPSHOT_SPAN_EXPORT_ATTEMPTS {
+                            eprintln!(
+                                "[trajectdb][multi-raft] full span export attempt {attempt}/{SNAPSHOT_SPAN_EXPORT_ATTEMPTS} observed pin row-count change ({prev_total} -> {pin_total}); restarting from offset 0"
+                            );
+                            attempt += 1;
+                            restart = true;
+                            break;
+                        }
+                        return Err(DbError::Conflict(format!(
+                            "span export pin row-count changed mid-export ({prev_total} -> {pin_total})"
+                        )));
+                    }
+                    expected_rows = Some(pin_total);
+                    let n = page.len();
+                    all.extend(page);
+                    if n < page_size {
+                        break;
+                    }
+                    offset = offset.saturating_add(n);
+                }
+                Err(DbError::Conflict(msg)) => {
+                    MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL
+                        .fetch_add(1, Ordering::Relaxed);
+                    db.release_export_snapshot(&key);
+                    if attempt < SNAPSHOT_SPAN_EXPORT_ATTEMPTS {
+                        eprintln!(
+                            "[trajectdb][multi-raft] full span export attempt {attempt}/{SNAPSHOT_SPAN_EXPORT_ATTEMPTS} conflicted: {msg}; restarting from offset 0"
+                        );
+                        attempt += 1;
+                        restart = true;
+                        break;
+                    }
+                    return Err(DbError::Conflict(msg));
+                }
+                Err(e) => return Err(e),
+            }
         }
-        offset = offset.saturating_add(n);
+        if restart {
+            continue;
+        }
+        let expected = expected_rows.unwrap_or(0);
+        if all.len() != expected {
+            return Err(DbError::Storage(format!(
+                "full span export row-count mismatch: exported {}, expected {expected}",
+                all.len()
+            )));
+        }
+        return Ok(all);
     }
-    Ok(all)
 }
 
 fn encrypt_snapshot_chunk_for_disk(
@@ -27949,6 +28036,7 @@ fn compact_snapshot_io(
     shutdown: &AtomicBool,
     election_timeout_ms: u64,
     key_ring: Option<&KeyRing>,
+    #[cfg(test)] test_after_page_hook: &SpanExportPageHook,
 ) -> Result<u64> {
     let _io_guard = snapshot_io_lock
         .lock()
@@ -28159,66 +28247,172 @@ fn compact_snapshot_io(
         )
     };
 
-    let mut offset = 0usize;
     let page_size = 256usize;
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Ok(snap_idx);
-        }
-        let page = db.export_hydrated_spans_page_for_key(&export_key, offset, page_size)?;
-        let n = page.len();
-        for sp in page {
-            if !owned_traces.contains(&sp.trace_id) {
-                continue;
+    let mut span_attempt = 1u32;
+    let (exported_pin_rows, expected_pin_rows, exported_owned_spans, mut staged_chunk_spans) = loop {
+        let mut offset = 0usize;
+        let mut pin_rows_seen = 0usize;
+        let mut expected_rows: Option<usize> = None;
+        let mut owned_spans_seen = 0usize;
+        let mut chunk_spans_written = 0usize;
+        let mut restart_spans = false;
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Ok(snap_idx);
             }
-            let mut est = 512usize
-                .saturating_add(sp.output_text.len())
-                .saturating_add(sp.tool_args.len())
-                .saturating_add(sp.tool_result.len());
-            for m in &sp.input_messages {
-                est = est
-                    .saturating_add(m.content.len())
-                    .saturating_add(32)
-                    .saturating_add(m.estimated_parts_bytes());
-            }
-            for (k, v) in &sp.attributes {
-                est = est.saturating_add(k.len()).saturating_add(16);
-                match v {
-                    JsonValue::String(s) => est = est.saturating_add(s.len()),
-                    JsonValue::Object(_) | JsonValue::Array(_) => {
-                        let est_len = if snapshot_use_internal_floats {
-                            v.to_internal_string().len()
-                        } else {
-                            v.to_canonical_string().len()
-                        };
-                        est = est.saturating_add(est_len);
+            let page_res =
+                db.export_hydrated_spans_page_for_with_total(&export_key, offset, page_size);
+            let (page, pin_total) = match page_res {
+                Ok((page, pin_total)) => {
+                    if let Some(prev_total) = expected_rows
+                        && prev_total != pin_total
+                    {
+                        MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL
+                            .fetch_add(1, Ordering::Relaxed);
+                        db.release_export_snapshot(&export_key);
+                        for seq in 0..chunk_count {
+                            let path = tmp_dir.join(snapshot_stream_chunk_file_name(seq));
+                            if let Err(e) = fs::remove_file(&path)
+                                && e.kind() != std::io::ErrorKind::NotFound
+                            {
+                                let _ = fs::remove_dir_all(&tmp_dir);
+                                return Err(e.into());
+                            }
+                        }
+                        chunk_count = 0;
+                        cur_spans.clear();
+                        cur_est_bytes = 0;
+                        if span_attempt < SNAPSHOT_SPAN_EXPORT_ATTEMPTS
+                            && !shutdown.load(Ordering::Relaxed)
+                        {
+                            eprintln!(
+                                "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] span snapshot export attempt {span_attempt} of {SNAPSHOT_SPAN_EXPORT_ATTEMPTS} observed pin row-count change ({prev_total} -> {pin_total}); restarting from offset 0"
+                            );
+                            span_attempt += 1;
+                            restart_spans = true;
+                            break;
+                        }
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        return Err(DbError::Conflict(format!(
+                            "multi-raft shard {shard_id} span snapshot export pin row-count changed ({prev_total} -> {pin_total})"
+                        )));
                     }
-                    _ => est = est.saturating_add(32),
+                    expected_rows = Some(pin_total);
+                    (page, pin_total)
+                }
+                Err(DbError::Conflict(msg)) => {
+                    MULTI_RAFT_SNAPSHOT_SPAN_EXPORT_CONFLICTS_TOTAL
+                        .fetch_add(1, Ordering::Relaxed);
+                    db.release_export_snapshot(&export_key);
+                    for seq in 0..chunk_count {
+                        let path = tmp_dir.join(snapshot_stream_chunk_file_name(seq));
+                        if let Err(e) = fs::remove_file(&path)
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            return Err(e.into());
+                        }
+                    }
+                    chunk_count = 0;
+                    cur_spans.clear();
+                    cur_est_bytes = 0;
+                    if span_attempt < SNAPSHOT_SPAN_EXPORT_ATTEMPTS
+                        && !shutdown.load(Ordering::Relaxed)
+                    {
+                        eprintln!(
+                            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] span snapshot export attempt {span_attempt} of {SNAPSHOT_SPAN_EXPORT_ATTEMPTS} stopped with conflict: {msg}; restarting from offset 0"
+                        );
+                        span_attempt += 1;
+                        restart_spans = true;
+                        break;
+                    }
+                    eprintln!(
+                        "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] span snapshot export exhausted {SNAPSHOT_SPAN_EXPORT_ATTEMPTS} attempts after conflict: {msg}; Raft log left uncompacted"
+                    );
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(DbError::Conflict(msg));
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+            };
+            let _ = pin_total;
+            let n = page.len();
+            pin_rows_seen = pin_rows_seen.saturating_add(n);
+            for sp in page {
+                if !owned_traces.contains(&sp.trace_id) {
+                    continue;
+                }
+                owned_spans_seen = owned_spans_seen.saturating_add(1);
+                let mut est = 512usize
+                    .saturating_add(sp.output_text.len())
+                    .saturating_add(sp.tool_args.len())
+                    .saturating_add(sp.tool_result.len());
+                for m in &sp.input_messages {
+                    est = est
+                        .saturating_add(m.content.len())
+                        .saturating_add(32)
+                        .saturating_add(m.estimated_parts_bytes());
+                }
+                for (k, v) in &sp.attributes {
+                    est = est.saturating_add(k.len()).saturating_add(16);
+                    match v {
+                        JsonValue::String(s) => est = est.saturating_add(s.len()),
+                        JsonValue::Object(_) | JsonValue::Array(_) => {
+                            let est_len = if snapshot_use_internal_floats {
+                                v.to_internal_string().len()
+                            } else {
+                                v.to_canonical_string().len()
+                            };
+                            est = est.saturating_add(est_len);
+                        }
+                        _ => est = est.saturating_add(32),
+                    }
+                }
+                if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
+                    && !cur_spans.is_empty()
+                {
+                    let flushed_spans = cur_spans.len();
+                    write_chunk_file(
+                        std::mem::take(&mut cur_spans),
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        chunk_count,
+                    )?;
+                    chunk_spans_written = chunk_spans_written.saturating_add(flushed_spans);
+                    chunk_count += 1;
+                    cur_est_bytes = 0;
+                }
+                cur_est_bytes = cur_est_bytes.saturating_add(est);
+                cur_spans.push(sp);
+            }
+            #[cfg(test)]
+            {
+                if let Ok(mut guard) = test_after_page_hook.lock()
+                    && let Some(cb) = guard.as_mut()
+                {
+                    cb(offset, span_attempt);
                 }
             }
-            if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
-                && !cur_spans.is_empty()
-            {
-                write_chunk_file(
-                    std::mem::take(&mut cur_spans),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    chunk_count,
-                )?;
-                chunk_count += 1;
-                cur_est_bytes = 0;
+            if n < page_size {
+                break;
             }
-            cur_est_bytes = cur_est_bytes.saturating_add(est);
-            cur_spans.push(sp);
+            offset = offset.saturating_add(n);
         }
-        if n < page_size {
-            break;
+        if restart_spans {
+            continue;
         }
-        offset = offset.saturating_add(n);
-    }
+        break (
+            pin_rows_seen,
+            expected_rows.unwrap_or(0),
+            owned_spans_seen,
+            chunk_spans_written,
+        );
+    };
 
     // Stream eval scores per owned trace in bounded raw chunks (the keyed-table export below
     // also covers non-trace-scoped eval_lsm records including roles, RLS policies, and views).
@@ -28231,6 +28425,7 @@ fn compact_snapshot_io(
             if cur_est_bytes.saturating_add(est) > SNAPSHOT_STREAM_TARGET_RAW_BYTES
                 && (!cur_spans.is_empty() || !cur_scores.is_empty())
             {
+                let flushed_spans = cur_spans.len();
                 write_chunk_file(
                     std::mem::take(&mut cur_spans),
                     std::mem::take(&mut cur_scores),
@@ -28239,6 +28434,7 @@ fn compact_snapshot_io(
                     None,
                     chunk_count,
                 )?;
+                staged_chunk_spans = staged_chunk_spans.saturating_add(flushed_spans);
                 chunk_count += 1;
                 cur_est_bytes = 0;
             }
@@ -28249,6 +28445,7 @@ fn compact_snapshot_io(
 
     // Flush any buffered spans/scores before streaming custom-table chunks.
     if !cur_spans.is_empty() || !cur_scores.is_empty() {
+        let flushed_spans = cur_spans.len();
         write_chunk_file(
             std::mem::take(&mut cur_spans),
             std::mem::take(&mut cur_scores),
@@ -28257,6 +28454,7 @@ fn compact_snapshot_io(
             None,
             chunk_count,
         )?;
+        staged_chunk_spans = staged_chunk_spans.saturating_add(flushed_spans);
         chunk_count += 1;
     }
 
@@ -28423,6 +28621,20 @@ fn compact_snapshot_io(
                 }
             })
         })?;
+
+    // Pre-truncation row-count guard: verify the total live span rows exported from the
+    // pinned snapshot match the pin's expected live span count and every owned span reached
+    // staged chunks before promoting or truncating the Raft log. Traces with only scores and
+    // zero spans are valid and do not trigger this guard.
+    if exported_pin_rows != expected_pin_rows || staged_chunk_spans != exported_owned_spans {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        eprintln!(
+            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] aborting snapshot compaction at index {target_idx}: span export row-count mismatch (exported_pin_rows={exported_pin_rows}, expected_pin_rows={expected_pin_rows}, staged_owned={staged_chunk_spans}, exported_owned={exported_owned_spans}); Raft log left uncompacted"
+        );
+        return Err(DbError::Storage(format!(
+            "multi-raft shard {shard_id} snapshot span export row-count mismatch: exported {exported_pin_rows} (expected {expected_pin_rows}), staged owned {staged_chunk_spans} (expected {exported_owned_spans})"
+        )));
+    }
 
     let chunks_dir = promote_snapshot_stream_dir(persist_dir, &tmp_dir, target_idx)?;
     let manifest = SnapshotStreamManifest {
@@ -77468,6 +77680,598 @@ mod routed_replication_tests {
         );
 
         drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_export_conflict_restarts_and_converges_three_nodes_empty_joiner_and_two_shards() {
+        use std::collections::BTreeSet;
+        use std::sync::mpsc;
+
+        // ── Part A + B: 3-node cluster with 1 follower cut off + empty joining server ──
+        let dir = temp_dir("snap_export_conflict_3node_and_joiner");
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 40;
+            cfg.election_timeout_ms = 500;
+            cfg.snapshot_threshold = 0;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+        }
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|other| other.node_id() != node.node_id())
+                .map(|other| (other.node_id(), other.addr().to_string()))
+                .collect();
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{}", node.node_id())))).unwrap(),
+            );
+            node.add_shard(0, peers, db.clone(), None).unwrap();
+            dbs.push(db);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(i) = (0..3).find(|&i| {
+                nodes[i]
+                    .shard_status(0)
+                    .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
+            }) {
+                break i;
+            }
+            assert!(Instant::now() < deadline, "cluster did not elect leader");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+        let lag_idx = followers[0];
+        let online_follower_idx = followers[1];
+        let leader_g = nodes[leader_idx].shard_group(0).unwrap();
+
+        let propose_and_commit = |cmd: MultiRaftCmd| -> u64 {
+            let retry_dl = Instant::now() + Duration::from_secs(12);
+            loop {
+                match leader_g.propose_cmd_local(cmd.clone(), None) {
+                    Ok(Ok((idx, term, _))) => {
+                        match leader_g.wait_for_commit(idx, term, 1, Duration::from_secs(5)) {
+                            Ok(_) => return idx,
+                            Err(_) if Instant::now() < retry_dl => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => panic!("wait_for_commit failed: {e}"),
+                        }
+                    }
+                    Ok(Err(_)) if Instant::now() < retry_dl => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    other => panic!("propose failed: {other:?}"),
+                }
+            }
+        };
+
+        // Cut off one follower BEFORE ingesting 600 spans so reconnecting forces a snapshot install.
+        nodes[lag_idx].set_partitioned(true);
+
+        let traces: Vec<TraceId> = (0..60).map(|_| TraceId::new_random()).collect();
+        let mut all_expected: BTreeSet<(TraceId, SpanId)> = BTreeSet::new();
+        let mut last_ingest_idx = 0u64;
+        for (ti, &tid) in traces.iter().enumerate() {
+            let mut batch = Vec::with_capacity(10);
+            for si in 0..10usize {
+                let start_ns = 1_700_000_000_000_000_000 + ((ti * 10 + si) as u64) * 1000;
+                let sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    user_id: format!("u_{ti:02}"),
+                    name: format!("s_{ti}_{si}"),
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Span::default()
+                };
+                all_expected.insert((sp.trace_id, sp.span_id));
+                batch.push(sp);
+            }
+            last_ingest_idx = propose_and_commit(MultiRaftCmd::from_spans(0, &batch));
+        }
+        dbs[leader_idx].flush().unwrap();
+        let sync_dl = Instant::now() + Duration::from_secs(6);
+        while nodes[online_follower_idx].shard_status(0).unwrap().last_applied < last_ingest_idx {
+            assert!(Instant::now() < sync_dl);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Identify a trace whose 10 spans live in page 1 (offsets 0..256) on the leader.
+        let probe_p0 = dbs[leader_idx]
+            .export_hydrated_spans_page_for("probe-page1", 0, 256)
+            .unwrap();
+        assert_eq!(probe_p0.len(), 256);
+        let purge_tid = probe_p0[0].trace_id;
+        dbs[leader_idx].release_export_snapshot("probe-page1");
+        all_expected.retain(|(tid, _)| *tid != purge_tid);
+        assert_eq!(all_expected.len(), 590);
+
+        // Install pause hook: after page 1 (offset == 0) of attempt 1, pause until PURGE TRACE runs.
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        leader_g.set_test_after_span_export_page_hook(Some(Box::new(move |offset, attempt| {
+            if offset == 0 && attempt == 1 {
+                let _ = paused_tx.send(());
+                let _ = resume_rx.lock().unwrap().recv();
+            }
+        })));
+
+        let conflicts_before = raft_snapshot_span_export_conflicts_total();
+        let compact_g = leader_g.clone();
+        let compact_handle = thread::spawn(move || compact_g.force_compact_snapshot());
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("snapshot export must pause after page 1");
+
+        // Apply PURGE TRACE while leader snapshot export is paused between page 1 and page 2!
+        let purge_idx = propose_and_commit(MultiRaftCmd::execute_ddl(
+            0,
+            format!("PURGE TRACE '{}'", purge_tid.to_hex()),
+            None,
+        ));
+        let _ = resume_tx.send(());
+
+        let snap_idx = compact_handle
+            .join()
+            .unwrap()
+            .expect("snapshot compaction must recover from Conflict and succeed");
+        leader_g.set_test_after_span_export_page_hook(None);
+        assert!(snap_idx >= last_ingest_idx);
+        assert!(
+            raft_snapshot_span_export_conflicts_total() > conflicts_before,
+            "conflict counter must increment when span export restarts"
+        );
+
+        // Reconnect the cut-off follower -> catches up via snapshot + trailing log!
+        nodes[lag_idx].set_partitioned(false);
+        let catchup_dl = Instant::now() + Duration::from_secs(12);
+        while nodes[lag_idx].shard_status(0).unwrap().last_applied < purge_idx
+            || nodes[online_follower_idx].shard_status(0).unwrap().last_applied < purge_idx
+        {
+            assert!(
+                Instant::now() < catchup_dl,
+                "replicas did not catch up to purge_idx={purge_idx}"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        let collect_all_span_keys = |db: &TrajectDb| -> BTreeSet<(TraceId, SpanId)> {
+            let mut out = BTreeSet::new();
+            let mut off = 0usize;
+            loop {
+                let pg = db
+                    .export_hydrated_spans_page_for("verify-replica", off, 256)
+                    .unwrap();
+                let n = pg.len();
+                for sp in pg {
+                    out.insert((sp.trace_id, sp.span_id));
+                }
+                if n < 256 {
+                    break;
+                }
+                off += n;
+            }
+            out
+        };
+
+        for (i, db) in dbs.iter().enumerate() {
+            let actual = collect_all_span_keys(db);
+            assert_eq!(
+                actual, all_expected,
+                "replica {i} span set must match exact 590 confirmed spans after conflict-retried snapshot"
+            );
+        }
+
+        // Part B: Empty joining server installs the compacted snapshot + trailing log entry -> exact 590 spans!
+        let db_joiner = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_joiner"))).unwrap());
+        let joiner_peers: HashMap<u64, String> = [(1u64, "127.0.0.1:19971".to_string())].into();
+        let mut jcfg = ShardRaftConfig::new(
+            0,
+            4,
+            "127.0.0.1:0",
+            joiner_peers,
+            dir.join("raft_joiner"),
+            db_joiner.clone(),
+        );
+        jcfg.snapshot_threshold = 0;
+        let joiner_g = ShardRaftGroup::open(jcfg).unwrap();
+        let (manifest, snap_term, leader_term, leader_id, trailing_entries, leader_commit) = {
+            let rt = leader_g.runtime.lock().unwrap();
+            let m = SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap();
+            (
+                m,
+                rt.node.snapshot_term,
+                rt.node.current_term,
+                rt.node.node_id,
+                rt.node.log.clone(),
+                rt.node.commit_index,
+            )
+        };
+        let cdir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(cdir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term: leader_term,
+                leader_id,
+                last_included_index: manifest.applied_index,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            assert!(
+                joiner_g
+                    .handle_install_snapshot_chunk(
+                        &req,
+                        seq,
+                        manifest.chunk_count,
+                        seq + 1 == manifest.chunk_count,
+                    )
+                    .unwrap()
+                    .success
+            );
+        }
+        if !trailing_entries.is_empty() {
+            let ae = AppendEntriesReq {
+                term: leader_term,
+                leader_id,
+                prev_log_index: manifest.applied_index,
+                prev_log_term: snap_term,
+                entries: trailing_entries,
+                leader_commit,
+            };
+            assert!(joiner_g.handle_append_entries(&ae).unwrap().success);
+            joiner_g.apply_committed().unwrap();
+        }
+        assert_eq!(
+            collect_all_span_keys(&db_joiner),
+            all_expected,
+            "empty joining server must match exact 590 spans"
+        );
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop((joiner_g, db_joiner, nodes, dbs));
+        let _ = fs::remove_dir_all(&dir);
+
+        // ── Part C: Two-shard shared store where PURGE TRACE belongs to the OTHER shard ──
+        let dir2 = temp_dir("snap_export_conflict_two_shards");
+        let shared_db = Arc::new(TrajectDb::open(DbConfig::new(dir2.join("shared_db"))).unwrap());
+        let open_shared = |shard_id: u32, node_id: u64, peer_id: u64, sub: &str, db: Arc<TrajectDb>| {
+            let peers: HashMap<u64, String> =
+                [(peer_id, format!("127.0.0.1:{}", 19950 + shard_id * 10 + peer_id as u32))].into();
+            let mut cfg = ShardRaftConfig::new(
+                shard_id,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir2.join(sub),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let shard0_leader = open_shared(0, 1, 2, "s0_leader", shared_db.clone());
+        let shard1_leader = open_shared(1, 1, 2, "s1_leader", shared_db.clone());
+        assert!(shared_db.is_shared_raft_store().unwrap());
+
+        let elect_and_commit = |g: &ShardRaftGroup| -> u64 {
+            let mut rt = g.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            drop(rt);
+            g.apply_committed().unwrap();
+            t
+        };
+        let t0 = elect_and_commit(&shard0_leader);
+        let t1 = elect_and_commit(&shard1_leader);
+
+        let commit_cmd = |g: &ShardRaftGroup, cmd: MultiRaftCmd| {
+            let mut rt = g.runtime.lock().unwrap();
+            let idx = rt.node.propose(cmd.to_bytes()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            g.apply_committed().unwrap();
+        };
+
+        // Ingest 300 spans into shard 1 first (so shard 1's traces sit in page 1!), then 300 into shard 0.
+        let mut s1_first_trace = None;
+        for ti in 0..30usize {
+            let tid = TraceId::new_random();
+            if s1_first_trace.is_none() {
+                s1_first_trace = Some(tid);
+            }
+            let batch: Vec<Span> = (0..10usize)
+                .map(|si| Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("s1_{ti}_{si}"),
+                    start_ns: 1_700_000_000_000_000_000 + ((ti * 10 + si) as u64) * 1000,
+                    ..Span::default()
+                })
+                .collect();
+            commit_cmd(&shard1_leader, MultiRaftCmd::from_spans(t1, &batch));
+        }
+        let mut s0_expected: BTreeSet<(TraceId, SpanId)> = BTreeSet::new();
+        for ti in 0..30usize {
+            let tid = TraceId::new_random();
+            let batch: Vec<Span> = (0..10usize)
+                .map(|si| {
+                    let sp = Span {
+                        trace_id: tid,
+                        span_id: SpanId::new_random(),
+                        name: format!("s0_{ti}_{si}"),
+                        start_ns: 1_700_000_100_000_000_000 + ((ti * 10 + si) as u64) * 1000,
+                        ..Span::default()
+                    };
+                    s0_expected.insert((sp.trace_id, sp.span_id));
+                    sp
+                })
+                .collect();
+            commit_cmd(&shard0_leader, MultiRaftCmd::from_spans(t0, &batch));
+        }
+        shared_db.flush().unwrap();
+        let s1_purge_tid = s1_first_trace.unwrap();
+
+        let (p_tx, p_rx) = mpsc::channel::<()>();
+        let (r_tx, r_rx) = mpsc::channel::<()>();
+        let r_rx = Arc::new(Mutex::new(r_rx));
+        shard0_leader.set_test_after_span_export_page_hook(Some(Box::new(move |offset, attempt| {
+            if offset == 0 && attempt == 1 {
+                let _ = p_tx.send(());
+                let _ = r_rx.lock().unwrap().recv();
+            }
+        })));
+
+        let s0_handle = {
+            let g = shard0_leader.clone();
+            thread::spawn(move || g.force_compact_snapshot())
+        };
+        p_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Purge belongs strictly to SHARD 1, while SHARD 0 is paused mid-export!
+        commit_cmd(
+            &shard1_leader,
+            MultiRaftCmd::execute_ddl(t1, format!("PURGE TRACE '{}'", s1_purge_tid.to_hex()), None),
+        );
+        let _ = r_tx.send(());
+
+        let _s0_snap_idx = s0_handle.join().unwrap().unwrap();
+        shard0_leader.set_test_after_span_export_page_hook(None);
+
+        // Install shard 0's snapshot onto a fresh shard 0 follower -> MUST contain all 300 shard-0 spans!
+        let db_s0_follower = Arc::new(TrajectDb::open(DbConfig::new(dir2.join("s0_f_db"))).unwrap());
+        let s0_follower = open_shared(0, 2, 1, "s0_follower", db_s0_follower.clone());
+        let (m0, st0) = {
+            let rt = shard0_leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let cdir0 = PathBuf::from(&m0.chunks_dir);
+        for seq in 0..m0.chunk_count {
+            let disk = fs::read(cdir0.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, m0.applied_index, seq, &disk, None).unwrap();
+            let req = InstallSnapshotReq {
+                term: t0,
+                leader_id: 1,
+                last_included_index: m0.applied_index,
+                last_included_term: st0,
+                data: bytes,
+            };
+            assert!(
+                s0_follower
+                    .handle_install_snapshot_chunk(&req, seq, m0.chunk_count, seq + 1 == m0.chunk_count)
+                    .unwrap()
+                    .success
+            );
+        }
+        assert_eq!(
+            collect_all_span_keys(&db_s0_follower),
+            s0_expected,
+            "shard 0 follower must receive all 300 shard-0 spans after shard 1 purge evicted export pin"
+        );
+
+        drop((s0_follower, db_s0_follower, shard0_leader, shard1_leader, shared_db));
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn snapshot_export_conflict_exhausted_preserves_log_and_later_succeeds() {
+        use std::collections::BTreeSet;
+        let dir = temp_dir("snap_export_conflict_exhausted");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let peers: HashMap<u64, String> = [(2u64, "127.0.0.1:19942".to_string())].into();
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.snapshot_threshold = 0;
+        let group = ShardRaftGroup::open(cfg).unwrap();
+
+        let term = {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        group.apply_committed().unwrap();
+
+        let commit_cmd = |cmd: MultiRaftCmd| {
+            let mut rt = group.runtime.lock().unwrap();
+            let idx = rt.node.propose(cmd.to_bytes()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            group.apply_committed().unwrap();
+        };
+
+        // Ingest 400 spans (> 1 page of 256) plus a score-only trace (0 spans, 1 score) to prove
+        // score-only traces pass the pre-truncation row-count guard cleanly.
+        let mut expected_spans: BTreeSet<(TraceId, SpanId)> = BTreeSet::new();
+        for b in 0..4usize {
+            let batch: Vec<Span> = (0..100usize)
+                .map(|i| {
+                    let sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: format!("exh_{b}_{i}"),
+                        start_ns: 1_700_000_000_000_000_000 + ((b * 100 + i) as u64) * 1000,
+                        ..Span::default()
+                    };
+                    expected_spans.insert((sp.trace_id, sp.span_id));
+                    sp
+                })
+                .collect();
+            commit_cmd(MultiRaftCmd::from_spans(term, &batch));
+        }
+        let score_only_tid = TraceId::new_random();
+        let score_only = EvalScore {
+            score_id: "sc-score-only-guard".into(),
+            trace_id: score_only_tid,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: "score-only trace".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_700_000_000_500_000_000,
+            version_ns: 1_700_000_000_500_000_000,
+        };
+        commit_cmd(MultiRaftCmd::from_scores(term, &[score_only]));
+        db.flush().unwrap();
+
+        let (snap_before, log_len_before) = {
+            let rt = group.runtime.lock().unwrap();
+            (rt.node.snapshot_index, rt.node.log.len())
+        };
+        assert_eq!(snap_before, 0);
+        assert!(log_len_before >= 6);
+
+        // Evict the export pin after page 1 on EVERY attempt -> exhausts retries with Conflict!
+        let db_evict = db.clone();
+        group.set_test_after_span_export_page_hook(Some(Box::new(move |offset, _attempt| {
+            if offset == 0 {
+                db_evict.clear_rebalance_export_snapshots();
+            }
+        })));
+        let conflicts_before = raft_snapshot_span_export_conflicts_total();
+        let err = group.force_compact_snapshot().unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "exhausted span export conflicts must return DbError::Conflict, got {err:?}"
+        );
+        assert!(
+            raft_snapshot_span_export_conflicts_total() >= conflicts_before + 3,
+            "counter must record all 3 conflicted attempts"
+        );
+
+        // Snapshot index and Raft log MUST remain untouched (zero truncation!), staging dir cleaned!
+        let (snap_after_fail, log_len_after_fail) = {
+            let rt = group.runtime.lock().unwrap();
+            (rt.node.snapshot_index, rt.node.log.len())
+        };
+        assert_eq!(snap_after_fail, snap_before);
+        assert_eq!(log_len_after_fail, log_len_before);
+        assert!(!group.persist_dir.join("snapshot_stream_v2.tmp").exists());
+
+        // Clear hook -> subsequent snapshot export succeeds cleanly (including the score-only trace)!
+        group.set_test_after_span_export_page_hook(None);
+        let snap_ok = group.force_compact_snapshot().unwrap();
+        assert!(snap_ok >= 6);
+        assert_eq!(group.runtime.lock().unwrap().node.snapshot_index, snap_ok);
+
+        // Verify installing the resulting snapshot onto a follower preserves all 400 spans + score-only trace.
+        let db_f = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_f"))).unwrap());
+        let peers_f: HashMap<u64, String> = [(1u64, "127.0.0.1:19941".to_string())].into();
+        let mut cfg_f =
+            ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers_f, dir.join("raft_f"), db_f.clone());
+        cfg_f.snapshot_threshold = 0;
+        let group_f = ShardRaftGroup::open(cfg_f).unwrap();
+        let (m, st) = {
+            let rt = group.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let cdir = PathBuf::from(&m.chunks_dir);
+        for seq in 0..m.chunk_count {
+            let disk = fs::read(cdir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, m.applied_index, seq, &disk, None).unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: m.applied_index,
+                last_included_term: st,
+                data: bytes,
+            };
+            assert!(
+                group_f
+                    .handle_install_snapshot_chunk(&req, seq, m.chunk_count, seq + 1 == m.chunk_count)
+                    .unwrap()
+                    .success
+            );
+        }
+        let mut actual_f = BTreeSet::new();
+        let mut off = 0usize;
+        loop {
+            let pg = db_f
+                .export_hydrated_spans_page_for("verify-exh-f", off, 256)
+                .unwrap();
+            let n = pg.len();
+            for sp in pg {
+                actual_f.insert((sp.trace_id, sp.span_id));
+            }
+            if n < 256 {
+                break;
+            }
+            off += n;
+        }
+        assert_eq!(actual_f, expected_spans);
+        assert_eq!(db_f.export_scores_for_trace(&score_only_tid).unwrap().len(), 1);
+
+        drop((group_f, db_f, group, db));
         let _ = fs::remove_dir_all(&dir);
     }
 }

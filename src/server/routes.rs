@@ -1590,6 +1590,8 @@ fn dispatch_http_route(
                 .unwrap_or(500)
                 .clamp(1, 2_000);
             let export_id = parse_query_param(&req.query, "export_id");
+            // If the pinned snapshot for `offset > 0` was invalidated or evicted, the export
+            // returns `DbError::Conflict`, which maps to HTTP 409 so callers restart from offset 0.
             let spans_res = if let Some(ref eid) = export_id
                 && !eid.trim().is_empty()
             {
