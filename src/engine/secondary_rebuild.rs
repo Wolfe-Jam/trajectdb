@@ -383,7 +383,7 @@ impl Sources {
                         &mut out.vector_partitions,
                         &mut out.vector_partition_dims,
                         self.profile,
-                    )
+                    ) != crate::engine::MultimodalVectorInsert::Skipped
                 });
                 if !indexed_emb && self.auto_sketch && !txt.trim().is_empty() {
                     out.vector

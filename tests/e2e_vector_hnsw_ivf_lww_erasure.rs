@@ -5685,7 +5685,15 @@ fn linked_turn_keeps_span_vector() {
         "live: S1 (1536-wide) must remain searchable after linking 512-wide voice turn"
     );
 
-    // Repeat after reopen.
+    // Repeat after reopen without flush (covers open-time WAL replay of the linked turn).
+    drop(db);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        rest_hits(&db, &emb_1536).contains(&s1_hex),
+        "WAL replay reopen (no flush): S1 (1536-wide) must remain searchable"
+    );
+
+    // Repeat after flush + reopen.
     db.flush().unwrap();
     drop(db);
     let db = TrajectDb::open(cfg.clone()).unwrap();
@@ -5963,5 +5971,154 @@ fn turn_tenant_cannot_see_foreign_span() {
     assert!(
         hits_b2.iter().any(|h| h.span_id == s2),
         "tenant b must still see its own span after linking 512-wide turn, got {hits_b2:?}"
+    );
+
+    // Case 3: numeric tenant_id (42) on span S3 with linked text-only and 512-wide turns of tenant "a".
+    let t3 = TraceId::new_random();
+    let s3 = SpanId::new_random();
+    let mut emb_s3 = vec![0.0f32; 1536];
+    emb_s3[33] = 1.0;
+    let mut emb_turn_512_num = vec![0.0f32; 512];
+    emb_turn_512_num[7] = 1.0;
+    let mut sp3 = Span {
+        trace_id: t3,
+        span_id: s3,
+        name: "tenant_42_span".into(),
+        embedding: Some(emb_s3.clone()),
+        start_ns: 1_700_000_000_000_020_000,
+        end_ns: 1_700_000_000_000_021_000,
+        ..Span::default()
+    };
+    sp3.attributes
+        .insert("tenant_id".into(), JsonValue::Int(42));
+    db.ingest_span(sp3).unwrap();
+
+    let mut vt_num_text = VoiceTurn {
+        turn_id: "vt_text_on_num42".into(),
+        session_id: "sess_num42".into(),
+        trace_id: t3,
+        span_id: Some(s3),
+        speaker: VoiceSpeaker::User,
+        spoken_text: "foreign tenant text on numeric span".into(),
+        embedding: None,
+        ..VoiceTurn::default()
+    };
+    vt_num_text
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("a".into()));
+    db.put_voice_turn(vt_num_text).unwrap();
+
+    let mut vt_num_512 = VoiceTurn {
+        turn_id: "vt_512_on_num42".into(),
+        session_id: "sess_num42".into(),
+        trace_id: t3,
+        span_id: Some(s3),
+        speaker: VoiceSpeaker::Agent,
+        spoken_text: "foreign tenant 512 on numeric span".into(),
+        embedding: Some(emb_turn_512_num),
+        ..VoiceTurn::default()
+    };
+    vt_num_512
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("a".into()));
+    db.put_voice_turn(vt_num_512).unwrap();
+
+    let hits_a3 = db
+        .search_vector_index(&emb_s3, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_a3.is_empty(),
+        "tenant a must not see numeric tenant 42 span via linked turns, got {hits_a3:?}"
+    );
+    let hits_42 = db
+        .search_vector_index(&emb_s3, 10, 16, Some("42"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_42.iter().any(|h| h.span_id == s3),
+        "numeric tenant 42 must see its own span, got {hits_42:?}"
+    );
+
+    // Unlinked voice turn with numeric tenant_id 42 is searchable as "42" and hidden from "a".
+    let t4 = TraceId::new_random();
+    let mut emb_unlinked = vec![0.0f32; 512];
+    emb_unlinked[41] = 1.0;
+    let mut vt_unlinked = VoiceTurn {
+        turn_id: "vt_unlinked_num42".into(),
+        session_id: "sess_unlinked42".into(),
+        trace_id: t4,
+        span_id: None,
+        speaker: VoiceSpeaker::User,
+        spoken_text: "standalone turn for tenant 42".into(),
+        embedding: Some(emb_unlinked.clone()),
+        ..VoiceTurn::default()
+    };
+    vt_unlinked
+        .attributes
+        .insert("tenant_id".into(), JsonValue::Int(42));
+    db.put_voice_turn(vt_unlinked).unwrap();
+
+    let hits_unlinked_a = db
+        .search_vector_index(&emb_unlinked, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_unlinked_a.is_empty(),
+        "tenant a must not see unlinked numeric tenant 42 voice turn, got {hits_unlinked_a:?}"
+    );
+    let hits_unlinked_42 = db
+        .search_vector_index(&emb_unlinked, 10, 16, Some("42"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert_eq!(
+        hits_unlinked_42.len(),
+        1,
+        "tenant 42 must see its unlinked numeric tenant voice turn, got {hits_unlinked_42:?}"
+    );
+
+    // KeptExisting check: linking a 512-wide turn tagged "a" to an UNTAGGED 1536-wide span must
+    // not attach tenant "a" onto the span's kept 1536-wide vector.
+    let t5 = TraceId::new_random();
+    let s5 = SpanId::new_random();
+    let mut emb_s5 = vec![0.0f32; 1536];
+    emb_s5[47] = 1.0;
+    let mut emb_turn_s5 = vec![0.0f32; 512];
+    emb_turn_s5[19] = 1.0;
+    let sp5 = Span {
+        trace_id: t5,
+        span_id: s5,
+        name: "untagged_span_1536".into(),
+        embedding: Some(emb_s5.clone()),
+        start_ns: 1_700_000_000_000_030_000,
+        end_ns: 1_700_000_000_000_031_000,
+        ..Span::default()
+    };
+    db.ingest_span(sp5).unwrap();
+    let mut vt_s5 = VoiceTurn {
+        turn_id: "vt_512_on_untagged".into(),
+        session_id: "sess_untagged".into(),
+        trace_id: t5,
+        span_id: Some(s5),
+        speaker: VoiceSpeaker::User,
+        embedding: Some(emb_turn_s5),
+        ..VoiceTurn::default()
+    };
+    vt_s5
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("a".into()));
+    db.put_voice_turn(vt_s5).unwrap();
+    let hits_untagged_a = db
+        .search_vector_index(&emb_s5, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_untagged_a.is_empty(),
+        "KeptExisting turn must not stamp its tenant tag onto an untagged span's kept vector, got {hits_untagged_a:?}"
     );
 }
