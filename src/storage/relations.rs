@@ -2312,6 +2312,26 @@ pub fn estimate_row_bytes(row: &BTreeMap<String, JsonValue>) -> usize {
     bytes
 }
 
+/// Estimate staged bytes for one relational row including schema columns that `stage_insert` will
+/// materialize as `NULL` (and the auto-assigned `_rowid` entry when omitted).
+pub fn estimate_row_bytes_with_schema(
+    row: &BTreeMap<String, JsonValue>,
+    cols: &[ColumnDef],
+) -> usize {
+    let mut bytes = estimate_row_bytes(row);
+    for col in cols {
+        let present = row.contains_key(&col.name)
+            || row.keys().any(|k| k.eq_ignore_ascii_case(&col.name));
+        if !present {
+            bytes = bytes.saturating_add(32 + col.name.len() + 16);
+        }
+    }
+    if !row.contains_key("_rowid") {
+        bytes = bytes.saturating_add(32 + "_rowid".len() + 24);
+    }
+    bytes
+}
+
 /// Fast non-allocating estimate of in-memory bytes retained by one staged `Span`.
 pub fn estimate_span_bytes(s: &crate::model::span::Span) -> usize {
     let mut bytes = std::mem::size_of::<crate::model::span::Span>();
@@ -2344,12 +2364,7 @@ pub fn estimate_span_bytes(s: &crate::model::span::Span) -> usize {
     if let Some(ref emb) = s.embedding {
         bytes = bytes.saturating_add(emb.len().saturating_mul(std::mem::size_of::<f32>()));
     }
-    for msg in &s.input_messages {
-        bytes = bytes
-            .saturating_add(64)
-            .saturating_add(msg.role.len())
-            .saturating_add(msg.content.len());
-    }
+    bytes = bytes.saturating_add(s.input_messages_bytes());
     for tag in &s.tags {
         bytes = bytes.saturating_add(24 + tag.len());
     }
@@ -2701,12 +2716,20 @@ impl StagedTableOverlay {
         rows: Vec<BTreeMap<String, JsonValue>>,
         check_cancel: impl FnMut() -> Result<()>,
     ) -> Result<Vec<TxInsertEntry>> {
-        self.stage_insert_cancellable_with_undo(committed, table_name, rows, check_cancel, false)
-            .map(|(entries, _)| entries)
+        self.stage_insert_cancellable_with_undo(
+            table_name,
+            committed,
+            table_name,
+            rows,
+            check_cancel,
+            false,
+        )
+        .map(|(entries, _)| entries)
     }
 
     pub(crate) fn stage_insert_cancellable_with_undo(
         &mut self,
+        table: &str,
         committed: Option<&LiveUserTable>,
         table_name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
@@ -2849,7 +2872,7 @@ impl StagedTableOverlay {
         let end_local_id = self.next_local_id;
         self.next_rowid = Some(next_rowid);
         let undo = record_undo.then(|| TxOverlayUndo::Insert {
-            table: table_name.to_ascii_lowercase(),
+            table: table.to_string(),
             start_local_id,
             end_local_id,
             prev_next_rowid,
@@ -3264,8 +3287,15 @@ pub struct TransactionState {
     pub staged_builtin_writes: Vec<StagedBuiltinWrite>,
     /// Cumulative estimated staged bytes in this transaction (bounded per-tx and process-wide).
     pub staged_bytes: usize,
-    /// Undo log populated only while `savepoints` is non-empty.
+    /// Optional inactivity/TTL deadline (used for remote Arrow Flight SQL transactions so
+    /// abandoned sessions release their share of the process-wide staged byte limit automatically).
+    pub expires_at: Option<std::time::Instant>,
+    /// Original TTL duration configured on this transaction (preserved across `AND CHAIN`).
+    pub ttl: Option<std::time::Duration>,
+    /// Undo log populated only while `savepoints` is non-empty or an internal batch checkpoint is active.
     undo_log: Vec<TxOverlayUndo>,
+    /// Nesting depth of internal statement-atomicity checkpoints (does not count against user savepoints).
+    internal_undo_depth: usize,
     /// Stack of `(savepoint_name, delta_len, undo_log_len, staged_builtin_writes_len, staged_bytes)`.
     pub savepoints: Vec<TxSavepointEntry>,
 }
@@ -3290,7 +3320,10 @@ impl TransactionState {
             deltas: Vec::new(),
             staged_builtin_writes: Vec::new(),
             staged_bytes: 0,
+            expires_at: None,
+            ttl: None,
             undo_log: Vec::new(),
+            internal_undo_depth: 0,
             savepoints: Vec::new(),
         }
     }
@@ -3301,8 +3334,52 @@ impl TransactionState {
     }
 
     #[inline]
+    pub fn undo_log_len(&self) -> usize {
+        self.undo_log.len()
+    }
+
+    #[inline]
     fn recording_undo(&self) -> bool {
-        !self.savepoints.is_empty()
+        !self.savepoints.is_empty() || self.internal_undo_depth > 0
+    }
+
+    /// Begin an internal undo checkpoint for multi-op statement atomicity without counting against
+    /// the user `SAVEPOINT` nesting limit.
+    pub(crate) fn begin_internal_checkpoint(&mut self) -> (usize, usize, usize, usize) {
+        self.internal_undo_depth += 1;
+        (
+            self.deltas.len(),
+            self.undo_log.len(),
+            self.staged_builtin_writes.len(),
+            self.staged_bytes,
+        )
+    }
+
+    /// Commit an internal undo checkpoint, discarding the undo log when no savepoints remain.
+    pub(crate) fn commit_internal_checkpoint(&mut self) {
+        self.internal_undo_depth = self.internal_undo_depth.saturating_sub(1);
+        if !self.recording_undo() {
+            self.undo_log.clear();
+        }
+    }
+
+    /// Roll back all overlay mutations, deltas, built-in writes, and reserved staged bytes made
+    /// since `mark` and end the internal undo checkpoint.
+    pub(crate) fn rollback_internal_checkpoint(&mut self, mark: (usize, usize, usize, usize)) {
+        let (delta_len, undo_len, builtin_len, saved_staged_bytes) = mark;
+        while self.undo_log.len() > undo_len {
+            if let Some(undo) = self.undo_log.pop() {
+                self.apply_undo(undo);
+            }
+        }
+        self.deltas.truncate(delta_len);
+        self.staged_builtin_writes.truncate(builtin_len);
+        let delta_bytes = self.staged_bytes.saturating_sub(saved_staged_bytes);
+        self.release_staged_bytes(delta_bytes);
+        self.internal_undo_depth = self.internal_undo_depth.saturating_sub(1);
+        if !self.recording_undo() {
+            self.undo_log.clear();
+        }
     }
 
     fn ensure_overlay_mut(&mut self, table: &str) -> &mut StagedTableOverlay {
@@ -3352,6 +3429,7 @@ impl TransactionState {
         let res = self
             .ensure_overlay_mut(table)
             .stage_insert_cancellable_with_undo(
+                table,
                 committed,
                 table_name,
                 rows,
@@ -3421,6 +3499,40 @@ impl TransactionState {
         committed_cols: Option<&[ColumnDef]>,
         col: ColumnDef,
     ) -> Result<bool> {
+        let already_present = match self.overlays.get(table) {
+            Some(ov) => ov
+                .effective_columns(committed_cols)
+                .ok_or_else(|| DbError::NotFound("table not found".into()))?
+                .iter()
+                .any(|c| c.name == col.name),
+            None => committed_cols
+                .ok_or_else(|| DbError::NotFound("table not found".into()))?
+                .iter()
+                .any(|c| c.name == col.name),
+        };
+        if already_present {
+            return Ok(false);
+        }
+        // Account for metadata delta + filled-in NULL entries added to all staged rows in `table`.
+        let per_row_null_bytes = 32usize.saturating_add(col.name.len()).saturating_add(16);
+        let affected_staged_rows = self.overlays.get(table).map_or(0usize, |ov| {
+            ov.inserted_rows
+                .values()
+                .filter(|r| !r.contains_key(&col.name))
+                .count()
+                .saturating_add(
+                    ov.updated_rows
+                        .values()
+                        .filter(|r| !r.contains_key(&col.name))
+                        .count(),
+                )
+        });
+        let added_bytes = 128usize
+            .saturating_add(col.name.len())
+            .saturating_add(col.col_type.len())
+            .saturating_add(affected_staged_rows.saturating_mul(per_row_null_bytes));
+        self.reserve_staged_bytes(added_bytes)?;
+
         let record_undo = self.recording_undo();
         let undo_mark = self.undo_log.len();
         let had_overlay = self.overlays.contains_key(table);
@@ -3429,12 +3541,16 @@ impl TransactionState {
             .stage_alter_add_column_with_undo(table, committed_cols, col, record_undo);
         match res {
             Ok((added, undo)) => {
+                if !added {
+                    self.release_staged_bytes(added_bytes);
+                }
                 if let Some(u) = undo {
                     self.undo_log.push(u);
                 }
                 Ok(added)
             }
             Err(err) => {
+                self.release_staged_bytes(added_bytes);
                 if !had_overlay {
                     self.overlays.remove(table);
                     self.undo_log.truncate(undo_mark);
@@ -3445,13 +3561,22 @@ impl TransactionState {
     }
 
     /// Enforce per-transaction and process-wide staged-byte ceilings before accepting additional
-    /// staged data into this transaction.
+    /// staged data into this transaction. Never fails inside replicated Multi-Raft apply so a
+    /// committed leader/migration entry can never halt followers; still tracks bytes accurately
+    /// so commit/rollback/drop releases the exact reserved share.
     pub fn reserve_staged_bytes(&mut self, additional: usize) -> Result<()> {
         if additional == 0 {
             return Ok(());
         }
-        let max_tx = effective_max_tx_staged_bytes();
+        let in_replicated_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let next_tx = self.staged_bytes.saturating_add(additional);
+        if in_replicated_apply {
+            PROCESS_TX_STAGED_BYTES.fetch_add(additional, Ordering::AcqRel);
+            self.staged_bytes = next_tx;
+            return Ok(());
+        }
+        let max_tx = effective_max_tx_staged_bytes();
         if next_tx > max_tx {
             return Err(DbError::ResourceExhausted(format!(
                 "transaction staged data exceeds per-transaction limit ({max_tx} bytes)"
@@ -3488,11 +3613,15 @@ impl TransactionState {
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
-        let max_sp = effective_max_tx_savepoints();
-        if self.savepoints.len() >= max_sp {
-            return Err(DbError::ResourceExhausted(format!(
-                "savepoint nesting depth exceeds limit ({max_sp})"
-            )));
+        let in_replicated_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        if !in_replicated_apply {
+            let max_sp = effective_max_tx_savepoints();
+            if self.savepoints.len() >= max_sp {
+                return Err(DbError::ResourceExhausted(format!(
+                    "savepoint nesting depth exceeds limit ({max_sp})"
+                )));
+            }
         }
         self.savepoints.push((
             name.to_ascii_lowercase(),
@@ -3508,7 +3637,7 @@ impl TransactionState {
         let target = name.to_ascii_lowercase();
         if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _, _)| n == &target) {
             self.savepoints.truncate(pos);
-            if self.savepoints.is_empty() {
+            if !self.recording_undo() {
                 self.undo_log.clear();
             }
             Ok(())

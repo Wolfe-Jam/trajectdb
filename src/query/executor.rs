@@ -10745,6 +10745,14 @@ fn execute_statement_inner_body(
                     }
                     rows.push(m);
                 }
+                if matches!(
+                    db.tx_session_status_in(session_id)?,
+                    crate::engine::TxSessionStatus::Active
+                ) {
+                    return Err(DbError::InvalidArgument(format!(
+                        "SQLSTATE 0A000: feature not supported — INSERT INTO '{table}' is not supported inside an explicit transaction"
+                    )));
+                }
                 let op_id = crate::engine::active_http_idempotency_key()
                     .and_then(|k| db.durable_custom_insert_op_id(Some(&k), &rows));
                 let inserted = if let Some(ref oid) = op_id {
@@ -10909,7 +10917,12 @@ fn execute_statement_inner_body(
                     db.validate_span_json_write_scope(&raw_rows, &mut spans, active_role)?;
                 }
                 let span_count = spans.len();
-                let staged = if legacy_builtin_insert || !db.in_transaction_in(session_id) {
+                let staged = if legacy_builtin_insert
+                    || !matches!(
+                        db.tx_session_status_in(session_id)?,
+                        crate::engine::TxSessionStatus::Active
+                    )
+                {
                     false
                 } else {
                     // Validate RBAC and per-tenant RLS write scope BEFORE staging so an
@@ -11110,6 +11123,15 @@ fn execute_statement_inner_body(
                         }
                     }
                     dict_rows.push(m);
+                }
+                if matches!(
+                    db.tx_session_status_in(session_id)?,
+                    crate::engine::TxSessionStatus::Active
+                ) {
+                    return Err(DbError::InvalidArgument(format!(
+                        "SQLSTATE 0A000: feature not supported — INSERT INTO dictionary '{}' is not supported inside an explicit transaction",
+                        dict_def.name
+                    )));
                 }
                 let inserted = db.dictionaries().upsert_rows(&dict_def.name, dict_rows)?;
                 db.bump_data_generation();
@@ -128021,10 +128043,13 @@ fn ensure_tx_not_read_only_if_mutating(
     session_id: &str,
     stmt: &Statement,
 ) -> Result<()> {
-    if !db.in_transaction_in(session_id) {
+    if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
         return Ok(());
     }
-    if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
+    if !matches!(
+        db.tx_session_status_in(session_id)?,
+        crate::engine::TxSessionStatus::Active
+    ) {
         return Ok(());
     }
     if db.is_tx_read_only_in(session_id) {
@@ -128044,12 +128069,15 @@ fn ensure_tx_writable_if_mutating(
     stmt: &Statement,
     active_role: Option<&str>,
 ) -> Result<()> {
-    if !db.in_transaction_in(session_id) {
-        return Ok(());
-    }
     // `ExecutePrepared` delegates immediately to `query_in_session` with the same `session_id`,
     // where the bound inner statement undergoes full read-only + transactional scope validation.
     if is_read_only_stmt(stmt) || matches!(stmt, Statement::ExecutePrepared { .. }) {
+        return Ok(());
+    }
+    if !matches!(
+        db.tx_session_status_in(session_id)?,
+        crate::engine::TxSessionStatus::Active
+    ) {
         return Ok(());
     }
     // Shared transactional scope guard (`TRA-23`): explicit transactions (`BEGIN`/`SAVEPOINT`/
