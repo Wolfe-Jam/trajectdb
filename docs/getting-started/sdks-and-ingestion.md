@@ -27,7 +27,7 @@ Source: `sdk/python/trajectdb.py` (installable from `sdk/python/` via `pip insta
 
 For the source checkout, run `export PYTHONPATH="$PWD/sdk/python"` before the Python examples. Alternatively, install `python3 -m pip install -e sdk/python` in a virtual environment.
 
-`span()` takes an `attributes` mapping. In the example, `attributes->'user_id'` reads the nested value. To populate the built-in columns instead, assign `root["user_id"]` and `root["conversation_id"]` inside the context or send top-level fields in `ingest_spans`.
+`span()` takes an `attributes` mapping. In the example, `attributes->'user_id'` reads the nested value. To populate the built-in columns instead, assign `root["user_id"]` and `root["conversation_id"]` inside the context or send top-level fields in `ingest_spans`. `input_messages` is copied when the `with` block starts. To record later messages, assign `root["input_messages"]` inside the block.
 
 <!-- test -->
 ```python
