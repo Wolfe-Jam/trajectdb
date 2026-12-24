@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::codec::json::{self, JsonValue};
 use crate::error::{DbError, Result};
@@ -227,6 +228,10 @@ pub struct UserTable {
     /// Highest local WAL LSN already applied to this table image (persisted in local SST
     /// checkpoints so crash-recovery replay skips already-checkpointed deltas deterministically).
     pub last_wal_lsn: u64,
+    /// Highest applied `(raft_index, step_ordinal)` per Raft shard group, persisted in local
+    /// checkpoints and keyed snapshots so crash recovery and snapshot catch-up never apply a
+    /// relational mutation twice.
+    pub raft_watermarks: BTreeMap<u32, (u64, u32)>,
 }
 
 impl UserTable {
@@ -240,6 +245,24 @@ impl UserTable {
             created_ns: now,
             updated_ns: now,
             last_wal_lsn: 0,
+            raft_watermarks: BTreeMap::new(),
+        }
+    }
+
+    /// Return `true` when `(shard_id, raft_index, step_ordinal)` was already applied to this table.
+    #[inline]
+    pub fn raft_step_already_applied(&self, step: (u32, u64, u32)) -> bool {
+        self.raft_watermarks
+            .get(&step.0)
+            .is_some_and(|&(idx, ord)| (step.1, step.2) <= (idx, ord))
+    }
+
+    /// Advance this table's monotonic Raft apply watermark for `step.0`.
+    #[inline]
+    pub fn record_raft_step(&mut self, step: (u32, u64, u32)) {
+        let entry = self.raft_watermarks.entry(step.0).or_insert((0, 0));
+        if (step.1, step.2) > *entry {
+            *entry = (step.1, step.2);
         }
     }
 
@@ -461,6 +484,16 @@ impl UserTable {
         if include_wal_lsn && self.last_wal_lsn > 0 {
             m.insert("last_wal_lsn".into(), u64_to_json(self.last_wal_lsn));
         }
+        if !self.raft_watermarks.is_empty() {
+            let mut wm = BTreeMap::new();
+            for (&shard_id, &(raft_idx, step_ord)) in &self.raft_watermarks {
+                wm.insert(
+                    shard_id.to_string(),
+                    JsonValue::Array(vec![u64_to_json(raft_idx), u64_to_json(step_ord as u64)]),
+                );
+            }
+            m.insert("raft_watermarks".into(), JsonValue::Object(wm));
+        }
         JsonValue::Object(m)
     }
 
@@ -495,6 +528,18 @@ impl UserTable {
                 }
             }
         }
+        let mut raft_watermarks = BTreeMap::new();
+        if let Some(wm_obj) = v.get("raft_watermarks").and_then(|x| x.as_object()) {
+            for (k, val) in wm_obj {
+                if let Ok(shard_id) = k.parse::<u32>()
+                    && let Some(pair) = val.as_array()
+                    && pair.len() == 2
+                    && let (Some(ridx), Some(step)) = (pair[0].as_u64(), pair[1].as_u64())
+                {
+                    raft_watermarks.insert(shard_id, (ridx, step as u32));
+                }
+            }
+        }
         Ok(Self {
             name,
             columns,
@@ -512,6 +557,7 @@ impl UserTable {
                 .get("last_wal_lsn")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
+            raft_watermarks,
         })
     }
 
@@ -602,6 +648,9 @@ pub struct UserTableWalRecord {
     /// Optional upstream leader WAL LSN persisted on a WAL-shipping follower so crash recovery
     /// before the replicated cursor advances skips already-applied deltas idempotently.
     pub origin_lsn: Option<u64>,
+    /// Optional Multi-Raft apply cursor `(shard_id, raft_index, step_ordinal)` persisted with the
+    /// delta so crash recovery restores the table's Raft replay watermark before Raft log replay.
+    pub raft_step: Option<(u32, u64, u32)>,
 }
 
 impl UserTableWalRecord {
@@ -611,11 +660,17 @@ impl UserTableWalRecord {
             updated_ns,
             op,
             origin_lsn: None,
+            raft_step: None,
         }
     }
 
     pub fn with_origin_lsn(mut self, origin_lsn: u64) -> Self {
         self.origin_lsn = Some(origin_lsn);
+        self
+    }
+
+    pub fn with_raft_step(mut self, raft_step: Option<(u32, u64, u32)>) -> Self {
+        self.raft_step = raft_step;
         self
     }
 
@@ -625,6 +680,16 @@ impl UserTableWalRecord {
         m.insert("updated_ns".into(), u64_to_json(self.updated_ns));
         if let Some(origin_lsn) = self.origin_lsn {
             m.insert("origin_lsn".into(), u64_to_json(origin_lsn));
+        }
+        if let Some((shard_id, raft_idx, step_ord)) = self.raft_step {
+            m.insert(
+                "raft_step".into(),
+                JsonValue::Array(vec![
+                    u64_to_json(shard_id as u64),
+                    u64_to_json(raft_idx),
+                    u64_to_json(step_ord as u64),
+                ]),
+            );
         }
         match &self.op {
             UserTableDeltaOp::CreateTable {
@@ -920,11 +985,23 @@ impl UserTableWalRecord {
             }
         };
         let origin_lsn = v.get("origin_lsn").and_then(|x| x.as_u64());
+        let raft_step = v.get("raft_step").and_then(|x| x.as_array()).and_then(|a| {
+            if a.len() == 3 {
+                Some((
+                    a[0].as_u64()? as u32,
+                    a[1].as_u64()?,
+                    a[2].as_u64()? as u32,
+                ))
+            } else {
+                None
+            }
+        });
         Ok(Self {
             tx_id,
             updated_ns,
             op,
             origin_lsn,
+            raft_step,
         })
     }
 
@@ -2154,6 +2231,54 @@ pub enum TxDelta {
     },
 }
 
+/// Maximum number of active (unreleased) savepoints permitted in a single transaction.
+pub const MAX_TX_SAVEPOINTS: usize = 64;
+
+/// Maximum estimated staged row bytes permitted in a single active transaction (64 MiB).
+pub const MAX_TX_STAGED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Fast non-allocating estimate of in-memory bytes retained by a JSON value.
+pub fn estimate_json_value_bytes(val: &JsonValue) -> usize {
+    let mut stack = vec![val];
+    let mut bytes = 0usize;
+    while let Some(cur) = stack.pop() {
+        match cur {
+            JsonValue::Null | JsonValue::Bool(_) => bytes = bytes.saturating_add(16),
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
+                bytes = bytes.saturating_add(24);
+            }
+            JsonValue::String(s) => {
+                bytes = bytes.saturating_add(32 + s.len());
+            }
+            JsonValue::Array(arr) => {
+                bytes = bytes.saturating_add(32 + arr.len().saturating_mul(16));
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            JsonValue::Object(map) => {
+                bytes = bytes.saturating_add(48);
+                for (k, v) in map {
+                    bytes = bytes.saturating_add(32 + k.len());
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    bytes
+}
+
+/// Fast non-allocating estimate of in-memory bytes retained by one staged relational row.
+pub fn estimate_row_bytes(row: &BTreeMap<String, JsonValue>) -> usize {
+    let mut bytes = 64usize;
+    for (k, v) in row {
+        bytes = bytes
+            .saturating_add(32 + k.len())
+            .saturating_add(estimate_json_value_bytes(v));
+    }
+    bytes
+}
+
 /// O(delta) per-table transaction staging overlay (never clones unmodified committed rows).
 #[derive(Debug, Clone)]
 pub struct StagedTableOverlay {
@@ -2164,10 +2289,10 @@ pub struct StagedTableOverlay {
     pub added_columns: Vec<ColumnDef>,
     pub next_rowid: Option<u64>,
     pub next_local_id: u64,
-    /// Staged inserts keyed by tx-local `local_id` (never by `_rowid`).
-    pub inserted_rows: BTreeMap<u64, BTreeMap<String, JsonValue>>,
-    /// Updates to committed rows keyed by `TxRowKey`.
-    pub updated_rows: HashMap<TxRowKey, BTreeMap<String, JsonValue>>,
+    /// Staged inserts keyed by tx-local `local_id` (never by `_rowid`), shared via `Arc` for CoW savepoints.
+    pub inserted_rows: BTreeMap<u64, Arc<BTreeMap<String, JsonValue>>>,
+    /// Updates to committed rows keyed by `TxRowKey`, shared via `Arc` for CoW savepoints.
+    pub updated_rows: HashMap<TxRowKey, Arc<BTreeMap<String, JsonValue>>>,
     /// Deletes of committed rows keyed by `TxRowKey`.
     pub deleted_rows: HashSet<TxRowKey>,
     /// Per-PK-column added counts (level-1 raw): `col_name -> (PkKey -> count)`.
@@ -2217,7 +2342,7 @@ impl StagedTableOverlay {
             ov.inc_added_pk_all(&pk_cols, &row);
             let local_id = ov.next_local_id;
             ov.next_local_id = ov.next_local_id.saturating_add(1);
-            ov.inserted_rows.insert(local_id, row);
+            ov.inserted_rows.insert(local_id, Arc::new(row));
         }
         ov.created_or_dropped = Some(Some(tbl));
         ov
@@ -2538,7 +2663,7 @@ impl StagedTableOverlay {
             if !pk_cols.is_empty() {
                 self.inc_added_pk_all(&pk_cols, &row);
             }
-            self.inserted_rows.insert(local_id, row.clone());
+            self.inserted_rows.insert(local_id, Arc::new(row.clone()));
             out.push(TxInsertEntry {
                 local_id,
                 auto_rowid,
@@ -2564,7 +2689,7 @@ impl StagedTableOverlay {
                         self.dec_added_pk_all(&pk_cols, &old);
                         self.inc_added_pk_all(&pk_cols, &row);
                     }
-                    self.inserted_rows.insert(local_id, row);
+                    self.inserted_rows.insert(local_id, Arc::new(row));
                 }
                 key => {
                     if let Some(prev) = self.updated_rows.get(&key).cloned() {
@@ -2580,7 +2705,7 @@ impl StagedTableOverlay {
                         }
                         self.inc_added_pk_all(&pk_cols, &row);
                     }
-                    self.updated_rows.insert(key, row);
+                    self.updated_rows.insert(key, Arc::new(row));
                 }
             }
         }
@@ -2638,10 +2763,10 @@ impl StagedTableOverlay {
             return Ok(false);
         }
         for r in self.inserted_rows.values_mut() {
-            r.entry(col.name.clone()).or_insert(JsonValue::Null);
+            Arc::make_mut(r).entry(col.name.clone()).or_insert(JsonValue::Null);
         }
         for r in self.updated_rows.values_mut() {
-            r.entry(col.name.clone()).or_insert(JsonValue::Null);
+            Arc::make_mut(r).entry(col.name.clone()).or_insert(JsonValue::Null);
         }
         self.added_columns.push(col);
         Ok(true)
@@ -2673,7 +2798,7 @@ impl StagedTableOverlay {
                     continue;
                 }
                 if let Some(upd) = self.updated_rows.get(&key) {
-                    merged.push(upd.clone());
+                    merged.push((**upd).clone());
                 } else {
                     merged.push(row);
                 }
@@ -2682,7 +2807,7 @@ impl StagedTableOverlay {
             base.rows = merged;
         }
         for (&local_id, row) in &self.inserted_rows {
-            base.rows.push(row.clone());
+            base.rows.push((**row).clone());
             keys.push(TxRowKey::Staged(local_id));
         }
         for col in &self.added_columns {
@@ -2713,21 +2838,30 @@ impl StagedTableOverlay {
     }
 }
 
-/// Active ACID Transaction state with O(delta) copy-on-write isolation and `SAVEPOINT` stack.
+/// Shared copy-on-write map of per-table staged overlays within an active transaction.
+pub type TxOverlayMap = Arc<HashMap<String, Arc<StagedTableOverlay>>>;
+
+/// Saved transaction state entry for `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
+pub type TxSavepointEntry = (String, usize, TxOverlayMap, usize, usize);
+
+/// Active ACID Transaction state with O(1) copy-on-write `SAVEPOINT` stack and staged-byte tracking.
 #[derive(Debug, Clone)]
 pub struct TransactionState {
     pub tx_id: u64,
     pub started_ns: u64,
     /// `true` when started with `BEGIN READ ONLY` / `START TRANSACTION READ ONLY` (rejects writes).
     pub read_only: bool,
-    /// Per-table O(delta) overlays isolated to this transaction until `COMMIT`.
-    pub overlays: HashMap<String, StagedTableOverlay>,
+    /// Per-table O(delta) overlays isolated to this transaction until `COMMIT`, shared via `Arc`
+    /// so `SAVEPOINT` is an O(1) reference-count increment with zero row deep-copies.
+    pub overlays: TxOverlayMap,
     /// Ordered list of in-memory transaction deltas lowered to O(1) WAL records at `COMMIT`.
     pub deltas: Vec<TxDelta>,
     /// Built-in `spans` / `scores` SQL inserts buffered until `COMMIT` (discarded on `ROLLBACK`).
     pub staged_builtin_writes: Vec<StagedBuiltinWrite>,
-    /// Stack of `(savepoint_name, delta_len, overlays_snapshot, staged_builtin_writes_len)` for `ROLLBACK TO SAVEPOINT`.
-    pub savepoints: Vec<(String, usize, HashMap<String, StagedTableOverlay>, usize)>,
+    /// Cumulative estimated staged row bytes in this transaction (bounded by `MAX_TX_STAGED_BYTES`).
+    pub staged_bytes: usize,
+    /// Stack of `(savepoint_name, delta_len, overlays_snapshot, staged_builtin_writes_len, staged_bytes)`.
+    pub savepoints: Vec<TxSavepointEntry>,
 }
 
 impl TransactionState {
@@ -2740,9 +2874,10 @@ impl TransactionState {
             tx_id,
             started_ns: now_unix_nanos(),
             read_only,
-            overlays: HashMap::new(),
+            overlays: Arc::new(HashMap::new()),
             deltas: Vec::new(),
             staged_builtin_writes: Vec::new(),
+            staged_bytes: 0,
             savepoints: Vec::new(),
         }
     }
@@ -2752,18 +2887,52 @@ impl TransactionState {
         !self.deltas.is_empty() || !self.staged_builtin_writes.is_empty()
     }
 
-    pub fn savepoint(&mut self, name: &str) {
+    /// Obtain a copy-on-write mutable handle to `table`'s staged overlay, creating an existing-table
+    /// overlay if none is present yet.
+    pub fn overlay_mut(&mut self, table: &str) -> &mut StagedTableOverlay {
+        let map = Arc::make_mut(&mut self.overlays);
+        let arc_ov = map
+            .entry(table.to_string())
+            .or_insert_with(|| Arc::new(StagedTableOverlay::new_for_existing()));
+        Arc::make_mut(arc_ov)
+    }
+
+    /// Replace or insert a table overlay in this transaction using copy-on-write sharing.
+    pub fn insert_overlay(&mut self, table: String, ov: StagedTableOverlay) {
+        Arc::make_mut(&mut self.overlays).insert(table, Arc::new(ov));
+    }
+
+    /// Enforce `MAX_TX_STAGED_BYTES` before accepting additional staged row bytes into this tx.
+    pub fn reserve_staged_bytes(&mut self, additional: usize) -> Result<()> {
+        let next = self.staged_bytes.saturating_add(additional);
+        if next > MAX_TX_STAGED_BYTES {
+            return Err(DbError::ResourceExhausted(format!(
+                "transaction staged data exceeds limit ({MAX_TX_STAGED_BYTES} bytes)"
+            )));
+        }
+        self.staged_bytes = next;
+        Ok(())
+    }
+
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        if self.savepoints.len() >= MAX_TX_SAVEPOINTS {
+            return Err(DbError::ResourceExhausted(format!(
+                "savepoint nesting depth exceeds limit ({MAX_TX_SAVEPOINTS})"
+            )));
+        }
         self.savepoints.push((
             name.to_ascii_lowercase(),
             self.deltas.len(),
-            self.overlays.clone(),
+            Arc::clone(&self.overlays),
             self.staged_builtin_writes.len(),
+            self.staged_bytes,
         ));
+        Ok(())
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
-        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _)| n == &target) {
+        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _, _)| n == &target) {
             self.savepoints.truncate(pos);
             Ok(())
         } else {
@@ -2773,13 +2942,15 @@ impl TransactionState {
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
-        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _)| n == &target) {
+        if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _, _)| n == &target) {
             let delta_len = self.savepoints[pos].1;
-            let ov = self.savepoints[pos].2.clone();
+            let ov = Arc::clone(&self.savepoints[pos].2);
             let builtin_len = self.savepoints[pos].3;
+            let staged_bytes = self.savepoints[pos].4;
             self.deltas.truncate(delta_len);
             self.overlays = ov;
             self.staged_builtin_writes.truncate(builtin_len);
+            self.staged_bytes = staged_bytes;
             self.savepoints.truncate(pos + 1);
             Ok(())
         } else {
@@ -2823,10 +2994,7 @@ mod tests {
         let mut r_pre = BTreeMap::new();
         r_pre.insert("id".into(), JsonValue::Int(2));
         r_pre.insert("name".into(), JsonValue::String("Beta".into()));
-        let ov = tx
-            .overlays
-            .entry("agents".into())
-            .or_insert_with(StagedTableOverlay::new_for_existing);
+        let ov = tx.overlay_mut("agents");
         let pre_rows = ov
             .stage_insert(Some(&committed), "agents", vec![r_pre])
             .unwrap();
@@ -2842,12 +3010,12 @@ mod tests {
                 .len(),
             2
         );
-        tx.savepoint("sp1");
+        tx.savepoint("sp1").unwrap();
 
         let mut r_post = BTreeMap::new();
         r_post.insert("id".into(), JsonValue::Int(3));
         r_post.insert("name".into(), JsonValue::String("Gamma".into()));
-        let ov = tx.overlays.get_mut("agents").unwrap();
+        let ov = tx.overlay_mut("agents");
         let post_rows = ov
             .stage_insert(Some(&committed), "agents", vec![r_post])
             .unwrap();

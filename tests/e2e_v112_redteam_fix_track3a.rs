@@ -2124,3 +2124,98 @@ fn tra129_engine_begin_under_default_read_only_opens_read_only_transaction() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn test_pgwire_savepoint_depth_and_staged_bytes_bounded() {
+    let dir = temp_dir("pgwire_savepoint_bounds");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE sp_items (id INT PRIMARY KEY, payload TEXT)")
+        .unwrap();
+    db.create_role(RoleDef {
+        role_name: "sp_writer".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["sp_items".into()]),
+        api_key: Some("sp_writer_pw".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    let mut cfg = PgWireConfig::new("127.0.0.1:0");
+    cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config(db.clone(), cfg).unwrap();
+
+    let (mut w, _) = pg_connect(&pg.addr, "sp_writer", Some("sp_writer_pw"));
+
+    // Positive control: normal SAVEPOINT, ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT, COMMIT works.
+    assert_eq!(pg_simple(&mut w, "BEGIN").command_tag, "BEGIN");
+    assert_eq!(
+        pg_simple(&mut w, "INSERT INTO sp_items (id, payload) VALUES (1, 'keep_a')")
+            .error_code,
+        None
+    );
+    assert_eq!(pg_simple(&mut w, "SAVEPOINT sp1").command_tag, "SAVEPOINT");
+    assert_eq!(
+        pg_simple(&mut w, "INSERT INTO sp_items (id, payload) VALUES (2, 'discard_b')")
+            .error_code,
+        None
+    );
+    assert_eq!(
+        pg_simple(&mut w, "ROLLBACK TO SAVEPOINT sp1").command_tag,
+        "ROLLBACK"
+    );
+    assert_eq!(
+        pg_simple(&mut w, "RELEASE SAVEPOINT sp1").command_tag,
+        "RELEASE"
+    );
+    assert_eq!(pg_simple(&mut w, "COMMIT").command_tag, "COMMIT");
+    let committed = pg_simple(&mut w, "SELECT id FROM sp_items ORDER BY id");
+    assert_eq!(committed.rows.len(), 1, "positive control must commit 1 row");
+
+    // 1. Savepoint depth must be bounded: 100 nested savepoints in one transaction must hit limit.
+    assert_eq!(pg_simple(&mut w, "BEGIN").command_tag, "BEGIN");
+    assert_eq!(
+        pg_simple(&mut w, "INSERT INTO sp_items (id, payload) VALUES (10, 'staged')")
+            .error_code,
+        None
+    );
+    let mut rejected_at: Option<usize> = None;
+    for i in 1..=100usize {
+        let r = pg_simple(&mut w, &format!("SAVEPOINT sp_depth_{i}"));
+        if r.error_code.is_some() {
+            rejected_at = Some(i);
+            break;
+        }
+    }
+    assert!(
+        rejected_at.is_some(),
+        "creating 100 un-released savepoints must be rejected by the savepoint depth limit"
+    );
+    assert_eq!(pg_simple(&mut w, "ROLLBACK").command_tag, "ROLLBACK");
+
+    // 2. Staged transaction bytes must be bounded (64 MiB cap): staging 72 MiB in one tx must error.
+    let big_str = "x".repeat(1024 * 1024);
+    db.begin_tx_in("tx_cap_sess").unwrap();
+    let mut cap_hit = false;
+    for i in 0..72i64 {
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(1000 + i));
+        row.insert("payload".into(), JsonValue::String(big_str.clone()));
+        if db
+            .insert_into_table_in("tx_cap_sess", "sp_items", vec![row])
+            .is_err()
+        {
+            cap_hit = true;
+            break;
+        }
+    }
+    let _ = db.rollback_tx_in("tx_cap_sess");
+    assert!(
+        cap_hit,
+        "staging 72 MiB of relational rows in a single transaction must hit the staged-byte limit"
+    );
+
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1041,6 +1041,36 @@ struct SearchScratch {
     scored: Vec<VectorHit>,
 }
 
+/// Maximum decoded cluster-block bytes held in memory during a single IVF fetch batch.
+/// Ensures Stage-1 RaBitQ, Stage-1.5 SQ8, Stage-2 Exact TV01, raw-ID hydration, and summary scans
+/// stream cluster blocks in bounded working sets instead of loading an entire tier at once.
+const MAX_FETCH_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+struct QctxReservationGuard<'a> {
+    qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+    bytes: usize,
+}
+
+impl<'a> QctxReservationGuard<'a> {
+    fn acquire(
+        qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
+        bytes: usize,
+    ) -> Result<Self> {
+        if let Some(ctx) = qctx {
+            ctx.reserve_memory(bytes)?;
+        }
+        Ok(Self { qctx, bytes })
+    }
+}
+
+impl Drop for QctxReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.qctx {
+            ctx.release_memory(self.bytes);
+        }
+    }
+}
+
 /// Snapshot of local `.tivf` inode metadata used to validate cached per-cluster exact `TV01`
 /// CRC32C verification before issuing sub-cluster direct `pread`s on plaintext `TV01_CODEC_RAW`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1119,8 +1149,8 @@ pub struct IvfVectorIndex {
     verified_exact_raw: RwLock<Vec<Option<(FileMetaStamp, u32)>>>,
     /// In-memory deletion tombstones (`[trace_id(16B) | span_id(8B)]` and `TraceId`) so GDPR
     /// deletes, LWW deletes, and `apply_remove_index_ids` immediately mask vectors from `.tivf` search.
-    deleted_ids: RwLock<HashSet<[u8; 24]>>,
-    deleted_traces: RwLock<HashSet<TraceId>>,
+    deleted_ids: RwLock<Arc<HashSet<[u8; 24]>>>,
+    deleted_traces: RwLock<Arc<HashSet<TraceId>>>,
     has_deleted: AtomicBool,
     /// `true` when in-place compaction without exact `TV01`/`SQ8` blocks shrank at least one
     /// cluster, leaving its stored centroid derived from pre-erasure vectors until rebuilt.
@@ -1975,8 +2005,8 @@ impl IvfVectorIndex {
                 false,
             ),
             verified_exact_raw: RwLock::new(vec![None; nlist]),
-            deleted_ids: RwLock::new(HashSet::new()),
-            deleted_traces: RwLock::new(HashSet::new()),
+            deleted_ids: RwLock::new(Arc::new(HashSet::new())),
+            deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
         })
@@ -2965,8 +2995,8 @@ impl IvfVectorIndex {
                 false,
             ),
             verified_exact_raw: RwLock::new(vec![None; parsed.nlist]),
-            deleted_ids: RwLock::new(HashSet::new()),
-            deleted_traces: RwLock::new(HashSet::new()),
+            deleted_ids: RwLock::new(Arc::new(HashSet::new())),
+            deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
         })
@@ -3080,8 +3110,8 @@ impl IvfVectorIndex {
                 true,
             ),
             verified_exact_raw: RwLock::new(vec![None; parsed.nlist]),
-            deleted_ids: RwLock::new(HashSet::new()),
-            deleted_traces: RwLock::new(HashSet::new()),
+            deleted_ids: RwLock::new(Arc::new(HashSet::new())),
+            deleted_traces: RwLock::new(Arc::new(HashSet::new())),
             has_deleted: AtomicBool::new(false),
             centroids_stale: AtomicBool::new(false),
         })
@@ -3198,54 +3228,61 @@ impl IvfVectorIndex {
             return Ok(base);
         }
         let mut stats = IvfSearchStats::default();
-        let blocks = self.fetch_cluster_blocks(&non_empty_cids, 0, &mut stats)?;
         let is_v2 = self.rabitq_bits != IvfQuantBits::Bits1;
         let rq_rec_len = self.rabitq_words.saturating_mul(8).saturating_add(40);
         let mut live_kept = 0u64;
-        for (&cid, block) in non_empty_cids.iter().zip(blocks.iter()) {
-            let cnt = self.directory[cid as usize].count as usize;
-            let CachedBlock::Bytes(raw) = block else {
-                continue;
-            };
-            if !is_v2 {
-                if raw.len() < cnt.saturating_mul(rq_rec_len) {
-                    return Err(DbError::Corruption(
-                        "TIV1 rabitq block shorter than declared count".into(),
-                    ));
-                }
-                for i in 0..cnt {
-                    let off = i * rq_rec_len;
-                    let mut tid_b = [0u8; 16];
-                    tid_b.copy_from_slice(&raw[off..off + 16]);
-                    let mut sid_b = [0u8; 8];
-                    sid_b.copy_from_slice(&raw[off + 16..off + 24]);
-                    let tid = TraceId(tid_b);
-                    if !self.is_deleted(tid, SpanId(sid_b)) && !should_exclude(&tid) {
-                        live_kept += 1;
+        let mut batch_start = 0usize;
+        while batch_start < non_empty_cids.len() {
+            let (batch_end, _) =
+                self.next_fetch_batch_end(&non_empty_cids, batch_start, 0, MAX_FETCH_BATCH_BYTES);
+            let batch_cids = &non_empty_cids[batch_start..batch_end];
+            let blocks = self.fetch_cluster_blocks(batch_cids, 0, &mut stats)?;
+            for (&cid, block) in batch_cids.iter().zip(blocks.iter()) {
+                let cnt = self.directory[cid as usize].count as usize;
+                let CachedBlock::Bytes(raw) = block else {
+                    continue;
+                };
+                if !is_v2 {
+                    if raw.len() < cnt.saturating_mul(rq_rec_len) {
+                        return Err(DbError::Corruption(
+                            "TIV1 rabitq block shorter than declared count".into(),
+                        ));
                     }
-                }
-            } else {
-                let expected_min = cnt.saturating_mul(
-                    TIV2_PER_VEC_META_BYTES.saturating_add(self.rabitq_code_bytes),
-                );
-                if raw.len() < expected_min {
-                    return Err(DbError::Corruption(
-                        "TIV2 rabitq block shorter than declared count".into(),
-                    ));
-                }
-                let id_base = cnt * 24;
-                for i in 0..cnt {
-                    let off = id_base + i * 24;
-                    let mut tid_b = [0u8; 16];
-                    tid_b.copy_from_slice(&raw[off..off + 16]);
-                    let mut sid_b = [0u8; 8];
-                    sid_b.copy_from_slice(&raw[off + 16..off + 24]);
-                    let tid = TraceId(tid_b);
-                    if !self.is_deleted(tid, SpanId(sid_b)) && !should_exclude(&tid) {
-                        live_kept += 1;
+                    for i in 0..cnt {
+                        let off = i * rq_rec_len;
+                        let mut tid_b = [0u8; 16];
+                        tid_b.copy_from_slice(&raw[off..off + 16]);
+                        let mut sid_b = [0u8; 8];
+                        sid_b.copy_from_slice(&raw[off + 16..off + 24]);
+                        let tid = TraceId(tid_b);
+                        if !self.is_deleted(tid, SpanId(sid_b)) && !should_exclude(&tid) {
+                            live_kept += 1;
+                        }
+                    }
+                } else {
+                    let expected_min = cnt.saturating_mul(
+                        TIV2_PER_VEC_META_BYTES.saturating_add(self.rabitq_code_bytes),
+                    );
+                    if raw.len() < expected_min {
+                        return Err(DbError::Corruption(
+                            "TIV2 rabitq block shorter than declared count".into(),
+                        ));
+                    }
+                    let id_base = cnt * 24;
+                    for i in 0..cnt {
+                        let off = id_base + i * 24;
+                        let mut tid_b = [0u8; 16];
+                        tid_b.copy_from_slice(&raw[off..off + 16]);
+                        let mut sid_b = [0u8; 8];
+                        sid_b.copy_from_slice(&raw[off + 16..off + 24]);
+                        let tid = TraceId(tid_b);
+                        if !self.is_deleted(tid, SpanId(sid_b)) && !should_exclude(&tid) {
+                            live_kept += 1;
+                        }
                     }
                 }
             }
+            batch_start = batch_end;
         }
         base.total_vectors = live_kept;
         base.raw_f32_bytes = live_kept
@@ -3311,15 +3348,16 @@ impl IvfVectorIndex {
         }
         let mut added = 0usize;
         if let Ok(mut guard) = self.deleted_ids.write() {
+            let set = Arc::make_mut(&mut *guard);
             for &(tid, sid) in ids {
                 let mut key = [0u8; 24];
                 key[..16].copy_from_slice(&tid.0);
                 key[16..24].copy_from_slice(&sid.0);
-                if guard.insert(key) {
+                if set.insert(key) {
                     added += 1;
                 }
             }
-            if !guard.is_empty() {
+            if !set.is_empty() {
                 self.has_deleted.store(true, AtomicOrdering::Release);
             }
         }
@@ -3333,12 +3371,13 @@ impl IvfVectorIndex {
         }
         let mut added = 0usize;
         if let Ok(mut guard) = self.deleted_ids.write() {
+            let set = Arc::make_mut(&mut *guard);
             for &key in ids {
-                if guard.insert(key) {
+                if set.insert(key) {
                     added += 1;
                 }
             }
-            if !guard.is_empty() {
+            if !set.is_empty() {
                 self.has_deleted.store(true, AtomicOrdering::Release);
             }
         }
@@ -3352,12 +3391,13 @@ impl IvfVectorIndex {
         }
         let mut added = 0usize;
         if let Ok(mut guard) = self.deleted_traces.write() {
+            let set = Arc::make_mut(&mut *guard);
             for &tid in traces {
-                if guard.insert(tid) {
+                if set.insert(tid) {
                     added += 1;
                 }
             }
-            if !guard.is_empty() {
+            if !set.is_empty() {
                 self.has_deleted.store(true, AtomicOrdering::Release);
             }
         }
@@ -3401,12 +3441,12 @@ impl IvfVectorIndex {
         if !ids.is_empty()
             && let Ok(mut guard) = self.deleted_ids.write()
         {
-            guard.retain(|id| !ids.contains(id));
+            Arc::make_mut(&mut *guard).retain(|id| !ids.contains(id));
         }
         if !traces.is_empty()
             && let Ok(mut guard) = self.deleted_traces.write()
         {
-            guard.retain(|tid| !traces.contains(tid));
+            Arc::make_mut(&mut *guard).retain(|tid| !traces.contains(tid));
         }
     }
 
@@ -3494,6 +3534,28 @@ impl IvfVectorIndex {
         self.search_with_stats_rerank(query_vec, k, nprobe, 0, tenant_id)
     }
 
+    /// Top-K search with query memory budget and deadline enforcement.
+    pub(crate) fn search_with_stats_budgeted(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        tenant_id: Option<&str>,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        let mut scratch = SearchScratch::default();
+        self.search_with_scratch_filtered_budgeted(
+            query_vec,
+            k,
+            nprobe,
+            0,
+            tenant_id,
+            &EvalPrefilter::None,
+            &mut scratch,
+            qctx,
+        )
+    }
+
     /// Top-K search with explicit `rerank_k` (`0` = auto `(k * 12).max(96)`).
     pub fn search_with_stats_rerank(
         &self,
@@ -3550,6 +3612,28 @@ impl IvfVectorIndex {
         allowed_ids: Option<&HashSet<(TraceId, SpanId)>>,
         rerank_factor: usize,
     ) -> Result<(Vec<IvfSearchHit>, IvfSearchStats)> {
+        self.search_with_prefilter_stats_budgeted(
+            query,
+            top_k,
+            nprobe,
+            tenant_id,
+            allowed_ids,
+            rerank_factor,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_with_prefilter_stats_budgeted(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        nprobe: usize,
+        tenant_id: Option<&str>,
+        allowed_ids: Option<&HashSet<(TraceId, SpanId)>>,
+        rerank_factor: usize,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<(Vec<IvfSearchHit>, IvfSearchStats)> {
         if let Some(set) = allowed_ids
             && set.is_empty()
         {
@@ -3565,7 +3649,7 @@ impl IvfVectorIndex {
             None => EvalPrefilter::None,
         };
         let mut scratch = SearchScratch::default();
-        self.search_with_scratch_filtered(
+        self.search_with_scratch_filtered_budgeted(
             query,
             top_k,
             nprobe,
@@ -3573,6 +3657,7 @@ impl IvfVectorIndex {
             tenant_id,
             &filter,
             &mut scratch,
+            qctx,
         )
     }
 
@@ -3861,6 +3946,30 @@ impl IvfVectorIndex {
         id_filter: &EvalPrefilter<'_>,
         scratch: &mut SearchScratch,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
+        self.search_with_scratch_filtered_budgeted(
+            query_vec,
+            k,
+            nprobe,
+            rerank_k_arg,
+            tenant_id,
+            id_filter,
+            scratch,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_scratch_filtered_budgeted(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        nprobe: usize,
+        rerank_k_arg: usize,
+        tenant_id: Option<&str>,
+        id_filter: &EvalPrefilter<'_>,
+        scratch: &mut SearchScratch,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         scratch.all_probed_cids.clear();
         let (mut hits, stats) = self.search_with_scratch_filtered_inner(
             query_vec,
@@ -3870,14 +3979,20 @@ impl IvfVectorIndex {
             tenant_id,
             id_filter,
             scratch,
+            qctx,
         )?;
         if !self.raw_id_dir.is_empty() && !hits.is_empty() {
-            self.attach_raw_ids_to_hits(&mut hits, &scratch.all_probed_cids)?;
+            self.attach_raw_ids_to_hits(&mut hits, &scratch.all_probed_cids, qctx)?;
         }
         Ok((hits, stats))
     }
 
-    fn attach_raw_ids_to_hits(&self, hits: &mut [VectorHit], probe_cids: &[u32]) -> Result<()> {
+    fn attach_raw_ids_to_hits(
+        &self,
+        hits: &mut [VectorHit],
+        probe_cids: &[u32],
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> Result<()> {
         if self.raw_id_dir.is_empty() || hits.is_empty() {
             return Ok(());
         }
@@ -3906,85 +4021,103 @@ impl IvfVectorIndex {
             rabitq_bits: self.rabitq_bits,
         };
         let active_kr = self.key_ring.as_ref().filter(|kr| kr.has_master_key());
-        let mut raw_blobs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(needed_cids.len());
-        match &self.backing {
-            IvfBacking::Local {
-                #[cfg(not(unix))]
-                path,
-                #[cfg(unix)]
-                file,
-                ..
-            } => {
-                #[cfg(not(unix))]
-                let opened = File::open(path)?;
-                #[cfg(not(unix))]
-                let file = &opened;
-                for cid in needed_cids {
-                    let entry = self.raw_id_dir[cid];
-                    let mut buf = vec![0u8; entry.len as usize];
-                    read_file_range_into(file, entry.off, entry.len as usize, &mut buf)?;
-                    raw_blobs.push((cid, buf));
-                }
-            }
-            IvfBacking::Remote { key, store } => {
-                let ranges: Vec<ByteRange> = needed_cids
-                    .iter()
-                    .map(|&cid| {
-                        let e = self.raw_id_dir[cid];
-                        ByteRange::new(e.off, e.len as u64)
-                    })
-                    .collect();
-                let fetched = store.get_ranges_coalesced(
-                    key,
-                    &ranges,
-                    DEFAULT_COALESCE_MAX_GAP_BYTES,
-                    DEFAULT_COALESCE_MAX_MERGED_BYTES,
-                )?;
-                for (cid, blob) in needed_cids.into_iter().zip(fetched) {
-                    raw_blobs.push((cid, blob));
-                }
-            }
-        }
         let mut unresolved = hits.len();
-        for (cid, blob) in raw_blobs {
-            if unresolved == 0 {
-                break;
-            }
-            let entry = self.raw_id_dir[cid];
-            let entries = decode_verified_raw_id_cluster_block(
-                &blob,
-                entry.crc,
-                cid as u32,
-                self.is_encrypted,
-                active_kr,
-                aad_ctx,
-            )?;
-            for h in hits.iter_mut() {
-                if h.raw_trace_id.is_some() || h.raw_span_id.is_some() {
-                    continue;
-                }
-                if let Some(m) = entries
-                    .iter()
-                    .find(|e| {
-                        e.trace_id == h.trace_id
-                            && e.span_id == h.span_id
-                            && e.local_idx == h.node_id
-                    })
-                    .or_else(|| {
-                        entries
-                            .iter()
-                            .find(|e| e.trace_id == h.trace_id && e.span_id == h.span_id)
-                    })
+        let mut batch_start = 0usize;
+        while batch_start < needed_cids.len() && unresolved > 0 {
+            let mut batch_end = batch_start;
+            let mut batch_bytes = 0usize;
+            while batch_end < needed_cids.len() {
+                let len = (self.raw_id_dir[needed_cids[batch_end]].len as usize).max(1);
+                if batch_end > batch_start
+                    && batch_bytes.saturating_add(len) > MAX_FETCH_BATCH_BYTES
                 {
-                    if !m.raw_trace_id.is_empty() {
-                        h.raw_trace_id = Some(m.raw_trace_id.clone());
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(len);
+                batch_end += 1;
+            }
+            let _guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+            let batch_slice = &needed_cids[batch_start..batch_end];
+            let mut raw_blobs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(batch_slice.len());
+            match &self.backing {
+                IvfBacking::Local {
+                    #[cfg(not(unix))]
+                    path,
+                    #[cfg(unix)]
+                    file,
+                    ..
+                } => {
+                    #[cfg(not(unix))]
+                    let opened = File::open(path)?;
+                    #[cfg(not(unix))]
+                    let file = &opened;
+                    for &cid in batch_slice {
+                        let entry = self.raw_id_dir[cid];
+                        let mut buf = vec![0u8; entry.len as usize];
+                        read_file_range_into(file, entry.off, entry.len as usize, &mut buf)?;
+                        raw_blobs.push((cid, buf));
                     }
-                    if !m.raw_span_id.is_empty() {
-                        h.raw_span_id = Some(m.raw_span_id.clone());
+                }
+                IvfBacking::Remote { key, store } => {
+                    let ranges: Vec<ByteRange> = batch_slice
+                        .iter()
+                        .map(|&cid| {
+                            let e = self.raw_id_dir[cid];
+                            ByteRange::new(e.off, e.len as u64)
+                        })
+                        .collect();
+                    let fetched = store.get_ranges_coalesced(
+                        key,
+                        &ranges,
+                        DEFAULT_COALESCE_MAX_GAP_BYTES,
+                        DEFAULT_COALESCE_MAX_MERGED_BYTES,
+                    )?;
+                    for (&cid, blob) in batch_slice.iter().zip(fetched) {
+                        raw_blobs.push((cid, blob));
                     }
-                    unresolved = unresolved.saturating_sub(1);
                 }
             }
+            for (cid, blob) in raw_blobs {
+                if unresolved == 0 {
+                    break;
+                }
+                let entry = self.raw_id_dir[cid];
+                let entries = decode_verified_raw_id_cluster_block(
+                    &blob,
+                    entry.crc,
+                    cid as u32,
+                    self.is_encrypted,
+                    active_kr,
+                    aad_ctx,
+                )?;
+                for h in hits.iter_mut() {
+                    if h.raw_trace_id.is_some() || h.raw_span_id.is_some() {
+                        continue;
+                    }
+                    if let Some(m) = entries
+                        .iter()
+                        .find(|e| {
+                            e.trace_id == h.trace_id
+                                && e.span_id == h.span_id
+                                && e.local_idx == h.node_id
+                        })
+                        .or_else(|| {
+                            entries
+                                .iter()
+                                .find(|e| e.trace_id == h.trace_id && e.span_id == h.span_id)
+                        })
+                    {
+                        if !m.raw_trace_id.is_empty() {
+                            h.raw_trace_id = Some(m.raw_trace_id.clone());
+                        }
+                        if !m.raw_span_id.is_empty() {
+                            h.raw_span_id = Some(m.raw_span_id.clone());
+                        }
+                        unresolved = unresolved.saturating_sub(1);
+                    }
+                }
+            }
+            batch_start = batch_end;
         }
         Ok(())
     }
@@ -3999,6 +4132,7 @@ impl IvfVectorIndex {
         tenant_id: Option<&str>,
         id_filter: &EvalPrefilter<'_>,
         scratch: &mut SearchScratch,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let mut stats = IvfSearchStats::default();
         if id_filter.is_definitely_empty() {
@@ -4017,6 +4151,7 @@ impl IvfVectorIndex {
                 tenant_id,
                 id_filter,
                 scratch,
+                qctx,
             );
         }
 
@@ -4026,12 +4161,12 @@ impl IvfVectorIndex {
             return Ok((Vec::new(), stats));
         }
         let deleted_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_ids.read().ok()
+            self.deleted_ids.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
         let deleted_traces_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_traces.read().ok()
+            self.deleted_traces.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
@@ -4233,15 +4368,28 @@ impl IvfVectorIndex {
             probed = target_probe;
             stats.clusters_probed = probed;
 
-            let rq_blocks = self.fetch_cluster_blocks(&scratch.probe_cids, 0, &mut stats)?;
+            let mut rq_batch_start = 0usize;
+            while rq_batch_start < scratch.probe_cids.len() {
+                let (rq_batch_end, batch_bytes) = self.next_fetch_batch_end(
+                    &scratch.probe_cids,
+                    rq_batch_start,
+                    0,
+                    MAX_FETCH_BATCH_BYTES,
+                );
+                let _rq_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+                let rq_blocks = self.fetch_cluster_blocks(
+                    &scratch.probe_cids[rq_batch_start..rq_batch_end],
+                    0,
+                    &mut stats,
+                )?;
 
-            for (slot_i, block_handle) in rq_blocks.iter().enumerate() {
-                let cc = scratch.all_centroids[round_start + slot_i];
-                let cid = cc.cluster_id;
-                let count = self.directory[cid as usize].count as usize;
-                let block = block_handle.as_bytes().ok_or_else(|| {
-                    DbError::Corruption("unexpected block tier in TIV1 RaBitQ cache".into())
-                })?;
+                for (slot_i, block_handle) in rq_blocks.iter().enumerate() {
+                    let cc = scratch.all_centroids[round_start + rq_batch_start + slot_i];
+                    let cid = cc.cluster_id;
+                    let count = self.directory[cid as usize].count as usize;
+                    let block = block_handle.as_bytes().ok_or_else(|| {
+                        DbError::Corruption("unexpected block tier in TIV1 RaBitQ cache".into())
+                    })?;
                 let required_len = count.checked_mul(rq_rec_len).ok_or_else(|| {
                     DbError::Corruption("TIV1 RaBitQ cluster block length overflow".into())
                 })?;
@@ -4440,6 +4588,9 @@ impl IvfVectorIndex {
                         local_i += 1;
                     }
                 }
+                }
+                drop(rq_blocks);
+                rq_batch_start = rq_batch_end;
             }
 
             if (want_tenant.is_some() || id_filter.is_active() || has_deleted_entries)
@@ -4481,13 +4632,11 @@ impl IvfVectorIndex {
             }
         }
 
-        let sq8_blocks = self.fetch_cluster_blocks(&scratch.needed_cids, 1, &mut stats)?;
-        stats.sq8_clusters_fetched = scratch.needed_cids.len();
-
         let sq8_rec_len = self
             .dim
             .checked_add(8)
             .ok_or_else(|| DbError::Corruption("TIV1 SQ8 record length overflow".into()))?;
+        stats.sq8_clusters_fetched = scratch.needed_cids.len();
 
         if !self.has_exact_tv01 {
             scratch.scored.clear();
@@ -4496,57 +4645,72 @@ impl IvfVectorIndex {
                     .scored
                     .reserve(scratch.stage1.len() - scratch.scored.capacity());
             }
-            let mut blk_cursor = 0usize;
-            for cand in &scratch.stage1 {
-                while blk_cursor < scratch.needed_cids.len()
-                    && scratch.needed_cids[blk_cursor] != cand.cluster_id
-                {
-                    blk_cursor += 1;
-                }
-                if blk_cursor >= sq8_blocks.len() {
-                    return Err(DbError::Corruption(format!(
-                        "missing SQ8 block for cluster {}",
-                        cand.cluster_id
-                    )));
-                }
-                let blk = sq8_blocks[blk_cursor].as_bytes().ok_or_else(|| {
-                    DbError::Corruption("unexpected exact block in TIV1 SQ8 rerank".into())
-                })?;
-                let off = (cand.local_idx as usize)
-                    .checked_mul(sq8_rec_len)
-                    .ok_or_else(|| DbError::Corruption("TIV1 SQ8 offset overflow".into()))?;
-                let end_b = off
-                    .checked_add(sq8_rec_len)
-                    .ok_or_else(|| DbError::Corruption("TIV1 SQ8 end overflow".into()))?;
-                if end_b > blk.len() {
-                    return Err(DbError::Corruption("truncated TIV1 SQ8 block".into()));
-                }
-                let min_v = f32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
-                let scale = f32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
-                let codes = &blk[off + 8..end_b];
-                let (dist, _) = simd_sq8_dist_and_lb(
-                    &scratch.q,
-                    q_sum,
-                    q_l1,
-                    q_norm_sq,
-                    sqrt_dim,
-                    codes,
-                    min_v,
-                    scale,
-                    self.metric,
+            let mut cand_cursor = 0usize;
+            let mut sq8_batch_start = 0usize;
+            while sq8_batch_start < scratch.needed_cids.len() {
+                let (sq8_batch_end, batch_bytes) = self.next_fetch_batch_end(
+                    &scratch.needed_cids,
+                    sq8_batch_start,
+                    1,
+                    MAX_FETCH_BATCH_BYTES,
                 );
-                if !dist.is_finite() {
-                    continue;
+                let _sq8_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+                let sq8_blocks = self.fetch_cluster_blocks(
+                    &scratch.needed_cids[sq8_batch_start..sq8_batch_end],
+                    1,
+                    &mut stats,
+                )?;
+                for (slot_i, &cid) in scratch.needed_cids[sq8_batch_start..sq8_batch_end]
+                    .iter()
+                    .enumerate()
+                {
+                    let blk = sq8_blocks[slot_i].as_bytes().ok_or_else(|| {
+                        DbError::Corruption("unexpected exact block in TIV1 SQ8 rerank".into())
+                    })?;
+                    while cand_cursor < scratch.stage1.len()
+                        && scratch.stage1[cand_cursor].cluster_id == cid
+                    {
+                        let cand = scratch.stage1[cand_cursor];
+                        cand_cursor += 1;
+                        let off = (cand.local_idx as usize)
+                            .checked_mul(sq8_rec_len)
+                            .ok_or_else(|| DbError::Corruption("TIV1 SQ8 offset overflow".into()))?;
+                        let end_b = off
+                            .checked_add(sq8_rec_len)
+                            .ok_or_else(|| DbError::Corruption("TIV1 SQ8 end overflow".into()))?;
+                        if end_b > blk.len() {
+                            return Err(DbError::Corruption("truncated TIV1 SQ8 block".into()));
+                        }
+                        let min_v = f32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
+                        let scale = f32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
+                        let codes = &blk[off + 8..end_b];
+                        let (dist, _) = simd_sq8_dist_and_lb(
+                            &scratch.q,
+                            q_sum,
+                            q_l1,
+                            q_norm_sq,
+                            sqrt_dim,
+                            codes,
+                            min_v,
+                            scale,
+                            self.metric,
+                        );
+                        if !dist.is_finite() {
+                            continue;
+                        }
+                        scratch.scored.push(VectorHit {
+                            node_id: cand.local_idx,
+                            trace_id: cand.trace_id,
+                            span_id: cand.span_id,
+                            raw_trace_id: None,
+                            raw_span_id: None,
+                            distance: dist,
+                            similarity: distance_to_similarity(dist, self.metric),
+                        });
+                    }
                 }
-                scratch.scored.push(VectorHit {
-                    node_id: cand.local_idx,
-                    trace_id: cand.trace_id,
-                    span_id: cand.span_id,
-                    raw_trace_id: None,
-                    raw_span_id: None,
-                    distance: dist,
-                    similarity: distance_to_similarity(dist, self.metric),
-                });
+                drop(sq8_blocks);
+                sq8_batch_start = sq8_batch_end;
             }
             scratch.scored.sort_unstable_by(cmp_vector_hit);
             scratch.scored.truncate(k);
@@ -4562,62 +4726,77 @@ impl IvfVectorIndex {
                 .stage15
                 .reserve(scratch.stage1.len() - scratch.stage15.capacity());
         }
-        let mut blk_cursor = 0usize;
-        for cand in &scratch.stage1 {
-            while blk_cursor < scratch.needed_cids.len()
-                && scratch.needed_cids[blk_cursor] != cand.cluster_id
-            {
-                blk_cursor += 1;
-            }
-            if blk_cursor >= sq8_blocks.len() {
-                return Err(DbError::Corruption(format!(
-                    "missing SQ8 block for cluster {}",
-                    cand.cluster_id
-                )));
-            }
-            let blk = sq8_blocks[blk_cursor].as_bytes().ok_or_else(|| {
-                DbError::Corruption("unexpected exact block in TIV1 SQ8 rerank".into())
-            })?;
-            let off = (cand.local_idx as usize)
-                .checked_mul(sq8_rec_len)
-                .ok_or_else(|| DbError::Corruption("TIV1 SQ8 offset overflow".into()))?;
-            let end_b = off
-                .checked_add(sq8_rec_len)
-                .ok_or_else(|| DbError::Corruption("TIV1 SQ8 end overflow".into()))?;
-            if end_b > blk.len() {
-                return Err(DbError::Corruption("truncated TIV1 SQ8 block".into()));
-            }
-            let min_v = f32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
-            let scale = f32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
-            let codes = &blk[off + 8..end_b];
-            let (sq8_dist, raw_lb) = simd_sq8_dist_and_lb(
-                &scratch.q,
-                q_sum,
-                q_l1,
-                q_norm_sq,
-                sqrt_dim,
-                codes,
-                min_v,
-                scale,
-                self.metric,
+        let mut cand_cursor = 0usize;
+        let mut sq8_batch_start = 0usize;
+        while sq8_batch_start < scratch.needed_cids.len() {
+            let (sq8_batch_end, batch_bytes) = self.next_fetch_batch_end(
+                &scratch.needed_cids,
+                sq8_batch_start,
+                1,
+                MAX_FETCH_BATCH_BYTES,
             );
-            if !sq8_dist.is_finite() {
-                continue;
+            let _sq8_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+            let sq8_blocks = self.fetch_cluster_blocks(
+                &scratch.needed_cids[sq8_batch_start..sq8_batch_end],
+                1,
+                &mut stats,
+            )?;
+            for (slot_i, &cid) in scratch.needed_cids[sq8_batch_start..sq8_batch_end]
+                .iter()
+                .enumerate()
+            {
+                let blk = sq8_blocks[slot_i].as_bytes().ok_or_else(|| {
+                    DbError::Corruption("unexpected exact block in TIV1 SQ8 rerank".into())
+                })?;
+                while cand_cursor < scratch.stage1.len()
+                    && scratch.stage1[cand_cursor].cluster_id == cid
+                {
+                    let cand = scratch.stage1[cand_cursor];
+                    cand_cursor += 1;
+                    let off = (cand.local_idx as usize)
+                        .checked_mul(sq8_rec_len)
+                        .ok_or_else(|| DbError::Corruption("TIV1 SQ8 offset overflow".into()))?;
+                    let end_b = off
+                        .checked_add(sq8_rec_len)
+                        .ok_or_else(|| DbError::Corruption("TIV1 SQ8 end overflow".into()))?;
+                    if end_b > blk.len() {
+                        return Err(DbError::Corruption("truncated TIV1 SQ8 block".into()));
+                    }
+                    let min_v = f32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
+                    let scale = f32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
+                    let codes = &blk[off + 8..end_b];
+                    let (sq8_dist, raw_lb) = simd_sq8_dist_and_lb(
+                        &scratch.q,
+                        q_sum,
+                        q_l1,
+                        q_norm_sq,
+                        sqrt_dim,
+                        codes,
+                        min_v,
+                        scale,
+                        self.metric,
+                    );
+                    if !sq8_dist.is_finite() {
+                        continue;
+                    }
+                    // Skewed clusters without a TV01 block retain their SQ8 distance as final distance.
+                    let dist_lb = if self.directory[cand.cluster_id as usize].exact_len == 0 {
+                        sq8_dist
+                    } else {
+                        raw_lb
+                    };
+                    scratch.stage15.push(Stage15Cand {
+                        sq8_dist,
+                        dist_lb,
+                        cluster_id: cand.cluster_id,
+                        local_idx: cand.local_idx,
+                        trace_id: cand.trace_id,
+                        span_id: cand.span_id,
+                    });
+                }
             }
-            // Skewed clusters without a TV01 block retain their SQ8 distance as final distance.
-            let dist_lb = if self.directory[cand.cluster_id as usize].exact_len == 0 {
-                sq8_dist
-            } else {
-                raw_lb
-            };
-            scratch.stage15.push(Stage15Cand {
-                sq8_dist,
-                dist_lb,
-                cluster_id: cand.cluster_id,
-                local_idx: cand.local_idx,
-                trace_id: cand.trace_id,
-                span_id: cand.span_id,
-            });
+            drop(sq8_blocks);
+            sq8_batch_start = sq8_batch_end;
         }
         scratch.stage15.sort_unstable_by(cmp_stage15_cand);
         stats.stage15_sq8_us = t15.elapsed().as_secs_f64() * 1e6;
@@ -4684,61 +4863,72 @@ impl IvfVectorIndex {
                     )?;
                 }
             } else {
-                let seed_blocks = self.fetch_cluster_blocks(&scratch.exact_cids, 2, &mut stats)?;
-                stats.exact_clusters_fetched += scratch.exact_cids.len();
-                for idx in 0..m {
-                    if scratch.stage15_done[idx] {
-                        continue;
-                    }
-                    let cand = scratch.stage15[idx];
-                    if let Some(slot) =
-                        scratch.exact_cids.iter().position(|&c| c == cand.cluster_id)
-                    {
-                        scratch.stage15_done[idx] = true;
-                        if cand.dist_lb > kth_dist {
-                            stats.exact_candidates_pruned += 1;
+                let mut seed_start = 0usize;
+                while seed_start < scratch.exact_cids.len() {
+                    let (seed_end, batch_bytes) = self.next_fetch_batch_end(
+                        &scratch.exact_cids,
+                        seed_start,
+                        2,
+                        MAX_FETCH_BATCH_BYTES,
+                    );
+                    let _seed_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+                    let batch_cids = &scratch.exact_cids[seed_start..seed_end];
+                    let seed_blocks = self.fetch_cluster_blocks(batch_cids, 2, &mut stats)?;
+                    stats.exact_clusters_fetched += batch_cids.len();
+                    for idx in 0..m {
+                        if scratch.stage15_done[idx] {
                             continue;
                         }
-                        let vals = match &seed_blocks[slot] {
-                            CachedBlock::ExactF32(v) => v,
-                            CachedBlock::Bytes(_) => {
+                        let cand = scratch.stage15[idx];
+                        if let Some(slot) = batch_cids.iter().position(|&c| c == cand.cluster_id) {
+                            scratch.stage15_done[idx] = true;
+                            if cand.dist_lb > kth_dist {
+                                stats.exact_candidates_pruned += 1;
+                                continue;
+                            }
+                            let vals = match &seed_blocks[slot] {
+                                CachedBlock::ExactF32(v) => v,
+                                CachedBlock::Bytes(_) => {
+                                    return Err(DbError::Corruption(
+                                        "unexpected SQ8 block in TIV1 exact TV01 rerank".into(),
+                                    ));
+                                }
+                            };
+                            let start = (cand.local_idx as usize)
+                                .checked_mul(self.dim)
+                                .ok_or_else(|| {
+                                    DbError::Corruption("TIV1 exact offset overflow".into())
+                                })?;
+                            let end = start.checked_add(self.dim).ok_or_else(|| {
+                                DbError::Corruption("TIV1 exact end overflow".into())
+                            })?;
+                            if end > vals.len() {
                                 return Err(DbError::Corruption(
-                                    "unexpected SQ8 block in TIV1 exact TV01 rerank".into(),
+                                    "truncated TIV1 exact TV01 block".into(),
                                 ));
                             }
-                        };
-                        let start = (cand.local_idx as usize)
-                            .checked_mul(self.dim)
-                            .ok_or_else(|| {
-                                DbError::Corruption("TIV1 exact offset overflow".into())
-                            })?;
-                        let end = start.checked_add(self.dim).ok_or_else(|| {
-                            DbError::Corruption("TIV1 exact end overflow".into())
-                        })?;
-                        if end > vals.len() {
-                            return Err(DbError::Corruption(
-                                "truncated TIV1 exact TV01 block".into(),
-                            ));
+                            if let Some(dist) =
+                                exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                            {
+                                kth_dist = push_top_k_hit(
+                                    &mut scratch.scored,
+                                    VectorHit {
+                                        node_id: cand.local_idx,
+                                        trace_id: cand.trace_id,
+                                        span_id: cand.span_id,
+                                        raw_trace_id: None,
+                                        raw_span_id: None,
+                                        distance: dist,
+                                        similarity: distance_to_similarity(dist, self.metric),
+                                    },
+                                    k,
+                                );
+                            }
+                            stats.exact_candidates_evaluated += 1;
                         }
-                        if let Some(dist) =
-                            exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
-                        {
-                            kth_dist = push_top_k_hit(
-                                &mut scratch.scored,
-                                VectorHit {
-                                    node_id: cand.local_idx,
-                                    trace_id: cand.trace_id,
-                                    span_id: cand.span_id,
-                                    raw_trace_id: None,
-                                    raw_span_id: None,
-                                    distance: dist,
-                                    similarity: distance_to_similarity(dist, self.metric),
-                                },
-                                k,
-                            );
-                        }
-                        stats.exact_candidates_evaluated += 1;
                     }
+                    drop(seed_blocks);
+                    seed_start = seed_end;
                 }
             }
         }
@@ -4963,62 +5153,103 @@ impl IvfVectorIndex {
                         }
                     }
                     if !scratch.exact_cids.is_empty() {
-                        let rem_blocks =
-                            self.fetch_cluster_blocks(&scratch.exact_cids, 2, &mut stats)?;
-                        stats.exact_clusters_fetched += scratch.exact_cids.len();
-                        for idx in 0..m {
-                            if scratch.stage15_done[idx] {
-                                continue;
-                            }
-                            let cand = scratch.stage15[idx];
-                            if let Some(slot) =
-                                scratch.exact_cids.iter().position(|&c| c == cand.cluster_id)
-                            {
-                                scratch.stage15_done[idx] = true;
-                                if cand.dist_lb > kth_dist {
-                                    stats.exact_candidates_pruned += 1;
-                                    continue;
-                                }
-                                let vals = match &rem_blocks[slot] {
-                                    CachedBlock::ExactF32(v) => v,
-                                    CachedBlock::Bytes(_) => {
-                                        return Err(DbError::Corruption(
-                                            "unexpected SQ8 block in TIV1 exact TV01 rerank".into(),
-                                        ));
+                        let mut rem_start = 0usize;
+                        while rem_start < scratch.exact_cids.len() {
+                            let (rem_end, batch_bytes) = self.next_fetch_batch_end(
+                                &scratch.exact_cids,
+                                rem_start,
+                                2,
+                                MAX_FETCH_BATCH_BYTES,
+                            );
+                            let mut live_batch: Vec<u32> = Vec::with_capacity(rem_end - rem_start);
+                            for &cid in &scratch.exact_cids[rem_start..rem_end] {
+                                let mut any_live = false;
+                                for idx in 0..m {
+                                    if !scratch.stage15_done[idx]
+                                        && scratch.stage15[idx].cluster_id == cid
+                                    {
+                                        if scratch.stage15[idx].dist_lb <= kth_dist {
+                                            any_live = true;
+                                            break;
+                                        }
+                                        scratch.stage15_done[idx] = true;
+                                        stats.exact_candidates_pruned += 1;
                                     }
-                                };
-                                let start = (cand.local_idx as usize)
-                                    .checked_mul(self.dim)
-                                    .ok_or_else(|| {
-                                        DbError::Corruption("TIV1 exact offset overflow".into())
-                                    })?;
-                                let end = start.checked_add(self.dim).ok_or_else(|| {
-                                    DbError::Corruption("TIV1 exact end overflow".into())
-                                })?;
-                                if end > vals.len() {
-                                    return Err(DbError::Corruption(
-                                        "truncated TIV1 exact TV01 block".into(),
-                                    ));
                                 }
-                                if let Some(dist) =
-                                    exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
-                                {
-                                    kth_dist = push_top_k_hit(
-                                        &mut scratch.scored,
-                                        VectorHit {
-                                            node_id: cand.local_idx,
-                                            trace_id: cand.trace_id,
-                                            span_id: cand.span_id,
-                                            raw_trace_id: None,
-                                            raw_span_id: None,
-                                            distance: dist,
-                                            similarity: distance_to_similarity(dist, self.metric),
-                                        },
-                                        k,
-                                    );
+                                if any_live {
+                                    live_batch.push(cid);
                                 }
-                                stats.exact_candidates_evaluated += 1;
                             }
+                            if !live_batch.is_empty() {
+                                let _rem_guard =
+                                    QctxReservationGuard::acquire(qctx, batch_bytes)?;
+                                let rem_blocks =
+                                    self.fetch_cluster_blocks(&live_batch, 2, &mut stats)?;
+                                stats.exact_clusters_fetched += live_batch.len();
+                                for idx in 0..m {
+                                    if scratch.stage15_done[idx] {
+                                        continue;
+                                    }
+                                    let cand = scratch.stage15[idx];
+                                    if let Some(slot) =
+                                        live_batch.iter().position(|&c| c == cand.cluster_id)
+                                    {
+                                        scratch.stage15_done[idx] = true;
+                                        if cand.dist_lb > kth_dist {
+                                            stats.exact_candidates_pruned += 1;
+                                            continue;
+                                        }
+                                        let vals = match &rem_blocks[slot] {
+                                            CachedBlock::ExactF32(v) => v,
+                                            CachedBlock::Bytes(_) => {
+                                                return Err(DbError::Corruption(
+                                                    "unexpected SQ8 block in TIV1 exact TV01 rerank".into(),
+                                                ));
+                                            }
+                                        };
+                                        let start = (cand.local_idx as usize)
+                                            .checked_mul(self.dim)
+                                            .ok_or_else(|| {
+                                                DbError::Corruption(
+                                                    "TIV1 exact offset overflow".into(),
+                                                )
+                                            })?;
+                                        let end = start.checked_add(self.dim).ok_or_else(|| {
+                                            DbError::Corruption("TIV1 exact end overflow".into())
+                                        })?;
+                                        if end > vals.len() {
+                                            return Err(DbError::Corruption(
+                                                "truncated TIV1 exact TV01 block".into(),
+                                            ));
+                                        }
+                                        if let Some(dist) = exact_dist_or_skip(
+                                            &scratch.q,
+                                            &vals[start..end],
+                                            self.metric,
+                                        ) {
+                                            kth_dist = push_top_k_hit(
+                                                &mut scratch.scored,
+                                                VectorHit {
+                                                    node_id: cand.local_idx,
+                                                    trace_id: cand.trace_id,
+                                                    span_id: cand.span_id,
+                                                    raw_trace_id: None,
+                                                    raw_span_id: None,
+                                                    distance: dist,
+                                                    similarity: distance_to_similarity(
+                                                        dist,
+                                                        self.metric,
+                                                    ),
+                                                },
+                                                k,
+                                            );
+                                        }
+                                        stats.exact_candidates_evaluated += 1;
+                                    }
+                                }
+                                drop(rem_blocks);
+                            }
+                            rem_start = rem_end;
                         }
                     }
                 }
@@ -5057,6 +5288,7 @@ impl IvfVectorIndex {
             tenant_id,
             &EvalPrefilter::None,
             scratch,
+            None,
         )
     }
 
@@ -5070,6 +5302,7 @@ impl IvfVectorIndex {
         tenant_id: Option<&str>,
         id_filter: &EvalPrefilter<'_>,
         scratch: &mut SearchScratch,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
         let mut stats = IvfSearchStats::default();
         let t0 = Instant::now();
@@ -5078,12 +5311,12 @@ impl IvfVectorIndex {
             return Ok((Vec::new(), stats));
         }
         let deleted_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_ids.read().ok()
+            self.deleted_ids.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
         let deleted_traces_guard = if self.has_deleted.load(AtomicOrdering::Acquire) {
-            self.deleted_traces.read().ok()
+            self.deleted_traces.read().ok().map(|g| Arc::clone(&*g))
         } else {
             None
         };
@@ -5307,15 +5540,28 @@ impl IvfVectorIndex {
             probed = target_probe;
             stats.clusters_probed = probed;
 
-            let rq_blocks = self.fetch_cluster_blocks(&scratch.probe_cids, 0, &mut stats)?;
+            let mut rq_batch_start = 0usize;
+            while rq_batch_start < scratch.probe_cids.len() {
+                let (rq_batch_end, batch_bytes) = self.next_fetch_batch_end(
+                    &scratch.probe_cids,
+                    rq_batch_start,
+                    0,
+                    MAX_FETCH_BATCH_BYTES,
+                );
+                let _rq_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+                let rq_blocks = self.fetch_cluster_blocks(
+                    &scratch.probe_cids[rq_batch_start..rq_batch_end],
+                    0,
+                    &mut stats,
+                )?;
 
-            for (slot_i, block_handle) in rq_blocks.iter().enumerate() {
-                let cc = scratch.all_centroids[round_start + slot_i];
-                let cid = cc.cluster_id;
-                let count = self.directory[cid as usize].count as usize;
-                let block = block_handle.as_bytes().ok_or_else(|| {
-                    DbError::Corruption("unexpected block tier in TIV2 RaBitQ++ cache".into())
-                })?;
+                for (slot_i, block_handle) in rq_blocks.iter().enumerate() {
+                    let cc = scratch.all_centroids[round_start + rq_batch_start + slot_i];
+                    let cid = cc.cluster_id;
+                    let count = self.directory[cid as usize].count as usize;
+                    let block = block_handle.as_bytes().ok_or_else(|| {
+                        DbError::Corruption("unexpected block tier in TIV2 RaBitQ++ cache".into())
+                    })?;
                 let required_len = count.checked_mul(per_vec_bytes).ok_or_else(|| {
                     DbError::Corruption("TIV2 RaBitQ++ cluster block length overflow".into())
                 })?;
@@ -5747,6 +5993,9 @@ impl IvfVectorIndex {
                     }
                     IvfQuantBits::Bits1 => unreachable!(),
                 }
+                }
+                drop(rq_blocks);
+                rq_batch_start = rq_batch_end;
             }
 
             if (want_tenant.is_some() || id_filter.is_active() || has_deleted_entries)
@@ -5854,57 +6103,69 @@ impl IvfVectorIndex {
                     )?;
                 }
             } else {
-                let exact_blocks = self.fetch_cluster_blocks(&scratch.exact_cids, 2, &mut stats)?;
-                stats.exact_clusters_fetched += scratch.exact_cids.len();
-                for idx in 0..m {
-                    if scratch.stage15_done[idx] {
-                        continue;
-                    }
-                    let cand = scratch.stage15[idx];
-                    if let Some(slot) =
-                        scratch.exact_cids.iter().position(|&c| c == cand.cluster_id)
-                    {
-                        scratch.stage15_done[idx] = true;
-                        let vals = match &exact_blocks[slot] {
-                            CachedBlock::ExactF32(v) => v,
-                            CachedBlock::Bytes(_) => {
+                let mut ex_start = 0usize;
+                while ex_start < scratch.exact_cids.len() {
+                    let (ex_end, batch_bytes) = self.next_fetch_batch_end(
+                        &scratch.exact_cids,
+                        ex_start,
+                        2,
+                        MAX_FETCH_BATCH_BYTES,
+                    );
+                    let _ex_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
+                    let batch_cids = &scratch.exact_cids[ex_start..ex_end];
+                    let exact_blocks = self.fetch_cluster_blocks(batch_cids, 2, &mut stats)?;
+                    stats.exact_clusters_fetched += batch_cids.len();
+                    for idx in 0..m {
+                        if scratch.stage15_done[idx] {
+                            continue;
+                        }
+                        let cand = scratch.stage15[idx];
+                        if let Some(slot) = batch_cids.iter().position(|&c| c == cand.cluster_id) {
+                            scratch.stage15_done[idx] = true;
+                            let vals = match &exact_blocks[slot] {
+                                CachedBlock::ExactF32(v) => v,
+                                CachedBlock::Bytes(_) => {
+                                    return Err(DbError::Corruption(
+                                        "unexpected non-exact block in TIV2 exact TV01 rerank"
+                                            .into(),
+                                    ));
+                                }
+                            };
+                            let start = (cand.local_idx as usize)
+                                .checked_mul(self.dim)
+                                .ok_or_else(|| {
+                                    DbError::Corruption("TIV2 exact offset overflow".into())
+                                })?;
+                            let end = start.checked_add(self.dim).ok_or_else(|| {
+                                DbError::Corruption("TIV2 exact end overflow".into())
+                            })?;
+                            if end > vals.len() {
                                 return Err(DbError::Corruption(
-                                    "unexpected non-exact block in TIV2 exact TV01 rerank".into(),
+                                    "truncated TIV2 exact TV01 block".into(),
                                 ));
                             }
-                        };
-                        let start = (cand.local_idx as usize)
-                            .checked_mul(self.dim)
-                            .ok_or_else(|| {
-                                DbError::Corruption("TIV2 exact offset overflow".into())
-                            })?;
-                        let end = start.checked_add(self.dim).ok_or_else(|| {
-                            DbError::Corruption("TIV2 exact end overflow".into())
-                        })?;
-                        if end > vals.len() {
-                            return Err(DbError::Corruption(
-                                "truncated TIV2 exact TV01 block".into(),
-                            ));
+                            if let Some(dist) =
+                                exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
+                            {
+                                kth_dist = push_top_k_hit(
+                                    &mut scratch.scored,
+                                    VectorHit {
+                                        node_id: cand.local_idx,
+                                        trace_id: cand.trace_id,
+                                        span_id: cand.span_id,
+                                        raw_trace_id: None,
+                                        raw_span_id: None,
+                                        distance: dist,
+                                        similarity: distance_to_similarity(dist, self.metric),
+                                    },
+                                    k,
+                                );
+                            }
+                            stats.exact_candidates_evaluated += 1;
                         }
-                        if let Some(dist) =
-                            exact_dist_or_skip(&scratch.q, &vals[start..end], self.metric)
-                        {
-                            kth_dist = push_top_k_hit(
-                                &mut scratch.scored,
-                                VectorHit {
-                                    node_id: cand.local_idx,
-                                    trace_id: cand.trace_id,
-                                    span_id: cand.span_id,
-                                    raw_trace_id: None,
-                                    raw_span_id: None,
-                                    distance: dist,
-                                    similarity: distance_to_similarity(dist, self.metric),
-                                },
-                                k,
-                            );
-                        }
-                        stats.exact_candidates_evaluated += 1;
                     }
+                    drop(exact_blocks);
+                    ex_start = ex_end;
                 }
             }
         }
@@ -6296,6 +6557,57 @@ impl IvfVectorIndex {
         } else {
             Ok(Cow::Borrowed(blob))
         }
+    }
+
+    fn estimated_cluster_block_bytes(&self, cid: u32, tier: u8) -> usize {
+        let Some(dir) = self.directory.get(cid as usize) else {
+            return 1;
+        };
+        let effective_tier = if tier == 2 && dir.exact_len == 0 {
+            1u8
+        } else {
+            tier
+        };
+        let count = dir.count as usize;
+        let decoded = match effective_tier {
+            0 => {
+                if self.rabitq_bits == IvfQuantBits::Bits1 {
+                    count.saturating_mul(self.rabitq_words.saturating_mul(8).saturating_add(40))
+                } else {
+                    count.saturating_mul(
+                        TIV2_PER_VEC_META_BYTES.saturating_add(self.rabitq_code_bytes),
+                    )
+                }
+            }
+            1 => count.saturating_mul(self.dim.saturating_add(8)),
+            _ => count.saturating_mul(self.dim).saturating_mul(4),
+        };
+        let on_wire = match effective_tier {
+            0 => dir.rabitq_len as usize,
+            1 => dir.sq8_len as usize,
+            _ => dir.exact_len as usize,
+        };
+        decoded.max(on_wire).max(1)
+    }
+
+    fn next_fetch_batch_end(
+        &self,
+        cids: &[u32],
+        start: usize,
+        tier: u8,
+        max_batch_bytes: usize,
+    ) -> (usize, usize) {
+        let mut end = start;
+        let mut acc_bytes = 0usize;
+        while end < cids.len() {
+            let b = self.estimated_cluster_block_bytes(cids[end], tier);
+            if end > start && acc_bytes.saturating_add(b) > max_batch_bytes {
+                break;
+            }
+            acc_bytes = acc_bytes.saturating_add(b);
+            end += 1;
+        }
+        (end, acc_bytes)
     }
 
     fn fetch_cluster_blocks(

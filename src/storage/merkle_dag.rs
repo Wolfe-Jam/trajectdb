@@ -6842,6 +6842,7 @@ impl MerkleDagStore {
                         is_last,
                         repair_pins,
                         start_offset,
+                        key_ring.as_ref(),
                         &mut chunks,
                         &chunk_disk_idx,
                         max_ram,
@@ -6857,6 +6858,7 @@ impl MerkleDagStore {
                     is_last,
                     repair_pins,
                     0,
+                    key_ring.as_ref(),
                     &mut chunks,
                     &chunk_disk_idx,
                     max_ram,
@@ -10786,13 +10788,15 @@ pub(crate) fn find_next_valid_pack_frame(data: &[u8], search_from: usize) -> Opt
     None
 }
 
-/// Inspect a `ZDF2` seekable solid block whose outer CRC32C failed: if the ZDF2 metadata header
-/// and TOC are still intact, verify each 64 KiB frame's independent `frame_crc32c` so unaffected
-/// chunks remain readable while ONLY chunks inside corrupted frame(s) are quarantined!
+/// Inspect a `ZDF2` seekable solid block whose outer CRC32C failed: verify the ZDF2 metadata
+/// header, per-frame CRCs, and each candidate TOC entry's decoded chunk bytes against its stored
+/// content hash so unaffected verified chunks remain readable while any entry in a damaged frame
+/// or with a damaged TOC offset/length/hash is quarantined rather than served as wrong bytes.
 #[allow(clippy::type_complexity)]
 fn inspect_corrupted_zdf2_block(
     payload: &[u8],
     block_raw_len: u32,
+    key_ring: Option<&KeyRing>,
 ) -> (Vec<(Hash256, u32, u32)>, Vec<Hash256>) {
     let Ok(toc_entries) = parse_seekable_dict_block_toc(payload) else {
         return (Vec::new(), Vec::new());
@@ -10806,64 +10810,41 @@ fn inspect_corrupted_zdf2_block(
     }
     let toc_rel_off = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
     let frames_rel_off = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
-    let dict_comp_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
-    let frame_count = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
-    let stored_meta_crc = u32::from_le_bytes(payload[56..60].try_into().unwrap());
-    if frame_count == 0 || frame_count > MAX_SEEKABLE_FRAMES {
-        return (Vec::new(), all_hashes());
-    }
-    let Some(table_bytes) = frame_count.checked_mul(ZDF2_FRAME_ENTRY_LEN) else {
-        return (Vec::new(), all_hashes());
-    };
-    let Some(expected_frames_off) = ZDF2_HEADER_LEN
-        .checked_add(table_bytes)
-        .and_then(|v| v.checked_add(dict_comp_len))
-    else {
-        return (Vec::new(), all_hashes());
-    };
-    if frames_rel_off != expected_frames_off
+    if frames_rel_off < ZDF2_HEADER_LEN
         || toc_rel_off < frames_rel_off
         || toc_rel_off > payload.len()
     {
         return (Vec::new(), all_hashes());
     }
-    let calc_meta_crc = crc32c_append(
-        crc32c(&payload[0..56]),
-        &payload[ZDF2_HEADER_LEN..frames_rel_off],
-    );
-    if calc_meta_crc != stored_meta_crc {
+    // Parse and verify metadata CRC, frame table, and dictionary (including AEAD key if encrypted).
+    // If metadata or decryption cannot be verified, quarantine every TOC entry.
+    let Ok(meta) =
+        parse_seekable_dict_meta("zdf2_salvage", block_raw_len, &payload[..frames_rel_off], key_ring)
+    else {
         return (Vec::new(), all_hashes());
-    }
+    };
 
     let frames_body = &payload[frames_rel_off..toc_rel_off];
-    let mut frame_ranges: Vec<(u32, u32, bool)> = Vec::with_capacity(frame_count);
-    let mut expected_raw_start = 0u32;
-    for fi in 0..frame_count {
-        let base = ZDF2_HEADER_LEN + fi * ZDF2_FRAME_ENTRY_LEN;
-        let raw_start = u32::from_le_bytes(payload[base..base + 4].try_into().unwrap());
-        let raw_len = u32::from_le_bytes(payload[base + 4..base + 8].try_into().unwrap());
-        let comp_off = u32::from_le_bytes(payload[base + 8..base + 12].try_into().unwrap()) as usize;
-        let comp_len = u32::from_le_bytes(payload[base + 12..base + 16].try_into().unwrap()) as usize;
-        let frame_crc = u32::from_le_bytes(payload[base + 16..base + 20].try_into().unwrap());
-        if raw_start != expected_raw_start {
-            return (Vec::new(), all_hashes());
-        }
-        let Some(raw_end) = expected_raw_start.checked_add(raw_len) else {
-            return (Vec::new(), all_hashes());
-        };
-        expected_raw_start = raw_end;
-        let frame_ok = comp_off
+    let frame_count = meta.frames.len();
+    let mut frame_ok_flags: Vec<bool> = Vec::with_capacity(frame_count);
+    for f in &meta.frames {
+        let comp_off = f.comp_off as usize;
+        let comp_len = f.comp_len as usize;
+        let ok = comp_off
             .checked_add(comp_len)
             .filter(|&e| e <= frames_body.len())
-            .is_some_and(|e| crc32c(&frames_body[comp_off..e]) == frame_crc);
-        frame_ranges.push((raw_start, raw_end, frame_ok));
+            .is_some_and(|e| crc32c(&frames_body[comp_off..e]) == f.frame_crc32c);
+        frame_ok_flags.push(ok);
     }
-    if expected_raw_start != block_raw_len {
-        return (Vec::new(), all_hashes());
-    }
+    let all_frames_ok = frame_ok_flags.iter().all(|&ok| ok);
+    // Lazily decode good frames on demand so every salvaged TOC entry is content-hash verified.
+    let mut decoded_frames: Vec<Option<Option<Vec<u8>>>> = vec![None; frame_count];
 
     let mut healthy = Vec::with_capacity(toc_entries.len());
+    let mut healthy_set: HashSet<Hash256> = HashSet::with_capacity(toc_entries.len());
     let mut bad = Vec::new();
+    let mut recovered_bad: Vec<Hash256> = Vec::new();
+
     for (ch, inner_off, chunk_raw) in toc_entries {
         if chunk_raw == 0 || ch.0 == [0u8; 32] {
             if ch.0 != [0u8; 32] {
@@ -10879,14 +10860,80 @@ fn inspect_corrupted_zdf2_block(
             bad.push(ch);
             continue;
         }
-        let fi = frame_ranges.partition_point(|&(_, fend, _)| fend <= inner_off);
-        let ok = frame_ranges
-            .get(fi)
-            .is_some_and(|&(fstart, fend, fok)| fok && inner_off >= fstart && chunk_end <= fend);
-        if ok {
-            healthy.push((ch, inner_off, chunk_raw));
-        } else {
+        let Some(fi) = meta.find_frame(inner_off) else {
             bad.push(ch);
+            continue;
+        };
+        let fe = meta.frames[fi];
+        let fend = fe.raw_start.saturating_add(fe.raw_len);
+        if !frame_ok_flags[fi] || inner_off < fe.raw_start || chunk_end > fend {
+            bad.push(ch);
+            continue;
+        }
+        if decoded_frames[fi].is_none() {
+            let comp_off = fe.comp_off as usize;
+            let comp_end = comp_off + fe.comp_len as usize;
+            let dec = decode_seekable_dict_frame(
+                "zdf2_salvage",
+                &meta,
+                fi,
+                &frames_body[comp_off..comp_end],
+                key_ring,
+            )
+            .ok();
+            decoded_frames[fi] = Some(dec);
+        }
+        let Some(Some(ref frame_bytes)) = decoded_frames[fi] else {
+            bad.push(ch);
+            continue;
+        };
+        let rel = (inner_off - fe.raw_start) as usize;
+        let rel_end = rel + chunk_raw as usize;
+        if rel_end > frame_bytes.len() {
+            bad.push(ch);
+            continue;
+        }
+        let raw = &frame_bytes[rel..rel_end];
+        let mut bh = Blake3Hasher::new();
+        bh.update(&[0x00]);
+        bh.update(raw);
+        let computed = Hash256(bh.finalize());
+        if computed == ch {
+            healthy_set.insert(ch);
+            healthy.push((ch, inner_off, chunk_raw));
+            continue;
+        }
+        // Only when a frame CRC actually failed (so the outer CRC mismatch is explained by
+        // frame damage rather than TOC corruption), allow well-formed FM01 manifests whose
+        // key is the reassembled blob hash rather than the manifest hash.
+        if !all_frames_ok
+            && raw.len() >= 16
+            && &raw[..4] == FASTCDC_MANIFEST_MAGIC
+        {
+            let chunk_count =
+                u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            if chunk_count
+                .checked_mul(32)
+                .and_then(|n| n.checked_add(16))
+                == Some(raw.len())
+            {
+                healthy_set.insert(ch);
+                healthy.push((ch, inner_off, chunk_raw));
+                continue;
+            }
+        }
+        // Content hash mismatch: the TOC entry's offset, length, or 32-byte hash is corrupt.
+        // Quarantine the TOC hash AND, if the 32-byte hash itself was the flipped field while
+        // offset/length remained valid, also quarantine the computed hash of the decoded slice
+        // so readers see Corruption instead of NotFound.
+        bad.push(ch);
+        if computed.0 != [0u8; 32] && computed != ch {
+            recovered_bad.push(computed);
+        }
+    }
+    for h in recovered_bad {
+        if !healthy_set.contains(&h) && !bad.contains(&h) {
+            bad.push(h);
         }
     }
     (healthy, bad)
@@ -10901,7 +10948,7 @@ fn inspect_corrupted_zdf2_block(
 ///   reaching EOF into the TOC (or an unparseable/zeroed TOC) is treated as a torn crash tail;
 ///   only a `ZDF2` block whose TOC is intact and untouched before the zero run with intact
 ///   interior frames returns `false` so per-frame quarantine is preserved.
-fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
+fn tail_ends_incomplete_pack(data: &[u8], start: usize, key_ring: Option<&KeyRing>) -> bool {
     let mut t = start;
     while t < data.len() {
         if data[t] == 0 && data[t..].iter().all(|&b| b == 0) {
@@ -10943,7 +10990,10 @@ fn tail_ends_incomplete_pack(data: &[u8], start: usize) -> bool {
                         });
                     if toc_intact_before_zeros {
                         let raw_len = u32::from_le_bytes(data[t + 32..t + 36].try_into().unwrap());
-                        if !inspect_corrupted_zdf2_block(payload, raw_len).0.is_empty() {
+                        if !inspect_corrupted_zdf2_block(payload, raw_len, key_ring)
+                            .0
+                            .is_empty()
+                        {
                             return false;
                         }
                     }
@@ -10964,6 +11014,7 @@ fn scan_packfile_from_offset(
     is_active: bool,
     repair_tail: bool,
     start_offset: u64,
+    key_ring: Option<&KeyRing>,
     chunks: &mut HashMap<Hash256, ChunkLocation>,
     chunk_disk_idx: &DiskHashIndex<CHUNK_LOC_VSIZE>,
     max_ram: usize,
@@ -11152,7 +11203,7 @@ fn scan_packfile_from_offset(
             if is_active
                 && repair_tail
                 && !has_valid_after
-                && tail_ends_incomplete_pack(&data, pos)
+                && tail_ends_incomplete_pack(&data, pos, key_ring)
             {
                 torn_tail_rel = Some(pos);
                 break;
@@ -11163,7 +11214,7 @@ fn scan_packfile_from_offset(
             );
             let mut affected = Vec::new();
             if h == SOLID_DICT_BLOCK_SENTINEL {
-                let (healthy, bad) = inspect_corrupted_zdf2_block(payload, raw_len);
+                let (healthy, bad) = inspect_corrupted_zdf2_block(payload, raw_len, key_ring);
                 let solid_pid = pack_id | SOLID_PACK_BIT;
                 for (ch, inner_off, chunk_raw) in healthy {
                     corrupted_chunks.remove(&ch);

@@ -736,3 +736,322 @@ fn test_live_zero_downtime_online_shard_rebalance() {
     h2.stop();
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn test_coordinator_reference_tables_and_lake_sources_read_single_shard() {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+    use trajectdb::storage::external_lake::ExternalAccessPolicy;
+    use trajectdb::storage::iceberg::export_iceberg_v2_local;
+    use trajectdb::codec::arrow_parquet::write_zstd_parquet_file;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_coord_ref_tables_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    let lake_root = base_dir.join("lake");
+    fs::create_dir_all(&lake_root).unwrap();
+
+    // Seed shared external Parquet (2 rows) and Iceberg (2 rows) files visible to every shard.
+    let pq_path = lake_root.join("evals.parquet");
+    let cols = vec!["eval_id".to_string(), "label".to_string()];
+    let rows = vec![
+        vec![
+            JsonValue::String("e1".into()),
+            JsonValue::String("pass".into()),
+        ],
+        vec![
+            JsonValue::String("e2".into()),
+            JsonValue::String("fail".into()),
+        ],
+    ];
+    write_zstd_parquet_file(&pq_path, &cols, &rows).unwrap();
+    let ice_dir = lake_root.join("ice_evals");
+    export_iceberg_v2_local(&ice_dir, "ice_evals", &cols, &rows).unwrap();
+
+    // Spawn 3 shards (all with the same local lake root) + default Coordinator (no broadcast-dimension-tables).
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let sdir = base_dir.join(format!("shard_{sid}"));
+        let cfg = DbConfig::new(&sdir)
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        db.create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_coord_admin".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create admin role");
+        db.create_role(RoleDef {
+            role_name: "scoped_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into(), "ext_evals".into()]),
+            api_key: Some("key_scoped_reader".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create scoped_reader role");
+        db.create_policy(RlsPolicy {
+            policy_name: "scoped_reader_tenant_default".into(),
+            table_name: "*".into(),
+            role_name: "scoped_reader".into(),
+            filter_column: "user_id".into(),
+            filter_value: "default".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create scoped_reader tenant RLS policy");
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    let http_req_key = |method: &str, path: &str, api_key: &str, body: &[u8]| -> (u16, String) {
+        let mut stream = TcpStream::connect(&coord_addr).expect("connect http");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {coord_addr}\r\nX-API-Key: {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        if !body.is_empty() {
+            stream.write_all(body).unwrap();
+        }
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, String::from_utf8_lossy(&raw[split + 4..]).to_string())
+    };
+    let query_json_as = |sql: &str, api_key: &str| -> JsonValue {
+        let payload = format!(r#"{{"query":"{}"}}"#, sql.replace('"', "\\\""));
+        let (st, body) = http_req_key("POST", "/api/v1/query", api_key, payload.as_bytes());
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body).expect("parse query json")
+    };
+    let query_json = |sql: &str| -> JsonValue { query_json_as(sql, "key_coord_admin") };
+    let first_int = |v: &JsonValue| -> i64 {
+        let row = v
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .and_then(|rows| rows.first())
+            .expect("expected at least one result row");
+        if let Some(obj) = row.as_object() {
+            obj.values()
+                .find_map(|c| c.as_i64().or_else(|| c.as_f64().map(|f| f as i64)))
+                .expect("expected integer count value in row object")
+        } else if let Some(arr) = row.as_array() {
+            arr.first()
+                .and_then(|c| c.as_i64().or_else(|| c.as_f64().map(|f| f as i64)))
+                .expect("expected integer count value in row array")
+        } else {
+            panic!("unexpected row shape: {row:?}");
+        }
+    };
+
+    // Positive control: 6 sharded spans spread across 3 shards still sum to 6.
+    let mut spans_json = Vec::new();
+    for i in 0..6usize {
+        let tid = TraceId::new_random();
+        let mut sp = Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            user_id: "default".into(),
+            name: format!("exp_span_{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("experiment_id".into(), JsonValue::String("exp-ref-1".into()));
+        sp.attributes.insert(
+            "eval_id".into(),
+            JsonValue::String(if i % 2 == 0 { "e1" } else { "e2" }.into()),
+        );
+        spans_json.push(sp.to_json());
+    }
+    let batch_body = JsonValue::Array(spans_json).to_canonical_string();
+    let (st, body) = http_req_key(
+        "POST",
+        "/api/v1/spans/batch",
+        "key_coord_admin",
+        batch_body.as_bytes(),
+    );
+    assert_eq!(st, 201, "span batch failed: {body}");
+    assert_eq!(first_int(&query_json("SELECT count(*) FROM spans")), 6);
+
+    // 1. POST one experiment through coordinator -> SELECT count(*) and SELECT * must return 1 row (not 3).
+    let (st, body) = http_req_key(
+        "POST",
+        "/api/v1/experiments",
+        "key_coord_admin",
+        br#"{"experiment_id":"exp-ref-1","name":"baseline-eval","model_version":"v1"}"#,
+    );
+    assert!(
+        (200..300).contains(&st),
+        "POST /api/v1/experiments failed ({st}): {body}"
+    );
+    assert_eq!(
+        first_int(&query_json("SELECT count(*) FROM experiments")),
+        1,
+        "SELECT count(*) FROM experiments must return 1 across 3 shards"
+    );
+    let exp_rows = query_json("SELECT experiment_id FROM experiments");
+    assert_eq!(
+        exp_rows.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(1),
+        "SELECT experiment_id FROM experiments must return 1 row (got {exp_rows:?})"
+    );
+
+    // 2. POST one RL generation through coordinator -> SELECT count(*) FROM generations must return 1.
+    let (st, body) = http_req_key(
+        "POST",
+        "/api/v1/rl/generations",
+        "key_coord_admin",
+        br#"{"generation_id":"gen-ref-1","policy_version":"p1"}"#,
+    );
+    assert!(
+        (200..300).contains(&st),
+        "POST /api/v1/rl/generations failed ({st}): {body}"
+    );
+    assert_eq!(
+        first_int(&query_json("SELECT count(*) FROM generations")),
+        1,
+        "SELECT count(*) FROM generations must return 1 across 3 shards"
+    );
+
+    // 3. External parquet() and iceberg() table functions must read 2 rows (not 6).
+    let pq_uri = format!("file://{}", pq_path.display());
+    assert_eq!(
+        first_int(&query_json(&format!(
+            "SELECT count(*) FROM parquet('{pq_uri}')"
+        ))),
+        2,
+        "parquet() must return 2 rows across 3 shards"
+    );
+    let ice_uri = format!("file://{}", ice_dir.display());
+    assert_eq!(
+        first_int(&query_json(&format!(
+            "SELECT count(*) FROM iceberg('{ice_uri}')"
+        ))),
+        2,
+        "iceberg() must return 2 rows across 3 shards"
+    );
+
+    // 4. Registered lake external table must return 2 rows (not 6) for both admin AND RBAC-scoped reader.
+    let reg_body = format!(
+        r#"{{"name":"ext_evals","format":"parquet","location":"{pq_uri}","tenant_id":"default"}}"#
+    );
+    let (st, body) = http_req_key(
+        "POST",
+        "/api/v1/lake/external-tables",
+        "key_coord_admin",
+        reg_body.as_bytes(),
+    );
+    assert!(
+        (200..300).contains(&st),
+        "POST /api/v1/lake/external-tables failed ({st}): {body}"
+    );
+    assert_eq!(
+        first_int(&query_json("SELECT count(*) FROM ext_evals")),
+        2,
+        "registered external lake table must return 2 rows across 3 shards"
+    );
+    assert_eq!(
+        first_int(&query_json_as(
+            "SELECT count(*) FROM ext_evals",
+            "key_scoped_reader"
+        )),
+        2,
+        "RBAC-scoped reader querying registered external lake table must still read single shard (2 rows)"
+    );
+
+    // 5. Sharded-to-reference JOINs (`spans JOIN experiments` and RBAC-scoped `spans JOIN ext_evals`).
+    let join_res = query_json(
+        "SELECT e.name, count(*) FROM spans s JOIN experiments e ON s.attributes['experiment_id'] = e.experiment_id GROUP BY e.name",
+    );
+    let join_rows = join_res
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .expect("join rows");
+    assert_eq!(join_rows.len(), 1, "expected 1 grouped experiment row: {join_res:?}");
+    let join_cnt = join_rows[0]
+        .as_object()
+        .and_then(|obj| {
+            obj.iter()
+                .find(|(k, _)| k.to_ascii_lowercase().contains("count"))
+                .and_then(|(_, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        })
+        .expect("join count");
+    assert_eq!(
+        join_cnt, 6,
+        "spans JOIN experiments must return 6 (not 3x=18)"
+    );
+
+    let ext_join_res = query_json_as(
+        "SELECT e.label, count(*) FROM spans s JOIN ext_evals e ON s.attributes['eval_id'] = e.eval_id GROUP BY e.label",
+        "key_scoped_reader",
+    );
+    let ext_join_rows = ext_join_res
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .expect("ext join rows");
+    let ext_join_sum: i64 = ext_join_rows
+        .iter()
+        .map(|row| {
+            row.as_object()
+                .and_then(|obj| {
+                    obj.iter()
+                        .find(|(k, _)| k.to_ascii_lowercase().contains("count"))
+                        .and_then(|(_, v)| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                })
+                .expect("ext join count")
+        })
+        .sum();
+    assert_eq!(
+        ext_join_sum, 6,
+        "RBAC-scoped spans JOIN ext_evals must sum to 6 (not 3x=18): {ext_join_res:?}"
+    );
+
+    // 6. CTE over system.* must NOT be misclassified as a reference source (stays refused with 400).
+    let (st_sys_cte, _) = http_req_key(
+        "POST",
+        "/api/v1/query",
+        "key_coord_admin",
+        br#"{"query":"WITH c AS (SELECT name FROM system.tables) SELECT name FROM c"}"#,
+    );
+    assert_eq!(
+        st_sys_cte, 400,
+        "CTE over system.tables must still be refused with 400 on multi-shard coordinator"
+    );
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}

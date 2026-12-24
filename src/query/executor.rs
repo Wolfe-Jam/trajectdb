@@ -40841,8 +40841,8 @@ fn execute_select_leaf_inner(
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows_ft;
             for q in &all_hints.fulltext_queries {
                 if ft_is_complete {
-                    // Unbounded exact match from complete in-memory index (no 50k cap — `TRA-11`).
-                    let hits = idx.fulltext.matching_docs(q);
+                    // Unbounded exact match from complete in-memory index, bounded by qctx.
+                    let hits = idx.fulltext.matching_docs_budgeted(q, Some(qctx))?;
                     // Charge the retained hit sets like the exact fallback does (`TRA-337`).
                     qctx.reserve_memory(hits.len().saturating_mul(64))?;
                     let mut sp_set = HashSet::with_capacity(hits.len());
@@ -123686,6 +123686,8 @@ pub fn table_ref_canonical_name(t: &TableRef) -> String {
             None => format!("dataset:{name}"),
         },
         TableRef::ExperimentNamed { id } => format!("experiment:{id}"),
+        TableRef::ExternalParquet { uri } => format!("external_parquet:{uri}"),
+        TableRef::ExternalIceberg { uri } => format!("external_iceberg:{uri}"),
         other => table_ref_name_lower(other),
     }
 }
@@ -123710,6 +123712,16 @@ fn parse_shuffle_table_ref(raw: &str) -> TableRef {
     if let Some(rest) = trimmed.strip_prefix("experiment:") {
         return TableRef::ExperimentNamed {
             id: rest.to_string(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("external_parquet:") {
+        return TableRef::ExternalParquet {
+            uri: rest.to_string(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("external_iceberg:") {
+        return TableRef::ExternalIceberg {
+            uri: rest.to_string(),
         };
     }
     match low.as_str() {
@@ -128705,16 +128717,13 @@ fn span_bm25_column_text<'a>(
 type LinkedSpanText = (Vec<String>, Vec<(String, String)>);
 
 #[inline]
-fn accumulate_span_bm25(
-    parsed: &crate::storage::fulltext::ParsedBm25Query,
-    acc: &mut crate::storage::fulltext::ExactBm25PartitionAccum,
-    sp: &Span,
-    linked_extra: Option<&LinkedSpanText>,
+fn collect_span_bm25_fields<'a>(
+    sp: &'a Span,
+    linked_extra: Option<&'a LinkedSpanText>,
     jpaths_buf: &mut Vec<(String, String)>,
-    record_tfs_for_bm25: bool,
-) {
+) -> Vec<&'a str> {
     let extra_chunks = linked_extra.map_or(0, |(v, _)| v.len());
-    let mut chunks: Vec<&str> = Vec::with_capacity(10 + sp.input_messages.len() + extra_chunks);
+    let mut chunks: Vec<&'a str> = Vec::with_capacity(10 + sp.input_messages.len() + extra_chunks);
     for s in [
         sp.name.as_str(),
         sp.tool_name.as_str(),
@@ -128752,6 +128761,19 @@ fn accumulate_span_bm25(
             jpaths_buf.extend(extra_jpaths.iter().cloned());
         }
     }
+    chunks
+}
+
+#[inline]
+fn accumulate_span_bm25(
+    parsed: &crate::storage::fulltext::ParsedBm25Query,
+    acc: &mut crate::storage::fulltext::ExactBm25PartitionAccum,
+    sp: &Span,
+    linked_extra: Option<&LinkedSpanText>,
+    jpaths_buf: &mut Vec<(String, String)>,
+    record_tfs_for_bm25: bool,
+) -> usize {
+    let chunks = collect_span_bm25_fields(sp, linked_extra, jpaths_buf);
     parsed.accumulate_document(
         acc,
         sp.trace_id,
@@ -128759,7 +128781,49 @@ fn accumulate_span_bm25(
         &chunks,
         jpaths_buf,
         record_tfs_for_bm25,
-    );
+    )
+}
+
+#[inline]
+fn accumulate_span_bm25_stats(
+    parsed: &crate::storage::fulltext::ParsedBm25Query,
+    acc: &mut crate::storage::fulltext::ExactBm25PartitionAccum,
+    sp: &Span,
+    linked_extra: Option<&LinkedSpanText>,
+    jpaths_buf: &mut Vec<(String, String)>,
+) -> usize {
+    let chunks = collect_span_bm25_fields(sp, linked_extra, jpaths_buf);
+    parsed.accumulate_document_stats(acc, &chunks, jpaths_buf)
+}
+
+#[inline]
+fn score_span_bm25_against_stats(
+    parsed: &crate::storage::fulltext::ParsedBm25Query,
+    corpus: &crate::storage::fulltext::ExactBm25PartitionAccum,
+    sp: &Span,
+    linked_extra: Option<&LinkedSpanText>,
+    jpaths_buf: &mut Vec<(String, String)>,
+) -> Option<f64> {
+    let chunks = collect_span_bm25_fields(sp, linked_extra, jpaths_buf);
+    parsed.score_document_against_stats(corpus, &chunks, jpaths_buf)
+}
+
+#[inline]
+fn sort_and_truncate_bm25_hits(
+    hits: &mut Vec<(TraceId, SpanId, f64)>,
+    top_k: usize,
+    descending: bool,
+) {
+    hits.sort_by(|a, b| {
+        let ord = if descending {
+            b.2.total_cmp(&a.2)
+        } else {
+            a.2.total_cmp(&b.2)
+        };
+        ord.then_with(|| a.0.0.cmp(&b.0.0))
+            .then_with(|| a.1.0.cmp(&b.1.0))
+    });
+    hits.truncate(top_k);
 }
 
 /// Lock-free snapshot for exact `WHERE MATCHES` scans executed after dropping `DbInner::read()`.
@@ -129331,10 +129395,10 @@ fn exact_bm25_full_corpus_topk_offlock(
             }
             qctx.check()?;
             crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
-            if let Some(ref col_lower) = col_lower_opt {
+            let retained = if let Some(ref col_lower) = col_lower_opt {
                 let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                 if hay.trim().is_empty() {
-                    parsed.accumulate_document(&mut acc, sp.trace_id, sp.span_id, &[], &[], true);
+                    parsed.accumulate_document(&mut acc, sp.trace_id, sp.span_id, &[], &[], true)
                 } else {
                     parsed.accumulate_document(
                         &mut acc,
@@ -129343,17 +129407,316 @@ fn exact_bm25_full_corpus_topk_offlock(
                         &[hay.as_ref()],
                         &[],
                         true,
-                    );
+                    )
                 }
             } else {
                 let extra = linked_map.get(&(sp.trace_id, sp.span_id));
                 if track_linked && extra.is_some() {
                     consumed_linked.insert((sp.trace_id, sp.span_id));
                 }
-                accumulate_span_bm25(&parsed, &mut acc, &sp, extra, &mut jpaths, true);
+                accumulate_span_bm25(&parsed, &mut acc, &sp, extra, &mut jpaths, true)
+            };
+            if retained > 0 {
+                qctx.reserve_memory(retained)?;
             }
         }
         parts.push(acc);
+    } else if !parsed.prefixes.is_empty() {
+        // Two-pass streaming for prefix queries: Pass 1 gathers exact corpus DF/length statistics
+        // while budgeting newly retained `prefix_dfs` keys without keeping per-span match records;
+        // Pass 2 scores matching spans on the fly into a bounded top-K buffer.
+        let orphans = if include_orphan_multimodal && col_lower_opt.is_none() {
+            collect_orphan_multimodal_docs_from_snapshot(eval_lsm_snap, qctx)?
+        } else {
+            Vec::new()
+        };
+        if !segs.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(segs.len());
+            let next_idx = AtomicUsize::new(0);
+            let parsed_ref = &parsed;
+            let mh_ref = merkle_handle;
+            let linked_ref = &linked_map;
+            let col_ref = col_lower_opt.as_deref();
+            let seg_parts = crate::query::morsel::run_scoped_map(
+                workers,
+                workers,
+                |_| -> Result<(ExactBm25PartitionAccum, Vec<(TraceId, SpanId)>)> {
+                    let mut local_acc = parsed_ref.new_accum();
+                    let mut local_linked: Vec<(TraceId, SpanId)> = Vec::new();
+                    let mut jpaths: Vec<(String, String)> = Vec::new();
+                    loop {
+                        qctx.check()?;
+                        let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                        if idx >= segs.len() {
+                            break;
+                        }
+                        for (i, mut sp) in segs[idx].read_all_spans()?.into_iter().enumerate() {
+                            if (i & 255) == 0 {
+                                qctx.check()?;
+                            }
+                            crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
+                            let retained = if let Some(col_lower) = col_ref {
+                                let hay = span_bm25_column_text(&sp, col_lower, span_exts);
+                                if hay.trim().is_empty() {
+                                    parsed_ref.accumulate_document_stats(&mut local_acc, &[], &[])
+                                } else {
+                                    parsed_ref.accumulate_document_stats(
+                                        &mut local_acc,
+                                        &[hay.as_ref()],
+                                        &[],
+                                    )
+                                }
+                            } else {
+                                let extra = linked_ref.get(&(sp.trace_id, sp.span_id));
+                                if track_linked && extra.is_some() {
+                                    local_linked.push((sp.trace_id, sp.span_id));
+                                }
+                                accumulate_span_bm25_stats(
+                                    parsed_ref,
+                                    &mut local_acc,
+                                    &sp,
+                                    extra,
+                                    &mut jpaths,
+                                )
+                            };
+                            if retained > 0 {
+                                qctx.reserve_memory(retained)?;
+                            }
+                        }
+                    }
+                    Ok((local_acc, local_linked))
+                },
+            );
+            for part_res in seg_parts {
+                let (part, linked_hits) = part_res?;
+                parts.push(part);
+                consumed_linked.extend(linked_hits);
+            }
+        }
+        if !mem_snap.is_empty() {
+            let mut mem_acc = parsed.new_accum();
+            let mut jpaths: Vec<(String, String)> = Vec::new();
+            for sp_arc in mem_snap {
+                qctx.check()?;
+                let mut sp = (**sp_arc).clone();
+                crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                let retained = if let Some(ref col_lower) = col_lower_opt {
+                    let hay = span_bm25_column_text(&sp, col_lower, span_exts);
+                    if hay.trim().is_empty() {
+                        parsed.accumulate_document_stats(&mut mem_acc, &[], &[])
+                    } else {
+                        parsed.accumulate_document_stats(&mut mem_acc, &[hay.as_ref()], &[])
+                    }
+                } else {
+                    let extra = linked_map.get(&(sp.trace_id, sp.span_id));
+                    if track_linked && extra.is_some() {
+                        consumed_linked.insert((sp.trace_id, sp.span_id));
+                    }
+                    accumulate_span_bm25_stats(&parsed, &mut mem_acc, &sp, extra, &mut jpaths)
+                };
+                if retained > 0 {
+                    qctx.reserve_memory(retained)?;
+                }
+            }
+            parts.push(mem_acc);
+        }
+        if !orphans.is_empty() {
+            let mut orphan_acc = parsed.new_accum();
+            for (_, _, chunks, jpaths) in &orphans {
+                qctx.check()?;
+                let refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
+                let retained = parsed.accumulate_document_stats(&mut orphan_acc, &refs, jpaths);
+                if retained > 0 {
+                    qctx.reserve_memory(retained)?;
+                }
+            }
+            parts.push(orphan_acc);
+        }
+        let dangling: Vec<(&(TraceId, SpanId), &LinkedSpanText)> =
+            if include_orphan_multimodal && col_lower_opt.is_none() && track_linked {
+                let mut d: Vec<(&(TraceId, SpanId), &LinkedSpanText)> = linked_map
+                    .iter()
+                    .filter(|(key, _)| !consumed_linked.contains(*key))
+                    .collect();
+                d.sort_unstable_by_key(|(key, _)| (key.0.0, key.1.0));
+                d
+            } else {
+                Vec::new()
+            };
+        if !dangling.is_empty() {
+            let mut dangling_acc = parsed.new_accum();
+            for (_, (texts, jpaths)) in &dangling {
+                qctx.check()?;
+                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let retained = parsed.accumulate_document_stats(&mut dangling_acc, &refs, jpaths);
+                if retained > 0 {
+                    qctx.reserve_memory(retained)?;
+                }
+            }
+            parts.push(dangling_acc);
+        }
+
+        let corpus = parsed.merge_stats(parts);
+        if corpus.doc_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let compact_at = top_k.saturating_mul(2).max(64);
+        let mut all_hits: Vec<(TraceId, SpanId, f64)> = Vec::new();
+        if !segs.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(segs.len());
+            let next_idx = AtomicUsize::new(0);
+            let parsed_ref = &parsed;
+            let corpus_ref = &corpus;
+            let mh_ref = merkle_handle;
+            let linked_ref = &linked_map;
+            let col_ref = col_lower_opt.as_deref();
+            let seg_hits = crate::query::morsel::run_scoped_map(
+                workers,
+                workers,
+                |_| -> Result<Vec<(TraceId, SpanId, f64)>> {
+                    let mut local_hits: Vec<(TraceId, SpanId, f64)> = Vec::new();
+                    let mut jpaths: Vec<(String, String)> = Vec::new();
+                    loop {
+                        qctx.check()?;
+                        let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                        if idx >= segs.len() {
+                            break;
+                        }
+                        for (i, mut sp) in segs[idx].read_all_spans()?.into_iter().enumerate() {
+                            if (i & 255) == 0 {
+                                qctx.check()?;
+                            }
+                            if allowed_ids
+                                .is_some_and(|set| !set.contains(&(sp.trace_id, sp.span_id)))
+                            {
+                                continue;
+                            }
+                            crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
+                            let score_opt = if let Some(col_lower) = col_ref {
+                                let hay = span_bm25_column_text(&sp, col_lower, span_exts);
+                                if hay.trim().is_empty() {
+                                    parsed_ref.score_document_against_stats(corpus_ref, &[], &[])
+                                } else {
+                                    parsed_ref.score_document_against_stats(
+                                        corpus_ref,
+                                        &[hay.as_ref()],
+                                        &[],
+                                    )
+                                }
+                            } else {
+                                let extra = linked_ref.get(&(sp.trace_id, sp.span_id));
+                                score_span_bm25_against_stats(
+                                    parsed_ref,
+                                    corpus_ref,
+                                    &sp,
+                                    extra,
+                                    &mut jpaths,
+                                )
+                            };
+                            if let Some(score) = score_opt {
+                                if local_hits.len() < top_k {
+                                    qctx.reserve_memory(std::mem::size_of::<(
+                                        TraceId,
+                                        SpanId,
+                                        f64,
+                                    )>())?;
+                                }
+                                local_hits.push((sp.trace_id, sp.span_id, score));
+                                if local_hits.len() >= compact_at {
+                                    sort_and_truncate_bm25_hits(
+                                        &mut local_hits,
+                                        top_k,
+                                        descending,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    sort_and_truncate_bm25_hits(&mut local_hits, top_k, descending);
+                    Ok(local_hits)
+                },
+            );
+            for hits_res in seg_hits {
+                all_hits.extend(hits_res?);
+            }
+            sort_and_truncate_bm25_hits(&mut all_hits, top_k, descending);
+        }
+        if !mem_snap.is_empty() {
+            let mut jpaths: Vec<(String, String)> = Vec::new();
+            for sp_arc in mem_snap {
+                qctx.check()?;
+                if allowed_ids
+                    .is_some_and(|set| !set.contains(&(sp_arc.trace_id, sp_arc.span_id)))
+                {
+                    continue;
+                }
+                let mut sp = (**sp_arc).clone();
+                crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                let score_opt = if let Some(ref col_lower) = col_lower_opt {
+                    let hay = span_bm25_column_text(&sp, col_lower, span_exts);
+                    if hay.trim().is_empty() {
+                        parsed.score_document_against_stats(&corpus, &[], &[])
+                    } else {
+                        parsed.score_document_against_stats(&corpus, &[hay.as_ref()], &[])
+                    }
+                } else {
+                    let extra = linked_map.get(&(sp.trace_id, sp.span_id));
+                    score_span_bm25_against_stats(&parsed, &corpus, &sp, extra, &mut jpaths)
+                };
+                if let Some(score) = score_opt {
+                    if all_hits.len() < top_k {
+                        qctx.reserve_memory(std::mem::size_of::<(TraceId, SpanId, f64)>())?;
+                    }
+                    all_hits.push((sp.trace_id, sp.span_id, score));
+                    if all_hits.len() >= compact_at {
+                        sort_and_truncate_bm25_hits(&mut all_hits, top_k, descending);
+                    }
+                }
+            }
+        }
+        for (tid, sid, chunks, jpaths) in &orphans {
+            qctx.check()?;
+            if allowed_ids.is_some_and(|set| !set.contains(&(*tid, *sid))) {
+                continue;
+            }
+            let refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
+            if let Some(score) = parsed.score_document_against_stats(&corpus, &refs, jpaths) {
+                if all_hits.len() < top_k {
+                    qctx.reserve_memory(std::mem::size_of::<(TraceId, SpanId, f64)>())?;
+                }
+                all_hits.push((*tid, *sid, score));
+                if all_hits.len() >= compact_at {
+                    sort_and_truncate_bm25_hits(&mut all_hits, top_k, descending);
+                }
+            }
+        }
+        for (key, (texts, jpaths)) in dangling {
+            qctx.check()?;
+            if allowed_ids.is_some_and(|set| !set.contains(key)) {
+                continue;
+            }
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            if let Some(score) = parsed.score_document_against_stats(&corpus, &refs, jpaths) {
+                if all_hits.len() < top_k {
+                    qctx.reserve_memory(std::mem::size_of::<(TraceId, SpanId, f64)>())?;
+                }
+                all_hits.push((key.0, key.1, score));
+                if all_hits.len() >= compact_at {
+                    sort_and_truncate_bm25_hits(&mut all_hits, top_k, descending);
+                }
+            }
+        }
+        sort_and_truncate_bm25_hits(&mut all_hits, top_k, descending);
+        return Ok(all_hits);
     } else {
         if !segs.is_empty() {
             let workers = std::thread::available_parallelism()
@@ -129384,8 +129747,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                                 qctx.check()?;
                             }
                             crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
-                            let before = local_acc.matches.len();
-                            if let Some(col_lower) = col_ref {
+                            let retained = if let Some(col_lower) = col_ref {
                                 let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                                 if hay.trim().is_empty() {
                                     parsed_ref.accumulate_document(
@@ -129395,7 +129757,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                                         &[],
                                         &[],
                                         true,
-                                    );
+                                    )
                                 } else {
                                     parsed_ref.accumulate_document(
                                         &mut local_acc,
@@ -129404,7 +129766,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                                         &[hay.as_ref()],
                                         &[],
                                         true,
-                                    );
+                                    )
                                 }
                             } else {
                                 let extra = linked_ref.get(&(sp.trace_id, sp.span_id));
@@ -129418,10 +129780,10 @@ fn exact_bm25_full_corpus_topk_offlock(
                                     extra,
                                     &mut jpaths,
                                     true,
-                                );
-                            }
-                            if local_acc.matches.len() > before {
-                                qctx.reserve_memory(64)?;
+                                )
+                            };
+                            if retained > 0 {
+                                qctx.reserve_memory(retained)?;
                             }
                         }
                     }
@@ -129441,8 +129803,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                 qctx.check()?;
                 let mut sp = (**sp_arc).clone();
                 crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
-                let before = mem_acc.matches.len();
-                if let Some(ref col_lower) = col_lower_opt {
+                let retained = if let Some(ref col_lower) = col_lower_opt {
                     let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                     if hay.trim().is_empty() {
                         parsed.accumulate_document(
@@ -129452,7 +129813,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                             &[],
                             &[],
                             true,
-                        );
+                        )
                     } else {
                         parsed.accumulate_document(
                             &mut mem_acc,
@@ -129461,17 +129822,17 @@ fn exact_bm25_full_corpus_topk_offlock(
                             &[hay.as_ref()],
                             &[],
                             true,
-                        );
+                        )
                     }
                 } else {
                     let extra = linked_map.get(&(sp.trace_id, sp.span_id));
                     if track_linked && extra.is_some() {
                         consumed_linked.insert((sp.trace_id, sp.span_id));
                     }
-                    accumulate_span_bm25(&parsed, &mut mem_acc, &sp, extra, &mut jpaths, true);
-                }
-                if mem_acc.matches.len() > before {
-                    qctx.reserve_memory(64)?;
+                    accumulate_span_bm25(&parsed, &mut mem_acc, &sp, extra, &mut jpaths, true)
+                };
+                if retained > 0 {
+                    qctx.reserve_memory(retained)?;
                 }
             }
             parts.push(mem_acc);
@@ -129485,7 +129846,11 @@ fn exact_bm25_full_corpus_topk_offlock(
             for (tid, sid, chunks, jpaths) in &orphans {
                 qctx.check()?;
                 let refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
-                parsed.accumulate_document(&mut orphan_acc, *tid, *sid, &refs, jpaths, true);
+                let retained =
+                    parsed.accumulate_document(&mut orphan_acc, *tid, *sid, &refs, jpaths, true);
+                if retained > 0 {
+                    qctx.reserve_memory(retained)?;
+                }
             }
             parts.push(orphan_acc);
         }
@@ -129503,7 +129868,17 @@ fn exact_bm25_full_corpus_topk_offlock(
                 for (key, (texts, jpaths)) in dangling {
                     qctx.check()?;
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                    parsed.accumulate_document(&mut dangling_acc, key.0, key.1, &refs, jpaths, true);
+                    let retained = parsed.accumulate_document(
+                        &mut dangling_acc,
+                        key.0,
+                        key.1,
+                        &refs,
+                        jpaths,
+                        true,
+                    );
+                    if retained > 0 {
+                        qctx.reserve_memory(retained)?;
+                    }
                 }
                 parts.push(dangling_acc);
             }
@@ -129583,16 +129958,18 @@ fn score_bm25_local_corpus(
     bm25_col: Option<&str>,
     leg_k: usize,
     descending: bool,
-) -> Vec<(TraceId, SpanId, f64)> {
+    qctx: &QueryExecutionContext,
+) -> Result<Vec<(TraceId, SpanId, f64)>> {
     use crate::storage::fulltext::ParsedBm25Query;
     let parsed = ParsedBm25Query::parse(bm25_q);
     if parsed.is_empty() || leg_k == 0 || allowed_map.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut acc = parsed.new_accum();
     let mut jpaths: Vec<(String, String)> = Vec::new();
     for (&(tid, sid), (sp, row)) in allowed_map {
-        if let Some(col) = bm25_col {
+        qctx.check()?;
+        let retained = if let Some(col) = bm25_col {
             let bare = col.rsplit('.').next().unwrap_or(col);
             let hay = row
                 .get(bare)
@@ -129605,16 +129982,19 @@ fn score_bm25_local_corpus(
                 .map(format_cell)
                 .unwrap_or_default();
             if hay.trim().is_empty() {
-                parsed.accumulate_document(&mut acc, tid, sid, &[], &[], true);
+                parsed.accumulate_document(&mut acc, tid, sid, &[], &[], true)
             } else {
-                parsed.accumulate_document(&mut acc, tid, sid, &[hay.as_str()], &[], true);
+                parsed.accumulate_document(&mut acc, tid, sid, &[hay.as_str()], &[], true)
             }
         } else {
             let extra = linked_map.get(&(tid, sid));
-            accumulate_span_bm25(&parsed, &mut acc, sp, extra, &mut jpaths, true);
+            accumulate_span_bm25(&parsed, &mut acc, sp, extra, &mut jpaths, true)
+        };
+        if retained > 0 {
+            qctx.reserve_memory(retained)?;
         }
     }
-    parsed.finalize_bm25_topk(vec![acc], leg_k, descending)
+    Ok(parsed.finalize_bm25_topk(vec![acc], leg_k, descending))
 }
 
 /// Compute exact vector distance (`Cosine`, `L2`, or negated `Dot` for ascending top-k ranking).
@@ -130231,7 +130611,8 @@ fn try_execute_cbo_hybrid_search(
                         spec.bm25_column.as_deref(),
                         leg_k,
                         spec.descending,
-                    );
+                        qctx,
+                    )?;
                 }
             } else if ft_is_complete && has_ft && !lww_dedup && spec.bm25_column.is_none() {
                 if let Ok(idx_g) = indexes_arc.read() {
@@ -130270,24 +130651,26 @@ fn try_execute_cbo_hybrid_search(
                 // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
                 // (no artificial 16-cluster recall ceiling!).
                 let nprobe = 0usize;
-                let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats(
+                let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
                     qvec,
                     leg_k,
                     nprobe,
                     inline_tenant.as_deref(),
                     Some(&allowed_ids),
                     4,
+                    Some(qctx),
                 )?;
                 // Retry without `inline_tenant` when `.tivf` tenant tags mismatch or are empty!
                 let mut dropped_inline_tenant = false;
                 if hits.is_empty() && inline_tenant.is_some() {
-                    let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats(
+                    let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats_budgeted(
                         qvec,
                         leg_k,
                         nprobe,
                         None,
                         Some(&allowed_ids),
                         4,
+                        Some(qctx),
                     )?;
                     hits = retry_hits;
                     ivf_stats = retry_stats;
@@ -130618,23 +131001,26 @@ fn try_execute_cbo_hybrid_search(
                         // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
                         // (no artificial 16-cluster recall ceiling!).
                         let nprobe = 0usize;
-                        let (mut ivf_hits, mut ivf_stats) = ivf.search_with_prefilter_stats(
+                        let (mut ivf_hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
                             qvec,
                             m,
                             nprobe,
                             inline_tenant.as_deref(),
                             None,
                             4,
+                            Some(qctx),
                         )?;
                         if ivf_hits.is_empty() && inline_tenant.is_some() {
-                            let (retry_hits, retry_stats) = ivf.search_with_prefilter_stats(
-                                qvec,
-                                m,
-                                nprobe,
-                                None,
-                                None,
-                                4,
-                            )?;
+                            let (retry_hits, retry_stats) = ivf
+                                .search_with_prefilter_stats_budgeted(
+                                    qvec,
+                                    m,
+                                    nprobe,
+                                    None,
+                                    None,
+                                    4,
+                                    Some(qctx),
+                                )?;
                             ivf_hits = retry_hits;
                             ivf_stats = retry_stats;
                             dropped_inline_tenant = true;

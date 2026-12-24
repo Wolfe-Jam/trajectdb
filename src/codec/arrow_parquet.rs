@@ -87,7 +87,7 @@ pub(crate) fn infer_arrow_col_kind(rows: &[Vec<JsonValue>], col_idx: usize) -> A
         } else if arr_int {
             ArrowColKind::ListInt64
         } else {
-            ArrowColKind::ListFloat64
+            ArrowColKind::ListUtf8
         }
     } else if saw_arr || saw_str || (saw_bool && (saw_int || saw_float)) {
         ArrowColKind::Utf8

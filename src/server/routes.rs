@@ -3089,6 +3089,37 @@ pub(crate) fn stamp_replicated_image_owner(
     };
     let client_marker = fields.remove(REPLICATED_IMAGE_OWNER_MARKER).is_some();
     let mut val = JsonValue::Object(fields);
+    // Validate `prev_frame_hash` format and tenant ownership on the leader BEFORE proposing to
+    // Raft so unauthorized delta-frame references are refused immediately without entering the log.
+    match val.get("prev_frame_hash") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::String(s)) if s.trim().is_empty() => {}
+        Some(JsonValue::String(s)) => {
+            let prev = Hash256::from_hex(s.trim())
+                .map_err(|_| (400u16, "invalid 'prev_frame_hash' hex".to_string()))?;
+            let prev_hex = prev.to_hex();
+            if !db.can_read_media_for_principal(&prev_hex, principal) {
+                let _ = db.audit_logger().log_event(
+                    &principal.actor,
+                    principal.resolved_role.as_deref().unwrap_or("none"),
+                    principal.tenant_label(),
+                    "media.denied",
+                    format!("prev_frame:{prev_hex}"),
+                    "deny",
+                );
+                return Err((
+                    403,
+                    "forbidden: caller tenant does not own referenced prev_frame_hash".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err((
+                400,
+                "'prev_frame_hash' must be a 64-hex string".into(),
+            ));
+        }
+    }
     let preds = resolve_rls_predicates_for_table(db, principal, "media_assets")?;
     let owner = resolve_raw_image_owner(db, &val, principal, &preds)?;
     if image_body_names_owner(&val) && !principal_can_upload(db, principal, "media_assets") {
@@ -4182,11 +4213,9 @@ fn authorize_existing_voice_session(
     let acl_key = format!("voice_session:{session_id}");
     check_acl_owner_for_overwrite(db, principal, &acl_key, &format!("voice session '{session_id}'"))?;
     let existing = db
-        .list_voice_sessions()
-        .map_err(|e| (e.http_status(), e.to_string()))?
-        .into_iter()
-        .find(|s| s.session_id == session_id);
-    if let Some(ex) = existing {
+        .get_voice_sessions_by_id(session_id)
+        .map_err(|e| (e.http_status(), e.to_string()))?;
+    for ex in existing {
         if !preds.is_empty() && !attrs_match_rls(&ex.attributes, &ex.user_id, preds) {
             return Err((
                 403,
@@ -4239,6 +4268,151 @@ fn authorize_existing_media_track(
         }
         Err(e) => Err((e.http_status(), e.to_string())),
     }
+}
+
+/// Leader-side pre-check for `POST /api/v1/media/tracks/<track_id>/chunks` before proposing to Raft.
+/// Refuses missing tracks with 404 on the leader for every principal (including superuser) so an
+/// unknown track never enters the Raft log and halts followers on an untagged 404; cross-tenant
+/// 403 denials on existing tracks are already classified as deterministic at apply time.
+pub(crate) fn precheck_media_track_chunk_append(
+    db: &TrajectDb,
+    track_id: &str,
+    _principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    let _ = db.get_media_track_meta(track_id)?;
+    Ok(())
+}
+
+/// Leader-side pre-check for `POST /api/v1/robotics/mcap` before proposing to Raft:
+/// validates RBAC, tenant resolution, geo-residency, and that `master_channel` exists in the MCAP
+/// episode so input-only 403/404 refusals never enter the Raft log.
+pub(crate) fn precheck_robotics_mcap_request(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if !principal.can_write
+        || !db.role_can_write(principal.resolved_role.as_deref(), &["sensor_frames", "spans"])
+    {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: MCAP requires sensor_frames and spans WRITE".into(),
+        ));
+    }
+    if req.body.len() > MAX_HTTP_MCAP_B64_CHARS {
+        return Err(crate::error::DbError::InvalidArgument(
+            "MCAP upload exceeds 64 MiB decoded safety limit".into(),
+        ));
+    }
+    let content_type = req
+        .headers
+        .get("content-type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_raw_mcap = req.body.starts_with(b"\x89MCAP0\r\n")
+        || content_type.starts_with("application/octet-stream")
+        || content_type.starts_with("application/x-mcap")
+        || content_type.starts_with("application/mcap");
+    let (mcap_bytes, req_tenant, master_channel) = if is_raw_mcap {
+        if req.body.len() > MAX_HTTP_MCAP_BYTES {
+            return Err(crate::error::DbError::InvalidArgument(
+                "raw MCAP upload exceeds 64 MiB safety limit".into(),
+            ));
+        }
+        let tenant = parse_query_param(&req.query, "tenant")
+            .or_else(|| parse_query_param(&req.query, "tenant_id"));
+        let master = parse_query_param(&req.query, "master_channel");
+        (req.body.clone(), tenant, master)
+    } else {
+        let Ok(s) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let Ok(val) = json::parse(s) else {
+            return Ok(());
+        };
+        let Ok(b64) = json_req_str(&val, &["mcap_base64", "mcap_b64", "data_b64"], "mcap_base64")
+        else {
+            return Ok(());
+        };
+        if b64.len() > MAX_HTTP_MCAP_B64_CHARS {
+            return Err(crate::error::DbError::InvalidArgument(
+                "MCAP base64 payload exceeds safety limit".into(),
+            ));
+        }
+        let Ok(decoded) = base64::base64_decode(b64.trim()) else {
+            return Ok(());
+        };
+        if decoded.len() > MAX_HTTP_MCAP_BYTES {
+            return Err(crate::error::DbError::InvalidArgument(
+                "decoded MCAP payload exceeds 64 MiB limit".into(),
+            ));
+        }
+        let tenant = json_opt_tenant(&val)?;
+        let master = val
+            .get("master_channel")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (decoded, tenant, master)
+    };
+    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    if db.geo_residency_enforcement_active() {
+        db.enforce_geo_residency_for_tenants(&[eff_tenant])?;
+    }
+    if let Ok(episode) = crate::ingest::mcap::read_mcap(&mcap_bytes) {
+        let mut active_channels: std::collections::HashSet<u16> =
+            std::collections::HashSet::with_capacity(episode.channels.len());
+        for m in &episode.messages {
+            active_channels.insert(m.channel_id);
+        }
+        let master_topic = match master_channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ch) => Some(ch.to_string()),
+            None => episode
+                .channels
+                .values()
+                .find(|ch| active_channels.contains(&ch.id))
+                .or_else(|| episode.channels.values().next())
+                .map(|ch| ch.topic.clone()),
+        };
+        if let Some(topic) = master_topic {
+            let has_topic_msgs = episode
+                .channels
+                .values()
+                .any(|ch| ch.topic == topic && active_channels.contains(&ch.id));
+            if !has_topic_msgs {
+                return Err(crate::error::DbError::NotFound(format!(
+                    "master topic '{topic}' not found in MCAP episode"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Leader-side pre-check for `POST /api/v1/robotics/video/ingest` and
+/// `POST /api/v1/robotics/spatial/ingest` before proposing to Raft.
+pub(crate) fn precheck_robotics_json_tenant_and_geo(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if !principal_can_write_globally(db, principal) {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: role lacks write privileges".into(),
+        ));
+    }
+    let Ok(s) = std::str::from_utf8(&req.body) else {
+        return Ok(());
+    };
+    let Ok(val) = json::parse(s) else {
+        return Ok(());
+    };
+    let req_tenant = json_opt_tenant(&val)?;
+    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    if db.geo_residency_enforcement_active() {
+        db.enforce_geo_residency_for_tenants(&[eff_tenant])?;
+    }
+    Ok(())
 }
 
 fn pre_check_memory_json_geo_residency(
@@ -4632,6 +4806,19 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
             if !plan_tenants.is_empty() {
                 db.enforce_geo_residency_for_tenants(&plan_tenants)?;
             }
+        }
+        "/api/v1/robotics/video/ingest" | "/api/v1/robotics/spatial/ingest" => {
+            if !principal_can_write_globally(db, principal) {
+                return Ok(());
+            }
+            let Ok(req_tenant) = json_opt_tenant(&val) else {
+                return Ok(());
+            };
+            let Ok(eff_tenant) = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+            else {
+                return Ok(());
+            };
+            db.enforce_geo_residency_for_tenants(&[eff_tenant])?;
         }
         "/api/v1/edge/sync" => {
             if !val
@@ -6917,7 +7104,11 @@ fn handle_put_voice_turn(
         Ok(v) => v,
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
-    let validate_turn = |item: &JsonValue| -> std::result::Result<VoiceTurn, (u16, String)> {
+    let mut authorized_sessions: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut authorized_tracks: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut validate_turn = |item: &JsonValue| -> std::result::Result<VoiceTurn, (u16, String)> {
         validate_raw_json_rls_fields(item, &preds, "voice_turns")?;
         let mut turn = VoiceTurn::from_json(item).map_err(|e| (400, e.to_string()))?;
         validate_trace_write_ownership(db, turn.trace_id, &preds, "voice_turns")?;
@@ -6928,10 +7119,13 @@ fn handle_put_voice_turn(
             &preds,
             "voice_turns",
         )?;
-        if !turn.session_id.is_empty() {
+        if !turn.session_id.is_empty() && !authorized_sessions.contains(&turn.session_id) {
             authorize_existing_voice_session(db, principal, &preds, &turn.session_id, "voice_turns")?;
+            authorized_sessions.insert(turn.session_id.clone());
         }
-        if let Some(ref audio_tid) = turn.audio_track_id {
+        if let Some(ref audio_tid) = turn.audio_track_id
+            && !authorized_tracks.contains(audio_tid)
+        {
             authorize_existing_media_track(
                 db,
                 principal,
@@ -6940,6 +7134,7 @@ fn handle_put_voice_turn(
                 "voice_turns",
                 false,
             )?;
+            authorized_tracks.insert(audio_tid.clone());
         }
         let turn_acl_key = format!("voice_turn:{}", turn.turn_id);
         check_acl_owner_for_overwrite(db, principal, &turn_acl_key, "voice turn")?;
@@ -7034,7 +7229,8 @@ fn handle_create_media_track(
         return HttpResponse::error_json(
             403,
             "client-supplied chunks, last_keyframe_hash, and last_keyframe_dhash are forbidden on media track create",
-        );
+        )
+        .with_header("X-TrajectDB-Error-Class", "deterministic_client");
     }
     let mut track = match MediaTrack::from_json(&val) {
         Ok(t) => t,
@@ -12750,6 +12946,41 @@ pub(crate) fn precheck_replicated_http_geo_residency(
     };
 
     match norm_path {
+        "/api/v1/robotics/mcap" => {
+            let content_type = req
+                .headers
+                .get("content-type")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_raw_mcap = req.body.starts_with(b"\x89MCAP0\r\n")
+                || content_type.starts_with("application/octet-stream")
+                || content_type.starts_with("application/x-mcap")
+                || content_type.starts_with("application/mcap");
+            let req_tenant = if is_raw_mcap {
+                parse_query_param(&req.query, "tenant")
+                    .or_else(|| parse_query_param(&req.query, "tenant_id"))
+            } else {
+                std::str::from_utf8(&req.body)
+                    .ok()
+                    .and_then(|s| json::parse(s).ok())
+                    .and_then(|v| json_opt_tenant(&v).ok().flatten())
+            };
+            if let Ok(eff_tenant) =
+                resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+            {
+                db.enforce_geo_residency_for_tenants(&[eff_tenant])?;
+            }
+        }
+        "/api/v1/robotics/video/ingest" | "/api/v1/robotics/spatial/ingest" => {
+            if let Ok(s) = std::str::from_utf8(&req.body)
+                && let Ok(val) = json::parse(s)
+                && let Ok(req_tenant) = json_opt_tenant(&val)
+                && let Ok(eff_tenant) =
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref())
+            {
+                db.enforce_geo_residency_for_tenants(&[eff_tenant])?;
+            }
+        }
         "/api/v1/memories" => {
             if let Ok(s) = std::str::from_utf8(&req.body)
                 && let Ok(val) = json::parse(s)
@@ -26681,6 +26912,9 @@ fn handle_robotics_ingest_mcap(
         requested_trace_id,
     ) {
         Ok(rep) => HttpResponse::json(201, rep.to_canonical_string()),
+        Err(e @ crate::error::DbError::NotFound(_)) => {
+            db_err_to_http_resp(e).with_header("X-TrajectDB-Error-Class", "deterministic_client")
+        }
         Err(e) => db_err_to_http_resp(e),
     }
 }
