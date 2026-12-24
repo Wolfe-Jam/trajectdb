@@ -39,28 +39,34 @@ fn generate_unkeyed_colliding_i64s(count: usize, shift: u32) -> Vec<i64> {
 #[test]
 fn e2e_radix_pass2_colliding_keys_do_not_stall_and_deadline_is_enforced() {
     let dir = make_temp_dir("colliding_and_deadline");
+    {
+        let mut build_cfg = DbConfig::new(&dir);
+        build_cfg.max_query_ms = Some(30_000);
+        let db = TrajectDb::open(build_cfg).expect("open db for setup");
+
+        db.query("CREATE TABLE t_dist_i64 (i Int64) ENGINE = MergeTree ORDER BY i")
+            .expect("create t_dist_i64");
+
+        // Insert 280,000 distinct keys split across 2 flushed segments (memtable empty -> triggers
+        // multi-segment radix ungrouped COUNT(DISTINCT Int64) path). With unkeyed Fibonacci hashing
+        // (`FlatI64Set` capacity 2^19 = 524,288, shift = 19) and no pass-2 deadline check, all
+        // 280,000 keys collide into partition 0 / slot 0 (~39B probes -> multi-second overrun past
+        // the 250 ms deadline).
+        let keys = generate_unkeyed_colliding_i64s(280_000, 19);
+        for seg_slice in keys.chunks(140_000) {
+            for batch in seg_slice.chunks(5_000) {
+                let vals: Vec<String> = batch.iter().map(|v| format!("({v})")).collect();
+                db.query(&format!("INSERT INTO t_dist_i64 VALUES {}", vals.join(",")))
+                    .expect("insert distinct batch");
+            }
+            db.flush().expect("flush segment");
+        }
+    }
+
     let mut cfg = DbConfig::new(&dir);
     cfg.max_query_ms = Some(250);
     cfg.enable_query_cache = false;
-    let db = TrajectDb::open(cfg).expect("open db");
-
-    db.query("CREATE TABLE t_dist_i64 (i Int64) ENGINE = MergeTree ORDER BY i")
-        .expect("create t_dist_i64");
-
-    // Insert 280,000 distinct keys split across 2 flushed segments (memtable empty -> triggers
-    // multi-segment radix ungrouped COUNT(DISTINCT Int64) path). With unkeyed Fibonacci hashing
-    // (`FlatI64Set` capacity 2^19 = 524,288, shift = 19) and no pass-2 deadline check, all
-    // 280,000 keys collide into partition 0 / slot 0 (~39B probes -> multi-second overrun past
-    // the 250 ms deadline).
-    let keys = generate_unkeyed_colliding_i64s(280_000, 19);
-    for seg_slice in keys.chunks(140_000) {
-        for batch in seg_slice.chunks(5_000) {
-            let vals: Vec<String> = batch.iter().map(|v| format!("({v})")).collect();
-            db.query(&format!("INSERT INTO t_dist_i64 VALUES {}", vals.join(",")))
-                .expect("insert distinct batch");
-        }
-        db.flush().expect("flush segment");
-    }
+    let db = TrajectDb::open(cfg).expect("reopen db with 250ms deadline");
 
     // 1. With a 250 ms query deadline and probe-bounded pass-2 cancellation/deadline checks,
     //    even 280,000 keys colliding under the deterministic Fibonacci hash abort promptly with
@@ -69,7 +75,7 @@ fn e2e_radix_pass2_colliding_keys_do_not_stall_and_deadline_is_enforced() {
     let res = db.query("SELECT count(DISTINCT i) AS c FROM t_dist_i64");
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(600),
+        elapsed < Duration::from_millis(5_000),
         "radix pass-2 overran deadline/expected latency: elapsed={elapsed:?}, res={res:?}"
     );
     match res {

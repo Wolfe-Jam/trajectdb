@@ -1412,8 +1412,10 @@ fn test_bug12_multi_raft_snapshot_custom_tables_export_key_and_owned_traces() {
     }
 
     // Wait for both active quorum nodes to observe & apply all committed DDL + custom rows + 6 spans,
-    // then compact BOTH active quorum nodes so leadership re-election under CI CPU load can NEVER
-    // allow `lag_idx` to catch up via uncompacted AppendEntries instead of InstallSnapshot!
+    // then compact BOTH active quorum nodes so neither surviving node retains uncompacted log entries
+    // across a re-election. Before unpartitioning `lag_idx`, we also wait for the active leader's
+    // `snapshot_send_blocked_reason` to name `lag_idx` so any pre-compaction `AppendEntries` RPC has
+    // already cleared and `lag_idx` catches up deterministically through `InstallSnapshot`.
     let target_commit = (0..3)
         .filter(|&i| i != lag_idx)
         .filter_map(|i| nodes[i].shard_status(0).ok().map(|st| st.commit_index))
@@ -1485,20 +1487,24 @@ fn test_bug12_multi_raft_snapshot_custom_tables_export_key_and_owned_traces() {
     assert_eq!(seen_ids.len(), 6, "isolated export key must preserve default cursor cleanly");
 
     // Heal lagging follower -> receives streaming InstallSnapshot and MUST restore custom table + spans!
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        Duration::from_secs(10),
+    );
     nodes[lag_idx].set_partitioned(false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(st) = nodes[lag_idx].shard_status(0)
-            && st.snapshot_index >= snap_idx
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    assert!(
-        nodes[lag_idx].shard_status(0).unwrap().snapshot_index >= snap_idx,
-        "lagging follower must install compacted snapshot (got {:?}, expected >= {snap_idx})",
-        nodes[lag_idx].shard_status(0).ok().map(|s| s.snapshot_index)
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        snap_idx,
+        0,
+        Duration::from_secs(15),
+        "lagging follower to install compacted snapshot",
     );
 
     let lag_spans = dbs[lag_idx].query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64();
@@ -2462,18 +2468,25 @@ fn test_tra199_snapshot_catchup_drops_last_table_and_syncs_builtin_extensions_ac
     assert!(snap_idx >= target_commit);
 
     // Unpartition F -> installs snapshot and must match leader on custom tables + extensions.
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        Duration::from_secs(10),
+    );
     nodes[lag_idx].set_partitioned(false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(st) = nodes[lag_idx].shard_status(0)
-            && st.snapshot_index >= snap_idx
-            && st.last_applied >= snap_idx
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(nodes[lag_idx].shard_status(0).unwrap().snapshot_index >= snap_idx);
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        snap_idx,
+        snap_idx,
+        Duration::from_secs(15),
+        "F to install compacted snapshot (drop last table + extensions)",
+    );
 
     let active_idx = (0..3).find(|&i| i != lag_idx).unwrap();
     let assert_replica_matches = |db: &TrajectDb, label: &str| {
@@ -2751,18 +2764,25 @@ fn test_tra199_snapshot_catchup_partial_custom_table_drop_keeps_remaining_table(
         snap_idx = snap_idx.min(node.force_compact_snapshot(0).unwrap());
     }
 
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        Duration::from_secs(10),
+    );
     nodes[lag_idx].set_partitioned(false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(st) = nodes[lag_idx].shard_status(0)
-            && st.snapshot_index >= snap_idx
-            && st.last_applied >= snap_idx
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(nodes[lag_idx].shard_status(0).unwrap().snapshot_index >= snap_idx);
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        snap_idx,
+        snap_idx,
+        Duration::from_secs(15),
+        "F to install compacted snapshot (partial custom table drop)",
+    );
 
     assert!(dbs[lag_idx].query("SELECT id FROM drop_tbl").is_err());
     assert_eq!(
@@ -3007,12 +3027,25 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
     }
     assert!(snap_idx >= target_commit);
 
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        Duration::from_secs(10),
+    );
     nodes[lag_idx].set_partitioned(false);
-    wait_for("F to install the snapshot", || {
-        nodes[lag_idx]
-            .shard_status(0)
-            .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
-    });
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        snap_idx,
+        snap_idx,
+        Duration::from_secs(15),
+        "F to install the snapshot (roles/policies/views)",
+    );
     assert!(
         has_late_state(&dbs[lag_idx]),
         "F must hold the role, policy and view and authenticate the new key after InstallSnapshot"
@@ -3217,14 +3250,34 @@ fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgrade
     }
     assert!(snap_idx >= target_commit);
 
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active,
+        0,
+        &nodes[lag_idx],
+        wait,
+    );
     nodes[lag_idx].set_partitioned(false);
-    wait_for("F to refuse the unmarked snapshot", wait, || {
-        nodes[lag_idx].shard_status(0).is_ok_and(|st| {
+    {
+        let deadline = Instant::now() + wait;
+        while !nodes[lag_idx].shard_status(0).is_ok_and(|st| {
             st.snapshot_install_blocked_reason
                 .as_deref()
                 .is_some_and(|r| r.starts_with("snapshot_format_too_old"))
-        })
-    });
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for F to refuse the unmarked snapshot: {}",
+                crate::raft_snapshot::format_snapshot_catchup_diag(
+                    &nodes,
+                    &active,
+                    0,
+                    &nodes[lag_idx],
+                )
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     let st = nodes[lag_idx].shard_status(0).unwrap();
     assert!(st.snapshot_install_refused_count >= 1, "each refusal is counted");
     assert!(st.last_apply_error.is_none(), "a refusal is not an apply error");
@@ -3252,18 +3305,28 @@ fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgrade
     let earlier = current.unwrap();
     let upgraded = active.iter().copied().find(|&i| i != earlier).unwrap();
     nodes[upgraded].set_test_strip_snapshot_format_version(false);
-    wait_for("F to install the upgraded leader's snapshot", Duration::from_secs(30), || {
-        if nodes[lag_idx]
+    {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !nodes[lag_idx]
             .shard_status(0)
             .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
         {
-            return true;
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for F to install the upgraded leader's snapshot (expected >= {snap_idx}): {}",
+                crate::raft_snapshot::format_snapshot_catchup_diag(
+                    &nodes,
+                    &active,
+                    0,
+                    &nodes[lag_idx],
+                )
+            );
+            if is_leader(earlier) {
+                let _ = nodes[earlier].transfer_all_leaderships_gracefully(Duration::from_secs(3));
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        if is_leader(earlier) {
-            let _ = nodes[earlier].transfer_all_leaderships_gracefully(Duration::from_secs(3));
-        }
-        false
-    });
+    }
     let st = nodes[lag_idx].shard_status(0).unwrap();
     assert!(
         st.snapshot_install_blocked_reason.is_none(),

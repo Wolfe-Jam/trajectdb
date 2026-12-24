@@ -5,6 +5,8 @@ mod cluster_http_common;
 mod ports;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
+#[path = "support/raft_snapshot.rs"]
+mod raft_snapshot;
 #[path = "support/require.rs"]
 mod require;
 
@@ -141,3 +143,5 @@ mod e2e_partial_span_merge_and_raft_sql_insert;
 mod enterprise_protocols_cdc_rls;
 #[path = "e2e_derived_attrs_string_limit_by_and_coordinator.rs"]
 mod e2e_derived_attrs_string_limit_by_and_coordinator;
+#[path = "e2e_coordinator_cross_shard_dml_subquery.rs"]
+mod e2e_coordinator_cross_shard_dml_subquery;

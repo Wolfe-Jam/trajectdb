@@ -38,7 +38,15 @@ use crate::storage::relations::{
 use crate::streaming::TriggerDef;
 
 const TSST_MAGIC: &[u8; 4] = b"TSST";
-const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_SST_META_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum uncompressed SST data block payload accepted by `lz4::decompress` (`256 MiB`).
+const MAX_SST_BLOCK_RAW_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum stored SST data block byte length (`256 MiB` raw + 5-byte LZ4 frame header + AEAD envelope overhead).
+const MAX_SST_BLOCK_BYTES: u32 =
+    (MAX_SST_BLOCK_RAW_BYTES + 5 + crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD) as u32;
+/// Maximum stored SST block budget for a newly ingested memory record (`64 MiB` minus AEAD overhead).
+pub(crate) const MAX_NEW_MEMORY_BLOCK_BYTES: usize =
+    (64 * 1024 * 1024) - crate::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD;
 pub(crate) const SCORE_NS_PREFIX: &str = "1:";
 pub(crate) const DATASET_NS_PREFIX: &str = "2:";
 const TRACK_NS_PREFIX: &str = "20:";
@@ -3079,6 +3087,13 @@ impl EvalLsmStore {
             if sst.remote_key.is_some() || !sst.path.exists() {
                 continue;
             }
+            if let Some(meta_len) = sst_file_meta_len_over_remote_cap(&sst.path) {
+                eprintln!(
+                    "[trajectdb][eval-lsm] skipping object-store upload of {:?}: SST index size {} exceeds remote cap {} (keeping local)",
+                    sst.path, meta_len, MAX_SST_META_BYTES
+                );
+                continue;
+            }
             let raw = fs::read(&sst.path)?;
             let fname = sst
                 .path
@@ -3454,6 +3469,8 @@ impl EvalLsmStore {
 
         const MAX_L1_ENTRIES: usize = 65_536;
         const MAX_L1_BYTES: usize = 32 * 1024 * 1024;
+        const LONG_KEY_BYTES: usize = 64 * 1024;
+        const MAX_L1_LONG_KEY_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
         struct SstCursor {
             next_block: usize,
@@ -3542,6 +3559,7 @@ impl EvalLsmStore {
         let mut next_id = first_id;
         let mut out_batch: BTreeMap<String, LsmEntry> = BTreeMap::new();
         let mut out_bytes = 0usize;
+        let mut out_long_key_bytes = 0usize;
         let mut last_emitted_key: Option<String> = None;
         let score_prefix = EvalLsmStore::composite_key(LsmNamespace::Score, "");
         let checkpoint_prefix = EvalLsmStore::composite_key(LsmNamespace::Checkpoint, "");
@@ -3590,6 +3608,24 @@ impl EvalLsmStore {
                 {
                     continue; // Purge non-score/non-checkpoint tombstones when no older layers exist
                 }
+                if k.len() > LONG_KEY_BYTES
+                    && !out_batch.is_empty()
+                    && out_long_key_bytes
+                        .saturating_add(k.len())
+                        .saturating_mul(4)
+                        > MAX_L1_LONG_KEY_INDEX_BYTES
+                {
+                    let id = next_id;
+                    next_id += 1;
+                    let meta = write_sst(out_dir, id, 1, &out_batch, kr_ref)?;
+                    new_local_ssts.push(meta);
+                    out_batch.clear();
+                    out_bytes = 0;
+                    out_long_key_bytes = 0;
+                }
+                if k.len() > LONG_KEY_BYTES {
+                    out_long_key_bytes = out_long_key_bytes.saturating_add(k.len());
+                }
                 out_bytes += k.len() + entry.payload.len() + 16;
                 out_batch.insert(k, entry);
                 if out_batch.len() >= MAX_L1_ENTRIES || out_bytes >= MAX_L1_BYTES {
@@ -3599,6 +3635,7 @@ impl EvalLsmStore {
                     new_local_ssts.push(meta);
                     out_batch.clear();
                     out_bytes = 0;
+                    out_long_key_bytes = 0;
                 }
             }
             if !out_batch.is_empty() {
@@ -9020,6 +9057,129 @@ const SST_BLOCK_ENTRIES: usize = 64;
 /// occupy their own blocks for O(1) point seeks and O(N) paged snapshot scans.
 const SST_BLOCK_MAX_RAW_BYTES: usize = 256 * 1024;
 
+fn encode_entries_raw<'a>(
+    entries: impl ExactSizeIterator<Item = (&'a str, &'a LsmEntry)>,
+) -> Vec<u8> {
+    let mut raw_blk = Vec::new();
+    varint::encode_u64(entries.len() as u64, &mut raw_blk);
+    for (k, e) in entries {
+        varint::encode_u64(k.len() as u64, &mut raw_blk);
+        raw_blk.extend_from_slice(k.as_bytes());
+        raw_blk.extend_from_slice(&e.version_ns.to_le_bytes());
+        raw_blk.push(if e.deleted { 1 } else { 0 });
+        varint::encode_u64(e.payload.len() as u64, &mut raw_blk);
+        raw_blk.extend_from_slice(&e.payload);
+    }
+    raw_blk
+}
+
+fn memory_raw_block(mem: &MemoryRecord) -> (usize, Vec<u8>) {
+    let key = EvalLsmStore::composite_key(LsmNamespace::Memory, &mem.memory_id);
+    let entry = LsmEntry {
+        version_ns: mem.recorded_ns,
+        deleted: false,
+        payload: mem.encode_bin(),
+    };
+    let raw_blk = encode_entries_raw(std::iter::once((key.as_str(), &entry)));
+    (key.len(), raw_blk)
+}
+
+/// Returns the uncompressed SST single-entry block size for `mem`.
+pub(crate) fn memory_raw_block_len(mem: &MemoryRecord) -> usize {
+    memory_raw_block(mem).1.len()
+}
+
+/// Computes `(json_raw_bytes, json_lz4_bytes)` for a memory content blob encoded as a JSON string.
+pub(crate) fn memory_content_json_sizes(text: &str) -> (usize, usize) {
+    let mut json_str = String::with_capacity(text.len().saturating_add(2));
+    crate::codec::json::write_escaped_str(text, &mut json_str);
+    let raw = json_str.len();
+    let lz4_len = lz4::compress(json_str.as_bytes()).len();
+    (raw, lz4_len)
+}
+
+/// Checks whether a newly ingested memory record fits within the Eval LSM SST block and index caps.
+///
+/// When `content` is `Some((content_raw, content_lz4))`, `mem` carries an empty `content` string
+/// and `content` holds the precomputed JSON-string raw and LZ4 sizes of its deferred content blob.
+pub(crate) fn check_new_memory_fits(
+    mem: &MemoryRecord,
+    content: Option<(usize, usize)>,
+) -> Result<()> {
+    let limit = MAX_NEW_MEMORY_BLOCK_BYTES;
+    let (key_len, raw_blk) = memory_raw_block(mem);
+    if key_len.saturating_mul(4).saturating_add(64 * 1024) > limit {
+        return Err(DbError::PayloadTooLarge(format!(
+            "memory_id length ({key_len} bytes) exceeds maximum SST index budget ({limit} bytes)"
+        )));
+    }
+    let raw_size = match content {
+        Some((content_raw, _)) => raw_blk.len().saturating_add(content_raw),
+        None => raw_blk.len(),
+    };
+    if raw_size > MAX_SST_BLOCK_RAW_BYTES {
+        return Err(DbError::PayloadTooLarge(format!(
+            "memory record raw size ({raw_size} bytes) exceeds maximum SST block size ({MAX_SST_BLOCK_RAW_BYTES} bytes)"
+        )));
+    }
+    if raw_size.saturating_add(5) > limit {
+        let lz4_size = match content {
+            Some((_, content_lz4)) => lz4::compress(&raw_blk).len().saturating_add(content_lz4),
+            None => lz4::compress(&raw_blk).len(),
+        };
+        if lz4_size > limit {
+            return Err(DbError::PayloadTooLarge(format!(
+                "memory record compressed size ({lz4_size} bytes) exceeds maximum SST block limit ({limit} bytes)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Applies superseding metadata updates to `old` in place and validates its resulting size only
+/// when `check_size` is true and `old` already fitted before superseding.
+pub(crate) fn check_superseded_memory_fits(
+    old: &mut MemoryRecord,
+    new_valid_until_ns: u64,
+    new_memory_id: &str,
+    new_recorded_ns: u64,
+    check_size: bool,
+) -> Result<()> {
+    let prev_valid_until = old.valid_until_ns;
+    let prev_superseded_by = old.superseded_by.replace(new_memory_id.to_string());
+    let prev_recorded_ns = old.recorded_ns;
+    old.valid_until_ns = Some(new_valid_until_ns);
+    old.recorded_ns = new_recorded_ns;
+    if check_size && let Err(err) = check_new_memory_fits(old, None) {
+        let next_valid_until = old.valid_until_ns;
+        let next_superseded_by = std::mem::replace(&mut old.superseded_by, prev_superseded_by);
+        let next_recorded_ns = old.recorded_ns;
+        old.valid_until_ns = prev_valid_until;
+        old.recorded_ns = prev_recorded_ns;
+        let fitted_before = check_new_memory_fits(old, None).is_ok();
+        old.valid_until_ns = next_valid_until;
+        old.superseded_by = next_superseded_by;
+        old.recorded_ns = next_recorded_ns;
+        if fitted_before {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Some(meta_len)` if the `.tsst` file header at `path` declares an index larger than
+/// `MAX_SST_META_BYTES` (so remote object-store range readers would refuse it).
+pub(crate) fn sst_file_meta_len_over_remote_cap(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != TSST_MAGIC {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64;
+    (meta_len > MAX_SST_META_BYTES).then_some(meta_len)
+}
+
 fn decode_entries_raw(raw: &[u8]) -> Result<Vec<(String, LsmEntry)>> {
     let mut pos = 0;
     let n = varint::decode_u64(raw, &mut pos)? as usize;
@@ -9106,16 +9266,7 @@ fn write_sst(
         let blk_idx = blocks.len();
         let b_min = chunk.first().unwrap().0.clone();
         let b_max = chunk.last().unwrap().0.clone();
-        let mut raw_blk = Vec::new();
-        varint::encode_u64(chunk.len() as u64, &mut raw_blk);
-        for (k, e) in chunk {
-            varint::encode_u64(k.len() as u64, &mut raw_blk);
-            raw_blk.extend_from_slice(k.as_bytes());
-            raw_blk.extend_from_slice(&e.version_ns.to_le_bytes());
-            raw_blk.push(if e.deleted { 1 } else { 0 });
-            varint::encode_u64(e.payload.len() as u64, &mut raw_blk);
-            raw_blk.extend_from_slice(&e.payload);
-        }
+        let raw_blk = encode_entries_raw(chunk.iter().map(|(k, e)| (k.as_str(), *e)));
         let comp = lz4::compress(&raw_blk);
         let stored = if let Some(kr) = active_kr {
             let aad = format!("tsst:{id}:blk:{blk_idx}");
@@ -9328,7 +9479,6 @@ fn parse_sst_meta_slice(
     let bloom = BloomFilter::decode(&m[pos..bloom_end])?;
     pos = bloom_end;
 
-    const MAX_SST_BLOCK_BYTES: u32 = 64 * 1024 * 1024;
     let max_data_end = file_size_bytes.saturating_sub(4);
     let mut blocks = Vec::new();
     if pos < m.len() && m[pos] == 0xB2 {
@@ -9497,16 +9647,19 @@ fn read_sst_meta(
         return Err(DbError::Corruption(format!("CRC32C mismatch in {:?}", path)));
     }
     let meta_len_u64 = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
-    if meta_len_u64 > MAX_SST_META_BYTES {
+    let meta_end_u64 = 8u64.saturating_add(meta_len_u64);
+    let meta_past_end = meta_end_u64.saturating_add(4) > data.len() as u64;
+    if meta_len_u64 > MAX_SST_META_BYTES && meta_past_end {
         return Err(DbError::Corruption(format!(
             "invalid .tsst meta_len {meta_len_u64} exceeds MAX_SST_META_BYTES ({MAX_SST_META_BYTES})"
         )));
     }
-    let meta_len = meta_len_u64 as usize;
+    let meta_len = usize::try_from(meta_len_u64)
+        .map_err(|_| DbError::Corruption("meta_len overflow in .tsst".into()))?;
     let meta_end = 8usize
         .checked_add(meta_len)
         .ok_or_else(|| DbError::Corruption("meta_len overflow in .tsst".into()))?;
-    if meta_end.checked_add(4).is_none_or(|e| e > data.len()) {
+    if meta_past_end {
         return Err(DbError::Corruption("truncated meta in .tsst".into()));
     }
     let mut meta = parse_sst_meta_slice(
@@ -16434,6 +16587,235 @@ mod tests {
 
         drop(lsm);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seeded_base64_random(mut state: u64, len: usize) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let mut x = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            for _ in 0..10 {
+                if out.len() == len {
+                    break;
+                }
+                out.push(ALPHABET[(x & 63) as usize]);
+                x >>= 6;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn make_test_memory(memory_id: String, content: String, ts: u64) -> MemoryRecord {
+        MemoryRecord {
+            memory_id,
+            tier: crate::memory::MemoryTier::Semantic,
+            agent_name: "agent".into(),
+            user_id: "u1".into(),
+            conversation_id: "c1".into(),
+            content,
+            edges: Vec::new(),
+            confidence: 0.9,
+            salience: 0.8,
+            valid_from_ns: ts,
+            valid_until_ns: None,
+            recorded_ns: ts,
+            superseded_by: None,
+            source_trace_id: None,
+            source_span_id: None,
+            tags: Vec::new(),
+            attributes: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn oversized_memory_block_reopens() {
+        let big_content = seeded_base64_random(0x9E37_79B9_7F4A_7C15, 70 * 1024 * 1024);
+
+        // 1. Plaintext 70 MiB incompressible memory block flushes and reopens cleanly.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_oversized_mem_plain_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mem = make_test_memory("mem_big_plain".into(), big_content.clone(), 1_000);
+            let mut lsm = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+            drop(lsm);
+
+            let reopened = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            let got = reopened
+                .get_memory("mem_big_plain")
+                .unwrap()
+                .expect("plain oversized memory must reopen");
+            assert_eq!(got.content.len(), big_content.len());
+            assert_eq!(got.content, big_content);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Encrypted (KeyRing) 70 MiB incompressible memory block flushes and reopens cleanly.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_oversized_mem_tde_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let kr = KeyRing::new(1, [0x42; 32]);
+            let mem = make_test_memory("mem_big_tde".into(), big_content.clone(), 2_000);
+            let mut lsm = EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr.clone()))
+                .unwrap();
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+            drop(lsm);
+
+            let reopened =
+                EvalLsmStore::open_with_keyring(&dir, 4 * 1024 * 1024, Some(kr)).unwrap();
+            let got = reopened
+                .get_memory("mem_big_tde")
+                .unwrap()
+                .expect("encrypted oversized memory must reopen");
+            assert_eq!(got.content.len(), big_content.len());
+            assert_eq!(got.content, big_content);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. 17 MiB memory_id produces an SST index > 64 MiB: local reopen succeeds and
+        //    object-store upload skips it so it stays local.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_oversized_mem_id_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let long_id = "k".repeat(17 * 1024 * 1024);
+            let mem = make_test_memory(long_id.clone(), "small content".into(), 3_000);
+            let mut lsm = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+
+            let sst_paths: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tsst"))
+                .collect();
+            assert!(!sst_paths.is_empty());
+            assert!(
+                sst_paths
+                    .iter()
+                    .any(|p| sst_file_meta_len_over_remote_cap(p).is_some()),
+                "17 MiB memory_id SST index should exceed 64 MiB remote cap"
+            );
+            let store: Arc<dyn ObjectStore> =
+                Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+            let uploaded = lsm.upload_local_ssts_to_object_store(&store, "pref").unwrap();
+            assert!(
+                uploaded.is_empty(),
+                "SST with index > 64 MiB must be skipped during object-store upload"
+            );
+            drop(lsm);
+
+            let reopened = EvalLsmStore::open(&dir, 4 * 1024 * 1024).unwrap();
+            let got = reopened
+                .get_memory(&long_id)
+                .unwrap()
+                .expect("17 MiB id memory must reopen locally");
+            assert_eq!(got.memory_id.len(), long_id.len());
+            assert_eq!(got.content, "small content");
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn compaction_splits_long_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_compact_long_ids_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..4usize {
+            let mut id = format!("id_{i}_");
+            id.push_str(&"x".repeat(15 * 1024 * 1024 - id.len()));
+            let mem = make_test_memory(id.clone(), format!("payload_{i}"), 10_000 + i as u64);
+            lsm.put_memory(&mem).unwrap();
+            lsm.flush().unwrap();
+            ids.push(id);
+        }
+        lsm.compact_all().unwrap();
+
+        let sst_paths: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tsst"))
+            .collect();
+        assert!(
+            sst_paths.len() >= 4,
+            "compaction must split 4 x 15 MiB keys across separate SSTs, got {}",
+            sst_paths.len()
+        );
+        for p in &sst_paths {
+            assert!(
+                sst_file_meta_len_over_remote_cap(p).is_none(),
+                "compacted SST {:?} index must stay below 64 MiB",
+                p
+            );
+        }
+        drop(lsm);
+
+        let reopened = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let got = reopened
+                .get_memory(id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing compacted memory {i}"));
+            assert_eq!(got.content, format!("payload_{i}"));
+        }
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_new_memory_fits_accounts_for_lz4_frame_header() {
+        let limit = MAX_NEW_MEMORY_BLOCK_BYTES;
+        let base = make_test_memory("mem_hdr_edge".into(), String::new(), 1_000);
+        let empty_raw_len = memory_raw_block_len(&base);
+        // Aim for raw_size == limit - 2 (in (limit - 5, limit]): incompressible payload + 5-byte
+        // LZ4 frame header exceeds `limit`, so `check_new_memory_fits` must refuse it.
+        let target_content_len = limit.saturating_sub(empty_raw_len).saturating_sub(4);
+        let mut mem = make_test_memory(
+            "mem_hdr_edge".into(),
+            seeded_base64_random(0x55AA_33CC_77EE_1199, target_content_len),
+            1_000,
+        );
+        let actual_raw = memory_raw_block_len(&mem);
+        // Fine-tune content length so actual_raw lands squarely in (limit - 5, limit].
+        if actual_raw > limit {
+            mem.content.truncate(mem.content.len() - (actual_raw - (limit - 2)));
+        } else if actual_raw <= limit - 5 {
+            let extra = (limit - 2) - actual_raw;
+            mem.content
+                .push_str(&seeded_base64_random(0x1357_9BDF_2468_ACE0, extra));
+        }
+        let tuned_raw = memory_raw_block_len(&mem);
+        assert!(
+            tuned_raw > limit - 5 && tuned_raw <= limit,
+            "expected tuned_raw in (limit - 5, limit], got {tuned_raw} vs limit {limit}"
+        );
+        let err = check_new_memory_fits(&mem, None)
+            .expect_err("incompressible memory in (limit - 5, limit] must fail due to 5-byte LZ4 frame header");
+        assert!(matches!(err, DbError::PayloadTooLarge(_)), "got {err:?}");
     }
 }
 

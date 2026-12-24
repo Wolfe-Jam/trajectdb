@@ -1358,37 +1358,50 @@ fn test_admin_delete_by_filter_replicates_and_survives_follower_snapshot_catchup
             Duration::from_secs(5),
         )
         .expect("insert pre-snapshot span");
-    let pre_deadline = Instant::now() + Duration::from_secs(5);
-    while nodes[leader_idx].shard_status(0).unwrap().last_applied < pre_snap.index {
-        assert!(Instant::now() < pre_deadline, "leader did not apply pre_snap");
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != f2_idx).collect();
+    let pre_deadline = Instant::now() + Duration::from_secs(10);
+    while !active_indices.iter().all(|&i| {
+        nodes[i]
+            .shard_status(0)
+            .is_ok_and(|st| st.last_applied >= pre_snap.index)
+    }) {
+        assert!(Instant::now() < pre_deadline, "active replicas did not apply pre_snap");
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let snap_idx = nodes[leader_idx]
-        .force_compact_snapshot(0)
-        .expect("compact leader snapshot");
+    let mut snap_idx = u64::MAX;
+    for &i in &active_indices {
+        let sidx = nodes[i]
+            .force_compact_snapshot(0)
+            .expect("compact active replica snapshot");
+        snap_idx = snap_idx.min(sidx);
+    }
     assert!(
         snap_idx >= del_receipt.index,
         "snapshot index {snap_idx} should cover delete index {}",
         del_receipt.index
     );
 
-    // Unpartition f2 and wait for it to install the snapshot and reach the leader's index.
+    // Wait for any pre-compaction AppendEntries to f2 to clear, then unpartition f2 and wait for
+    // it to install the snapshot and reach the leader's index.
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[f2_idx],
+        Duration::from_secs(10),
+    );
     nodes[f2_idx].set_partitioned(false);
-    let catchup_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let st = nodes[f2_idx].shard_status(0).unwrap();
-        if st.last_applied >= pre_snap.index && st.snapshot_index >= snap_idx {
-            break;
-        }
-        assert!(
-            Instant::now() < catchup_deadline,
-            "f2 did not catch up via snapshot (last_applied={}, snapshot_index={}, expected snap>={snap_idx})",
-            st.last_applied,
-            st.snapshot_index
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[f2_idx],
+        snap_idx,
+        pre_snap.index,
+        Duration::from_secs(15),
+        "f2 to catch up via snapshot",
+    );
 
     for (i, db) in dbs.iter().enumerate() {
         assert!(!db.is_multi_raft_apply_halted(), "replica {i} halted");
