@@ -7217,6 +7217,60 @@ fn is_recorded_migration_statement_error(
         )
 }
 
+/// `true` when `command` is a committed migration record or rollback HTTP write
+/// (`/api/v1/admin/migrations/record` or `/api/v1/admin/migrations/rollback`).
+///
+/// Fast-paths away non-migration entries with a byte scan before decoding the log entry; a decode
+/// error returns `false` so `apply_single_entry` still halts on it as before.
+fn is_migration_entry(command: &[u8]) -> bool {
+    const MIGRATION_PATH_PREFIX: &[u8] = b"/api/v1/admin/migrations/";
+    if !command
+        .windows(MIGRATION_PATH_PREFIX.len())
+        .any(|w| w == MIGRATION_PATH_PREFIX)
+    {
+        return false;
+    }
+    matches!(
+        MultiRaftCmd::decode_log_entry(command),
+        Ok((MultiRaftCmd::ApplyLocalHttpWrite { path, .. }, _))
+            if matches!(
+                path.trim_end_matches('/'),
+                "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+            )
+    )
+}
+
+/// `true` when [`ShardRaftGroup::apply_committed_pass`] must end its current pass right after
+/// this entry so `applied_index.state` is persisted before any later entry in the log runs.
+fn ends_apply_pass(command: &[u8]) -> bool {
+    is_migration_entry(command)
+}
+
+#[cfg(test)]
+type BeforeApplyEntryHook = Box<dyn FnMut(u64, &std::path::Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_APPLY_ENTRY_HOOK: std::cell::RefCell<Option<BeforeApplyEntryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_before_apply_entry_hook<R>(
+    hook: impl FnMut(u64, &std::path::Path) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<BeforeApplyEntryHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEFORE_APPLY_ENTRY_HOOK.with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = BEFORE_APPLY_ENTRY_HOOK.with(|h| h.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
 /// `true` when an Iceberg REST `DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}` reply at
 /// HTTP 501 reports an unsupported remote-location purge (`UnsupportedOperationException`) tagged
 /// `deterministic_client`. That outcome depends solely on the replicated catalog state (remote
@@ -11443,6 +11497,15 @@ impl ShardRaftGroup {
         }
     }
 
+    #[cfg(test)]
+    fn fire_before_apply_entry_hook(&self, entry_index: u64) {
+        BEFORE_APPLY_ENTRY_HOOK.with(|hook| {
+            if let Some(ref mut cb) = *hook.borrow_mut() {
+                cb(entry_index, &self.persist_dir);
+            }
+        });
+    }
+
     /// Apply all committed Raft log entries `(persisted_applied_index + 1 ..= commit_index)`
     /// in exact log index order to the local `TrajectDb`.
     ///
@@ -11456,12 +11519,23 @@ impl ShardRaftGroup {
     ///   position within multi-action `ALTER TABLE`) so branch-dependent early returns never shift
     ///   ordinals across crash-recovery replay.
     pub fn apply_committed(&self) -> Result<usize> {
+        let mut total_spans_applied = 0usize;
+        loop {
+            let (applied, cut) = self.apply_committed_pass()?;
+            total_spans_applied += applied;
+            if !cut {
+                return Ok(total_spans_applied);
+            }
+        }
+    }
+
+    fn apply_committed_pass(&self) -> Result<(usize, bool)> {
         let apply_guard = self
             .apply_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        let (entries, cur_term, leader_id, locally_proposed) = {
+        let (mut entries, cur_term, leader_id, locally_proposed) = {
             let rt = self
                 .runtime
                 .lock()
@@ -11491,8 +11565,23 @@ impl ShardRaftGroup {
 
         if entries.is_empty() {
             self.note_caught_up_if_current();
-            return Ok(0);
+            return Ok((0, false));
         }
+
+        // End the pass right behind the first entry that requires `applied_index.state` persisted
+        // before any later entry runs. Cutting before `apply_results.begin_pass` ensures the next
+        // pass hashes its own entries instead of treating them as a rerun.
+        let cut = {
+            let _supported_levels = self.supported_apply_level_scope();
+            if let Some(pos) = entries.iter().position(|e| ends_apply_pass(&e.command))
+                && pos + 1 < entries.len()
+            {
+                entries.truncate(pos + 1);
+                true
+            } else {
+                false
+            }
+        };
 
         // The apply results check does not hash an entry that an earlier pass may already have
         // applied (a retried pass after a halt or a failed watermark write): applying it again
@@ -11524,6 +11613,8 @@ impl ShardRaftGroup {
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
         for entry in &entries {
+            #[cfg(test)]
+            self.fire_before_apply_entry_hook(entry.index);
             let is_locally_proposed = locally_proposed.contains(&(entry.index, entry.term));
             match self.apply_single_entry(entry, is_locally_proposed) {
                 Ok(outcome) => {
@@ -11867,7 +11958,7 @@ impl ShardRaftGroup {
             self.spawn_background_compaction();
         }
 
-        Ok(total_spans_applied)
+        Ok((total_spans_applied, cut))
     }
 
     /// Start a background snapshot compaction unless one is already running.
@@ -54208,6 +54299,247 @@ mod tests {
         drop(reopened);
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn run_failed_migration_then_later_write_replay_test(
+        tag: &str,
+        version: &str,
+        migration_body: &[u8],
+    ) {
+        use std::sync::Mutex;
+
+        let mut follower_peers = HashMap::new();
+        follower_peers.insert(1u64, "127.0.0.1:19966".to_string());
+
+        for apply_level in [1u32, 2u32, 3u32] {
+            let dir = temp_dir(&format!("{tag}_l{apply_level}"));
+            let db_dir = dir.join("follower_db");
+            let raft_dir = dir.join("follower_raft");
+
+            let open_db = || Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let open_raft = |db: Arc<TrajectDb>| {
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    follower_peers.clone(),
+                    &raft_dir,
+                    db,
+                ))
+                .unwrap()
+            };
+
+            let follower_db = open_db();
+            follower_db
+                .query("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+                .unwrap();
+            follower_db
+                .query("CREATE TABLE u (id INT PRIMARY KEY, v INT)")
+                .unwrap();
+            follower_db.query("INSERT INTO t VALUES (1, 1)").unwrap();
+
+            let cmds = [
+                det_migration_admin_write("/api/v1/admin/migrations/record", migration_body),
+                det_migration_admin_write(
+                    "/api/v1/query",
+                    br#"{"query":"INSERT INTO t VALUES (3, 3)"}"#,
+                ),
+            ];
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: cmds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cmd)| RaftLogEntry {
+                        index: i as u64 + 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(apply_level),
+                    })
+                    .collect(),
+                leader_commit: cmds.len() as u64,
+            };
+            let last_entry_index = cmds.len() as u64;
+
+            let recorded_before_last: Arc<Mutex<Option<Option<Vec<u8>>>>> =
+                Arc::new(Mutex::new(None));
+            let recorded_clone = Arc::clone(&recorded_before_last);
+
+            let follower = open_raft(follower_db.clone());
+            let watermark = follower.persist_dir.join("applied_index.state");
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level {apply_level}");
+            with_before_apply_entry_hook(
+                move |idx, persist_dir| {
+                    if idx == last_entry_index {
+                        let on_disk = fs::read(persist_dir.join("applied_index.state")).ok();
+                        *recorded_clone.lock().unwrap() = Some(on_disk);
+                    }
+                },
+                || follower.apply_committed().unwrap(),
+            );
+            assert_eq!(follower.last_applied_index(), last_entry_index);
+            assert!(!follower_db.is_multi_raft_apply_halted());
+            assert!(
+                follower_db
+                    .query("SELECT id, v FROM u")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "level {apply_level}: initial failed migration must leave u empty"
+            );
+            assert!(
+                follower_db
+                    .migrations()
+                    .get_applied(version)
+                    .unwrap()
+                    .is_none(),
+                "level {apply_level}: initial failed migration must not be recorded"
+            );
+            assert_eq!(
+                follower_db
+                    .query("SELECT id, v FROM t ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Int(1)],
+                    vec![JsonValue::Int(3), JsonValue::Int(3)],
+                ],
+                "level {apply_level}: later write to t must apply"
+            );
+
+            drop(follower);
+            drop(follower_db);
+
+            // Simulate a crash after the last entry wrote to `t` but before its watermark save:
+            // restore `applied_index.state` to the exact on-disk value seen before the last entry.
+            let saved_before_last = recorded_before_last
+                .lock()
+                .unwrap()
+                .take()
+                .expect("hook must observe the last entry");
+            let persisted_before_last = saved_before_last
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("applied_index="))
+                        .and_then(|n| n.trim().parse::<u64>().ok())
+                });
+            assert_eq!(
+                persisted_before_last,
+                Some(1),
+                "level {apply_level}: applied_index.state must persist migration index 1 before the later write runs"
+            );
+            match saved_before_last {
+                Some(bytes) => fs::write(&watermark, bytes).unwrap(),
+                None => {
+                    let _ = fs::remove_file(&watermark);
+                }
+            }
+
+            let reopened_db = open_db();
+            let reopened = open_raft(reopened_db.clone());
+            let (resp, _) = reopened.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success, "level {apply_level}");
+            reopened
+                .apply_committed()
+                .expect("replay after crash before last entry must not halt");
+            assert_eq!(reopened.last_applied_index(), last_entry_index);
+            assert!(!reopened_db.is_multi_raft_apply_halted());
+
+            let u_rows = reopened_db.query("SELECT id, v FROM u ORDER BY id").unwrap().rows;
+            assert!(
+                u_rows.is_empty(),
+                "level {apply_level}: u must stay empty after crash-rewind replay, got {u_rows:?}"
+            );
+            assert!(
+                reopened_db
+                    .migrations()
+                    .get_applied(version)
+                    .unwrap()
+                    .is_none(),
+                "level {apply_level}: failed migration must not be recorded on crash-rewind replay"
+            );
+            assert_eq!(
+                reopened_db
+                    .query("SELECT id, v FROM t ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Int(1)],
+                    vec![JsonValue::Int(3), JsonValue::Int(3)],
+                ],
+                "level {apply_level}: t must retain (1, 1) and (3, 3) after replay"
+            );
+
+            drop(reopened);
+            drop(reopened_db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn failed_migration_then_later_write() {
+        run_failed_migration_then_later_write_replay_test(
+            "failed_mig_later_write",
+            "mig_replay_pk_1",
+            br#"{"version":"mig_replay_pk_1","statements":["INSERT INTO t VALUES (1, 1)","INSERT INTO u VALUES (5, 5)"]}"#,
+        );
+    }
+
+    #[test]
+    fn failed_migration_with_transaction_then_later_write() {
+        run_failed_migration_then_later_write_replay_test(
+            "failed_mig_tx_later_write",
+            "mig_replay_pk_tx_1",
+            br#"{"version":"mig_replay_pk_tx_1","statements":["BEGIN","INSERT INTO t VALUES (1, 1)","COMMIT","INSERT INTO u VALUES (5, 5)"]}"#,
+        );
+    }
+
+    #[test]
+    fn is_migration_entry_and_ends_apply_pass_match_exact_migration_paths() {
+        for level in [1u32, 2u32, 3u32] {
+            for path in [
+                "/api/v1/admin/migrations/record",
+                "/api/v1/admin/migrations/record/",
+                "/api/v1/admin/migrations/rollback",
+                "/api/v1/admin/migrations/rollback/",
+            ] {
+                let bytes = det_migration_admin_write(path, br#"{"version":"v1"}"#)
+                    .to_log_bytes(level);
+                assert!(is_migration_entry(&bytes), "level {level} path {path}");
+                assert!(ends_apply_pass(&bytes), "level {level} path {path}");
+            }
+            for non_mig_path in [
+                "/api/v1/admin/migrations",
+                "/api/v1/admin/migrations/other",
+                "/api/v1/query",
+            ] {
+                let bytes = det_migration_admin_write(
+                    non_mig_path,
+                    br#"{"query":"SELECT '/api/v1/admin/migrations/record'"}"#,
+                )
+                .to_log_bytes(level);
+                assert!(
+                    !is_migration_entry(&bytes),
+                    "level {level} non-migration path {non_mig_path}"
+                );
+                assert!(
+                    !ends_apply_pass(&bytes),
+                    "level {level} non-migration path {non_mig_path}"
+                );
+            }
+        }
+        assert!(!is_migration_entry(b""));
+        assert!(!is_migration_entry(
+            b"not-json /api/v1/admin/migrations/record"
+        ));
+        assert!(!ends_apply_pass(
+            b"not-json /api/v1/admin/migrations/rollback"
+        ));
     }
 
     #[test]
