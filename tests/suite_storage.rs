@@ -16,6 +16,8 @@ mod custom_table_delete_rows_and_cleanup;
 mod custom_table_post_manifest_wal_reset;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
+#[path = "fulltext_tombstone_compaction.rs"]
+mod fulltext_tombstone_compaction;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
