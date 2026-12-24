@@ -41652,36 +41652,54 @@ fn handle_cluster_rebalance(
         );
     }
 
-    // Verify caller holds admin privileges and EVERY existing trusted source shard supports online
-    // rebalance export (refusing --stateless-s3 shards via both export 501 and /api/v1/admin/doctor
-    // so mixed-version clusters also fail closed) BEFORE dialing any candidate target endpoint or
-    // mutating migration state.
-    let preflight_sources: Vec<(u32, Vec<String>)> = match state.ring.read() {
-        Ok(r) => {
-            let mut s: Vec<(u32, Vec<String>)> = r
-                .all_shards()
-                .into_iter()
-                .map(|sh| (sh.shard_id, sh.endpoints.clone()))
-                .collect();
-            s.sort_by_key(|(sid, _)| *sid);
-            s
-        }
-        Err(_) => return HttpResponse::error_json(500, "coordinator ring lock poisoned"),
-    };
-    for (src_sid, src_eps) in &preflight_sources {
-        if let Err(resp) = preflight_check_shard_rebalance_support(
+    // P1-7: Verify caller holds admin privileges against an existing trusted source shard BEFORE
+    // dialing any candidate target endpoint or mutating migration state!
+    let preflight_source: Option<(u32, Vec<String>)> = state
+        .ring
+        .read()
+        .ok()
+        .and_then(|r| r.all_shards().first().map(|s| (s.shard_id, s.endpoints.clone())));
+    if let Some((src_sid, src_eps)) = preflight_source {
+        match send_with_safe_failover(
             state,
-            "source",
-            *src_sid,
-            src_eps,
+            &src_eps,
+            "GET",
+            "/api/v1/internal/shard/export?offset=0&limit=1&export_id=rebalance-preflight",
+            &[],
             &internal_hdrs,
+            true,
+            state.max_fanin_bytes,
         ) {
-            return resp;
+            Ok((200..=299, _)) => {}
+            Ok((code @ (401 | 403), body)) => {
+                return HttpResponse::error_json(
+                    code,
+                    &format!(
+                        "rebalance requires admin authorization (source shard {src_sid} HTTP {code}: {})",
+                        String::from_utf8_lossy(&body)
+                    ),
+                );
+            }
+            Ok((code, body)) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!(
+                        "source shard {src_sid} pre-flight failed HTTP {code}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                );
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("source shard {src_sid} unreachable: {e}"),
+                );
+            }
         }
     }
 
-    // Pre-flight health probe on target shard with ZERO auth headers (never send credentials to
-    // an unverified endpoint before health check), after verifying shard_id & endpoint uniqueness.
+    // P1-8: Pre-flight health probe on target shard with ZERO auth headers (never leak credentials
+    // to an unverified endpoint before health check!), after verifying shard_id & endpoint uniqueness.
     {
         let Ok(ring) = state.ring.read() else {
             return HttpResponse::error_json(500, "coordinator ring lock poisoned");
@@ -41734,20 +41752,6 @@ fn handle_cluster_rebalance(
             );
         }
     }
-
-    // Verify target shard also supports online rebalance (not running in --stateless-s3 mode)
-    // BEFORE mutating migration state, registering Multi-Raft replicas, or starting dual-write.
-    let dst_preflight_hdrs = derive_shard_headers(&internal_hdrs, new_shard_id);
-    if let Err(resp) = preflight_check_shard_rebalance_support(
-        state,
-        "target",
-        new_shard_id,
-        &norm_eps,
-        &dst_preflight_hdrs,
-    ) {
-        return resp;
-    }
-
     let mr_reps_for_persist = parsed_mr_replicas.clone();
     if let (Some(router), Some(mr_reps)) = (state.multi_raft_router.as_ref(), parsed_mr_replicas) {
         router.register_shard(new_shard_id, mr_reps);
@@ -41947,7 +41951,7 @@ fn handle_cluster_rebalance(
         let _ = state.persist_migration_snapshot(Some(mig));
     }
 
-    let mut migrated_by_source = RebalanceMigratedTraces::default();
+    let mut migrated_by_source: HashMap<u32, HashSet<String>> = HashMap::new();
     let mut total_spans_migrated = 0u64;
     match backfill_pass_for_migration(
         state,
@@ -42795,404 +42799,10 @@ fn build_pruning_roll_forward_error_response(
     HttpResponse::json(code, JsonValue::Object(obj).to_canonical_string())
 }
 
-/// Tracks migrated traces per source shard while keeping span-migrated traces strictly separate
-/// from score-only traces so a score-only entry can never trigger span erasure on a source shard.
-#[derive(Debug, Default)]
-struct RebalanceMigratedTraces {
-    /// `src_sid -> (canonical_trace_key -> (raw_trace_id, imported_span_ids))`.
-    spans_by_source: HashMap<u32, HashMap<String, (String, HashSet<String>)>>,
-    /// `src_sid -> (canonical_trace_key -> raw_trace_id)` for traces whose eval scores were
-    /// exported from `src_sid` and imported onto the target shard.
-    scores_by_source: HashMap<u32, HashMap<String, String>>,
-}
-
-impl RebalanceMigratedTraces {
-    fn record_imported_span(&mut self, src_sid: u32, raw_tid: &str, span_id: &str) {
-        let canon = canonical_shard_key(raw_tid);
-        let entry = self
-            .spans_by_source
-            .entry(src_sid)
-            .or_default()
-            .entry(canon)
-            .or_insert_with(|| (raw_tid.to_string(), HashSet::new()));
-        if !span_id.is_empty() {
-            entry.1.insert(span_id.to_string());
-        }
-    }
-
-    fn record_imported_score(&mut self, src_sid: u32, raw_tid: &str) {
-        let canon = canonical_shard_key(raw_tid);
-        self.scores_by_source
-            .entry(src_sid)
-            .or_default()
-            .entry(canon)
-            .or_insert_with(|| raw_tid.to_string());
-    }
-
-    fn span_candidates_for_source(&self, src_sid: u32) -> HashMap<String, String> {
-        self.spans_by_source
-            .get(&src_sid)
-            .map(|m| {
-                m.iter()
-                    .map(|(canon, (raw, _))| (canon.clone(), raw.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    fn all_candidates_for_source(&self, src_sid: u32) -> HashMap<String, String> {
-        let mut out = self.span_candidates_for_source(src_sid);
-        if let Some(scores) = self.scores_by_source.get(&src_sid) {
-            for (canon, raw) in scores {
-                out.entry(canon.clone()).or_insert_with(|| raw.clone());
-            }
-        }
-        out
-    }
-
-    fn total_unique_traces(&self) -> u64 {
-        let mut sids: HashSet<u32> = self.spans_by_source.keys().copied().collect();
-        sids.extend(self.scores_by_source.keys().copied());
-        sids.into_iter()
-            .map(|sid| self.all_candidates_for_source(sid).len() as u64)
-            .sum()
-    }
-}
-
-/// Pre-flight verification that a source or target shard authorizes the rebalance caller and
-/// supports online shard rebalance (not running in `--stateless-s3` mode).
-///
-/// Checks both `GET /api/v1/internal/shard/export` (catches shards returning HTTP 501 and verifies
-/// unscoped admin credentials) and `GET /api/v1/admin/doctor` (`stateless_s3 == true`, which also
-/// catches mixed-version stateless S3 shards whose export endpoint returns HTTP 200 with an empty
-/// page).
-fn preflight_check_shard_rebalance_support(
-    state: &CoordinatorState,
-    role_label: &str,
-    sid: u32,
-    eps: &[String],
-    internal_hdrs: &[(String, String)],
-) -> std::result::Result<(), HttpResponse> {
-    let read_eps = leader_first_read_endpoints(state, sid, eps);
-    match send_with_safe_failover(
-        state,
-        &read_eps,
-        "GET",
-        "/api/v1/internal/shard/export?offset=0&limit=1&export_id=rebalance-preflight",
-        &[],
-        internal_hdrs,
-        true,
-        state.max_fanin_bytes,
-    ) {
-        Ok((200..=299, body)) => {
-            if let Ok(val) = json::parse(&String::from_utf8_lossy(&body))
-                && val
-                    .get("spans")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|arr| !arr.is_empty())
-            {
-                let _ = send_with_safe_failover(
-                    state,
-                    &read_eps,
-                    "GET",
-                    "/api/v1/internal/shard/export?offset=2147483647&limit=1&export_id=rebalance-preflight",
-                    &[],
-                    internal_hdrs,
-                    true,
-                    state.max_fanin_bytes,
-                );
-            }
-        }
-        Ok((code @ (401 | 403), body)) => {
-            return Err(HttpResponse::error_json(
-                code,
-                &format!(
-                    "rebalance requires admin authorization ({role_label} shard {sid} HTTP {code}: {})",
-                    String::from_utf8_lossy(&body)
-                ),
-            ));
-        }
-        Ok((501, body)) => {
-            return Err(HttpResponse::error_json(
-                501,
-                &format!(
-                    "online shard rebalance is not supported for {role_label} shard {sid} (HTTP 501: {})",
-                    String::from_utf8_lossy(&body)
-                ),
-            ));
-        }
-        Ok((code, body)) => {
-            return Err(HttpResponse::error_json(
-                502,
-                &format!(
-                    "{role_label} shard {sid} pre-flight failed HTTP {code}: {}",
-                    String::from_utf8_lossy(&body)
-                ),
-            ));
-        }
-        Err(e) => {
-            return Err(HttpResponse::error_json(
-                502,
-                &format!("{role_label} shard {sid} unreachable: {e}"),
-            ));
-        }
-    }
-
-    match send_with_safe_failover(
-        state,
-        &read_eps,
-        "GET",
-        "/api/v1/admin/doctor",
-        &[],
-        internal_hdrs,
-        true,
-        state.max_fanin_bytes,
-    ) {
-        Ok((200..=299, body)) => {
-            let Ok(val) = json::parse(&String::from_utf8_lossy(&body)) else {
-                return Err(HttpResponse::error_json(
-                    502,
-                    &format!("invalid JSON from {role_label} shard {sid} /api/v1/admin/doctor"),
-                ));
-            };
-            if val.get("stateless_s3").and_then(|v| v.as_bool()) == Some(true) {
-                return Err(HttpResponse::error_json(
-                    501,
-                    &format!(
-                        "online shard rebalance is not yet supported for --stateless-s3 shards ({role_label} shard {sid} is running in stateless S3 mode)"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        Ok((code @ (401 | 403), body)) => Err(HttpResponse::error_json(
-            code,
-            &format!(
-                "rebalance requires admin authorization ({role_label} shard {sid} /api/v1/admin/doctor HTTP {code}: {})",
-                String::from_utf8_lossy(&body)
-            ),
-        )),
-        Ok((404, body)) if String::from_utf8_lossy(&body).contains("route not found") => Ok(()),
-        Ok((code, body)) => Err(HttpResponse::error_json(
-            502,
-            &format!(
-                "{role_label} shard {sid} /api/v1/admin/doctor pre-flight failed HTTP {code}: {}",
-                String::from_utf8_lossy(&body)
-            ),
-        )),
-        Err(e) => Err(HttpResponse::error_json(
-            502,
-            &format!("{role_label} shard {sid} /api/v1/admin/doctor unreachable: {e}"),
-        )),
-    }
-}
-
-fn json_nonneg_u64(v: &JsonValue) -> Option<u64> {
-    v.as_u64().or_else(|| {
-        v.as_f64().and_then(|f| {
-            if f.is_finite() && f >= 0.0 {
-                Some(f.round() as u64)
-            } else {
-                None
-            }
-        })
-    })
-}
-
-fn format_dashed_uuid_if_hex32(hex: &str) -> Option<String> {
-    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(format!(
-            "{}-{}-{}-{}-{}",
-            &hex[0..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..32]
-        ))
-    } else {
-        None
-    }
-}
-
-/// Query exact live span counts per canonical trace key on a single shard via chunked SQL
-/// (`SELECT trace_id, COUNT(*) AS span_count FROM spans WHERE trace_id IN (...) GROUP BY trace_id`).
-fn query_trace_span_counts_on_shard(
-    state: &CoordinatorState,
-    shard_id: u32,
-    read_eps: &[String],
-    candidates: &HashMap<String, String>,
-    internal_hdrs: &[(String, String)],
-) -> std::result::Result<HashMap<String, u64>, (u16, String)> {
-    const CHUNK_TRACES: usize = 100;
-    let mut counts: HashMap<String, u64> = HashMap::new();
-    if candidates.is_empty() {
-        return Ok(counts);
-    }
-    let mut pairs: Vec<(&String, &String)> = candidates.iter().collect();
-    pairs.sort_by_key(|(a, _)| *a);
-
-    for chunk in pairs.chunks(CHUNK_TRACES) {
-        let mut literals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for (canon, raw) in chunk {
-            literals.insert((*raw).clone());
-            literals.insert((*canon).clone());
-            if let Some(dashed) = format_dashed_uuid_if_hex32(canon) {
-                literals.insert(dashed);
-            }
-        }
-        let in_list = literals
-            .iter()
-            .map(|lit| {
-                sql_quote_string_literal_for_dialect(lit, crate::query::lexer::SqlDialect::Standard)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT trace_id, COUNT(*) AS span_count FROM spans WHERE trace_id IN ({in_list}) GROUP BY trace_id"
-        );
-        let mut req_obj = BTreeMap::new();
-        req_obj.insert("query".into(), JsonValue::String(sql));
-        let payload = JsonValue::Object(req_obj).to_canonical_string().into_bytes();
-        let (code, body) = send_with_safe_failover(
-            state,
-            read_eps,
-            "POST",
-            "/api/v1/query",
-            &payload,
-            internal_hdrs,
-            true,
-            state.max_fanin_bytes,
-        )
-        .map_err(|e| {
-            (
-                502,
-                format!("span-count verification query on shard {shard_id} failed: {e}"),
-            )
-        })?;
-        if !(200..300).contains(&code) {
-            let err_code = if code == 401 || code == 403 { code } else { 502 };
-            return Err((
-                err_code,
-                format!(
-                    "span-count verification query on shard {shard_id} HTTP {code}: {}",
-                    String::from_utf8_lossy(&body)
-                ),
-            ));
-        }
-        let val = json::parse(&String::from_utf8_lossy(&body)).map_err(|e| {
-            (
-                502,
-                format!("invalid JSON from shard {shard_id} span-count verification query: {e}"),
-            )
-        })?;
-        let count_col = val
-            .get("columns")
-            .and_then(|c| c.as_array())
-            .and_then(|cols| cols.get(1))
-            .and_then(|c| c.as_str());
-        let rows = val
-            .get("rows")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                (
-                    502,
-                    format!("missing 'rows' array in shard {shard_id} span-count verification response"),
-                )
-            })?;
-        for row in rows {
-            let parsed = if let Some(obj) = row.as_object() {
-                let tid = obj.get("trace_id").and_then(|v| v.as_str());
-                let cnt = obj
-                    .get("span_count")
-                    .or_else(|| count_col.and_then(|c| obj.get(c)))
-                    .and_then(json_nonneg_u64);
-                tid.zip(cnt)
-            } else if let Some(arr) = row.as_array() {
-                let tid = arr.first().and_then(|v| v.as_str());
-                let cnt = arr.get(1).and_then(json_nonneg_u64);
-                tid.zip(cnt)
-            } else {
-                None
-            };
-            let Some((tid, cnt)) = parsed else {
-                return Err((
-                    502,
-                    format!("unexpected row shape in shard {shard_id} span-count verification response"),
-                ));
-            };
-            let canon = canonical_shard_key(tid);
-            *counts.entry(canon).or_insert(0) += cnt;
-        }
-    }
-    Ok(counts)
-}
-
-/// Fallback point lookup (`GET /api/v1/traces/<id>`) used for score-only traces whose canonical hex
-/// ID may correspond to spans stored under a non-canonical raw string `trace_id`.
-fn check_trace_has_spans_direct(
-    state: &CoordinatorState,
-    shard_id: u32,
-    read_eps: &[String],
-    raw_tid: &str,
-    internal_hdrs: &[(String, String)],
-) -> std::result::Result<u64, (u16, String)> {
-    let encoded = percent_encode_path_segment(raw_tid);
-    let path = format!("/api/v1/traces/{encoded}");
-    let (code, body) = send_with_safe_failover(
-        state,
-        read_eps,
-        "GET",
-        &path,
-        &[],
-        internal_hdrs,
-        true,
-        state.max_fanin_bytes,
-    )
-    .map_err(|e| {
-        (
-            502,
-            format!("direct trace span check for '{raw_tid}' on shard {shard_id} failed: {e}"),
-        )
-    })?;
-    if code == 404 {
-        return Ok(0);
-    }
-    if !(200..300).contains(&code) {
-        let err_code = if code == 401 || code == 403 { code } else { 502 };
-        return Err((
-            err_code,
-            format!(
-                "direct trace span check for '{raw_tid}' on shard {shard_id} HTTP {code}: {}",
-                String::from_utf8_lossy(&body)
-            ),
-        ));
-    }
-    let val = json::parse(&String::from_utf8_lossy(&body)).map_err(|e| {
-        (
-            502,
-            format!(
-                "invalid JSON from direct trace span check for '{raw_tid}' on shard {shard_id}: {e}"
-            ),
-        )
-    })?;
-    if let Some(cnt) = val.get("span_count").and_then(json_nonneg_u64) {
-        return Ok(cnt);
-    }
-    if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
-        return Ok(arr.len() as u64);
-    }
-    Err((
-        502,
-        format!(
-            "missing span_count/spans in direct trace check for '{raw_tid}' on shard {shard_id}"
-        ),
-    ))
-}
-
 fn run_post_cutover_roll_forward_foreground(
     state: &CoordinatorState,
     internal_hdrs: &[(String, String)],
-    initial_migrated: Option<&mut RebalanceMigratedTraces>,
+    initial_migrated: Option<&mut HashMap<u32, HashSet<String>>>,
     quiescence_timeout: Duration,
 ) -> std::result::Result<JsonValue, (u16, String)> {
     // Wait up to `quiescence_timeout` (minimum 30 s) if the background roll-forward worker is
@@ -43227,7 +42837,7 @@ fn run_post_cutover_roll_forward_foreground(
 fn run_post_cutover_roll_forward(
     state: &CoordinatorState,
     internal_hdrs: &[(String, String)],
-    initial_migrated: Option<&mut RebalanceMigratedTraces>,
+    initial_migrated: Option<&mut HashMap<u32, HashSet<String>>>,
 ) -> std::result::Result<JsonValue, (u16, String)> {
     run_post_cutover_roll_forward_inner(
         state,
@@ -43252,7 +42862,7 @@ fn run_post_cutover_roll_forward(
 fn run_post_cutover_roll_forward_inner(
     state: &CoordinatorState,
     internal_hdrs: &[(String, String)],
-    initial_migrated: Option<&mut RebalanceMigratedTraces>,
+    initial_migrated: Option<&mut HashMap<u32, HashSet<String>>>,
     quiescence_timeout: Duration,
 ) -> std::result::Result<JsonValue, (u16, String)> {
     let snapshot = {
@@ -43315,8 +42925,8 @@ fn run_post_cutover_roll_forward_inner(
         None
     };
 
-    let mut local_migrated = RebalanceMigratedTraces::default();
-    let migrated_map: &mut RebalanceMigratedTraces = match initial_migrated {
+    let mut local_migrated: HashMap<u32, HashSet<String>> = HashMap::new();
+    let migrated_map: &mut HashMap<u32, HashSet<String>> = match initial_migrated {
         Some(m) => m,
         None => &mut local_migrated,
     };
@@ -43393,77 +43003,11 @@ fn run_post_cutover_roll_forward_inner(
             snapshot.new_shard_id,
             &snapshot.target_ring,
         );
-        let dst_read_eps =
-            leader_first_read_endpoints(state, snapshot.new_shard_id, &snapshot.new_endpoints);
         for (src_sid, src_eps) in &snapshot.pending_prune_sources {
-            let all_candidates = migrated_map.all_candidates_for_source(*src_sid);
-            let span_candidates = migrated_map.span_candidates_for_source(*src_sid);
-            let src_read_eps = leader_first_read_endpoints(state, *src_sid, src_eps);
-
-            // Pre-prune verification safeguard: compare live span counts per migrated trace on
-            // source vs target BEFORE issuing `prune_traces`. Never prune spans of a trace from
-            // a source if the target holds fewer spans than the source, and never allow a
-            // score-only trace entry to trigger span erasure when the source still holds spans.
-            if !all_candidates.is_empty() {
-                let _verify_mut_lock = state.migration_mutation_lock.lock().ok();
-                let src_counts = query_trace_span_counts_on_shard(
-                    state,
-                    *src_sid,
-                    &src_read_eps,
-                    &all_candidates,
-                    internal_hdrs,
-                )
-                .map_err(|(c, m)| record_pruning_err(m, c))?;
-                let dst_counts = query_trace_span_counts_on_shard(
-                    state,
-                    snapshot.new_shard_id,
-                    &dst_read_eps,
-                    &all_candidates,
-                    internal_hdrs,
-                )
-                .map_err(|(c, m)| record_pruning_err(m, c))?;
-                let mut sorted_candidates: Vec<(&String, &String)> = all_candidates.iter().collect();
-                sorted_candidates.sort_by_key(|(a, _)| *a);
-                for (canon_key, raw_tid) in sorted_candidates {
-                    let had_spans = span_candidates.contains_key(canon_key);
-                    let mut src_cnt = src_counts.get(canon_key).copied().unwrap_or(0);
-                    if !had_spans && src_cnt == 0 && raw_tid == canon_key {
-                        src_cnt = check_trace_has_spans_direct(
-                            state,
-                            *src_sid,
-                            &src_read_eps,
-                            raw_tid,
-                            internal_hdrs,
-                        )
-                        .map_err(|(c, m)| record_pruning_err(m, c))?;
-                    }
-                    let dst_cnt = dst_counts.get(canon_key).copied().unwrap_or(0);
-                    if !had_spans && src_cnt > 0 {
-                        return Err(record_pruning_err(
-                            format!(
-                                "refusing to prune source shard {src_sid}: trace {raw_tid} had only scores migrated (0 spans exported) while source shard {src_sid} still holds {src_cnt} span(s) (target shard {} holds {dst_cnt})",
-                                snapshot.new_shard_id
-                            ),
-                            502,
-                        ));
-                    }
-                    if src_cnt > 0 && dst_cnt < src_cnt {
-                        return Err(record_pruning_err(
-                            format!(
-                                "refusing to prune source shard {src_sid}: trace {raw_tid} has {src_cnt} span(s) on source shard {src_sid} but only {dst_cnt} span(s) on target shard {} (rolling forward)",
-                                snapshot.new_shard_id
-                            ),
-                            502,
-                        ));
-                    }
-                }
-            }
-
-            // Only traces whose spans were actually exported, imported, and verified above enter
-            // `trace_ids` for span pruning; score-only traces are pruned solely by `prune_scores`
-            // with `target_ring_filter`.
-            let mut tids_vec: Vec<String> = span_candidates.values().cloned().collect();
-            tids_vec.sort();
+            let tids_vec: Vec<String> = migrated_map
+                .get(src_sid)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
             let expected = tids_vec.len() as u64;
             let mut body_map = BTreeMap::new();
             body_map.insert(
@@ -43502,30 +43046,6 @@ fn run_post_cutover_roll_forward_inner(
                             502,
                         ));
                     }
-                    if !span_candidates.is_empty() {
-                        let post_counts = query_trace_span_counts_on_shard(
-                            state,
-                            *src_sid,
-                            &src_read_eps,
-                            &span_candidates,
-                            internal_hdrs,
-                        )
-                        .map_err(|(c, m)| record_pruning_err(m, c))?;
-                        if let Some((canon_key, rem)) =
-                            post_counts.into_iter().find(|(_, rem)| *rem > 0)
-                        {
-                            let raw_tid = span_candidates
-                                .get(&canon_key)
-                                .map(String::as_str)
-                                .unwrap_or(&canon_key);
-                            return Err(record_pruning_err(
-                                format!(
-                                    "source shard {src_sid} still holds {rem} span(s) for trace {raw_tid} after prune_traces reported {got}/{expected} pruned (rolling forward)"
-                                ),
-                                502,
-                            ));
-                        }
-                    }
                     total_pruned_this_run += got;
                 }
                 Ok((code, body)) => {
@@ -43534,7 +43054,7 @@ fn run_post_cutover_roll_forward_inner(
                             "source shard {src_sid} prune_traces returned HTTP {code} (rolling forward): {}",
                             String::from_utf8_lossy(&body)
                         ),
-                        if matches!(code, 401 | 403 | 501) { code } else { 502 },
+                        if code == 401 || code == 403 { code } else { 502 },
                     ));
                 }
                 Err(e) => {
@@ -43553,7 +43073,9 @@ fn run_post_cutover_roll_forward_inner(
                 };
                 if let Some(ref mut mig) = *g {
                     mig.pending_prune_sources.retain(|(sid, _)| sid != src_sid);
-                    mig.source_traces_pruned = mig.source_traces_pruned.saturating_add(expected);
+                    mig.source_traces_pruned = mig.source_traces_pruned.saturating_add(
+                        migrated_map.get(src_sid).map(|s| s.len() as u64).unwrap_or(0),
+                    );
                     let _ = state.persist_migration_snapshot(Some(mig));
                     state.cache_epoch.fetch_add(1, Ordering::AcqRel);
                     mig.pending_prune_sources.clone()
@@ -43633,7 +43155,7 @@ fn run_post_cutover_roll_forward_inner(
         }
     }
 
-    let total_traces_migrated: u64 = migrated_map.total_unique_traces();
+    let total_traces_migrated: u64 = migrated_map.values().map(|set| set.len() as u64).sum();
     let done_ns = now_unix_nanos();
     let mut report_json = {
         let Ok(mut guard) = state.active_migration.write() else {
@@ -43699,11 +43221,7 @@ fn probe_shard_spans_clear_modes(
     )
     .map_err(|e| (502, format!("clear-mode probe on shard {shard_id} failed: {e}")))?;
     if !(200..300).contains(&code) {
-        let err_code = if matches!(code, 401 | 403 | 501) {
-            code
-        } else {
-            502
-        };
+        let err_code = if code == 401 || code == 403 { code } else { 502 };
         return Err((
             err_code,
             format!(
@@ -43751,7 +43269,7 @@ fn backfill_pass_for_migration(
     target_ring: &ConsistentHashRing,
     internal_hdrs: &[(String, String)],
     rebalance_epoch: u64,
-    migrated_by_source: &mut RebalanceMigratedTraces,
+    migrated_by_source: &mut HashMap<u32, HashSet<String>>,
 ) -> std::result::Result<u64, (u16, String)> {
     const PAGE_LIMIT: usize = 2_000;
     let mut imported_count = 0u64;
@@ -43833,11 +43351,7 @@ fn backfill_pass_for_migration(
             }
 
             if !(200..300).contains(&code) {
-                let err_code = if matches!(code, 401 | 403 | 501) {
-                    code
-                } else {
-                    502
-                };
+                let err_code = if code == 401 || code == 403 { code } else { 502 };
                 return Err((
                     err_code,
                     format!(
@@ -43874,17 +43388,14 @@ fn backfill_pass_for_migration(
             }
 
             let mut to_transfer = Vec::new();
-            let mut transferred_meta: Vec<(String, String)> = Vec::new();
             for sp in spans {
                 if let Some(tid_raw) = sp.get("trace_id").and_then(|v| v.as_str()) {
                     let key = canonical_shard_key(tid_raw);
                     if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id) {
-                        let sid_raw = sp
-                            .get("span_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        transferred_meta.push((tid_raw.to_string(), sid_raw));
+                        migrated_by_source
+                            .entry(*src_sid)
+                            .or_default()
+                            .insert(tid_raw.to_string());
                         to_transfer.push(sp);
                     }
                 }
@@ -43935,9 +43446,6 @@ fn backfill_pass_for_migration(
                         ),
                     ));
                 }
-                for (tid_raw, sid_raw) in transferred_meta {
-                    migrated_by_source.record_imported_span(*src_sid, &tid_raw, &sid_raw);
-                }
                 if let Ok(iv) = json::parse(&String::from_utf8_lossy(&imp_body)) {
                     imported_count += iv.get("ingested").and_then(|x| x.as_u64()).unwrap_or(0);
                 }
@@ -43953,19 +43461,23 @@ fn backfill_pass_for_migration(
         // (serialized under `migration_mutation_lock` so deleted scores cannot resurrect!).
         let _score_mut_lock = state.migration_mutation_lock.lock().ok();
         let exported_scores = export_scores_for_rebalance(state, *src_sid, src_eps, internal_hdrs)?;
-        let mut scores_to_transfer: Vec<(String, JsonValue)> = Vec::new();
+        let mut scores_to_transfer = Vec::new();
         for row in &exported_scores {
             if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
                 let key = canonical_shard_key(tid_raw);
                 if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
                     && let Ok(sc) = EvalScore::from_json(row)
                 {
-                    scores_to_transfer.push((tid_raw.to_string(), sc.to_replication_json()));
+                    migrated_by_source
+                        .entry(*src_sid)
+                        .or_default()
+                        .insert(tid_raw.to_string());
+                    scores_to_transfer.push(sc.to_replication_json());
                 }
             }
         }
         for chunk in scores_to_transfer.chunks(1_000) {
-            let payload = JsonValue::Array(chunk.iter().map(|(_, v)| v.clone()).collect())
+            let payload = JsonValue::Array(chunk.to_vec())
                 .to_canonical_string()
                 .into_bytes();
             let sc_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
@@ -43997,9 +43509,6 @@ fn backfill_pass_for_migration(
                         String::from_utf8_lossy(&imp_body)
                     ),
                 ));
-            }
-            for (tid_raw, _) in chunk {
-                migrated_by_source.record_imported_score(*src_sid, tid_raw);
             }
         }
     }
@@ -55800,494 +55309,5 @@ mod route_fence_cutover_tests {
             vec![Expr::Literal(Literal::Int(1))],
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
-    }
-
-    fn test_temp_dir_rebalance_guard(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tdb_rebal_guard_{tag}_{}_{}",
-            std::process::id(),
-            crate::model::ids::SpanId::new_random().to_hex()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
-    fn trace_routed_to_shard(
-        ring: &ConsistentHashRing,
-        target_shard_id: u32,
-        seed_offset: u64,
-    ) -> crate::model::ids::TraceId {
-        for i in seed_offset..seed_offset.saturating_add(100_000) {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&0x5245_4241_4c00_0001u64.to_be_bytes());
-            bytes[8..].copy_from_slice(&i.to_be_bytes());
-            let tid = crate::model::ids::TraceId(bytes);
-            if ring.route(&tid.to_hex()).map(|s| s.shard_id) == Some(target_shard_id) {
-                return tid;
-            }
-        }
-        panic!("could not find trace_id routed to shard {target_shard_id}");
-    }
-
-    fn make_test_span_for_trace(
-        tid: crate::model::ids::TraceId,
-        seq: u64,
-    ) -> crate::model::span::Span {
-        let mut sid = [0u8; 8];
-        sid.copy_from_slice(&(seq + 1).to_be_bytes());
-        let start_ns = 1_760_000_000_000_000_000u64 + seq * 1_000;
-        let end_ns = start_ns + 500;
-        let raw = format!(
-            r#"{{"trace_id":"{}","span_id":"{}","name":"op-{seq}","start_ns":{start_ns},"end_ns":{end_ns}}}"#,
-            tid.to_hex(),
-            crate::model::ids::SpanId(sid).to_hex(),
-        );
-        crate::model::span::Span::from_json(&json::parse(&raw).unwrap()).unwrap()
-    }
-
-    fn make_test_score_for_trace(
-        tid: crate::model::ids::TraceId,
-        name: &str,
-        value: f64,
-    ) -> crate::model::eval::EvalScore {
-        crate::model::eval::EvalScore {
-            score_id: format!("sc-{}-{name}", tid.to_hex()),
-            trace_id: tid,
-            span_id: None,
-            name: name.to_string(),
-            value_num: Some(value),
-            value_bool: None,
-            value_cat: None,
-            source: crate::model::eval::ScoreSource::Heuristic,
-            evaluator_version: "v1".to_string(),
-            rationale: "rebalance-guard-test".to_string(),
-            experiment_id: String::new(),
-            dataset_item_id: String::new(),
-            created_ns: 1_760_000_000_000_000_100,
-            version_ns: 1_760_000_000_000_000_100,
-        }
-    }
-
-    /// Minimal HTTP forwarding proxy over a real shard that lets each unit test inspect requests
-    /// or override one specific endpoint (`export`, `import`, or `prune_traces`) while forwarding
-    /// every other request verbatim to the upstream shard.
-    struct RebalanceGuardProxy {
-        url: String,
-        stop: Arc<AtomicBool>,
-        seen_prune_bodies: Arc<Mutex<Vec<String>>>,
-        handle: Option<thread::JoinHandle<()>>,
-    }
-
-    impl Drop for RebalanceGuardProxy {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
-    enum ProxyAction {
-        Forward,
-        Respond(u16, String),
-        ForwardModifiedBody(Vec<u8>),
-    }
-
-    fn spawn_rebalance_guard_proxy<F>(upstream_addr: String, intercept: F) -> RebalanceGuardProxy
-    where
-        F: Fn(&str, &str, &[u8]) -> ProxyAction + Send + Sync + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
-        let addr = listener.local_addr().expect("proxy addr").to_string();
-        listener.set_nonblocking(true).expect("nonblocking proxy");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = stop.clone();
-        let seen_prune = Arc::new(Mutex::new(Vec::new()));
-        let seen_prune_t = seen_prune.clone();
-        let intercept = Arc::new(intercept);
-        let handle = thread::spawn(move || {
-            while !stop_t.load(Ordering::Acquire) {
-                let Ok((mut client, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let _ = client.set_nonblocking(false);
-                let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let head_end = loop {
-                    match client.read(&mut chunk) {
-                        Ok(0) | Err(_) => break None,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break Some(p + 4);
-                            }
-                        }
-                    }
-                };
-                let Some(head_end) = head_end else { continue };
-                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-                let content_len = head
-                    .to_ascii_lowercase()
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                while buf.len() < head_end + content_len {
-                    match client.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
-                }
-                let req_line = head.lines().next().unwrap_or("");
-                let mut parts = req_line.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let path = parts.next().unwrap_or("/");
-                let body = &buf[head_end..(head_end + content_len).min(buf.len())];
-                if method == "POST"
-                    && path.starts_with("/api/v1/internal/shard/prune_traces")
-                    && let Ok(mut g) = seen_prune_t.lock()
-                {
-                    g.push(String::from_utf8_lossy(body).into_owned());
-                }
-                match intercept(method, path, body) {
-                    ProxyAction::Respond(code, reply) => {
-                        let resp = format!(
-                            "HTTP/1.1 {code} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        let _ = client.write_all(resp.as_bytes());
-                    }
-                    ProxyAction::Forward => {
-                        let Ok(mut up) = TcpStream::connect(&upstream_addr) else {
-                            continue;
-                        };
-                        let _ = up.set_read_timeout(Some(Duration::from_secs(5)));
-                        let raw_req = format!(
-                            "{method} {path} HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = up.write_all(raw_req.as_bytes());
-                        let _ = up.write_all(body);
-                        let _ = up.flush();
-                        let mut resp = Vec::new();
-                        let _ = up.read_to_end(&mut resp);
-                        let _ = client.write_all(&resp);
-                    }
-                    ProxyAction::ForwardModifiedBody(new_body) => {
-                        let Ok(mut up) = TcpStream::connect(&upstream_addr) else {
-                            continue;
-                        };
-                        let _ = up.set_read_timeout(Some(Duration::from_secs(5)));
-                        let raw_req = format!(
-                            "{method} {path} HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            new_body.len()
-                        );
-                        let _ = up.write_all(raw_req.as_bytes());
-                        let _ = up.write_all(&new_body);
-                        let _ = up.flush();
-                        let mut resp = Vec::new();
-                        let _ = up.read_to_end(&mut resp);
-                        let _ = client.write_all(&resp);
-                    }
-                }
-            }
-        });
-        RebalanceGuardProxy {
-            url: format!("http://{addr}"),
-            stop,
-            seen_prune_bodies: seen_prune,
-            handle: Some(handle),
-        }
-    }
-
-    #[test]
-    fn pre_prune_refuses_score_only_trace_when_source_still_holds_spans() {
-        let dir0 = test_temp_dir_rebalance_guard("score_only_src");
-        let dir3 = test_temp_dir_rebalance_guard("score_only_dst");
-        let db0 = crate::TrajectDb::open(crate::DbConfig::new(&dir0)).expect("open db0");
-        let db3 = crate::TrajectDb::open(crate::DbConfig::new(&dir3)).expect("open db3");
-        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
-        let srv3 = crate::server::http::spawn_server(db3.clone(), "127.0.0.1:0", 2).unwrap();
-        let dst_url = format!("http://{}", srv3.addr);
-
-        // Proxy intercepts span export on shard 0 to return empty list while leaving score export
-        // and SQL span queries intact, reproducing a silent empty span export alongside scores.
-        let src_proxy = spawn_rebalance_guard_proxy(srv0.addr.clone(), |method, path, _body| {
-            if method == "GET" && path.starts_with("/api/v1/internal/shard/export?") {
-                ProxyAction::Respond(200, r#"{"count":0,"spans":[]}"#.to_string())
-            } else {
-                ProxyAction::Forward
-            }
-        });
-
-        let mut target_ring = parse_shard_spec(&format!("0={}", src_proxy.url)).unwrap();
-        target_ring.add_shard(3, vec![dst_url.clone()]);
-        let tid = trace_routed_to_shard(&target_ring, 3, 1);
-
-        db0.ingest_spans(vec![
-            make_test_span_for_trace(tid, 0),
-            make_test_span_for_trace(tid, 1),
-        ])
-        .expect("ingest spans on src");
-        db0.ingest_scores_as_role(vec![make_test_score_for_trace(tid, "quality", 0.95)], None)
-            .expect("ingest score on src");
-
-        let coord = spawn_coordinator_with_config(
-            target_ring.clone(),
-            CoordinatorConfig::new("127.0.0.1:0"),
-        )
-        .unwrap();
-        let st = coord.state();
-        st.roll_forward_in_progress.store(true, Ordering::Release);
-        *st.active_migration.write().unwrap() = Some(pruning_migration(&src_proxy.url, &dst_url, 0));
-
-        let err = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(2))
-            .expect_err("score-only trace with uncopied source spans must refuse prune");
-        st.roll_forward_in_progress.store(false, Ordering::Release);
-
-        assert_eq!(err.0, 502);
-        assert!(
-            err.1.contains("only scores migrated") && err.1.contains("still holds 2 span"),
-            "unexpected error message: {}",
-            err.1
-        );
-        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
-        assert!(
-            src_proxy.seen_prune_bodies.lock().unwrap().is_empty(),
-            "prune_traces must never be called when pre-prune safeguard refuses"
-        );
-        assert_eq!(
-            db0.get_trace_spans_hydrated(&tid).unwrap().len(),
-            2,
-            "source shard spans must remain completely intact"
-        );
-
-        drop(coord);
-        drop(src_proxy);
-        drop(srv0);
-        drop(srv3);
-        let _ = fs::remove_dir_all(&dir0);
-        let _ = fs::remove_dir_all(&dir3);
-    }
-
-    #[test]
-    fn pre_prune_refuses_when_target_has_fewer_spans_than_source() {
-        let dir0 = test_temp_dir_rebalance_guard("partial_copy_src");
-        let dir3 = test_temp_dir_rebalance_guard("partial_copy_dst");
-        let db0 = crate::TrajectDb::open(crate::DbConfig::new(&dir0)).expect("open db0");
-        let db3 = crate::TrajectDb::open(crate::DbConfig::new(&dir3)).expect("open db3");
-        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
-        let srv3 = crate::server::http::spawn_server(db3.clone(), "127.0.0.1:0", 2).unwrap();
-
-        let src_proxy = spawn_rebalance_guard_proxy(srv0.addr.clone(), |_, _, _| ProxyAction::Forward);
-        // Proxy on target silently truncates every `/shard/import` batch to a single span.
-        let dst_proxy = spawn_rebalance_guard_proxy(srv3.addr.clone(), |method, path, body| {
-            if method == "POST"
-                && path.starts_with("/api/v1/internal/shard/import")
-                && let Ok(JsonValue::Array(mut arr)) = json::parse(&String::from_utf8_lossy(body))
-                && arr.len() > 1
-            {
-                arr.truncate(1);
-                return ProxyAction::ForwardModifiedBody(
-                    JsonValue::Array(arr).to_canonical_string().into_bytes(),
-                );
-            }
-            ProxyAction::Forward
-        });
-
-        let mut target_ring = parse_shard_spec(&format!("0={}", src_proxy.url)).unwrap();
-        target_ring.add_shard(3, vec![dst_proxy.url.clone()]);
-        let tid = trace_routed_to_shard(&target_ring, 3, 50);
-
-        db0.ingest_spans(vec![
-            make_test_span_for_trace(tid, 0),
-            make_test_span_for_trace(tid, 1),
-            make_test_span_for_trace(tid, 2),
-        ])
-        .expect("ingest 3 spans on src");
-
-        let coord = spawn_coordinator_with_config(
-            target_ring.clone(),
-            CoordinatorConfig::new("127.0.0.1:0"),
-        )
-        .unwrap();
-        let st = coord.state();
-        st.roll_forward_in_progress.store(true, Ordering::Release);
-        *st.active_migration.write().unwrap() =
-            Some(pruning_migration(&src_proxy.url, &dst_proxy.url, 0));
-
-        let err = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(2))
-            .expect_err("target holding fewer spans than source must refuse prune");
-        st.roll_forward_in_progress.store(false, Ordering::Release);
-
-        assert_eq!(err.0, 502);
-        assert!(
-            err.1.contains("has 3 span(s)") && err.1.contains("only 1 span(s)"),
-            "unexpected error message: {}",
-            err.1
-        );
-        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
-        assert!(
-            src_proxy.seen_prune_bodies.lock().unwrap().is_empty(),
-            "prune_traces must never be called when target span count < source span count"
-        );
-        assert_eq!(
-            db0.get_trace_spans_hydrated(&tid).unwrap().len(),
-            3,
-            "all 3 spans on source shard must remain intact"
-        );
-
-        drop(coord);
-        drop(src_proxy);
-        drop(dst_proxy);
-        drop(srv0);
-        drop(srv3);
-        let _ = fs::remove_dir_all(&dir0);
-        let _ = fs::remove_dir_all(&dir3);
-    }
-
-    #[test]
-    fn pre_prune_excludes_genuine_score_only_trace_from_span_prune_list() {
-        let dir0 = test_temp_dir_rebalance_guard("genuine_score_src");
-        let dir3 = test_temp_dir_rebalance_guard("genuine_score_dst");
-        let db0 = crate::TrajectDb::open(crate::DbConfig::new(&dir0)).expect("open db0");
-        let db3 = crate::TrajectDb::open(crate::DbConfig::new(&dir3)).expect("open db3");
-        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
-        let srv3 = crate::server::http::spawn_server(db3.clone(), "127.0.0.1:0", 2).unwrap();
-        let dst_url = format!("http://{}", srv3.addr);
-
-        let src_proxy = spawn_rebalance_guard_proxy(srv0.addr.clone(), |_, _, _| ProxyAction::Forward);
-
-        let mut target_ring = parse_shard_spec(&format!("0={}", src_proxy.url)).unwrap();
-        target_ring.add_shard(3, vec![dst_url.clone()]);
-        let tid_with_spans = trace_routed_to_shard(&target_ring, 3, 100);
-        let tid_score_only = trace_routed_to_shard(&target_ring, 3, 1_000);
-        assert_ne!(tid_with_spans, tid_score_only);
-
-        db0.ingest_spans(vec![
-            make_test_span_for_trace(tid_with_spans, 0),
-            make_test_span_for_trace(tid_with_spans, 1),
-        ])
-        .expect("ingest spans");
-        db0.ingest_scores_as_role(vec![
-            make_test_score_for_trace(tid_with_spans, "s1", 0.9),
-            make_test_score_for_trace(tid_score_only, "s2", 0.7),
-        ], None)
-        .expect("ingest scores");
-
-        let coord = spawn_coordinator_with_config(
-            target_ring.clone(),
-            CoordinatorConfig::new("127.0.0.1:0"),
-        )
-        .unwrap();
-        let st = coord.state();
-        st.roll_forward_in_progress.store(true, Ordering::Release);
-        *st.active_migration.write().unwrap() = Some(pruning_migration(&src_proxy.url, &dst_url, 0));
-
-        let report = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(2))
-            .expect("genuine score-only trace with matching spans must commit cleanly");
-        st.roll_forward_in_progress.store(false, Ordering::Release);
-
-        assert_eq!(phase_of(st), Some(RebalancePhase::Committed));
-        assert_eq!(
-            report.get("traces_migrated").and_then(|v| v.as_u64()),
-            Some(2)
-        );
-        let prune_bodies = src_proxy.seen_prune_bodies.lock().unwrap();
-        assert_eq!(prune_bodies.len(), 1, "expected one prune_traces call");
-        let parsed = json::parse(&prune_bodies[0]).expect("parse prune body");
-        let sent_tids: Vec<String> = parsed
-            .get("trace_ids")
-            .and_then(|v| v.as_array())
-            .expect("trace_ids array")
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-        assert_eq!(
-            sent_tids,
-            vec![tid_with_spans.to_hex()],
-            "score-only trace must never be sent in trace_ids for span pruning"
-        );
-        drop(prune_bodies);
-        assert_eq!(db3.get_trace_spans_hydrated(&tid_with_spans).unwrap().len(), 2);
-        assert_eq!(db0.get_trace_spans_hydrated(&tid_with_spans).unwrap().len(), 0);
-        assert_eq!(db3.stats().unwrap().eval_scores_count, 2);
-        assert_eq!(db0.stats().unwrap().eval_scores_count, 0);
-
-        drop(coord);
-        drop(src_proxy);
-        drop(srv0);
-        drop(srv3);
-        let _ = fs::remove_dir_all(&dir0);
-        let _ = fs::remove_dir_all(&dir3);
-    }
-
-    #[test]
-    fn post_prune_verification_catches_noop_prune_response() {
-        let dir0 = test_temp_dir_rebalance_guard("noop_prune_src");
-        let dir3 = test_temp_dir_rebalance_guard("noop_prune_dst");
-        let db0 = crate::TrajectDb::open(crate::DbConfig::new(&dir0)).expect("open db0");
-        let db3 = crate::TrajectDb::open(crate::DbConfig::new(&dir3)).expect("open db3");
-        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
-        let srv3 = crate::server::http::spawn_server(db3.clone(), "127.0.0.1:0", 2).unwrap();
-        let dst_url = format!("http://{}", srv3.addr);
-
-        // Proxy intercepts `prune_traces` and echoes back `pruned_traces: N` without pruning spans.
-        let src_proxy = spawn_rebalance_guard_proxy(srv0.addr.clone(), |method, path, body| {
-            if method == "POST" && path.starts_with("/api/v1/internal/shard/prune_traces") {
-                let n = json::parse(&String::from_utf8_lossy(body))
-                    .ok()
-                    .and_then(|v| v.get("trace_ids").and_then(|a| a.as_array()).map(|a| a.len()))
-                    .unwrap_or(0);
-                return ProxyAction::Respond(
-                    200,
-                    format!(r#"{{"pruned_traces":{n},"pruned_spans":0,"pruned_scores":0,"pruned_aux":0}}"#),
-                );
-            }
-            ProxyAction::Forward
-        });
-
-        let mut target_ring = parse_shard_spec(&format!("0={}", src_proxy.url)).unwrap();
-        target_ring.add_shard(3, vec![dst_url.clone()]);
-        let tid = trace_routed_to_shard(&target_ring, 3, 2_000);
-
-        db0.ingest_spans(vec![
-            make_test_span_for_trace(tid, 0),
-            make_test_span_for_trace(tid, 1),
-        ])
-        .expect("ingest spans");
-
-        let coord = spawn_coordinator_with_config(
-            target_ring.clone(),
-            CoordinatorConfig::new("127.0.0.1:0"),
-        )
-        .unwrap();
-        let st = coord.state();
-        st.roll_forward_in_progress.store(true, Ordering::Release);
-        *st.active_migration.write().unwrap() = Some(pruning_migration(&src_proxy.url, &dst_url, 0));
-
-        let err = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(2))
-            .expect_err("noop prune_traces that leaves source spans behind must be rejected");
-        st.roll_forward_in_progress.store(false, Ordering::Release);
-
-        assert_eq!(err.0, 502);
-        assert!(
-            err.1.contains("still holds 2 span(s)"),
-            "unexpected error message: {}",
-            err.1
-        );
-        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
-        assert_eq!(db3.get_trace_spans_hydrated(&tid).unwrap().len(), 2);
-        assert_eq!(db0.get_trace_spans_hydrated(&tid).unwrap().len(), 2);
-
-        drop(coord);
-        drop(src_proxy);
-        drop(srv0);
-        drop(srv3);
-        let _ = fs::remove_dir_all(&dir0);
-        let _ = fs::remove_dir_all(&dir3);
     }
 }

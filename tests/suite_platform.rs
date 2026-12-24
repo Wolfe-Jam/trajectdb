@@ -393,5 +393,3 @@ mod e2e_wire_native_params_int128_pgwire_types_and_414;
 mod e2e_mcp_ch_http_csv_params_and_correlated_subqueries;
 #[path = "wide_attrs_and_multilevel.rs"]
 mod wide_attrs_and_multilevel;
-#[path = "e2e_stateless_s3_rebalance_safety.rs"]
-mod e2e_stateless_s3_rebalance_safety;

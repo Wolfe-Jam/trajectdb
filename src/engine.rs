@@ -37655,6 +37655,11 @@ impl TrajectDb {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Span>> {
+        if self.is_stateless_s3() {
+            return Err(DbError::InvalidArgument(
+                "this shard runs --stateless-s3; its spans are in the object store and cannot be exported for a rebalance".into(),
+            ));
+        }
         let mut spans = self.export_hydrated_spans_page_for(export_key, offset, limit)?;
         self.materialize_spans_for_rebalance(&mut spans)?;
         Ok(spans)
@@ -37732,11 +37737,6 @@ impl TrajectDb {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Span>> {
-        if self.is_stateless_s3() {
-            return Err(DbError::InvalidArgument(
-                "shard span export is not yet supported on stateless S3 shards".into(),
-            ));
-        }
         let limit = limit.clamp(1, 2_000);
         let key = if export_id.is_empty() {
             "default"
