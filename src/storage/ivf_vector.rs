@@ -29,7 +29,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Barrier, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::codec::compress::CompressionProfile;
@@ -980,6 +980,15 @@ fn cmp_vector_hit(a: &VectorHit, b: &VectorHit) -> Ordering {
 }
 
 #[inline]
+fn clamp_metric_distance(dist: f32, metric: DistanceMetric) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => dist.clamp(0.0, 2.0),
+        DistanceMetric::L2 => dist.max(0.0),
+        DistanceMetric::Dot => dist,
+    }
+}
+
+#[inline]
 fn distance_to_similarity(dist: f32, metric: DistanceMetric) -> f32 {
     match metric {
         DistanceMetric::Cosine => 1.0 - dist,
@@ -1658,25 +1667,49 @@ impl IvfVectorIndex {
             let mut ordered: Vec<Option<BuiltCluster>> = (0..nlist).map(|_| None).collect();
             let parts = std::thread::scope(|s| -> Result<Vec<Vec<(usize, BuiltCluster)>>> {
                 let mut handles = Vec::with_capacity(active_workers);
+                let run_worker = || -> Result<Vec<(usize, BuiltCluster)>> {
+                    let mut scratch = make_scratch();
+                    let mut local = Vec::new();
+                    loop {
+                        let cid = next_cid.fetch_add(1, AtomicOrdering::Relaxed);
+                        if cid >= clusters.len() {
+                            break;
+                        }
+                        let built = encode_one_cluster(cid, &clusters[cid], &mut scratch)?;
+                        local.push((cid, built));
+                    }
+                    Ok(local)
+                };
                 for _ in 0..active_workers {
                     let next_ref = &next_cid;
                     let clusters_ref = &clusters;
                     let encode_ref = &encode_one_cluster;
-                    handles.push(s.spawn(move || -> Result<Vec<(usize, BuiltCluster)>> {
-                        let mut scratch = make_scratch();
-                        let mut local = Vec::new();
-                        loop {
-                            let cid = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                            if cid >= clusters_ref.len() {
-                                break;
+                    match std::thread::Builder::new().spawn_scoped(
+                        s,
+                        move || -> Result<Vec<(usize, BuiltCluster)>> {
+                            let mut scratch = make_scratch();
+                            let mut local = Vec::new();
+                            loop {
+                                let cid = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                                if cid >= clusters_ref.len() {
+                                    break;
+                                }
+                                let built =
+                                    encode_ref(cid, &clusters_ref[cid], &mut scratch)?;
+                                local.push((cid, built));
                             }
-                            let built = encode_ref(cid, &clusters_ref[cid], &mut scratch)?;
-                            local.push((cid, built));
-                        }
-                        Ok(local)
-                    }));
+                            Ok(local)
+                        },
+                    ) {
+                        Ok(h) => handles.push(h),
+                        Err(_) => break,
+                    }
                 }
-                let mut all_parts = Vec::with_capacity(active_workers);
+                let mut all_parts = Vec::with_capacity(handles.len() + 1);
+                // Always assist on the calling thread if fewer workers spawned than requested.
+                if handles.len() < active_workers {
+                    all_parts.push(run_worker()?);
+                }
                 for h in handles {
                     let part = h
                         .join()
@@ -6027,14 +6060,15 @@ impl IvfVectorIndex {
             scratch.stage1.truncate(k);
             scratch.scored.clear();
             for cand in &scratch.stage1 {
+                let dist = clamp_metric_distance(cand.est_dist, self.metric);
                 scratch.scored.push(VectorHit {
                     node_id: cand.local_idx,
                     trace_id: cand.trace_id,
                     span_id: cand.span_id,
                     raw_trace_id: None,
                     raw_span_id: None,
-                    distance: cand.est_dist,
-                    similarity: distance_to_similarity(cand.est_dist, self.metric),
+                    distance: dist,
+                    similarity: distance_to_similarity(dist, self.metric),
                 });
             }
             stats.rerank_candidates = 0;
@@ -6170,6 +6204,12 @@ impl IvfVectorIndex {
             }
         }
         let _ = kth_dist;
+        if !all_evaluated_exact {
+            for hit in &mut scratch.scored {
+                hit.distance = clamp_metric_distance(hit.distance, self.metric);
+                hit.similarity = distance_to_similarity(hit.distance, self.metric);
+            }
+        }
         stats.used_exact_rerank = all_evaluated_exact && !scratch.scored.is_empty();
         stats.stage2_tv01_us = t2.elapsed().as_secs_f64() * 1e6;
         Ok((scratch.scored.clone(), stats))
@@ -9836,21 +9876,40 @@ fn prepare_flat_vectors_prehashed(
 
     let chunk_vecs = n.div_ceil(workers);
     let chunk_elems = chunk_vecs * dim;
-    std::thread::scope(|s| {
-        for (ci, out_chunk) in adapted.chunks_mut(chunk_elems).enumerate() {
-            let start_i = ci * chunk_vecs;
-            let count = out_chunk.len() / dim;
-            let idx_slice = &kept_indices[start_i..start_i + count];
-            s.spawn(move || {
-                for (local_i, &src_i) in idx_slice.iter().enumerate() {
-                    let dst = &mut out_chunk[local_i * dim..(local_i + 1) * dim];
-                    dst.copy_from_slice(&items[src_i].vector);
-                    if normalize {
-                        l2_normalize(dst);
-                    }
-                }
-            });
+    let work_chunks: Vec<(usize, &mut [f32])> = adapted
+        .chunks_mut(chunk_elems)
+        .enumerate()
+        .map(|(ci, out_chunk)| (ci * chunk_vecs, out_chunk))
+        .collect();
+    let queue = std::sync::Mutex::new(work_chunks.into_iter());
+    let drain_queue = || loop {
+        let next = match queue.lock() {
+            Ok(mut g) => g.next(),
+            Err(_) => break,
+        };
+        let Some((start_i, out_chunk)) = next else {
+            break;
+        };
+        let count = out_chunk.len() / dim;
+        let idx_slice = &kept_indices[start_i..start_i + count];
+        for (local_i, &src_i) in idx_slice.iter().enumerate() {
+            let dst = &mut out_chunk[local_i * dim..(local_i + 1) * dim];
+            dst.copy_from_slice(&items[src_i].vector);
+            if normalize {
+                l2_normalize(dst);
+            }
         }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..workers.saturating_sub(1) {
+            if std::thread::Builder::new()
+                .spawn_scoped(s, drain_queue)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drain_queue();
     });
     Ok((meta, adapted))
 }
@@ -10962,37 +11021,80 @@ fn run_kmeans_pp(
         let min_d2: Vec<AtomicU32> = (0..sn)
             .map(|_| AtomicU32::new(f32::INFINITY.to_bits()))
             .collect();
-        if sn < 2_048 || workers <= 1 || k <= 2 {
-            for c in 1..k {
-                let prev = &centroids[(c - 1) * dim..c * dim];
-                update_min_d2_chunk(sample_vecs, &min_d2, prev, dim, cluster_metric);
-                let chosen_si = pick_kmeans_pp_next(&min_d2, sn, &mut rng);
-                centroids[c * dim..(c + 1) * dim]
-                    .copy_from_slice(&sample_vecs[chosen_si * dim..(chosen_si + 1) * dim]);
+        let mut run_sequential_seeding = sn < 2_048 || workers <= 1 || k <= 2;
+        if !run_sequential_seeding {
+            struct KmeansSeedSync {
+                round: usize,
+                done_in_round: usize,
+                aborted: bool,
             }
-        } else {
+            struct KmeansSeedAbortGuard<'a> {
+                sync: &'a Mutex<KmeansSeedSync>,
+                cv: &'a Condvar,
+                armed: bool,
+            }
+            impl Drop for KmeansSeedAbortGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        if let Ok(mut g) = self.sync.lock() {
+                            g.aborted = true;
+                        }
+                        self.cv.notify_all();
+                    }
+                }
+            }
+
             let active_workers = workers.min(sn / 512).max(1);
             let active_centroid: Vec<AtomicU32> = centroids[0..dim]
                 .iter()
                 .map(|&v| AtomicU32::new(v.to_bits()))
                 .collect();
-            let start_barrier = Barrier::new(active_workers + 1);
-            let done_barrier = Barrier::new(active_workers + 1);
+            let sync = Mutex::new(KmeansSeedSync {
+                round: 0,
+                done_in_round: 0,
+                aborted: false,
+            });
+            let cv = Condvar::new();
             let chunk = sn.div_ceil(active_workers);
 
-            std::thread::scope(|s| {
+            let parallel_ok = std::thread::scope(|s| {
+                let mut main_guard = KmeansSeedAbortGuard {
+                    sync: &sync,
+                    cv: &cv,
+                    armed: true,
+                };
                 for w in 0..active_workers {
                     let start = (w * chunk).min(sn);
                     let end = ((w + 1) * chunk).min(sn);
                     let s_vecs = &sample_vecs[start * dim..end * dim];
                     let d2_slice = &min_d2[start..end];
                     let cent_ref = &active_centroid;
-                    let b_start = &start_barrier;
-                    let b_done = &done_barrier;
-                    s.spawn(move || {
+                    let sync_ref = &sync;
+                    let cv_ref = &cv;
+                    let spawn_res = std::thread::Builder::new().spawn_scoped(s, move || {
+                        let mut worker_guard = KmeansSeedAbortGuard {
+                            sync: sync_ref,
+                            cv: cv_ref,
+                            armed: true,
+                        };
                         let mut prev_local = vec![0.0f32; dim];
-                        for _ in 1..k {
-                            b_start.wait();
+                        for round in 1..k {
+                            {
+                                let mut g = match sync_ref.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                while !g.aborted && g.round < round {
+                                    g = match cv_ref.wait(g) {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                }
+                                if g.aborted {
+                                    worker_guard.armed = false;
+                                    return;
+                                }
+                            }
                             if start < end {
                                 for (slot, a) in prev_local.iter_mut().zip(cent_ref.iter()) {
                                     *slot = f32::from_bits(a.load(AtomicOrdering::Relaxed));
@@ -11005,14 +11107,45 @@ fn run_kmeans_pp(
                                     cluster_metric,
                                 );
                             }
-                            b_done.wait();
+                            {
+                                let mut g = match sync_ref.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                g.done_in_round += 1;
+                                if g.done_in_round == active_workers {
+                                    cv_ref.notify_all();
+                                }
+                            }
                         }
+                        worker_guard.armed = false;
                     });
+                    if spawn_res.is_err() {
+                        // Release any already-spawned workers before leaving the scope so
+                        // `thread::scope` joins them promptly, then fall back sequentially.
+                        if let Ok(mut g) = sync.lock() {
+                            g.aborted = true;
+                        }
+                        cv.notify_all();
+                        main_guard.armed = false;
+                        return false;
+                    }
                 }
 
                 for c in 1..k {
-                    start_barrier.wait();
-                    done_barrier.wait();
+                    {
+                        let mut g = sync.lock().unwrap();
+                        g.round = c;
+                        g.done_in_round = 0;
+                        cv.notify_all();
+                        while !g.aborted && g.done_in_round < active_workers {
+                            g = cv.wait(g).unwrap();
+                        }
+                        if g.aborted {
+                            main_guard.armed = false;
+                            return false;
+                        }
+                    }
                     let chosen_si = pick_kmeans_pp_next(&min_d2, sn, &mut rng);
                     let src = &sample_vecs[chosen_si * dim..(chosen_si + 1) * dim];
                     centroids[c * dim..(c + 1) * dim].copy_from_slice(src);
@@ -11022,7 +11155,24 @@ fn run_kmeans_pp(
                         }
                     }
                 }
+                main_guard.armed = false;
+                true
             });
+            if !parallel_ok {
+                for a in &min_d2 {
+                    a.store(f32::INFINITY.to_bits(), AtomicOrdering::Relaxed);
+                }
+                run_sequential_seeding = true;
+            }
+        }
+        if run_sequential_seeding {
+            for c in 1..k {
+                let prev = &centroids[(c - 1) * dim..c * dim];
+                update_min_d2_chunk(sample_vecs, &min_d2, prev, dim, cluster_metric);
+                let chosen_si = pick_kmeans_pp_next(&min_d2, sn, &mut rng);
+                centroids[c * dim..(c + 1) * dim]
+                    .copy_from_slice(&sample_vecs[chosen_si * dim..(chosen_si + 1) * dim]);
+            }
         }
     }
 
@@ -11043,18 +11193,15 @@ fn run_kmeans_pp(
                 &mut next_assign,
             );
         } else {
-            let chunk = sn.div_ceil(workers);
-            std::thread::scope(|s| {
-                for (ci, assign_chunk) in next_assign.chunks_mut(chunk).enumerate() {
-                    let start = ci * chunk;
-                    let end = start + assign_chunk.len();
-                    let vec_slice = &sample_vecs[start * dim..end * dim];
-                    let cent = &centroids;
-                    s.spawn(move || {
-                        assign_vectors_chunk(vec_slice, cent, k, dim, cluster_metric, assign_chunk);
-                    });
-                }
-            });
+            assign_vectors_parallel(
+                sample_vecs,
+                &centroids,
+                k,
+                dim,
+                cluster_metric,
+                &mut next_assign,
+                workers,
+            );
         }
 
         let mut changed = 0usize;
@@ -11096,21 +11243,57 @@ fn run_kmeans_pp(
     if n < 2_048 || workers <= 1 {
         assign_vectors_chunk(vecs_flat, &centroids, k, dim, metric, &mut assignments);
     } else {
-        let chunk = n.div_ceil(workers);
-        std::thread::scope(|s| {
-            for (ci, assign_chunk) in assignments.chunks_mut(chunk).enumerate() {
-                let start = ci * chunk;
-                let end = start + assign_chunk.len();
-                let vec_slice = &vecs_flat[start * dim..end * dim];
-                let cent = &centroids;
-                s.spawn(move || {
-                    assign_vectors_chunk(vec_slice, cent, k, dim, metric, assign_chunk);
-                });
-            }
-        });
+        assign_vectors_parallel(vecs_flat, &centroids, k, dim, metric, &mut assignments, workers);
     }
 
     (centroids, assignments)
+}
+
+fn assign_vectors_parallel(
+    vecs_flat: &[f32],
+    centroids: &[f32],
+    k: usize,
+    dim: usize,
+    metric: DistanceMetric,
+    assignments: &mut [usize],
+    workers: usize,
+) {
+    let n = assignments.len();
+    let chunk = n.div_ceil(workers.max(1)).max(1);
+    let queue: Mutex<VecDeque<(usize, &mut [usize])>> = Mutex::new(
+        assignments
+            .chunks_mut(chunk)
+            .enumerate()
+            .map(|(ci, slice)| (ci * chunk, slice))
+            .collect(),
+    );
+    let drain_queue = || loop {
+        let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some((start, assign_chunk)) = next else {
+            break;
+        };
+        let end = start + assign_chunk.len();
+        assign_vectors_chunk(
+            &vecs_flat[start * dim..end * dim],
+            centroids,
+            k,
+            dim,
+            metric,
+            assign_chunk,
+        );
+    };
+    std::thread::scope(|s| {
+        let spawn_count = workers.saturating_sub(1);
+        for _ in 0..spawn_count {
+            if std::thread::Builder::new()
+                .spawn_scoped(s, drain_queue)
+                .is_err()
+            {
+                break;
+            }
+        }
+        drain_queue();
+    });
 }
 
 fn pick_kmeans_pp_next(min_d2: &[AtomicU32], sn: usize, rng: &mut Rng64) -> usize {
@@ -13137,5 +13320,298 @@ mod tests {
             "a remote index never reports needs_rebuild"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multibit_cosine_distances_stay_within_valid_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_multibit_cosine_bounds_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let dim = 64usize;
+        let mut rng = Rng64::from_seed(0xC051_0E00_0000_0001);
+        let mut items = Vec::with_capacity(2_000);
+        for _ in 0..2_000usize {
+            let mut v = vec![0.0f32; dim];
+            for x in &mut v {
+                *x = (rng.next_f64() as f32) * 2.0 - 1.0;
+            }
+            l2_normalize(&mut v);
+            items.push(IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                tenant_id: "t1".into(),
+                vector: v,
+            });
+        }
+
+        for bits in [2u8, 4u8] {
+            let cfg = IvfBuildConfig {
+                dim,
+                metric: DistanceMetric::Cosine,
+                nlist: 16,
+                kmeans_iters: 8,
+                store_exact_f32: false,
+                seed: 77,
+                ..IvfBuildConfig::default()
+            }
+            .with_rabitq_bits(bits);
+            let path = dir.join(format!("cosine_b{bits}_no_exact.tivf"));
+            let idx = IvfVectorIndex::build_and_save(&items, &cfg, &path).unwrap();
+            assert!(!idx.summary().has_exact_tv01);
+
+            for (i, item) in items.iter().take(200).enumerate() {
+                let (hits, stats) = idx.search_with_stats(&item.vector, 5, 4, None).unwrap();
+                assert!(!stats.used_exact_rerank);
+                assert!(!hits.is_empty(), "bits={bits} item={i} returned no hits");
+                for h in &hits {
+                    assert!(
+                        (0.0..=2.0).contains(&h.distance),
+                        "bits={bits} item={i} returned out-of-range cosine distance {}",
+                        h.distance
+                    );
+                    assert!(
+                        (-1.0..=1.0).contains(&h.similarity),
+                        "bits={bits} item={i} returned out-of-range cosine similarity {}",
+                        h.similarity
+                    );
+                }
+            }
+        }
+
+        // Mixed-skew TIV2 sibling path: has_exact_tv01 == true, but oversized cluster has exact_len == 0.
+        let mut skew_items = Vec::with_capacity(240);
+        for i in 0..240usize {
+            let mut v = vec![0.0f32; dim];
+            let axis = if i < 200 {
+                0
+            } else if i < 220 {
+                16
+            } else {
+                32
+            };
+            v[axis] = 5.0;
+            for x in &mut v {
+                *x += (rng.next_f64() as f32 - 0.5) * 0.5;
+            }
+            l2_normalize(&mut v);
+            skew_items.push(IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                tenant_id: "t1".into(),
+                vector: v,
+            });
+        }
+        let skew_cfg = IvfBuildConfig {
+            dim,
+            metric: DistanceMetric::Cosine,
+            nlist: 3,
+            kmeans_iters: 10,
+            store_exact_f32: true,
+            seed: 55,
+            ..IvfBuildConfig::default()
+        }
+        .with_rabitq_bits(4);
+        let skew_path = dir.join("cosine_b4_mixed_skew.tivf");
+        let skew_idx =
+            IvfVectorIndex::build_and_save_with_limits(&skew_items, &skew_cfg, &skew_path, 1, 4_000)
+                .unwrap();
+        assert!(skew_idx.summary().has_exact_tv01);
+        assert!(skew_idx.directory.iter().any(|d| d.count > 0 && d.exact_len == 0));
+        for (i, item) in skew_items.iter().take(100).enumerate() {
+            let (hits, _) = skew_idx.search_with_stats(&item.vector, 5, 3, None).unwrap();
+            assert!(!hits.is_empty());
+            for h in &hits {
+                assert!(
+                    (0.0..=2.0).contains(&h.distance),
+                    "mixed-skew item={i} returned out-of-range cosine distance {}",
+                    h.distance
+                );
+                assert!(
+                    (-1.0..=1.0).contains(&h.similarity),
+                    "mixed-skew item={i} returned out-of-range cosine similarity {}",
+                    h.similarity
+                );
+            }
+        }
+
+        // Positive control: exact TV01 enabled returns distance ~0.0 and valid bounds.
+        let exact_cfg = IvfBuildConfig {
+            dim,
+            metric: DistanceMetric::Cosine,
+            nlist: 16,
+            kmeans_iters: 8,
+            store_exact_f32: true,
+            seed: 77,
+            ..IvfBuildConfig::default()
+        }
+        .with_rabitq_bits(4);
+        let exact_path = dir.join("cosine_b4_exact.tivf");
+        let exact_idx = IvfVectorIndex::build_and_save(&items, &exact_cfg, &exact_path).unwrap();
+        let (exact_hits, exact_stats) = exact_idx
+            .search_with_stats(&items[0].vector, 1, 4, None)
+            .unwrap();
+        assert!(exact_stats.used_exact_rerank);
+        assert_eq!(exact_hits[0].trace_id, items[0].trace_id);
+        assert!((0.0..=1e-5).contains(&exact_hits[0].distance));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_kmeans_pp_seeding_does_not_deadlock_on_worker_spawn_failure() {
+        #[repr(C)]
+        struct RLimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+        unsafe extern "C" {
+            fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+        }
+        const RLIMIT_STACK: i32 = 3;
+        const RLIMIT_AS: i32 = 9;
+
+        if std::env::var_os("TDB_KMEANS_CHILD_RLIMIT_AS").is_some() {
+            let idx_path = PathBuf::from(std::env::var("TDB_KMEANS_INDEX_PATH").unwrap());
+            let out_path = PathBuf::from(std::env::var("TDB_KMEANS_OUT_PATH").unwrap());
+            let excl_hex = std::env::var("TDB_KMEANS_EXCL_HEX").unwrap();
+            let mut excl_bytes = [0u8; 24];
+            for i in 0..24 {
+                excl_bytes[i] = u8::from_str_radix(&excl_hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            let mut excluded = HashSet::new();
+            excluded.insert(excl_bytes);
+            let idx = IvfVectorIndex::open_local(&idx_path).unwrap();
+
+            // Constrain virtual address space so 1 worker stack (64 MiB) fits, while a 2nd
+            // worker stack fails to allocate (triggers the barrier deadlock without the fix).
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let vm_kib: u64 = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmSize:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap();
+            let stack_lim = RLimit {
+                rlim_cur: 64 * 1024 * 1024,
+                rlim_max: 64 * 1024 * 1024,
+            };
+            let as_bytes = vm_kib * 1024 + 96 * 1024 * 1024;
+            let as_lim = RLimit {
+                rlim_cur: as_bytes,
+                rlim_max: as_bytes,
+            };
+            unsafe {
+                assert_eq!(setrlimit(RLIMIT_STACK, &stack_lim), 0);
+                assert_eq!(setrlimit(RLIMIT_AS, &as_lim), 0);
+            }
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                idx.compact_excluding_ids_and_traces(&excluded, &HashSet::new(), &out_path)
+            }));
+            match res {
+                Ok(Ok(Some(Some(_)))) => return,
+                Ok(Ok(_)) => panic!("unexpected empty compaction result"),
+                Ok(Err(e)) => panic!("compaction returned error: {e}"),
+                Err(_) => panic!("compaction panicked on worker spawn failure"),
+            }
+        }
+
+        if std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            < 2
+        {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_kmeans_spawn_fail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dim = 16usize;
+        let mut rng = Rng64::from_seed(0x000A_11CE_0001);
+        let mut items = Vec::with_capacity(2_400);
+        for _ in 0..2_400usize {
+            let mut v = vec![0.0f32; dim];
+            for x in &mut v {
+                *x = (rng.next_f64() as f32) * 2.0 - 1.0;
+            }
+            l2_normalize(&mut v);
+            items.push(IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                tenant_id: "t1".into(),
+                vector: v,
+            });
+        }
+        let cfg = IvfBuildConfig {
+            dim,
+            metric: DistanceMetric::Cosine,
+            nlist: 8,
+            kmeans_iters: 4,
+            store_exact_f32: true,
+            seed: 19,
+            ..IvfBuildConfig::default()
+        };
+        let idx_path = dir.join("base.tivf");
+        let idx = IvfVectorIndex::build_and_save(&items, &cfg, &idx_path).unwrap();
+
+        let mut excl = [0u8; 24];
+        excl[..16].copy_from_slice(&items[0].trace_id.0);
+        excl[16..24].copy_from_slice(&items[0].span_id.0);
+        let excl_hex: String = excl.iter().map(|b| format!("{b:02x}")).collect();
+
+        // Positive control: normal compaction succeeds with 2,399 survivors.
+        let ctrl_path = dir.join("ctrl_out.tivf");
+        let mut excl_set = HashSet::new();
+        excl_set.insert(excl);
+        let ctrl = idx
+            .compact_excluding_ids_and_traces(&excl_set, &HashSet::new(), &ctrl_path)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctrl.len(), 2_399);
+
+        let child_out = dir.join("child_out.tivf");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::ivf_vector::tests::test_kmeans_pp_seeding_does_not_deadlock_on_worker_spawn_failure",
+                "--nocapture",
+            ])
+            .env("MALLOC_ARENA_MAX", "1")
+            .env("RUST_MIN_STACK", "67108864")
+            .env("TDB_KMEANS_CHILD_RLIMIT_AS", "1")
+            .env("TDB_KMEANS_INDEX_PATH", &idx_path)
+            .env("TDB_KMEANS_OUT_PATH", &child_out)
+            .env("TDB_KMEANS_EXCL_HEX", &excl_hex)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break Some(st);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let status = status.expect("k-means++ seeding deadlocked when OS refused a worker thread");
+        assert!(
+            status.success(),
+            "child compaction failed under tight thread limit: {status:?}"
+        );
+        let reopened = IvfVectorIndex::open_local(&child_out).unwrap();
+        assert_eq!(reopened.len(), 2_399);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
