@@ -5378,7 +5378,7 @@ mod tests {
         let sql_res = db
             .query(&format!(
                 "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
-                tbl_dir.display()
+                local_file_uri(&tbl_dir)
             ))
             .expect("SELECT * FROM iceberg(...) must read v5 gzip metadata cleanly");
         assert_eq!(
@@ -5391,7 +5391,7 @@ mod tests {
 
         // 2. Catalog reader (iceberg_catalog.rs) must also read v5 (5 rows).
         let (_, cat_rows) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
-            &tbl_dir.to_string_lossy(),
+            &local_file_uri(&tbl_dir),
             &root,
             None,
             None,
@@ -5409,7 +5409,7 @@ mod tests {
                 let err = db
                     .query(&format!(
                         "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
-                        tbl_dir.display()
+                        local_file_uri(&tbl_dir)
                     ))
                     .expect_err("below level 3, replicated apply must match v1.13.2 Corruption on 00005.gz");
                 assert!(
@@ -5417,7 +5417,7 @@ mod tests {
                     "level-{legacy_level} replicated apply must fail with UTF-8 corruption matching v1.13.2, got {err:?}"
                 );
                 let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
-                    &tbl_dir.to_string_lossy(),
+                    &local_file_uri(&tbl_dir),
                     &root,
                     None,
                     None,
@@ -5433,7 +5433,7 @@ mod tests {
             let l3_res = db
                 .query(&format!(
                     "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
-                    tbl_dir.display()
+                    local_file_uri(&tbl_dir)
                 ))
                 .expect("level-3 replicated apply must decode gzip metadata cleanly");
             assert_eq!(l3_res.rows.len(), 5);
@@ -5457,7 +5457,7 @@ mod tests {
         let after_append = db
             .query(&format!(
                 "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
-                tbl_dir.display()
+                local_file_uri(&tbl_dir)
             ))
             .unwrap();
         assert_eq!(
@@ -5479,7 +5479,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(
-                db.query(&format!("SELECT * FROM iceberg('{}')", corrupt_dir.display())),
+                db.query(&format!("SELECT * FROM iceberg('{}')", local_file_uri(&corrupt_dir))),
                 Err(DbError::Corruption(_))
             ),
             "corrupt v5 gzip metadata must error rather than falling back to stale v4"
@@ -5515,7 +5515,7 @@ mod tests {
         let h_sql = db
             .query(&format!(
                 "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
-                v_dir.display()
+                local_file_uri(&v_dir)
             ))
             .expect("Hadoop table with v5.gz.metadata.json must read v5 even with stale hint 4");
         assert_eq!(h_sql.rows.len(), 5);
@@ -5660,14 +5660,14 @@ mod tests {
         )
         .unwrap();
         let sql_err = db
-            .query(&format!("SELECT * FROM iceberg('{}')", tbl_dir.display()))
+            .query(&format!("SELECT * FROM iceberg('{}')", local_file_uri(&tbl_dir)))
             .expect_err("zst metadata must fail with unsupported-codec error, never downgrade to v4");
         assert!(
             matches!(sql_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
             "expected 'compressed metadata is not supported', got {sql_err:?}"
         );
         let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
-            &tbl_dir.to_string_lossy(),
+            &local_file_uri(&tbl_dir),
             &root,
             None,
             None,
@@ -5868,7 +5868,7 @@ mod tests {
                     let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(legacy_level);
 
                     // Folder 1: 00000..00004 plain + 00005.gz -> lexical picks 00005.gz -> Corruption
-                    for target in [f1_local.to_string_lossy().into_owned(), f1_uri.to_string()] {
+                    for target in [local_file_uri(&f1_local), f1_uri.to_string()] {
                         let sql_err = db
                             .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
                             .expect_err("Folder 1 below level 3 must fail with Corruption");
@@ -5888,7 +5888,7 @@ mod tests {
                     }
 
                     // Folder 2: v3 plain + 00005.gz -> v3 wins -> 3 rows cleanly
-                    for target in [f2_local.to_string_lossy().into_owned(), f2_uri.to_string()] {
+                    for target in [local_file_uri(&f2_local), f2_uri.to_string()] {
                         let sql_res = db
                             .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
                             .expect("Folder 2 below level 3 must read v3 cleanly");
@@ -5903,7 +5903,7 @@ mod tests {
                     }
 
                     // Folder 3: v3 plain + 00005 plain -> v3 wins -> 3 rows cleanly
-                    for target in [f3_local.to_string_lossy().into_owned(), f3_uri.to_string()] {
+                    for target in [local_file_uri(&f3_local), f3_uri.to_string()] {
                         let sql_res = db
                             .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
                             .expect("Folder 3 below level 3 must read v3 cleanly");
@@ -5977,9 +5977,9 @@ mod tests {
 
         // At level 3 and on direct reads, Folders 1, 2, and 3 ALL select and decode version 5 (5 rows)!
         for target in [
-            f1_local.to_string_lossy().into_owned(),
-            f2_local.to_string_lossy().into_owned(),
-            f3_local.to_string_lossy().into_owned(),
+            local_file_uri(&f1_local),
+            local_file_uri(&f2_local),
+            local_file_uri(&f3_local),
             f1_uri.to_string(),
             f2_uri.to_string(),
             f3_uri.to_string(),
