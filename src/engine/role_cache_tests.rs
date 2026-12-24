@@ -790,3 +790,476 @@ fn policy_index_tombstone_blocks_older_version_write() {
         assert!(inner.eval_lsm.has_any_policy().unwrap());
     }
 }
+
+#[test]
+fn role_index_performs_zero_sst_block_reads_after_eval_lsm_flush() {
+    let dir = Directory::new();
+    let mut cfg = dir.config();
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    for t in 0..2usize {
+        for s in 0..5u64 {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("blk_op_{t}_{s}");
+            sp.start_ns = 1_700_000_000_000_000_000 + s * 1_000_000;
+            sp.end_ns = sp.start_ns + 500_000;
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String(format!("org-{t}")));
+            db.ingest_span(sp).unwrap();
+        }
+    }
+
+    db.create_role(RoleDef {
+        role_name: "tenant_role_0".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_0".into(),
+        role_name: "tenant_role_0".into(),
+        table_name: "spans".into(),
+        filter_column: "project_id".into(),
+        filter_value: "org-0".into(),
+        created_ns: 1,
+    })
+    .unwrap();
+
+    // Cross the default 512 KB eval_lsm_flush_bytes threshold so roles flush to disk `.tsst` files,
+    // then drain any remaining memtable entries so durable roles reside strictly in SSTables.
+    {
+        let mut inner = db.inner.write().unwrap();
+        for i in 1..5_010usize {
+            inner
+                .eval_lsm
+                .put_policy(&RlsPolicy {
+                    policy_name: format!("pol_{i}"),
+                    role_name: format!("tenant_role_{i}"),
+                    table_name: "spans".into(),
+                    filter_column: "project_id".into(),
+                    filter_value: format!("org-{i}"),
+                    created_ns: 1,
+                })
+                .unwrap();
+        }
+        assert!(
+            inner.eval_lsm.sst_count() >= 1,
+            "bulk policy load must exceed eval_lsm_flush_bytes and produce at least one .tsst"
+        );
+        let _ = inner.eval_lsm.flush().unwrap();
+        assert_eq!(inner.eval_lsm.memtable_len(), 0);
+    }
+
+    db.set_role(Some("tenant_role_0".into())).unwrap();
+    let first = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(first.rows[0][0].as_i64(), Some(5));
+
+    let blocks_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+    let decodes_before = crate::storage::eval_lsm::eval_lsm_role_decode_count();
+    for _ in 0..25 {
+        let res = db.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert_eq!(res.rows[0][0].as_i64(), Some(5));
+    }
+    let blocks_after = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+    let decodes_after = crate::storage::eval_lsm::eval_lsm_role_decode_count();
+    assert_eq!(
+        blocks_after - blocks_before,
+        0,
+        "warm role index must perform zero SST block reads after eval_lsm flush"
+    );
+    assert_eq!(
+        decodes_after - decodes_before,
+        0,
+        "warm role index must perform zero role decodes after eval_lsm flush"
+    );
+    assert_eq!(db.stats().unwrap().query_cache_hits, 0);
+    db.set_role(None).unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    // Reopen read-write from disk and confirm repeated queries perform zero SST block reads.
+    {
+        let mut rw_cfg = dir.config();
+        rw_cfg.enable_query_cache = false;
+        let rw = TrajectDb::open(rw_cfg).unwrap();
+        assert!(rw.inner.read().unwrap().eval_lsm.sst_count() >= 1);
+        rw.set_role(Some("tenant_role_0".into())).unwrap();
+        let first = rw.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert_eq!(first.rows[0][0].as_i64(), Some(5));
+
+        let b0 = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        let d0 = crate::storage::eval_lsm::eval_lsm_role_decode_count();
+        for _ in 0..10 {
+            let res = rw.query("SELECT COUNT(*) FROM spans").unwrap();
+            assert_eq!(res.rows[0][0].as_i64(), Some(5));
+        }
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - b0,
+            0,
+            "reopened read-write DB must perform zero SST block reads on repeated role queries"
+        );
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_role_decode_count() - d0,
+            0
+        );
+    }
+
+    // Reopen read-only from disk: durable roles stay zero-I/O and ephemeral overrides work immediately.
+    {
+        let mut ro_cfg = dir.config();
+        ro_cfg.enable_query_cache = false;
+        ro_cfg.read_only = true;
+        let ro = TrajectDb::open(ro_cfg).unwrap();
+        ro.set_role(Some("tenant_role_0".into())).unwrap();
+        let first = ro.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert_eq!(first.rows[0][0].as_i64(), Some(5));
+
+        let b0 = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        let d0 = crate::storage::eval_lsm::eval_lsm_role_decode_count();
+        for _ in 0..10 {
+            let res = ro.query("SELECT COUNT(*) FROM spans").unwrap();
+            assert_eq!(res.rows[0][0].as_i64(), Some(5));
+        }
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - b0,
+            0,
+            "read-only DB must perform zero SST block reads on repeated role queries"
+        );
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_role_decode_count() - d0,
+            0
+        );
+
+        ro.register_ephemeral_role(RoleDef {
+            role_name: "ephemeral_reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: None,
+            created_ns: 10,
+        })
+        .unwrap();
+        ro.set_role(Some("ephemeral_reader".into())).unwrap();
+        let eph_res = ro.query("SELECT COUNT(*) FROM spans").unwrap();
+        assert_eq!(eph_res.rows[0][0].as_i64(), Some(10));
+        ro.revoke_ephemeral_role("ephemeral_reader").unwrap();
+        assert!(
+            ro.query("SELECT COUNT(*) FROM spans").is_err(),
+            "revoked ephemeral role must be rejected on the very next query"
+        );
+        ro.revoke_ephemeral_role("tenant_role_0").unwrap();
+        ro.set_role(Some("tenant_role_0".into())).unwrap();
+        assert!(
+            ro.query("SELECT COUNT(*) FROM spans").is_err(),
+            "ephemeral revocation must mask durable role on the very next query"
+        );
+    }
+
+    // Stateless-S3 open and reader refresh keep role lookups zero-I/O and reflect updates immediately.
+    {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let writer_dir = Directory::new();
+        let reader_dir = Directory::new();
+        let mut w_cfg = writer_dir.config();
+        w_cfg.enable_query_cache = false;
+        w_cfg.stateless_s3 = Some((
+            Arc::clone(&store),
+            crate::storage::stateless_ingest::StatelessS3Config::new("role-idx", &writer_dir.0)
+                .with_manifest_poll_ttl_ms(0),
+        ));
+        let writer = TrajectDb::open(w_cfg).unwrap();
+        let mut sp = Span::default();
+        sp.trace_id = TraceId::new_random();
+        sp.span_id = SpanId::new_random();
+        sp.name = "s3_span".into();
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = sp.start_ns + 1_000;
+        writer.ingest_span(sp).unwrap();
+        writer
+            .create_role(RoleDef {
+                role_name: "s3_reader".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["spans".into()]),
+                api_key: None,
+                created_ns: 1,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+
+        let mut r_cfg = reader_dir.config();
+        r_cfg.enable_query_cache = false;
+        r_cfg.read_only = true;
+        r_cfg.stateless_s3 = Some((
+            Arc::clone(&store),
+            crate::storage::stateless_ingest::StatelessS3Config::new("role-idx", &reader_dir.0)
+                .with_manifest_poll_ttl_ms(0),
+        ));
+        let reader = TrajectDb::open(r_cfg).unwrap();
+        reader.set_role(Some("s3_reader".into())).unwrap();
+        assert_eq!(
+            reader.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1)
+        );
+        let b0 = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        assert_eq!(
+            reader.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0].as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - b0,
+            0
+        );
+
+        writer.revoke_role_table("s3_reader", "spans", false).unwrap();
+        reader.refresh_object_store_manifest_nonblocking().unwrap();
+        assert!(
+            reader.query("SELECT COUNT(*) FROM spans").is_err(),
+            "stateless-S3 reader refresh must pick up revoked role privileges immediately"
+        );
+    }
+}
+
+#[test]
+fn role_index_reflects_privilege_changes_drop_and_keyed_snapshot_immediately() {
+    let dir = Directory::new();
+    let mut cfg = dir.config();
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    for t in 0..2usize {
+        let mut sp = Span::default();
+        sp.trace_id = TraceId::new_random();
+        sp.span_id = SpanId::new_random();
+        sp.name = format!("mut_op_{t}");
+        sp.start_ns = 1_700_000_000_000_000_000 + t as u64 * 1_000_000;
+        sp.end_ns = sp.start_ns + 500_000;
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String(format!("org-{t}")));
+        db.ingest_span(sp).unwrap();
+    }
+
+    db.create_role(RoleDef {
+        role_name: "analyst".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_analyst".into(),
+        role_name: "analyst".into(),
+        table_name: "spans".into(),
+        filter_column: "project_id".into(),
+        filter_value: "org-0".into(),
+        created_ns: 1,
+    })
+    .unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        let _ = inner.eval_lsm.flush().unwrap();
+        assert!(inner.eval_lsm.sst_count() >= 1);
+    }
+
+    // Warm the role index and verify repeated queries do zero SST block reads.
+    let initial = db
+        .query_as_role("SELECT COUNT(*) FROM spans", Some("analyst"))
+        .unwrap();
+    assert_eq!(initial.rows[0][0].as_i64(), Some(1));
+    let b0 = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+    let second = db
+        .query_as_role("SELECT COUNT(*) FROM spans", Some("analyst"))
+        .unwrap();
+    assert_eq!(second.rows[0][0].as_i64(), Some(1));
+    assert_eq!(
+        crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - b0,
+        0
+    );
+
+    // Revoking SELECT takes effect immediately on the very next query.
+    db.revoke_role_table("analyst", "spans", false).unwrap();
+    assert!(
+        db.query_as_role("SELECT COUNT(*) FROM spans", Some("analyst"))
+            .is_err(),
+        "revoking SELECT on spans must take effect on the very next query"
+    );
+
+    // Re-granting SELECT takes effect immediately on the very next query with zero SST block reads.
+    db.grant_role_table("analyst", "spans", false).unwrap();
+    let b1 = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+    let regranted = db
+        .query_as_role("SELECT COUNT(*) FROM spans", Some("analyst"))
+        .unwrap();
+    assert_eq!(regranted.rows[0][0].as_i64(), Some(1));
+    assert_eq!(
+        crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - b1,
+        0
+    );
+
+    // Dropping the role takes effect immediately on the very next query.
+    db.drop_role("analyst").unwrap();
+    assert!(
+        db.query_as_role("SELECT COUNT(*) FROM spans", Some("analyst"))
+            .is_err(),
+        "dropping a role must reject the very next query by that role"
+    );
+
+    // Keyed snapshot import updates existing roles, deletes dropped roles, and adds new roles immediately.
+    let src_dir = Directory::new();
+    let src_db = src_dir.open();
+    src_db.inner.write().unwrap().eval_lsm.retain_raft_tombstones = true;
+    src_db
+        .create_role(RoleDef {
+            role_name: "snap_keep".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: None,
+            created_ns: 100,
+        })
+        .unwrap();
+    src_db
+        .create_role(RoleDef {
+            role_name: "snap_drop".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: None,
+            created_ns: 100,
+        })
+        .unwrap();
+    src_db.drop_role("snap_drop").unwrap();
+
+    db.create_role(RoleDef {
+        role_name: "snap_drop".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    assert_eq!(
+        db.query_as_role("SELECT COUNT(*) FROM spans", Some("snap_drop"))
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(2)
+    );
+
+    let mut snap_chunks = Vec::new();
+    src_db
+        .stream_keyed_tables_chunks(1024 * 1024, |chunk| {
+            snap_chunks.push(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!snap_chunks.is_empty());
+    for chunk in &snap_chunks {
+        db.import_keyed_tables_json(chunk).unwrap();
+    }
+    assert!(
+        db.query_as_role("SELECT COUNT(*) FROM spans", Some("snap_drop"))
+            .is_err(),
+        "role deleted in keyed snapshot must be rejected on the very next query"
+    );
+    let b2 = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+    let kept = db
+        .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_keep"))
+        .unwrap();
+    assert_eq!(kept.rows[0][0].as_i64(), Some(2));
+    assert_eq!(
+        crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - b2,
+        0
+    );
+}
+
+#[test]
+fn role_index_tombstone_blocks_older_version_write() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let make_role = |ver: u64| RoleDef {
+        role_name: "role_lww".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".into()]),
+        api_key: None,
+        created_ns: ver,
+    };
+
+    // 1. In-memory warm index: write v=100, delete v=200, then apply an older v=150 write.
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.eval_lsm.put_role(&make_role(100)).unwrap();
+        assert!(inner.eval_lsm.get_role("role_lww").unwrap().is_some());
+
+        inner.eval_lsm.delete_role("role_lww", 200).unwrap();
+        assert!(inner.eval_lsm.get_role("role_lww").unwrap().is_none());
+
+        inner.eval_lsm.put_role(&make_role(150)).unwrap();
+        assert!(
+            inner.eval_lsm.get_role("role_lww").unwrap().is_none(),
+            "older write after tombstone must not resurrect role in warm index"
+        );
+
+        // 2. Flush tombstone to SST, reload lazy index, and send another older write v=175.
+        inner.eval_lsm.flush().unwrap();
+        inner.eval_lsm.invalidate_inventory_cache();
+        assert!(inner.eval_lsm.get_role("role_lww").unwrap().is_none());
+
+        inner.eval_lsm.put_role(&make_role(175)).unwrap();
+        assert!(
+            inner.eval_lsm.get_role("role_lww").unwrap().is_none(),
+            "older write after flushed SST tombstone must not resurrect role"
+        );
+
+        // Positive control: a strictly newer write v=300 restores the role cleanly.
+        inner.eval_lsm.put_role(&make_role(300)).unwrap();
+        assert!(inner.eval_lsm.get_role("role_lww").unwrap().is_some());
+
+        // 3. CLI role install/drop updates the warm index in-place and respects masking.
+        let cli_role = GrantedRole::from(RoleDef {
+            role_name: "cli_ops".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: None,
+            created_ns: 400,
+        });
+        inner.eval_lsm.install_cli_roles(&[], &[cli_role], 400);
+        let (_, origin) = inner
+            .eval_lsm
+            .get_role_with_origin("cli_ops")
+            .unwrap()
+            .expect("CLI role must appear in warm role index");
+        assert_eq!(origin, RoleOrigin::CliManaged);
+
+        inner.ephemeral_cli_roles_masked = true;
+        assert!(inner.get_role_effective("cli_ops").unwrap().is_none());
+        assert!(inner.get_role_effective("role_lww").unwrap().is_some());
+        inner.ephemeral_cli_roles_masked = false;
+
+        inner
+            .eval_lsm
+            .install_cli_roles(&["cli_ops".to_string()], &[], 500);
+        assert!(inner.eval_lsm.get_role("cli_ops").unwrap().is_none());
+    }
+}

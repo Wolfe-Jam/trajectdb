@@ -2106,6 +2106,36 @@ pub(crate) fn eval_lsm_policy_decode_count() -> u64 {
     POLICY_DECODE_COUNT.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    static SST_BLOCK_READ_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ROLE_DECODE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn inc_sst_block_read_count() {
+    SST_BLOCK_READ_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+#[inline]
+fn inc_role_decode_count() {
+    ROLE_DECODE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// Total `.tsst` block decodes performed on the current thread by `EvalLsmStore`.
+#[cfg(test)]
+pub(crate) fn eval_lsm_sst_block_read_count() -> u64 {
+    SST_BLOCK_READ_COUNT.with(|c| c.get())
+}
+
+/// Total calls to `RoleDef::decode_bin_with_origin` performed on the current thread by `EvalLsmStore`.
+#[cfg(test)]
+pub(crate) fn eval_lsm_role_decode_count() -> u64 {
+    ROLE_DECODE_COUNT.with(|c| c.get())
+}
+
 #[derive(Default)]
 struct PolicyRoleIndex {
     /// Lowercase policy name -> `(version_ns, Option<RlsPolicy>)`.
@@ -2190,6 +2220,57 @@ impl PolicyRoleIndex {
     }
 }
 
+#[derive(Default)]
+struct RoleIndex {
+    /// Lowercase role name -> `(version_ns, Option<(GrantedRole, RoleOrigin)>)`.
+    /// Tombstones are retained as `None` with their `version_ns` so an older out-of-order
+    /// write arriving after a newer delete never resurrects a deleted role in memory.
+    by_name: HashMap<String, (u64, Option<(GrantedRole, crate::security::RoleOrigin)>)>,
+}
+
+impl RoleIndex {
+    fn upsert(
+        &mut self,
+        key_low: String,
+        version_ns: u64,
+        role: GrantedRole,
+        origin: crate::security::RoleOrigin,
+    ) {
+        if let Some((old_ver, _)) = self.by_name.get(&key_low)
+            && version_ns < *old_ver
+        {
+            return;
+        }
+        self.by_name.insert(key_low, (version_ns, Some((role, origin))));
+    }
+
+    fn remove(&mut self, key_low: &str, version_ns: u64) {
+        if let Some((old_ver, _)) = self.by_name.get(key_low)
+            && version_ns < *old_ver
+        {
+            return;
+        }
+        self.by_name.insert(key_low.to_string(), (version_ns, None));
+    }
+
+    fn get(&self, key_low: &str) -> Option<(GrantedRole, crate::security::RoleOrigin)> {
+        match self.by_name.get(key_low) {
+            Some((_, Some(entry))) => Some(entry.clone()),
+            _ => None,
+        }
+    }
+
+    fn all_with_origin(&self) -> Vec<(GrantedRole, crate::security::RoleOrigin)> {
+        let mut items: Vec<(&str, &(GrantedRole, crate::security::RoleOrigin))> = self
+            .by_name
+            .iter()
+            .filter_map(|(k, (_, entry))| entry.as_ref().map(|e| (k.as_str(), e)))
+            .collect();
+        items.sort_unstable_by_key(|(a, _)| *a);
+        items.into_iter().map(|(_, e)| e.clone()).collect()
+    }
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -2226,6 +2307,8 @@ pub struct EvalLsmStore {
     pending_remote_deletes: Vec<String>,
     /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
     hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
+    /// Lazily-populated per-role RBAC index for O(1) zero-disk-I/O role lookup per query.
+    role_index: RwLock<Option<RoleIndex>>,
     /// Lazily-populated per-role RLS policy index for O(1) policy lookup per tenant query.
     policy_index: RwLock<Option<PolicyRoleIndex>>,
     /// Lazily-populated O(1) secondary index mapping `session_id -> { "{trace_hex}:{session_id}" }`
@@ -2362,6 +2445,7 @@ impl EvalLsmStore {
             held_remote_deletes,
             pending_remote_deletes,
             hot_score_cache: RwLock::new(None),
+            role_index: RwLock::new(None),
             policy_index: RwLock::new(None),
             voice_session_index: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
@@ -2477,6 +2561,13 @@ impl EvalLsmStore {
     }
 
     #[inline]
+    fn invalidate_role_index(&mut self) {
+        if let Ok(slot) = self.role_index.get_mut() {
+            *slot = None;
+        }
+    }
+
+    #[inline]
     fn invalidate_policy_index(&mut self) {
         if let Ok(slot) = self.policy_index.get_mut() {
             *slot = None;
@@ -2485,6 +2576,7 @@ impl EvalLsmStore {
 
     #[inline]
     pub(crate) fn invalidate_inventory_cache(&mut self) {
+        self.invalidate_role_index();
         self.invalidate_policy_index();
         self.inventory_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inventory_cache.write() {
@@ -3085,6 +3177,21 @@ impl EvalLsmStore {
             } else if ns == LsmNamespace::VoiceSession {
                 self.update_voice_session_index_on_write(key, false);
             }
+            if ns == LsmNamespace::Role
+                && let Ok(slot) = self.role_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match RoleDef::decode_bin_with_origin(&payload) {
+                    Ok((role, origin)) => {
+                        #[cfg(test)]
+                        inc_role_decode_count();
+                        idx.upsert(key.to_ascii_lowercase(), version_ns, role, origin);
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
+            }
             if ns == LsmNamespace::RlsPolicy
                 && let Ok(slot) = self.policy_index.get_mut()
                 && let Some(idx) = slot.as_mut()
@@ -3149,6 +3256,12 @@ impl EvalLsmStore {
             if let Some((p, raw_key)) = ck.split_once(':')
                 && let Some(ns) = p.parse::<u8>().ok().and_then(LsmNamespace::from_u8)
             {
+                if ns == LsmNamespace::Role
+                    && let Ok(slot) = self.role_index.get_mut()
+                    && let Some(idx) = slot.as_mut()
+                {
+                    idx.remove(&raw_key.to_ascii_lowercase(), version_ns);
+                }
                 if ns == LsmNamespace::RlsPolicy
                     && let Ok(slot) = self.policy_index.get_mut()
                     && let Some(idx) = slot.as_mut()
@@ -6941,7 +7054,8 @@ impl EvalLsmStore {
         let deleted = drops.iter().map(|name| (name.as_str(), None));
         let updated = puts.iter().map(|role| (role.role_name.as_str(), Some(role)));
         for (name, role) in deleted.chain(updated) {
-            let key = Self::composite_key(LsmNamespace::Role, &name.to_ascii_lowercase());
+            let low = name.to_ascii_lowercase();
+            let key = Self::composite_key(LsmNamespace::Role, &low);
             if self
                 .memtable
                 .get(&key)
@@ -6952,6 +7066,19 @@ impl EvalLsmStore {
             let payload = role
                 .map(|r| r.encode_bin_with_origin(crate::security::RoleOrigin::CliManaged))
                 .unwrap_or_default();
+            if let Ok(slot) = self.role_index.get_mut()
+                && let Some(idx) = slot.as_mut()
+            {
+                match role {
+                    Some(r) => idx.upsert(
+                        low,
+                        version_ns,
+                        r.clone(),
+                        crate::security::RoleOrigin::CliManaged,
+                    ),
+                    None => idx.remove(&low, version_ns),
+                }
+            }
             self.memtable_bytes += key.len() + payload.len() + 16;
             self.memtable.insert(
                 key,
@@ -6997,6 +7124,33 @@ impl EvalLsmStore {
         )
     }
 
+    fn with_role_index<T>(&self, f: impl FnOnce(&RoleIndex) -> T) -> Result<T> {
+        if let Ok(guard) = self.role_index.read()
+            && let Some(idx) = guard.as_ref()
+        {
+            return Ok(f(idx));
+        }
+        let merged = self.merged_prefix(Self::composite_key(LsmNamespace::Role, ""), None)?;
+        let ns_strip = format!("{}:", LsmNamespace::Role as u8);
+        let mut idx = RoleIndex::default();
+        for (ck, entry) in merged {
+            let key_low = ck.strip_prefix(&ns_strip).unwrap_or(&ck).to_ascii_lowercase();
+            if entry.deleted {
+                idx.remove(&key_low, entry.version_ns);
+                continue;
+            }
+            let (role, origin) = RoleDef::decode_bin_with_origin(&entry.payload)?;
+            #[cfg(test)]
+            inc_role_decode_count();
+            idx.upsert(key_low, entry.version_ns, role, origin);
+        }
+        let out = f(&idx);
+        if let Ok(mut guard) = self.role_index.write() {
+            *guard = Some(idx);
+        }
+        Ok(out)
+    }
+
     /// Read a complete role. Pass the returned record, not just its `definition`,
     /// to [`Self::put_role`] to preserve write grants and revocations.
     pub fn get_role(&self, name: &str) -> Result<Option<GrantedRole>> {
@@ -7007,10 +7161,8 @@ impl EvalLsmStore {
         &self,
         name: &str,
     ) -> Result<Option<(GrantedRole, crate::security::RoleOrigin)>> {
-        match self.get_exact(LsmNamespace::Role, &name.to_ascii_lowercase())? {
-            Some(b) => Ok(Some(RoleDef::decode_bin_with_origin(&b)?)),
-            None => Ok(None),
-        }
+        let low = name.to_ascii_lowercase();
+        self.with_role_index(|idx| idx.get(&low))
     }
 
     pub fn all_roles(&self) -> Result<Vec<GrantedRole>> {
@@ -7022,10 +7174,7 @@ impl EvalLsmStore {
     }
 
     pub fn all_roles_with_origin(&self) -> Result<Vec<(GrantedRole, crate::security::RoleOrigin)>> {
-        let rows = self.scan_prefix(LsmNamespace::Role, "")?;
-        rows.into_iter()
-            .map(|(_, b)| RoleDef::decode_bin_with_origin(&b))
-            .collect()
+        self.with_role_index(RoleIndex::all_with_origin)
     }
 
     pub fn delete_role(&mut self, name: &str, version_ns: u64) -> Result<()> {
@@ -9461,7 +9610,10 @@ fn decode_sst_block_buf(
     };
     let raw = lz4::decompress(comp)?;
     #[cfg(test)]
-    add_snapshot_scan_bytes_read(raw.len());
+    {
+        add_snapshot_scan_bytes_read(raw.len());
+        inc_sst_block_read_count();
+    }
     decode_entries_raw(&raw)
 }
 
@@ -10105,7 +10257,10 @@ fn decode_legacy_sst(sst: &SstMeta, data: &[u8]) -> Result<Vec<(String, LsmEntry
     }
     let raw = lz4::decompress(&data[body_len_off + 4..body_end])?;
     #[cfg(test)]
-    add_snapshot_scan_bytes_read(raw.len());
+    {
+        add_snapshot_scan_bytes_read(raw.len());
+        inc_sst_block_read_count();
+    }
     decode_entries_raw(&raw)
 }
 
