@@ -40995,6 +40995,10 @@ fn execute_select_leaf_inner(
     } else {
         Vec::new()
     };
+    let span_order_keys = span_top_keys(&stmt, &span_extensions);
+    let has_span_path_top_key = span_order_keys
+        .iter()
+        .any(|k| matches!(k, SpanTopKey::Path(_)));
     // Extension columns that core-column prefilters (`VecPred`, `.tidx` FST plan) must not
     // answer for; their predicates stay in the per-row check on `span_to_row_with_exts`.
     let no_prefilter_ext_cols = prefilter_unsafe_span_ext_cols(&span_extensions);
@@ -41621,6 +41625,7 @@ fn execute_select_leaf_inner(
             return Ok(vec_res);
         }
         let raw_id_scan_eligible = is_raw_id_now
+            && !has_span_path_top_key
             && !stmt_has_non_projection_raw_id(&stmt)
             && stmt.having.is_none()
             && !stmt.distinct
@@ -41652,6 +41657,7 @@ fn execute_select_leaf_inner(
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
+            || has_span_path_top_key
             || stmt
                 .where_clause
                 .as_ref()
@@ -42825,35 +42831,52 @@ fn execute_select_leaf_inner(
             });
             let output_needs_payload = proj_needs_payload || order_by_needs_payload;
             let mut seen: HashSet<SpanLwwKey> = HashSet::new();
-            let mut collected: Vec<(RowMap, Span, usize)> = Vec::with_capacity(target.min(4096));
+            let mut collected: Vec<CollectedSpanEntry> = Vec::with_capacity(target.min(4096));
             let mut collected_spans: Vec<Span> = Vec::with_capacity(target.min(4096));
             let is_ordered = !stmt.order_by.is_empty();
-            let primary_order: Option<(PrimaryOrderCol, bool)> = stmt.order_by.first().and_then(|ob| {
-                if let Some(ref e) = ob.expr
-                    && !matches!(e, Expr::Column(_))
-                {
-                    return None;
-                }
-                let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
-                let bare_low = bare.to_ascii_lowercase();
-                // A lossy, renamed or cleared extension column orders by its extension value, not
-                // the core field the columnar keys and segment bounds below read.
-                if no_prefilter_ext_cols.contains(&bare_low) {
-                    return None;
-                }
-                let col = match bare_low.as_str() {
-                    "start_ns" | "start_time" => PrimaryOrderCol::StartNs,
-                    "duration_ns" | "duration_ms" | "latency_ms" => PrimaryOrderCol::DurationNs,
-                    "cost_usd" | "cost" => PrimaryOrderCol::CostUsd,
-                    "input_tokens" | "prompt_tokens" => PrimaryOrderCol::InputTokens,
-                    "output_tokens" | "completion_tokens" => PrimaryOrderCol::OutputTokens,
-                    "cache_read_tokens" => PrimaryOrderCol::CacheReadTokens,
-                    "total_tokens" => PrimaryOrderCol::TotalTokens,
-                    "step_index" => PrimaryOrderCol::StepIndex,
-                    _ => return None,
-                };
-                Some((col, ob.desc))
-            });
+            let span_ob_temporal = if has_span_path_top_key {
+                compute_order_by_temporal_flags(&stmt.order_by, &stmt.projections, &ctx)
+            } else {
+                Vec::new()
+            };
+            let span_wide_int_flags = if has_span_path_top_key {
+                vec![None; stmt.order_by.len()]
+            } else {
+                Vec::new()
+            };
+            let primary_order: Option<(PrimaryOrderCol, bool)> = if matches!(
+                span_order_keys.first(),
+                Some(SpanTopKey::Path(_))
+            ) {
+                None
+            } else {
+                stmt.order_by.first().and_then(|ob| {
+                    if let Some(ref e) = ob.expr
+                        && !matches!(e, Expr::Column(_))
+                    {
+                        return None;
+                    }
+                    let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
+                    let bare_low = bare.to_ascii_lowercase();
+                    // A lossy, renamed or cleared extension column orders by its extension value, not
+                    // the core field the columnar keys and segment bounds below read.
+                    if no_prefilter_ext_cols.contains(&bare_low) {
+                        return None;
+                    }
+                    let col = match bare_low.as_str() {
+                        "start_ns" | "start_time" => PrimaryOrderCol::StartNs,
+                        "duration_ns" | "duration_ms" | "latency_ms" => PrimaryOrderCol::DurationNs,
+                        "cost_usd" | "cost" => PrimaryOrderCol::CostUsd,
+                        "input_tokens" | "prompt_tokens" => PrimaryOrderCol::InputTokens,
+                        "output_tokens" | "completion_tokens" => PrimaryOrderCol::OutputTokens,
+                        "cache_read_tokens" => PrimaryOrderCol::CacheReadTokens,
+                        "total_tokens" => PrimaryOrderCol::TotalTokens,
+                        "step_index" => PrimaryOrderCol::StepIndex,
+                        _ => return None,
+                    };
+                    Some((col, ob.desc))
+                })
+            };
             let kth_sort_bound: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
             // Zero-hydration streaming text check for `SEARCH_TEXT(...)` (AND/OR, including digits!),
             // `ANY_ATTR_CONTAINS(...)`, and `positionCaseInsensitive(input|output|name, ...) > 0` `OR`
@@ -42891,9 +42914,28 @@ fn execute_select_leaf_inner(
                         return Ok(true);
                     }
                     if (!need_hydrate_for_where || skip_payload_check) && !order_by_needs_payload {
-                        qctx.reserve_memory(1024)?;
                         if is_ordered {
-                            collected.push((pre_row, sp, 0));
+                            let (top_keys, key_bytes) = if has_span_path_top_key {
+                                eval_span_top_keys_for_entry(
+                                    &pre_row,
+                                    &sp,
+                                    &stmt.order_by,
+                                    &span_order_keys,
+                                    false,
+                                    merkle_handle,
+                                    qctx,
+                                )?
+                            } else {
+                                (Vec::new(), 0)
+                            };
+                            qctx.reserve_memory(1024usize.saturating_add(key_bytes))?;
+                            collected.push(CollectedSpanEntry {
+                                row: pre_row,
+                                span: sp,
+                                hbytes: 0,
+                                top_keys,
+                                key_bytes,
+                            });
                             if collected.len() > target.saturating_mul(2)
                                 || (primary_order.is_some()
                                     && target <= 1024
@@ -42903,20 +42945,24 @@ fn execute_select_leaf_inner(
                                     &mut collected,
                                     &stmt.order_by,
                                     target,
+                                    has_span_path_top_key,
+                                    &span_ob_temporal,
+                                    &span_wide_int_flags,
                                 );
                                 qctx.release_memory(evicted_bytes);
                                 if let Some((pcol, is_desc)) = primary_order
                                     && collected.len() >= target
                                 {
                                     let bound = if is_desc {
-                                        collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                        collected.iter().map(|e| pcol.span_key(&e.span)).min()
                                     } else {
-                                        collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                        collected.iter().map(|e| pcol.span_key(&e.span)).max()
                                     };
                                     kth_sort_bound.set(bound);
                                 }
                             }
                         } else {
+                            qctx.reserve_memory(1024)?;
                             collected_spans.push(sp);
                             if collected_spans.len() >= target {
                                 return Ok(false); // Early-stop LIMIT!
@@ -42925,10 +42971,29 @@ fn execute_select_leaf_inner(
                         return Ok(true);
                     }
                 } else if skip_payload_check && !order_by_needs_payload {
-                    qctx.reserve_memory(1024)?;
                     if is_ordered {
                         let row = span_to_row_with_exts(&sp, &span_extensions);
-                        collected.push((row, sp, 0));
+                        let (top_keys, key_bytes) = if has_span_path_top_key {
+                            eval_span_top_keys_for_entry(
+                                &row,
+                                &sp,
+                                &stmt.order_by,
+                                &span_order_keys,
+                                false,
+                                merkle_handle,
+                                qctx,
+                            )?
+                        } else {
+                            (Vec::new(), 0)
+                        };
+                        qctx.reserve_memory(1024usize.saturating_add(key_bytes))?;
+                        collected.push(CollectedSpanEntry {
+                            row,
+                            span: sp,
+                            hbytes: 0,
+                            top_keys,
+                            key_bytes,
+                        });
                         if collected.len() > target.saturating_mul(2)
                             || (primary_order.is_some()
                                 && target <= 1024
@@ -42938,20 +43003,24 @@ fn execute_select_leaf_inner(
                                 &mut collected,
                                 &stmt.order_by,
                                 target,
+                                has_span_path_top_key,
+                                &span_ob_temporal,
+                                &span_wide_int_flags,
                             );
                             qctx.release_memory(evicted_bytes);
                             if let Some((pcol, is_desc)) = primary_order
                                 && collected.len() >= target
                             {
                                 let bound = if is_desc {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).min()
                                 } else {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).max()
                                 };
                                 kth_sort_bound.set(bound);
                             }
                         }
                     } else {
+                        qctx.reserve_memory(1024)?;
                         collected_spans.push(sp);
                         if collected_spans.len() >= target {
                             return Ok(false); // Early-stop LIMIT!
@@ -42972,10 +43041,29 @@ fn execute_select_leaf_inner(
                     if !matched {
                         return Ok(true);
                     }
-                    qctx.reserve_memory(1024)?;
                     if is_ordered {
                         let row = span_to_row_with_exts(&sp, &span_extensions);
-                        collected.push((row, sp, 0));
+                        let (top_keys, key_bytes) = if has_span_path_top_key {
+                            eval_span_top_keys_for_entry(
+                                &row,
+                                &sp,
+                                &stmt.order_by,
+                                &span_order_keys,
+                                false,
+                                merkle_handle,
+                                qctx,
+                            )?
+                        } else {
+                            (Vec::new(), 0)
+                        };
+                        qctx.reserve_memory(1024usize.saturating_add(key_bytes))?;
+                        collected.push(CollectedSpanEntry {
+                            row,
+                            span: sp,
+                            hbytes: 0,
+                            top_keys,
+                            key_bytes,
+                        });
                         if collected.len() > target.saturating_mul(2)
                             || (primary_order.is_some()
                                 && target <= 1024
@@ -42985,20 +43073,24 @@ fn execute_select_leaf_inner(
                                 &mut collected,
                                 &stmt.order_by,
                                 target,
+                                has_span_path_top_key,
+                                &span_ob_temporal,
+                                &span_wide_int_flags,
                             );
                             qctx.release_memory(evicted_bytes);
                             if let Some((pcol, is_desc)) = primary_order
                                 && collected.len() >= target
                             {
                                 let bound = if is_desc {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).min()
                                 } else {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).max()
                                 };
                                 kth_sort_bound.set(bound);
                             }
                         }
                     } else {
+                        qctx.reserve_memory(1024)?;
                         collected_spans.push(sp);
                         if collected_spans.len() >= target {
                             return Ok(false); // Early-stop LIMIT!
@@ -43011,7 +43103,8 @@ fn execute_select_leaf_inner(
                 // and IMMEDIATELY release `hbytes` when dropped OR when output projections
                 // don't need hydrated payloads (e.g. `SELECT id, trace_id, name ... SEARCH_TEXT(...) LIMIT 50`)!
                 let mut hbytes = 0usize;
-                if need_hydrate_for_where || order_by_needs_payload {
+                let span_hydrated = need_hydrate_for_where || order_by_needs_payload;
+                if span_hydrated {
                     hbytes = crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
                     if hbytes > 0 {
                         qctx.reserve_memory(hbytes)?;
@@ -43026,6 +43119,27 @@ fn execute_select_leaf_inner(
                     }
                     return Ok(true);
                 }
+                let (top_keys, key_bytes) = if is_ordered && has_span_path_top_key {
+                    match eval_span_top_keys_for_entry(
+                        &row,
+                        &sp,
+                        &stmt.order_by,
+                        &span_order_keys,
+                        span_hydrated,
+                        merkle_handle,
+                        qctx,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            if hbytes > 0 {
+                                qctx.release_memory(hbytes);
+                            }
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    (Vec::new(), 0)
+                };
                 if need_hydrate_for_where && !output_needs_payload && hbytes > 0 {
                     sp.input_messages.clear();
                     sp.output_text.clear();
@@ -43040,9 +43154,20 @@ fn execute_select_leaf_inner(
                     qctx.release_memory(hbytes);
                     hbytes = 0;
                 }
-                qctx.reserve_memory(1024)?;
+                if let Err(e) = qctx.reserve_memory(1024usize.saturating_add(key_bytes)) {
+                    if hbytes > 0 {
+                        qctx.release_memory(hbytes);
+                    }
+                    return Err(e);
+                }
                 if is_ordered {
-                    collected.push((row, sp, hbytes));
+                    collected.push(CollectedSpanEntry {
+                        row,
+                        span: sp,
+                        hbytes,
+                        top_keys,
+                        key_bytes,
+                    });
                     if collected.len() > target.saturating_mul(2)
                         || (primary_order.is_some()
                             && target <= 1024
@@ -43052,15 +43177,18 @@ fn execute_select_leaf_inner(
                             &mut collected,
                             &stmt.order_by,
                             target,
+                            has_span_path_top_key,
+                            &span_ob_temporal,
+                            &span_wide_int_flags,
                         );
                         qctx.release_memory(evicted_bytes);
                         if let Some((pcol, is_desc)) = primary_order
                             && collected.len() >= target
                         {
                             let bound = if is_desc {
-                                collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                collected.iter().map(|e| pcol.span_key(&e.span)).min()
                             } else {
-                                collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                collected.iter().map(|e| pcol.span_key(&e.span)).max()
                             };
                             kth_sort_bound.set(bound);
                         }
@@ -43856,19 +43984,33 @@ fn execute_select_leaf_inner(
                         &mut collected,
                         &stmt.order_by,
                         target,
+                        has_span_path_top_key,
+                        &span_ob_temporal,
+                        &span_wide_int_flags,
                     );
                     qctx.release_memory(evicted_bytes);
                 }
                 let mut final_rows = Vec::with_capacity(collected.len());
-                for (mut rm, mut sp, _) in collected {
+                for entry in collected {
                     qctx.check()?;
+                    let CollectedSpanEntry {
+                        mut row,
+                        mut span,
+                        hbytes: _,
+                        top_keys,
+                        key_bytes,
+                    } = entry;
+                    drop(top_keys);
+                    if key_bytes > 0 {
+                        qctx.release_memory(key_bytes);
+                    }
                     if need_post_hydrate {
                         let hbytes =
-                            crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                            crate::engine::hydrate_span_with_handle(&mut span, merkle_handle)?;
                         qctx.reserve_memory(hbytes)?;
-                        rm = span_to_row_with_exts(&sp, &span_extensions);
+                        row = span_to_row_with_exts(&span, &span_extensions);
                     }
-                    final_rows.push(rm);
+                    final_rows.push(row);
                 }
                 streamed_span_rows = Some(final_rows);
             } else {
@@ -67518,7 +67660,33 @@ fn sort_projected_rows(
         keyed.push((keys, row));
     }
     charge(&mut pending, &mut charged)?;
-    let ob_temporal: Vec<(bool, Option<&CustomColType>)> = order_by
+    let ob_temporal = compute_order_by_temporal_flags(order_by, projections, ctx);
+    let wide_int_flags: Vec<Option<bool>> = ob_sort_types
+        .iter()
+        .enumerate()
+        .map(|(k_idx, ty)| {
+            resolve_wide_flag_from_sort_type(
+                ty.as_ref(),
+                keyed.iter().map(|(keys, _)| &keys[k_idx]),
+            )
+        })
+        .collect();
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        compare_order_by_key_slices(ka, kb, order_by, &ob_temporal, &wide_int_flags)
+    });
+    let sorted: Vec<ProjectedRow> = keyed.into_iter().map(|(_, row)| row).collect();
+    if let Some(qc) = qctx {
+        qc.release_memory(charged);
+    }
+    Ok(sorted)
+}
+
+fn compute_order_by_temporal_flags<'a>(
+    order_by: &[OrderByItem],
+    projections: &[SelectItem],
+    ctx: &'a EvalContext,
+) -> Vec<(bool, Option<&'a CustomColType>)> {
+    order_by
         .iter()
         .map(|ob| {
             if let Some(ref e) = ob.expr {
@@ -67551,66 +67719,58 @@ fn sort_projected_rows(
                 (is_timestamp_col_name(&ob.column), None)
             }
         })
-        .collect();
-    let wide_int_flags: Vec<Option<bool>> = ob_sort_types
+        .collect()
+}
+
+fn compare_order_by_key_slices(
+    ka: &[JsonValue],
+    kb: &[JsonValue],
+    order_by: &[OrderByItem],
+    ob_temporal: &[(bool, Option<&CustomColType>)],
+    wide_int_flags: &[Option<bool>],
+) -> Ordering {
+    for ((((va, vb), ob), &(is_ts, temporal_ty)), &wide_unsigned) in ka
         .iter()
-        .enumerate()
-        .map(|(k_idx, ty)| {
-            resolve_wide_flag_from_sort_type(
-                ty.as_ref(),
-                keyed.iter().map(|(keys, _)| &keys[k_idx]),
+        .zip(kb)
+        .zip(order_by)
+        .zip(ob_temporal)
+        .zip(wide_int_flags)
+    {
+        let ord = if is_ts || temporal_ty.is_some() {
+            compare_json_ordered_temporal(
+                va,
+                vb,
+                ob.desc,
+                ob.nulls_first,
+                is_ts,
+                temporal_ty,
             )
-        })
-        .collect();
-    keyed.sort_by(|(ka, _), (kb, _)| {
-        for ((((va, vb), ob), &(is_ts, temporal_ty)), &wide_unsigned) in ka
-            .iter()
-            .zip(kb)
-            .zip(order_by)
-            .zip(&ob_temporal)
-            .zip(&wide_int_flags)
-        {
-            let ord = if is_ts || temporal_ty.is_some() {
-                compare_json_ordered_temporal(
-                    va,
-                    vb,
-                    ob.desc,
-                    ob.nulls_first,
-                    is_ts,
-                    temporal_ty,
-                )
-            } else {
-                compare_json_ordered_maybe_wide(
-                    va,
-                    vb,
-                    ob.desc,
-                    ob.nulls_first,
-                    wide_unsigned,
-                )
-            };
-            if ord != Ordering::Equal {
-                return ord;
-            }
+        } else {
+            compare_json_ordered_maybe_wide(
+                va,
+                vb,
+                ob.desc,
+                ob.nulls_first,
+                wide_unsigned,
+            )
+        };
+        if ord != Ordering::Equal {
+            return ord;
         }
-        if !legacy_dml_temporal_apply() {
-            for (((va, vb), ob), &(is_ts, temporal_ty)) in
-                ka.iter().zip(kb).zip(order_by).zip(&ob_temporal)
-            {
-                if is_ts || temporal_ty.is_some() {
-                    let ord = compare_json_temporal_tiebreak(va, vb, ob.desc);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
+    }
+    if !legacy_dml_temporal_apply() {
+        for (((va, vb), ob), &(is_ts, temporal_ty)) in
+            ka.iter().zip(kb).zip(order_by).zip(ob_temporal)
+        {
+            if is_ts || temporal_ty.is_some() {
+                let ord = compare_json_temporal_tiebreak(va, vb, ob.desc);
+                if ord != Ordering::Equal {
+                    return ord;
                 }
             }
         }
-        Ordering::Equal
-    });
-    let sorted: Vec<ProjectedRow> = keyed.into_iter().map(|(_, row)| row).collect();
-    if let Some(qc) = qctx {
-        qc.release_memory(charged);
     }
-    Ok(sorted)
+    Ordering::Equal
 }
 
 /// Typed exact group key preventing float `.4` rounding collisions and `NULL == "NULL"` aliasing.
@@ -117112,29 +117272,380 @@ fn truncate_rowmaps_topk(rows: &mut Vec<RowMap>, order_by: &[OrderByItem], k: us
     rows.truncate(k);
 }
 
+/// Classification of each `ORDER BY` key for bounded span top-N scans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpanTopKey {
+    Core,
+    Path(String),
+}
+
+struct CollectedSpanEntry {
+    row: RowMap,
+    span: Span,
+    hbytes: usize,
+    top_keys: Vec<JsonValue>,
+    key_bytes: usize,
+}
+
+/// Classify each `ORDER BY` item on a plain `spans` `LIMIT` scan as either a raw `Core` column
+/// or a dotted `Path` into a span row key (e.g. `attributes.priority`, `status_message.cost`).
+fn span_top_keys(stmt: &SelectStmt, exts: &[BuiltinColumnExtension]) -> Vec<SpanTopKey> {
+    let n = stmt.order_by.len();
+    if n == 0
+        || crate::cluster::apply_level::legacy_span_path_top_n_active()
+        || !matches!(stmt.from, TableRef::Spans)
+        || stmt.limit.is_none()
+        || !stmt.group_by.is_empty()
+        || !stmt.group_by_exprs.is_empty()
+        || stmt.having.is_some()
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        })
+    {
+        return vec![SpanTopKey::Core; n];
+    }
+
+    let default_row = span_to_row_with_exts(&Span::default(), exts);
+    let default_cols = builtin_wildcard_columns("spans", exts);
+
+    // Match `project_rows` precedence: wildcard columns and unaliased names fill only an empty
+    // slot, while explicit aliases overwrite.
+    let mut proj_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for p in &stmt.projections {
+        match p {
+            SelectItem::Wildcard => {
+                for c in &default_cols {
+                    proj_map
+                        .entry(c.clone())
+                        .or_insert_with(|| Some(c.clone()));
+                }
+            }
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                alias: None,
+            } if c.ends_with(".*") => {
+                for col in &default_cols {
+                    proj_map
+                        .entry(col.clone())
+                        .or_insert_with(|| Some(col.clone()));
+                }
+            }
+            SelectItem::Expr {
+                expr: Expr::Function { name, args },
+                alias: None,
+            } if name == "__WILDCARD_EXCEPT__" => {
+                let excluded: Vec<&str> = args[1..]
+                    .iter()
+                    .filter_map(|a| match a {
+                        Expr::Literal(Literal::Str(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for col in &default_cols {
+                    if !excluded.iter().any(|e| e.eq_ignore_ascii_case(col)) {
+                        proj_map
+                            .entry(col.clone())
+                            .or_insert_with(|| Some(col.clone()));
+                    }
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                let col_src = match expr {
+                    Expr::Column(c) => Some(c.clone()),
+                    _ => None,
+                };
+                if alias.is_some() {
+                    proj_map.insert(name, col_src);
+                } else {
+                    proj_map.entry(name).or_insert(col_src);
+                }
+            }
+        }
+    }
+
+    let from_alias = stmt
+        .from_alias
+        .as_deref()
+        .or(stmt.from_raw_name.as_deref())
+        .unwrap_or("spans");
+    let alias_prefix_low = format!("{}.", from_alias.to_ascii_lowercase());
+    let table_tail_prefix_low: Option<String> = if stmt.from_alias.is_none() {
+        stmt.from_raw_name
+            .as_deref()
+            .and_then(|r| r.rsplit_once('.').map(|(_, tail)| format!("{}.", tail.to_ascii_lowercase())))
+    } else {
+        None
+    };
+    let strip_from_qualifier = |col: &str| -> String {
+        let low = col.to_ascii_lowercase();
+        if low.starts_with(&alias_prefix_low) {
+            col[alias_prefix_low.len()..].to_string()
+        } else if let Some(ref tail_pfx) = table_tail_prefix_low
+            && low.starts_with(tail_pfx)
+        {
+            col[tail_pfx.len()..].to_string()
+        } else {
+            col.to_string()
+        }
+    };
+
+    stmt.order_by
+        .iter()
+        .map(|ob| {
+            if ob
+                .expr
+                .as_ref()
+                .is_some_and(|e| !matches!(e, Expr::Column(_)))
+            {
+                return SpanTopKey::Core;
+            }
+            // Resolve in `eval_order_key` order: exact projected name, exact span row key,
+            // case-insensitive projected name, then `ob.column`.
+            let resolved_col: Option<&str> = if let Some(slot) = proj_map.get(&ob.column) {
+                slot.as_deref()
+            } else if default_row.contains_key(&ob.column) {
+                Some(ob.column.as_str())
+            } else if let Some((_, slot)) = proj_map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&ob.column))
+            {
+                slot.as_deref()
+            } else {
+                Some(ob.column.as_str())
+            };
+
+            let Some(raw_col) = resolved_col else {
+                return SpanTopKey::Core;
+            };
+            let stripped = strip_from_qualifier(raw_col);
+            if !stripped.contains('.') || default_row.contains_key(&stripped) {
+                return SpanTopKey::Core;
+            }
+            let has_row_key_prefix = stripped
+                .char_indices()
+                .filter(|&(_, ch)| ch == '.')
+                .any(|(idx, _)| default_row.contains_key(&stripped[..idx]));
+            if has_row_key_prefix {
+                SpanTopKey::Path(stripped)
+            } else {
+                SpanTopKey::Core
+            }
+        })
+        .collect()
+}
+
+/// Evaluate a single dotted span path key on an entry, selectively hydrating only a temporary
+/// copy of the specific attribute or payload column read when the span has not yet been hydrated.
+fn eval_span_top_key_path(
+    row: &RowMap,
+    sp: &Span,
+    path: &str,
+    span_hydrated: bool,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<JsonValue> {
+    if span_hydrated {
+        return Ok(resolve_dot_path_in_row(row, path).unwrap_or(JsonValue::Null));
+    }
+    for (idx, ch) in path.char_indices() {
+        if ch != '.' {
+            continue;
+        }
+        let head = &path[..idx];
+        let tail = &path[idx + 1..];
+        let Some(base) = row.get(head) else {
+            continue;
+        };
+        if head == "attributes" {
+            if let JsonValue::Object(attr_map) = base {
+                let trimmed = tail.trim().strip_prefix('$').unwrap_or(tail.trim());
+                let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+                if trimmed.is_empty() {
+                    return Ok(JsonValue::Null);
+                }
+                if let Some(raw_v) = attr_map.get(trimmed) {
+                    let mut v = raw_v.clone();
+                    let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+                    if added > 0 {
+                        qctx.reserve_memory(added)?;
+                        qctx.release_memory(added);
+                    }
+                    return Ok(v);
+                }
+                let segments: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+                if segments.is_empty() {
+                    return Ok(JsonValue::Null);
+                }
+                if segments.len() > 1 {
+                    let joined = segments.join(".");
+                    if joined != trimmed
+                        && let Some(raw_v) = attr_map.get(&joined)
+                    {
+                        let mut v = raw_v.clone();
+                        let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+                        if added > 0 {
+                            qctx.reserve_memory(added)?;
+                            qctx.release_memory(added);
+                        }
+                        return Ok(v);
+                    }
+                }
+                let first_seg = segments[0];
+                let first_key = first_seg.split('[').next().unwrap_or(first_seg);
+                if let Some(raw_v) = attr_map.get(first_key) {
+                    let mut v = raw_v.clone();
+                    let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+                    if added > 0 {
+                        qctx.reserve_memory(added)?;
+                    }
+                    let mut single_obj = BTreeMap::new();
+                    single_obj.insert(first_key.to_string(), v);
+                    let found = resolve_json_nested_path(&JsonValue::Object(single_obj), trimmed);
+                    if added > 0 {
+                        qctx.release_memory(added);
+                    }
+                    if let Some(val) = found {
+                        return Ok(val);
+                    }
+                }
+            }
+            continue;
+        }
+        let needs_blob_hydrate = match head {
+            "input_text" => {
+                (sp.input_messages.is_empty() && sp.context_dag_head.is_some())
+                    || sp.attributes.get("input").is_some_and(|v| {
+                        matches!(
+                            v,
+                            JsonValue::String(s)
+                                if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                    || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                        )
+                    })
+            }
+            "output_text" => sp.output_text.is_empty() && sp.output_blob_ref.is_some(),
+            "tool_args" => sp.tool_args.is_empty() && sp.tool_args_ref.is_some(),
+            "tool_result" => sp.tool_result.is_empty() && sp.tool_result_ref.is_some(),
+            _ => false,
+        };
+        if needs_blob_hydrate {
+            let mut tmp_sp = sp.clone();
+            let added = crate::engine::hydrate_span_with_handle(&mut tmp_sp, merkle_handle)?;
+            if added > 0 {
+                qctx.reserve_memory(added)?;
+            }
+            let hydrated_str = match head {
+                "input_text" => tmp_sp.input_text(),
+                "output_text" => tmp_sp.output_text.clone(),
+                "tool_args" => tmp_sp.tool_args.clone(),
+                "tool_result" => tmp_sp.tool_result.clone(),
+                _ => String::new(),
+            };
+            let found = resolve_json_nested_path(&JsonValue::String(hydrated_str), tail);
+            drop(tmp_sp);
+            if added > 0 {
+                qctx.release_memory(added);
+            }
+            if let Some(val) = found {
+                return Ok(val);
+            }
+            continue;
+        }
+        if matches!(
+            base,
+            JsonValue::String(s)
+                if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                    || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+        ) {
+            let mut v = base.clone();
+            let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+            if added > 0 {
+                qctx.reserve_memory(added)?;
+            }
+            let found = resolve_json_nested_path(&v, tail);
+            drop(v);
+            if added > 0 {
+                qctx.release_memory(added);
+            }
+            if let Some(val) = found {
+                return Ok(val);
+            }
+            continue;
+        }
+        if let Some(val) = resolve_json_nested_path(base, tail) {
+            return Ok(val);
+        }
+    }
+    Ok(JsonValue::Null)
+}
+
+fn eval_span_top_keys_for_entry(
+    row: &RowMap,
+    sp: &Span,
+    order_by: &[OrderByItem],
+    span_keys: &[SpanTopKey],
+    span_hydrated: bool,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<(Vec<JsonValue>, usize)> {
+    let mut vals = Vec::with_capacity(order_by.len());
+    let mut key_bytes = 0usize;
+    for (ob, sk) in order_by.iter().zip(span_keys) {
+        let v = match sk {
+            SpanTopKey::Core => rowmap_get_order_key(row, &ob.column).clone(),
+            SpanTopKey::Path(path) => {
+                eval_span_top_key_path(row, sp, path, span_hydrated, merkle_handle, qctx)?
+            }
+        };
+        key_bytes = key_bytes.saturating_add(crate::query::spill::estimate_json_bytes(&v));
+        vals.push(v);
+    }
+    Ok((vals, key_bytes))
+}
+
 /// Retain only the top-`k` `(RowMap, Span)` entries according to `order_by`.
 fn truncate_rowmap_spans_topk_with_bytes(
-    rows: &mut Vec<(RowMap, Span, usize)>,
+    rows: &mut Vec<CollectedSpanEntry>,
     order_by: &[OrderByItem],
     k: usize,
+    use_stored_keys: bool,
+    ob_temporal: &[(bool, Option<&CustomColType>)],
+    wide_int_flags: &[Option<bool>],
 ) -> usize {
     if rows.len() <= k {
         return 0;
     }
-    rows.sort_by(|(a, _, _), (b, _, _)| {
-        for ob in order_by {
-            let va = rowmap_get_order_key(a, &ob.column);
-            let vb = rowmap_get_order_key(b, &ob.column);
-            let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
-            if ord != Ordering::Equal {
-                return ord;
+    if use_stored_keys {
+        rows.sort_by(|a, b| {
+            compare_order_by_key_slices(
+                &a.top_keys,
+                &b.top_keys,
+                order_by,
+                ob_temporal,
+                wide_int_flags,
+            )
+        });
+    } else {
+        rows.sort_by(|a, b| {
+            for ob in order_by {
+                let va = rowmap_get_order_key(&a.row, &ob.column);
+                let vb = rowmap_get_order_key(&b.row, &ob.column);
+                let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
             }
-        }
-        Ordering::Equal
-    });
+            Ordering::Equal
+        });
+    }
     let mut released = 0usize;
-    for (_, _, hbytes) in rows.drain(k..) {
-        released = released.saturating_add(1024).saturating_add(hbytes);
+    for entry in rows.drain(k..) {
+        released = released
+            .saturating_add(1024)
+            .saturating_add(entry.hbytes)
+            .saturating_add(entry.key_bytes);
     }
     released
 }
@@ -136701,6 +137212,179 @@ mod tests {
             let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
             assert_eq!(run_parallel_count(), 0);
         });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_path_top_n_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_PATH_TOP_N};
+
+        let make_db = |tag: &str, enable_cache: bool| -> (std::path::PathBuf, TrajectDb) {
+            let dir = test_temp_dir(&format!("span_path_top_n_lvl_{tag}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = enable_cache;
+            let db = TrajectDb::open(cfg).unwrap();
+            for chunk in (1..=1000u64).collect::<Vec<_>>().chunks(100) {
+                let batch: Vec<_> = chunk
+                    .iter()
+                    .map(|&i| {
+                        let mut sp = Span {
+                            trace_id: TraceId([1; 16]),
+                            span_id: SpanId(i.to_be_bytes()),
+                            name: format!("s_{i}"),
+                            start_ns: 1_790_000_000_000_000_000 + i,
+                            end_ns: 1_790_000_000_000_003_000 + i,
+                            cost_usd: i as f64,
+                            ..Default::default()
+                        };
+                        sp.attributes
+                            .insert("cost".into(), JsonValue::Int((1000 - i) as i64));
+                        sp
+                    })
+                    .collect();
+                db.ingest_spans(batch).unwrap();
+                db.flush().unwrap();
+            }
+            (dir, db)
+        };
+
+        let delete_sql = "DELETE FROM spans WHERE span_id IN \
+                          (SELECT span_id FROM spans ORDER BY attributes.cost DESC LIMIT 2)";
+        let check_remaining = |db: &TrajectDb, expected_deleted: [u64; 2], label: &str| {
+            let cnt = db
+                .query("SELECT count(*) FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(cnt, 998, "{label}: expected 998 remaining spans");
+            for id in [1u64, 2, 999, 1000] {
+                let hex = format!("{id:016x}");
+                let present = !db
+                    .query(&format!("SELECT span_id FROM spans WHERE span_id = '{hex}'"))
+                    .unwrap()
+                    .rows
+                    .is_empty();
+                let should_be_deleted = expected_deleted.contains(&id);
+                assert_eq!(
+                    present, !should_be_deleted,
+                    "{label}: span {id} ({hex}) presence mismatch"
+                );
+            }
+        };
+
+        // 1. Unstamped Multi-Raft entry, level 1, and level 2 keep pre-level-3 keying -> delete 999 & 1000.
+        {
+            let (dir, db) = make_db("unstamped", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 901, || {
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [999, 1000], "unstamped");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("lvl1", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 902, || {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [999, 1000], "level_1");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("lvl2", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 903, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N - 1);
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [999, 1000], "level_2");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Level 3, direct, and standalone single-node migrations resolve dotted paths -> delete 1 & 2.
+        {
+            let (dir, db) = make_db("lvl3", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 904, || {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N);
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [1, 2], "level_3");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("direct", false);
+            db.query(delete_sql).unwrap();
+            check_remaining(&db, [1, 2], "direct");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("standalone_mig", false);
+            {
+                let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                db.query(delete_sql).unwrap();
+            }
+            check_remaining(&db, [1, 2], "standalone_migration");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Repeat SELECT on ScopedWorkerPool workers (with query cache enabled!) so both
+        //    worker-thread apply-level forwarding and query-cache isolation are verified.
+        let (dir, db) = make_db("pool_workers", true);
+        let select_sql = "SELECT span_id FROM spans ORDER BY attributes.cost DESC LIMIT 2";
+        let caller_tid = std::thread::current().id();
+        let assert_pool_select = |expected: [u64; 2], label: &str| {
+            let want: Vec<String> = expected.iter().map(|id| format!("{id:016x}")).collect();
+            let barrier = std::sync::Barrier::new(2);
+            let results = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                let ids: Vec<String> = db
+                    .query(select_sql)
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap_or("").to_string())
+                    .collect();
+                (std::thread::current().id(), ids)
+            });
+            assert!(
+                results.iter().any(|(tid, _)| *tid != caller_tid),
+                "{label}: expected at least one task on a distinct pool worker thread"
+            );
+            for (tid, got) in results {
+                assert_eq!(got, want, "{label}: worker {tid:?} mismatch");
+            }
+        };
+
+        // Prime query cache with direct query first, then verify legacy modes never hit it.
+        assert_pool_select([1, 2], "direct_pool_cached");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 905, || {
+            assert_pool_select([999, 1000], "unstamped_pool");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_pool_select([999, 1000], "level_1_pool");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N - 1);
+                assert_pool_select([999, 1000], "level_2_pool");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N);
+                assert_pool_select([1, 2], "level_3_pool");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_pool_select([1, 2], "standalone_migration_pool");
+        }
+        assert_pool_select([1, 2], "direct_pool_after_legacy");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

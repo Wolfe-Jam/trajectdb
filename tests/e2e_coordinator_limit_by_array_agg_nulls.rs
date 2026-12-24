@@ -700,3 +700,94 @@ fn coordinator_nulls_first_last_merge_sort_matches_single_node() {
         );
     }
 }
+
+#[test]
+fn coordinator_dotted_attribute_order_by_limit_matches_single_node() {
+    let dir = make_temp_dir("coord_dotted_attr_orderby_limit");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // 40 traces x 5 spans = 200 spans spread across both shards so each shard holds > LIMIT rows.
+    let mut span_objs = Vec::with_capacity(200);
+    for idx in 1..=200u64 {
+        let trace_num = ((idx - 1) / 5) + 1;
+        let tid = format!("{trace_num:032x}");
+        let sid = format!("{idx:016x}");
+        let start_ns = 1_790_000_000_000_000_000u64 + idx * 1_000_000;
+        let rev = 201 - idx;
+        let status_msg = format!(r#"{{\"cost\":{rev}}}"#);
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"op_{idx:03}","start_ns":{start_ns},"duration_ms":10,"cost_usd":{idx},"status_message":"{status_msg}","attributes":{{"priority":{idx},"cost":{rev},"COST_USD":{rev}}}}}"#
+        ));
+    }
+    let span_batch = format!("[{}]", span_objs.join(","));
+    for target in [&coord, &single] {
+        let (st, resp) = http_request(target, "POST", "/api/v1/spans/batch", &span_batch);
+        assert!(
+            (200..300).contains(&st),
+            "spans batch ingest to {target} failed ({st}): {resp}"
+        );
+    }
+    for (idx, shard_addr) in [&a0, &a1].iter().enumerate() {
+        let cnt = extract_rows(&run_sql_ok(shard_addr, "SELECT count(*) AS n FROM spans"), "cnt")[0]
+            [0]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cnt >= 20, "shard {idx} must have >= 20 spans, got {cnt}");
+    }
+
+    let queries = [
+        (
+            "bare_priority_desc",
+            "SELECT span_id, attributes.priority FROM spans ORDER BY attributes.priority DESC LIMIT 10",
+            (191..=200).rev().collect::<Vec<u64>>(),
+        ),
+        (
+            "aliased_source_priority_desc",
+            "SELECT s.span_id, s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC LIMIT 10",
+            (191..=200).rev().collect::<Vec<u64>>(),
+        ),
+        (
+            "unaliased_short_priority_desc",
+            "SELECT span_id, attributes.priority FROM spans ORDER BY priority DESC LIMIT 10",
+            (191..=200).rev().collect::<Vec<u64>>(),
+        ),
+        (
+            "explicit_alias_priority_desc",
+            "SELECT span_id, attributes.priority AS priority FROM spans ORDER BY priority DESC LIMIT 10",
+            (191..=200).rev().collect::<Vec<u64>>(),
+        ),
+        (
+            "attr_named_like_core_cost_desc",
+            "SELECT span_id, attributes.cost FROM spans ORDER BY attributes.cost DESC LIMIT 5",
+            (1..=5).collect::<Vec<u64>>(),
+        ),
+        (
+            "unaliased_short_attr_cost_desc",
+            "SELECT span_id, attributes.cost FROM spans ORDER BY cost DESC LIMIT 5",
+            (1..=5).collect::<Vec<u64>>(),
+        ),
+        (
+            "case_distinct_core_cost_usd_desc",
+            "SELECT span_id, attributes.COST_USD FROM spans ORDER BY cost_usd DESC LIMIT 5",
+            (196..=200).rev().collect::<Vec<u64>>(),
+        ),
+        (
+            "json_text_status_message_cost_desc",
+            "SELECT span_id, status_message.cost FROM spans ORDER BY status_message.cost DESC LIMIT 5",
+            (1..=5).collect::<Vec<u64>>(),
+        ),
+    ];
+
+    for (label, sql, expected_ids) in queries {
+        let rows = assert_rows_parity(&coord, &single, sql, label);
+        let got_ids: Vec<String> = rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap_or("").to_string())
+            .collect();
+        let want_ids: Vec<String> = expected_ids.iter().map(|id| format!("{id:016x}")).collect();
+        assert_eq!(got_ids, want_ids, "{label}: exact top-N mismatch for `{sql}`");
+    }
+}

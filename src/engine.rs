@@ -34972,6 +34972,7 @@ impl TrajectDb {
                     && crate::cluster::apply_level::current_apply_level()
                         >= crate::cluster::apply_level::APPLY_LEVEL_MAX
                     && !crate::cluster::apply_level::capture_apply_context().is_active()
+                    && !crate::cluster::apply_level::legacy_span_path_top_n_active()
                     && !crate::query::executor::similar_to_partial_scope_active()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
