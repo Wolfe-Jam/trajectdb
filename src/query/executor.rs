@@ -14826,10 +14826,11 @@ fn execute_statement_inner_body(
                         &crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()),
                     )?
                 } else {
-                    let tid_hex = tid.to_hex();
                     let trace_id_denied = span_policies.iter().any(|p| {
                         p.filter_column.trim().eq_ignore_ascii_case("trace_id")
-                            && !tid_hex.eq_ignore_ascii_case(p.filter_value.trim())
+                            && crate::model::ids::TraceId::parse_flexible(p.filter_value.trim())
+                                .map(|allowed_tid| allowed_tid != tid)
+                                .unwrap_or(true)
                     });
                     if trace_id_denied {
                         return Ok(noop_result());
@@ -14842,7 +14843,7 @@ fn execute_statement_inner_body(
                     } else {
                         // Main has foreign rows: keep main untouched, still erase caller-namespace
                         // branch rows, and return the v1.13.2 0-row SQL response.
-                        let _ = db.erase_trace_branch_overlays_scoped(&tid, &branch_scope)?;
+                        let _ = db.erase_foreign_main_branch_overlays_scoped(&tid, &branch_scope)?;
                         return Ok(noop_result());
                     }
                 }

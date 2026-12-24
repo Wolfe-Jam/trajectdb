@@ -25,6 +25,7 @@ struct WalErasureHistory {
     checked: bool,
     users: Vec<(String, Vec<BranchOverlayEraseWalMarker>)>,
     traces: Vec<(crate::model::ids::TraceId, Vec<BranchOverlayEraseWalMarker>)>,
+    branch_only_traces: Vec<(crate::model::ids::TraceId, Vec<BranchOverlayEraseWalMarker>)>,
 }
 
 fn record_branch_overlay_markers(
@@ -120,6 +121,7 @@ fn wal_erasures_after_backup(
     };
     let mut seen_users: HashMap<String, usize> = HashMap::new();
     let mut seen_traces: HashMap<crate::model::ids::TraceId, usize> = HashMap::new();
+    let mut seen_branch_only_traces: HashMap<crate::model::ids::TraceId, usize> = HashMap::new();
     // The highest LSN read so far. Segments are read in order and each holds ascending LSNs, so
     // a record at or below it repeats an LSN; the first copy is kept.
     let mut last_lsn = 0u64;
@@ -175,6 +177,13 @@ fn wal_erasures_after_backup(
                     }
                 };
                 if is_user {
+                    if purge.branch_only {
+                        refusal = Some(DbError::Corruption(
+                            "branch-only erase marker is invalid on GdprPurgeUser WAL record"
+                                .into(),
+                        ));
+                        continue;
+                    }
                     let uid = purge.target.to_owned();
                     let idx = *seen_users.entry(uid.clone()).or_insert_with(|| {
                         let i = history.users.len();
@@ -198,15 +207,27 @@ fn wal_erasures_after_backup(
                     )));
                 } else if let Ok(trace_id) = crate::model::ids::TraceId::parse_flexible(purge.target)
                 {
-                    let idx = *seen_traces.entry(trace_id).or_insert_with(|| {
-                        let i = history.traces.len();
-                        history.traces.push((trace_id, Vec::new()));
-                        i
-                    });
-                    record_branch_overlay_markers(
-                        &mut history.traces[idx].1,
-                        purge.branch_overlay_markers,
-                    );
+                    if purge.branch_only {
+                        let idx = *seen_branch_only_traces.entry(trace_id).or_insert_with(|| {
+                            let i = history.branch_only_traces.len();
+                            history.branch_only_traces.push((trace_id, Vec::new()));
+                            i
+                        });
+                        record_branch_overlay_markers(
+                            &mut history.branch_only_traces[idx].1,
+                            purge.branch_overlay_markers,
+                        );
+                    } else {
+                        let idx = *seen_traces.entry(trace_id).or_insert_with(|| {
+                            let i = history.traces.len();
+                            history.traces.push((trace_id, Vec::new()));
+                            i
+                        });
+                        record_branch_overlay_markers(
+                            &mut history.traces[idx].1,
+                            purge.branch_overlay_markers,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -512,6 +533,11 @@ impl TrajectDb {
                 db.purge_trace_for_erasure_restore(trace_id, branch_markers)?;
             }
         }
+        for (trace_id, branch_markers) in &history.branch_only_traces {
+            if !trace_id.is_zero() {
+                db.purge_trace_branch_overlays_for_erasure_restore(trace_id, branch_markers)?;
+            }
+        }
         // Flush eval tombstones when a legacy zero-trace purge ran: WAL replay skips zero-trace
         // `GdprPurgeTrace` records for `dev` parity, so flushing before removing the marker keeps
         // those tombstones durable across reopen.
@@ -525,12 +551,15 @@ impl TrajectDb {
         fs::remove_file(&marker)?;
         crate::storage::kernel_io::sync_dir(db.storage_root.join("kms"))?;
         drop(db);
+        let mut distinct_traces: std::collections::HashSet<crate::model::ids::TraceId> =
+            history.traces.iter().map(|(t, _)| *t).collect();
+        distinct_traces.extend(history.branch_only_traces.iter().map(|(t, _)| *t));
         Ok(ErasureAwareRestoreReport {
             restore,
             erasures_reapplied,
             names_reserved,
             user_erasures_reapplied: history.users.len(),
-            trace_purges_reapplied: history.traces.len(),
+            trace_purges_reapplied: distinct_traces.len(),
             erasure_history_checked: history.checked,
         })
     }

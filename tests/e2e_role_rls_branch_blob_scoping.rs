@@ -4054,6 +4054,17 @@ fn scoped_trace_purge_isolates_cross_tenant_branch_overlays_across_http_sql_and_
     ))
     .unwrap();
     let _ = group.trigger_election().unwrap();
+    let _ = group.apply_committed().unwrap();
+    assert!(
+        group.maybe_propose_apply_level_adoption().unwrap(),
+        "single-node group must propose apply level 3 adoption"
+    );
+    let _ = group.apply_committed().unwrap();
+    assert_eq!(
+        group.apply_level(),
+        trajectdb::cluster::apply_level::LEVEL_GDPR_BRANCH_OVERLAY_ERASURE,
+        "cluster test must explicitly run at apply level 3"
+    );
     let log_len_before = group.status().unwrap().log_len;
     let foreign_path = format!("/api/v1/traces/{}", tid_foreign_raft_only_a.to_hex());
     let p_b_foreign = auth_as(key_b, "DELETE", &foreign_path);
@@ -4999,5 +5010,273 @@ fn rls_bound_roles_without_spans_policy_or_table_grant_never_erase_foreign_branc
         a_rows.len(),
         3,
         "RLS-bound roles with observations-only policy or traces-only grant must never erase foreign branches: {a_rows:?}"
+    );
+}
+
+#[test]
+fn spanless_trace_delete_erases_linked_records_and_trace_id_rls_policy_parses_flexible() {
+    let dir = DirGuard::new("spanless_delete_and_flexible_trace_rls");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+    let now = now_ns();
+    let key_a = "k_spanless_a_001";
+    let key_b = "k_spanless_b_001";
+    let key_conv = "k_conv_trace_rls_001";
+
+    for (role, proj, key) in [
+        ("admin_a", "tenant_a", key_a),
+        ("admin_b", "tenant_b", key_b),
+    ] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: proj.into(),
+            created_ns: now,
+        })
+        .unwrap();
+    }
+    db.create_role(RoleDef {
+        role_name: "conv_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(key_conv.into()),
+        created_ns: now,
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_conv_trace".into(),
+        table_name: "spans".into(),
+        role_name: "conv_admin".into(),
+        filter_column: "trace_id".into(),
+        filter_value: "conversation-1".into(),
+        created_ns: now,
+    })
+    .unwrap();
+
+    // 1. Spanless trace: Tenant B stores a memory, voice session + turn, and eval score with NO
+    //    main spans while Tenant A has a branch overlay for the same trace ID.
+    let tid_spanless = TraceId::new_random();
+    let tid_hex = tid_spanless.to_hex();
+    db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+        .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{tid_hex}', '{}', 'a_br_spanless', 'tenant_a')",
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_a"),
+    )
+    .unwrap();
+
+    let send_as_b = |method: &str, path: &str, body: Vec<u8>| {
+        let req = HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+            body,
+        };
+        let p = authenticate_http_request(&db, &req).unwrap();
+        handle_request_with_principal(&db, &req, p)
+    };
+    let mem_resp = send_as_b(
+        "POST",
+        "/api/v1/memories",
+        format!(
+            r#"{{"memory_id":"mem-spanless","user_id":"ub","content":"linked memory","source_trace_id":"{tid_hex}","attributes":{{"project_id":"tenant_b"}}}}"#
+        )
+        .into_bytes(),
+    );
+    assert!(matches!(mem_resp.status, 200 | 201), "{}: {}", mem_resp.status, String::from_utf8_lossy(&mem_resp.body));
+    let sess_resp = send_as_b(
+        "POST",
+        "/api/v1/voice/sessions",
+        format!(
+            r#"{{"session_id":"vs-spanless","trace_id":"{tid_hex}","user_id":"ub","attributes":{{"project_id":"tenant_b"}}}}"#
+        )
+        .into_bytes(),
+    );
+    assert!(matches!(sess_resp.status, 200 | 201), "{}: {}", sess_resp.status, String::from_utf8_lossy(&sess_resp.body));
+    let turn_resp = send_as_b(
+        "POST",
+        "/api/v1/voice/turns",
+        format!(
+            r#"{{"turn_id":"vt-spanless","session_id":"vs-spanless","trace_id":"{tid_hex}","user_id":"ub","spoken_text":"hello spanless","attributes":{{"project_id":"tenant_b"}}}}"#
+        )
+        .into_bytes(),
+    );
+    assert!(matches!(turn_resp.status, 200 | 201), "{}: {}", turn_resp.status, String::from_utf8_lossy(&turn_resp.body));
+    db.put_score(trajectdb::model::eval::EvalScore {
+        score_id: "sc-spanless".into(),
+        trace_id: tid_spanless,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: trajectdb::model::eval::ScoreSource::Api,
+        evaluator_version: "1".into(),
+        rationale: r#"{"project_id":"tenant_b"}"#.into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })
+    .unwrap();
+    assert!(db.get_trace_spans(&tid_spanless).unwrap().is_empty());
+
+    let del_resp = send_as_b("DELETE", &format!("/api/v1/traces/{tid_hex}"), Vec::new());
+    assert_eq!(
+        del_resp.status,
+        200,
+        "spanless trace DELETE must succeed: {}",
+        String::from_utf8_lossy(&del_resp.body)
+    );
+    assert!(
+        db.query(&format!(
+            "SELECT memory_id FROM memories WHERE source_trace_id = '{tid_hex}'"
+        ))
+        .unwrap()
+        .rows
+        .is_empty(),
+        "spanless trace DELETE must erase linked memory"
+    );
+    assert!(
+        db.query(&format!(
+            "SELECT turn_id FROM voice_turns WHERE trace_id = '{tid_hex}'"
+        ))
+        .unwrap()
+        .rows
+        .is_empty(),
+        "spanless trace DELETE must erase linked voice turn"
+    );
+    assert!(
+        db.export_scores_for_trace(&tid_spanless).unwrap().is_empty(),
+        "spanless trace DELETE must erase linked eval score"
+    );
+    assert_eq!(
+        db.branches
+            .get_branch("alt", "project_id=tenant_a")
+            .unwrap()
+            .overlay_spans
+            .len(),
+        1,
+        "Tenant A's branch overlay must remain untouched"
+    );
+
+    // 2. Non-hex RLS policy `trace_id = 'conversation-1'` works via SQL PURGE TRACE.
+    let (conv_tid, _) = TraceId::parse_lossless("conversation-1");
+    let (other_conv_tid, _) = TraceId::parse_lossless("conversation-2");
+    let mk_raw_span = |tid: TraceId, raw: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            trajectdb::model::ids::ATTR_RAW_TRACE_ID.into(),
+            JsonValue::String(raw.into()),
+        );
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    db.ingest_spans(vec![
+        mk_raw_span(conv_tid, "conversation-1", "conv_main"),
+        mk_raw_span(other_conv_tid, "conversation-2", "conv2_main"),
+    ])
+    .unwrap();
+    db.query_as_role("CREATE BRANCH alt", Some("conv_admin"))
+        .unwrap();
+    db.branches
+        .write_span_to_branch(
+            "alt",
+            "trace_id=conversation-1",
+            mk_raw_span(conv_tid, "conversation-1", "conv_br"),
+        )
+        .unwrap();
+    let purge_other = db
+        .query_as_role("PURGE TRACE 'conversation-2'", Some("conv_admin"))
+        .unwrap();
+    assert_eq!(
+        purge_other.rows[0][1],
+        JsonValue::Int(0),
+        "role with trace_id = 'conversation-1' policy must not purge conversation-2"
+    );
+    assert_eq!(db.get_trace_spans(&other_conv_tid).unwrap().len(), 1);
+    let purge_conv = db
+        .query_as_role("PURGE TRACE 'conversation-1'", Some("conv_admin"))
+        .unwrap();
+    assert_eq!(
+        purge_conv.rows[0][1],
+        JsonValue::Int(2),
+        "role with trace_id = 'conversation-1' policy must purge both main and branch span"
+    );
+    assert!(db.get_trace_spans(&conv_tid).unwrap().is_empty());
+    assert!(
+        db.query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("conv_admin"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // 3. Foreign-main 403 emits an explicit audit entry recording erased branch row counts.
+    let tid_foreign = TraceId::new_random();
+    let tid_foreign_hex = tid_foreign.to_hex();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('{tid_foreign_hex}', '{}', 'a_main_for_audit', 'tenant_a')",
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_a"),
+    )
+    .unwrap();
+    db.query_as_role("CREATE BRANCH alt", Some("admin_b"))
+        .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{tid_foreign_hex}', '{}', 'b_br_for_audit', 'tenant_b')",
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_b"),
+    )
+    .unwrap();
+    let audit_before = db
+        .audit_logger()
+        .query_logs(100, Some("trace.purge.branch_overlay"))
+        .unwrap()
+        .len();
+    let resp_403 = send_as_b("DELETE", &format!("/api/v1/traces/{tid_foreign_hex}"), Vec::new());
+    assert_eq!(resp_403.status, 403);
+    let audit_after = db
+        .audit_logger()
+        .query_logs(100, Some("trace.purge.branch_overlay"))
+        .unwrap();
+    assert_eq!(
+        audit_after.len(),
+        audit_before + 1,
+        "foreign-main branch erasure must record a dedicated audit entry"
+    );
+    let last_entry = audit_after.last().unwrap();
+    assert_eq!(last_entry.resource, tid_foreign_hex);
+    assert!(
+        last_entry.outcome.contains("branch_spans_purged=1"),
+        "audit entry outcome must record erased branch span count, got: {}",
+        last_entry.outcome
     );
 }

@@ -2399,12 +2399,6 @@ fn handle_dynamic_routes(
             Ok(s) => s,
             Err(e) => return refuse(e.http_status(), &e.to_string()),
         };
-        if main_spans.is_empty() {
-            return match db.purge_trace_branch_overlays_only(&tid, None, &branch_scope) {
-                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
-            };
-        }
         if main_spans.iter().all(|sp| span_matches_rls_preds(sp, &preds)) {
             return match db.purge_trace_with_branch_scope(&tid, &branch_scope) {
                 Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
@@ -2413,7 +2407,7 @@ fn handle_dynamic_routes(
         }
         // Main has foreign rows: keep main untouched, erase caller-namespace branch rows, and
         // return the v1.13.2 HTTP 403 answer.
-        if let Err(e) = db.erase_trace_branch_overlays_scoped(&tid, &branch_scope) {
+        if let Err(e) = db.erase_foreign_main_branch_overlays_scoped(&tid, &branch_scope) {
             return refuse(e.http_status(), &e.to_string());
         }
         return refuse(

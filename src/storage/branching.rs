@@ -4398,23 +4398,36 @@ impl BranchCatalog {
             .unwrap_or(true) // Fail-safe: never allow GC if lock is poisoned!
     }
 
-    /// Atomically check whether any branch or main overlay currently holds overlay rows (spans,
-    /// evals, or span tombstones) and, if so, return the catalog's current `catalog_seq`.
-    pub fn overlay_snapshot_seq(&self) -> Result<Option<u64>> {
+    /// Return the catalog's current `catalog_seq` if the branch catalog has ever been used
+    /// (`catalog_seq > 0` or any branch / main-overlay entry exists). Returns `None` for stores
+    /// that have never used branches so they emit no branch-overlay purge markers and remain
+    /// openable by `v1.13.2`.
+    pub fn catalog_seq_if_used(&self) -> Result<Option<u64>> {
         let g = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let has_rows = g
-            .branches
-            .values()
-            .chain(g.main_overlays.values())
-            .any(|m| {
-                !m.overlay_spans.is_empty()
-                    || !m.overlay_evals.is_empty()
-                    || !m.tombstone_span_ids.is_empty()
-            });
-        Ok(has_rows.then_some(g.catalog_seq))
+        let used = g.catalog_seq > 0 || !g.branches.is_empty() || !g.main_overlays.is_empty();
+        Ok(used.then_some(g.catalog_seq))
+    }
+
+    /// Ensure `catalog_seq >= min_seq` and persist when `persist` is `true` so subsequent branch
+    /// writes receive `write_seq > min_seq` after replaying a branch-overlay purge marker.
+    pub fn raise_catalog_seq_at_least(&self, min_seq: u64, persist: bool) -> Result<()> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if min_seq > g.catalog_seq {
+            g.catalog_seq = min_seq;
+            if persist {
+                let do_fsync = matches!(g.persist_mode, BranchPersistMode::AtomicFsync);
+                self.persist_locked(&mut g, do_fsync)?;
+            } else {
+                g.dirty = true;
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` if any branch (or main overlay) holds overlay spans, overlay evals, or

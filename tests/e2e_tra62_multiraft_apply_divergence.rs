@@ -2047,8 +2047,67 @@ fn test_scoped_trace_purge_matches_leader_on_snapshot_restored_replica() {
         )
         .expect("propose Tenant B HTTP DELETE when B has branch row on foreign main trace");
 
+    assert_eq!(
+        http_del.http_status,
+        Some(200),
+        "leader HTTP DELETE on own main trace must return 200"
+    );
+    assert_eq!(
+        sql_del.http_status,
+        Some(200),
+        "leader SQL PURGE TRACE on own main trace must return 200"
+    );
+    assert_eq!(
+        foreign_del.http_status,
+        Some(403),
+        "leader HTTP DELETE on foreign main trace must return 403"
+    );
+
     let final_idx = http_del.index.max(sql_del.index).max(foreign_del.index);
     wait_all(final_idx);
+
+    // Compare recorded HTTP replies across leader, f1, and snapshot-restored f2 for all 3 entries
+    // (stripping only the non-deterministic wall-clock `elapsed_ms` field from SQL JSON bodies).
+    let normalize_reply = |rep: (u16, Vec<u8>)| -> (u16, String) {
+        let mut val = trajectdb::codec::json::parse(std::str::from_utf8(&rep.1).unwrap()).unwrap();
+        if let JsonValue::Object(ref mut obj) = val {
+            obj.remove("elapsed_ms");
+        }
+        (rep.0, val.to_canonical_string())
+    };
+    for (label, idx, expected_status) in [
+        ("http_del", http_del.index, 200u16),
+        ("sql_del", sql_del.index, 200u16),
+        ("foreign_del", foreign_del.index, 403u16),
+    ] {
+        let leader_reply = normalize_reply(
+            nodes[leader_idx]
+                .shard_group(0)
+                .unwrap()
+                .applied_http_response(idx)
+                .unwrap_or_else(|| panic!("leader missing applied_http_response for {label} idx={idx}")),
+        );
+        assert_eq!(
+            leader_reply.0, expected_status,
+            "leader {label} status mismatch"
+        );
+        for (i, n) in nodes.iter().enumerate() {
+            let g = n.shard_group(0).unwrap();
+            assert!(
+                g.apply_results_mismatch_peers().is_empty(),
+                "replica {i} reported apply_results mismatch: {:?}",
+                g.apply_results_mismatch_peers()
+            );
+            let rep = normalize_reply(
+                g.applied_http_response(idx)
+                    .unwrap_or_else(|| panic!("replica {i} missing applied_http_response for {label} idx={idx}")),
+            );
+            assert_eq!(
+                rep, leader_reply,
+                "replica {i} reply diverged from leader for {label} (idx={idx})",
+            );
+        }
+    }
 
     // Every replica (including snapshot-restored f2!) must have IDENTICAL `main` state and ZERO halts.
     for (i, db) in dbs.iter().enumerate() {
