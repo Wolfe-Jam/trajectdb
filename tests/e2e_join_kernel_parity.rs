@@ -714,3 +714,129 @@ fn dimension_group_by_with_null_groups_matches_direct_computation() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn left_join_count_right_low_cardinality_nullable_skips_nulls() {
+    let dir = temp_dir("lj_lc_nullable");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE u_lc (id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(
+        "CREATE TABLE o_lc (uid Int64, note LowCardinality(Nullable(String))) ENGINE = MergeTree ORDER BY uid",
+    )
+    .unwrap();
+    db.query("CREATE TABLE o_null (uid Int64, note Nullable(String)) ENGINE = MergeTree ORDER BY uid")
+        .unwrap();
+
+    db.query("INSERT INTO u_lc VALUES (1), (2), (3)").unwrap();
+    db.query("INSERT INTO o_lc VALUES (1, NULL), (2, 'ok'), (2, NULL)")
+        .unwrap();
+    db.query("INSERT INTO o_null VALUES (1, NULL), (2, 'ok'), (2, NULL)")
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("u_lc").unwrap();
+            db.custom_tables().flush_table("o_lc").unwrap();
+            db.custom_tables().flush_table("o_null").unwrap();
+        }
+        let expected = vec![
+            vec![i(1), i(0)],
+            vec![i(2), i(1)],
+            vec![i(3), i(0)],
+        ];
+        // Positive control on plain Nullable(String).
+        let ctrl = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_null.note) AS c FROM u_lc LEFT JOIN o_null ON u_lc.id = o_null.uid GROUP BY u_lc.id ORDER BY u_lc.id",
+            None,
+        );
+        assert_rows(&ctrl, &expected, &format!("{phase} Nullable(String) control"));
+
+        // Target: LowCardinality(Nullable(String)) must produce identical counts on both the
+        // standalone vectorized LEFT JOIN COUNT fast path (no ORDER BY) and the ORDER BY path.
+        let mut lc_fast = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id",
+            None,
+        );
+        lc_fast.sort_by_key(|r| r[0].as_i64().unwrap());
+        assert_rows(&lc_fast, &expected, &format!("{phase} LowCardinality(Nullable(String)) fast"));
+
+        let lc = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id ORDER BY u_lc.id",
+            None,
+        );
+        assert_rows(&lc, &expected, &format!("{phase} LowCardinality(Nullable(String)) ordered"));
+
+        // Histogram wrapper form must also match.
+        let hist = run(
+            &db,
+            "SELECT c, COUNT(*) FROM (SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id) GROUP BY c ORDER BY c",
+            None,
+        );
+        assert_rows(
+            &hist,
+            &[vec![i(0), i(2)], vec![i(1), i(1)]],
+            &format!("{phase} histogram wrapper"),
+        );
+    }
+
+    // Level-2 vs level-3 determinism check on flushed segments:
+    // At level 2, prior-release behavior treated LowCardinality(Nullable(String)) as non-nullable
+    // inside `compute_ctseg_left_join_key_counts`; at level 3, NULLs are skipped.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let mut l2_lc = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id",
+            None,
+        );
+        l2_lc.sort_by_key(|r| r[0].as_i64().unwrap());
+        assert_rows(
+            &l2_lc,
+            &[vec![i(1), i(1)], vec![i(2), i(2)], vec![i(3), i(0)]],
+            "level-2 LEFT JOIN COUNT(LowCardinality(Nullable(String))) preserves v1.13.2",
+        );
+        let l2_hist = run(
+            &db,
+            "SELECT c, COUNT(*) FROM (SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id) GROUP BY c ORDER BY c",
+            None,
+        );
+        assert_rows(
+            &l2_hist,
+            &[vec![i(0), i(1)], vec![i(1), i(1)], vec![i(2), i(1)]],
+            "level-2 LEFT JOIN histogram preserves v1.13.2",
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let mut l3_lc = run(
+            &db,
+            "SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id",
+            None,
+        );
+        l3_lc.sort_by_key(|r| r[0].as_i64().unwrap());
+        assert_rows(
+            &l3_lc,
+            &[vec![i(1), i(0)], vec![i(2), i(1)], vec![i(3), i(0)]],
+            "level-3 LEFT JOIN COUNT(LowCardinality(Nullable(String))) skips NULLs",
+        );
+        let l3_hist = run(
+            &db,
+            "SELECT c, COUNT(*) FROM (SELECT u_lc.id, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id) GROUP BY c ORDER BY c",
+            None,
+        );
+        assert_rows(
+            &l3_hist,
+            &[vec![i(0), i(2)], vec![i(1), i(1)]],
+            "level-3 LEFT JOIN histogram skips NULLs",
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
