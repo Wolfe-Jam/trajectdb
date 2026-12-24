@@ -14029,6 +14029,9 @@ fn execute_statement_inner_body(
                     if_not_exists,
                     qctx,
                     mv_raft_step,
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
                 )?
             {
                 let row_matches_rls_ci = |row: &RowMap, pols: &[RlsPolicy]| -> bool {

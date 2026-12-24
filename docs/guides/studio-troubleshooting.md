@@ -25,7 +25,7 @@ The [browser code](https://github.com/future-agi/trajectdb/blob/main/studio/inde
 | Run SQL | One statement per run. Studio adds no automatic `LIMIT` and offers no cancel button. Select the part you want and add your own `LIMIT`. |
 | Proxy | Buffers the entire response. An upstream socket timeout of 120 seconds can appear as **Unable to reach TrajectDB**. A timeout does not establish that the database stopped the query. |
 | Results | Grid displays up to 2,000 filtered rows. JSON view shows the first 1,000 rows. Bar charts sample the first 40 rows and use JavaScript numbers. |
-| Export | CSV and JSON use the full returned result, regardless of the grid filter. Markdown copies up to 500 rows to the clipboard. Parquet reruns the selection or full editor through `/api/v1/export/parquet` without `?database=`. Qualify table names explicitly. |
+| Export | CSV and JSON use the full returned result, regardless of the grid filter. When column labels repeat (such as `SELECT a.id, b.id` joins), JSON view, the row inspector, and JSON export emit `{columns, rows}` / `{columns, row}` arrays so earlier columns are not overwritten. Markdown copies up to 500 rows to the clipboard. Parquet reruns the selection or full editor through `/api/v1/export/parquet` without `?database=`. Qualify table names explicitly. |
 | Imports | Use small files. The browser reads the whole input. Batches of up to 250 rows commit separately. The import is not atomic. |
 | Saved SQL & Saved Searches | Studio (up to 60 saved queries and 50 history entries) stores entries in browser `localStorage` **per browser origin**. The built-in `/ui` console (`tdb_ui_saved_searches`, storing named queries with filters and reopening them directly) keeps them in `sessionStorage` for the current tab session only. Neither is persisted server-side or shared across users or devices. |
 
@@ -43,7 +43,7 @@ If you change databases or servers, Studio checks the destination before sending
 | **Connected!** followed by a query 401 | **Test Connection** checks public `/health` only. Check the database key or replace an expired pasted Bearer token. |
 | A request returns 403 | Check the saved target, database grants and Studio's process-wide mode. Save a new endpoint before testing it. |
 | A profile vanishes after refresh | Check that `TRAJECTDB_STUDIO_HOME` is writable by the Studio user and persists across restarts. The UI can miss a profile-save error. |
-| **Statement completed successfully** with no expected rows | Run the [catalog example](trajectdb-studio.md#check-the-connection). Compare it with the same query sent directly to TrajectDB. The proxy excludes the browser's `Accept-Encoding`, but Studio can still interpret a non-JSON success response as an empty result. Check intermediary compression and the response content type before trusting an empty grid. |
+| **Invalid JSON response from server** or empty grid with no expected rows | Run the [catalog example](trajectdb-studio.md#check-the-connection). Compare it with the same query sent directly to TrajectDB. Studio surfaces invalid or non-JSON HTTP 200 query replies as an error instead of showing an empty result; check intermediary proxies, compression, and the response content type. |
 
 ## Remove saved data
 
