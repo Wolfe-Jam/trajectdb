@@ -26148,6 +26148,9 @@ impl TrajectDb {
                 "cannot execute write statement in a read-only transaction".into()
             }));
         }
+        let added_bytes =
+            crate::storage::relations::estimate_staged_builtin_write_bytes(&write);
+        tx.reserve_staged_bytes(added_bytes)?;
         tx.staged_builtin_writes.push(write);
         Ok(true)
     }
@@ -26275,7 +26278,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let Some(tx) = db.active_txs.remove(session_id) else {
+        let Some(mut tx) = db.active_txs.remove(session_id) else {
             // PostgreSQL-compatible autocommit cleanup tolerance (`psycopg3` / `SQLAlchemy`):
             // `COMMIT` with no active transaction succeeds cleanly with 0 committed objects.
             return Ok(0);
@@ -26290,9 +26293,10 @@ impl TrajectDb {
                 "cannot execute write statement in a read-only transaction".into()
             }));
         }
-        let staged_builtin = tx.staged_builtin_writes;
+        let staged_builtin = std::mem::take(&mut tx.staged_builtin_writes);
+        let deltas = std::mem::take(&mut tx.deltas);
         let mut committed = 0usize;
-        if !tx.deltas.is_empty() {
+        if !deltas.is_empty() {
             let mut touched_tables: HashSet<String> = HashSet::new();
             let mut created_tables: HashMap<String, Vec<ColumnDef>> = HashMap::new();
             let mut dropped_tables: HashSet<String> = HashSet::new();
@@ -26312,7 +26316,7 @@ impl TrajectDb {
             let mut table_rowid_mutated_uids: HashMap<String, HashSet<u64>> = HashMap::new();
             let mut table_ambiguous_rids: HashMap<String, HashSet<i64>> = HashMap::new();
             let mut table_seen_rids: HashMap<String, HashSet<i64>> = HashMap::new();
-            let mut finalized: Vec<UserTableDeltaOp> = Vec::with_capacity(tx.deltas.len());
+            let mut finalized: Vec<UserTableDeltaOp> = Vec::with_capacity(deltas.len());
 
             let coerce_enabled = crate::storage::relations::relational_type_coercion_enabled();
             let collect_pks = |pk_cols: &[ColumnDef], row: &BTreeMap<String, JsonValue>| {
@@ -26356,7 +26360,7 @@ impl TrajectDb {
                 orig_idx.saturating_sub(deleted_orig.iter().filter(|&&d| d < orig_idx).count())
             };
 
-            for delta in tx.deltas {
+            for delta in deltas {
                 match delta {
                     TxDelta::CreateTable {
                         table,
@@ -27108,6 +27112,8 @@ impl TrajectDb {
             }
             let tbl = UserTable::new(key.clone(), columns.clone());
             let created_ns = tbl.created_ns;
+            let meta_bytes = 256usize.saturating_add(columns.len().saturating_mul(64));
+            tx.reserve_staged_bytes(meta_bytes)?;
             tx.insert_overlay(key.clone(), StagedTableOverlay::new_created(tbl));
             tx.deltas.push(TxDelta::CreateTable {
                 table: key,
@@ -27175,8 +27181,7 @@ impl TrajectDb {
             } else if committed_cols.is_none() {
                 return Err(DbError::NotFound(format!("table '{name}' not found")));
             }
-            let ov = tx.overlay_mut(&key);
-            if ov.stage_alter_add_column(committed_cols.as_deref(), col.clone())? {
+            if tx.stage_alter_add_column(&key, committed_cols.as_deref(), col.clone())? {
                 tx.deltas.push(TxDelta::AlterAddColumn {
                     table: key,
                     column: col,
@@ -27356,8 +27361,19 @@ impl TrajectDb {
                     .map(crate::storage::relations::estimate_row_bytes)
                     .fold(0usize, usize::saturating_add);
                 tx.reserve_staged_bytes(added_bytes)?;
-                let ov = tx.overlay_mut(&key);
-                let prepared = ov.stage_insert_cancellable(committed, name, rows, &mut check_cancel)?;
+                let prepared = match tx.stage_insert_cancellable(
+                    &key,
+                    committed,
+                    name,
+                    rows,
+                    &mut check_cancel,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tx.release_staged_bytes(added_bytes);
+                        return Err(e);
+                    }
+                };
                 tx.deltas.push(TxDelta::InsertRows {
                     table: key,
                     rows: prepared,
@@ -27419,8 +27435,7 @@ impl TrajectDb {
                 .active_txs
                 .get_mut(session_id)
                 .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-            let ov = tx.overlay_mut(&key);
-            ov.stage_truncate();
+            tx.stage_truncate(&key);
             tx.deltas.push(TxDelta::TruncateTable { table: key });
             n
         } else {
@@ -27549,8 +27564,7 @@ impl TrajectDb {
                     .map(|u| crate::storage::relations::estimate_row_bytes(&u.row))
                     .fold(0usize, usize::saturating_add);
                 tx.reserve_staged_bytes(added_bytes)?;
-                let ov = tx.overlay_mut(&key);
-                ov.stage_update(committed, &updates);
+                tx.stage_update(&key, committed, &updates);
                 tx.deltas.push(TxDelta::UpdateRows {
                     table: key,
                     rows: updates,
@@ -27692,8 +27706,11 @@ impl TrajectDb {
                 let tx = active_txs
                     .get_mut(session_id)
                     .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-                let ov = tx.overlay_mut(&key);
-                ov.stage_delete(committed, &deletes);
+                let added_bytes = deletes
+                    .len()
+                    .saturating_mul(std::mem::size_of::<crate::storage::relations::TxDeleteEntry>() + 32);
+                tx.reserve_staged_bytes(added_bytes)?;
+                tx.stage_delete(&key, committed, &deletes);
                 tx.deltas.push(TxDelta::DeleteRows {
                     table: key,
                     rows: deletes,
@@ -27904,21 +27921,22 @@ impl TrajectDb {
                 for op in ops {
                     match op {
                         UserTableDeltaOp::AlterAddColumn { table, column } => {
-                            let _ = tx.overlay_mut(&key).stage_alter_add_column(
+                            let _ = tx.stage_alter_add_column(
+                                &key,
                                 committed.map(|c| c.table.columns.as_slice()),
                                 column.clone(),
                             )?;
                             tx.deltas.push(TxDelta::AlterAddColumn { table, column });
                         }
                         UserTableDeltaOp::TruncateTable { table } => {
-                            tx.overlay_mut(&key).stage_truncate();
+                            tx.stage_truncate(&key);
                             tx.deltas.push(TxDelta::TruncateTable { table });
                         }
                         UserTableDeltaOp::DeleteRows { table, .. } => {
                             if let Some(entries) = tx_deletes_opt.take()
                                 && !entries.is_empty()
                             {
-                                tx.overlay_mut(&key).stage_delete(committed, &entries);
+                                tx.stage_delete(&key, committed, &entries);
                                 tx.deltas.push(TxDelta::DeleteRows {
                                     table,
                                     rows: entries,
@@ -27929,7 +27947,7 @@ impl TrajectDb {
                             if let Some(entries) = tx_updates_opt.take()
                                 && !entries.is_empty()
                             {
-                                tx.overlay_mut(&key).stage_update(committed, &entries);
+                                tx.stage_update(&key, committed, &entries);
                                 tx.deltas.push(TxDelta::UpdateRows {
                                     table,
                                     rows: entries,
@@ -27937,8 +27955,13 @@ impl TrajectDb {
                             }
                         }
                         UserTableDeltaOp::InsertRows { table, rows, .. } => {
-                            let staged =
-                                tx.overlay_mut(&key).stage_insert(committed, name, rows)?;
+                            let staged = match tx.stage_insert(&key, committed, name, rows) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    tx.release_staged_bytes(added_bytes);
+                                    return Err(e);
+                                }
+                            };
                             tx.deltas.push(TxDelta::InsertRows {
                                 table,
                                 rows: staged,

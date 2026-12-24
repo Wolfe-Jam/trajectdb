@@ -14,6 +14,8 @@ mod crash_recovery;
 mod custom_table_delete_rows_and_cleanup;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
+#[path = "sql_tx_staging_and_savepoints.rs"]
+mod sql_tx_staging_and_savepoints;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
