@@ -4409,16 +4409,12 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             {
                 // Validate literal DATE_TRUNC units up front so 0-row tables fail closed (`TRA-10`).
                 trunc_ns_by_unit_checked(0, &unit.to_ascii_lowercase())?;
-                if !crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
-                ) {
+                if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() {
                     validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
                 }
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
-            } else if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
-            ) && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
+            } else if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
             {
                 validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
             } else if matches!(name.as_str(), "DATEDIFF" | "DATE_DIFF")
@@ -5212,7 +5208,53 @@ pub(crate) fn pre_check_ddl_authorization(
 /// the leader stamped the entry, which it does only while every peer advertises that check
 /// (`STRICT_WRITE_VALUES_CAPABILITY`); a stamped entry with such a value is refused on every
 /// replica with nothing written.
+fn pre_check_enum_literal(expr: &Expr) -> Option<JsonValue> {
+    match expr {
+        Expr::Literal(Literal::Null) => Some(JsonValue::Null),
+        Expr::Literal(Literal::Bool(b)) => Some(JsonValue::Bool(*b)),
+        Expr::Literal(Literal::Int(i)) => Some(JsonValue::Int(*i)),
+        Expr::Literal(Literal::UInt(u)) => Some(JsonValue::from_u64(*u)),
+        Expr::Literal(Literal::Float(f)) => Some(JsonValue::Float(*f)),
+        Expr::Literal(Literal::Str(s)) => Some(JsonValue::String(s.clone())),
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Int(i)) => i.checked_neg().map(JsonValue::Int),
+            Expr::Literal(Literal::Float(f)) => Some(JsonValue::Float(-*f)),
+            _ => None,
+        },
+        Expr::Function { name, args } if name == "ARRAY" || name == "TUPLE" => args
+            .iter()
+            .map(pre_check_enum_literal)
+            .collect::<Option<Vec<_>>>()
+            .map(JsonValue::Array),
+        _ => None,
+    }
+}
+
+pub(crate) fn stmt_touches_enum_column(db: &TrajectDb, stmt: &Statement) -> bool {
+    let table = match stmt {
+        Statement::InsertInto { table, .. }
+        | Statement::UpdateTable { table, .. }
+        | Statement::AlterTable { table, .. } => table.as_str(),
+        _ => return false,
+    };
+    let Some(actual_name) = resolve_custom_table_name(db, table) else {
+        return false;
+    };
+    db.custom_tables()
+        .table_has_enum_column(&actual_name)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
 pub(crate) fn pre_check_container_text(db: &TrajectDb, stmt: &Statement) -> Result<()> {
+    pre_check_container_text_at_level(db, stmt, crate::cluster::apply_level::current_apply_level())
+}
+
+pub(crate) fn pre_check_container_text_at_level(
+    db: &TrajectDb,
+    stmt: &Statement,
+    apply_level: u32,
+) -> Result<()> {
     fn literal_string(expr: &Expr) -> Option<JsonValue> {
         match expr {
             Expr::Literal(Literal::Str(s)) => Some(JsonValue::String(s.clone())),
@@ -5259,70 +5301,113 @@ pub(crate) fn pre_check_container_text(db: &TrajectDb, stmt: &Statement) -> Resu
             .filter_map(|(col, expr)| vector_literal(expr).map(|v| (col.clone(), v)))
             .collect()
     }
-    let (table, rows, vector_rows): (&str, Vec<CustomRow>, Vec<CustomRow>) = match stmt {
-        Statement::InsertInto {
-            table,
-            columns,
-            values,
-            ..
-        } => {
-            let Some(actual_name) = resolve_custom_table_name(db, table) else {
-                return Ok(());
-            };
-            let target_cols: Vec<String> = if columns.is_empty() {
-                db.custom_tables()
-                    .describe_table(&actual_name)?
-                    .columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect()
-            } else {
-                columns.clone()
-            };
-            let rows = values
-                .iter()
-                .map(|tuple| {
-                    target_cols
+    fn enum_row(assignments: &[(String, Expr)]) -> CustomRow {
+        assignments
+            .iter()
+            .filter_map(|(col, expr)| pre_check_enum_literal(expr).map(|v| (col.clone(), v)))
+            .collect()
+    }
+    let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
+    let (table, rows, vector_rows, enum_rows): (&str, Vec<CustomRow>, Vec<CustomRow>, Vec<CustomRow>) =
+        match stmt {
+            Statement::InsertInto {
+                table,
+                columns,
+                values,
+                ..
+            } => {
+                let Some(actual_name) = resolve_custom_table_name(db, table) else {
+                    return Ok(());
+                };
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    db.custom_tables()
+                        .describe_table(&actual_name)?
+                        .columns
                         .iter()
-                        .zip(tuple.iter())
-                        .filter_map(|(col, expr)| literal_string(expr).map(|v| (col.clone(), v)))
-                        .collect::<CustomRow>()
-                })
-                .collect();
-            // `INSERT` already applies the `Vector(N)` check on every replica.
-            (table.as_str(), rows, Vec::new())
-        }
-        Statement::UpdateTable {
-            table, assignments, ..
-        } => (
-            table.as_str(),
-            vec![assignment_row(assignments)],
-            vec![vector_row(assignments)],
-        ),
-        Statement::AlterTable { table, actions, .. } => {
-            let updates: Vec<&[(String, Expr)]> = actions
-                .iter()
-                .filter_map(|action| match action {
-                    AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            (
+                        .map(|c| c.name.clone())
+                        .collect()
+                } else {
+                    columns.clone()
+                };
+                let rows = values
+                    .iter()
+                    .map(|tuple| {
+                        target_cols
+                            .iter()
+                            .zip(tuple.iter())
+                            .filter_map(|(col, expr)| literal_string(expr).map(|v| (col.clone(), v)))
+                            .collect::<CustomRow>()
+                    })
+                    .collect();
+                let enum_rows = if check_enum {
+                    values
+                        .iter()
+                        .map(|tuple| {
+                            target_cols
+                                .iter()
+                                .zip(tuple.iter())
+                                .filter_map(|(col, expr)| {
+                                    pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                                })
+                                .collect::<CustomRow>()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // `INSERT` already applies the `Vector(N)` check on every replica.
+                (table.as_str(), rows, Vec::new(), enum_rows)
+            }
+            Statement::UpdateTable {
+                table, assignments, ..
+            } => (
                 table.as_str(),
-                updates.iter().copied().map(assignment_row).collect(),
-                updates.iter().copied().map(vector_row).collect(),
-            )
-        }
-        _ => return Ok(()),
-    };
-    if rows.iter().chain(&vector_rows).all(|row| row.is_empty()) {
+                vec![assignment_row(assignments)],
+                vec![vector_row(assignments)],
+                if check_enum {
+                    vec![enum_row(assignments)]
+                } else {
+                    Vec::new()
+                },
+            ),
+            Statement::AlterTable { table, actions, .. } => {
+                let updates: Vec<&[(String, Expr)]> = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    table.as_str(),
+                    updates.iter().copied().map(assignment_row).collect(),
+                    updates.iter().copied().map(vector_row).collect(),
+                    if check_enum {
+                        updates.iter().copied().map(enum_row).collect()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }
+            _ => return Ok(()),
+        };
+    if rows
+        .iter()
+        .chain(&vector_rows)
+        .chain(&enum_rows)
+        .all(|row| row.is_empty())
+    {
         return Ok(());
     }
     let Some(actual_name) = resolve_custom_table_name(db, table) else {
         return Ok(());
     };
     db.custom_tables()
-        .reject_undecodable_container_rows(&actual_name, &rows)?;
+        .reject_undecodable_container_rows_at_level(&actual_name, &rows, apply_level)?;
+    if check_enum {
+        db.custom_tables()
+            .reject_invalid_enum_rows(&actual_name, &enum_rows)?;
+    }
     db.custom_tables()
         .reject_invalid_vector_rows(&actual_name, &vector_rows)
 }
@@ -5723,6 +5808,18 @@ pub(crate) fn pre_check_container_text_for_columns(
     stmt: &Statement,
     columns_for: &mut dyn FnMut(&str) -> Option<Vec<CustomColDef>>,
 ) -> Result<()> {
+    pre_check_container_text_for_columns_at_level(
+        stmt,
+        crate::cluster::apply_level::current_apply_level(),
+        columns_for,
+    )
+}
+
+pub(crate) fn pre_check_container_text_for_columns_at_level(
+    stmt: &Statement,
+    apply_level: u32,
+    columns_for: &mut dyn FnMut(&str) -> Option<Vec<CustomColDef>>,
+) -> Result<()> {
     fn string_literal(expr: &Expr) -> Option<JsonValue> {
         match expr {
             Expr::Literal(Literal::Str(s)) => Some(JsonValue::String(s.clone())),
@@ -5763,61 +5860,97 @@ pub(crate) fn pre_check_container_text_for_columns(
             .filter_map(|(col, expr)| value_of(expr).map(|v| (col.clone(), v)))
             .collect()
     }
+    let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
     let mut cols: Option<Vec<CustomColDef>> = None;
-    let (table, rows, vector_rows): (&str, Vec<CustomRow>, Vec<CustomRow>) = match stmt {
-        Statement::InsertInto {
-            table,
-            columns,
-            values,
-            ..
-        } => {
-            let target_cols: Vec<String> = if columns.is_empty() {
-                let Some(declared) = columns_for(table.as_str()) else {
-                    return Ok(());
+    let (table, rows, vector_rows, enum_rows): (&str, Vec<CustomRow>, Vec<CustomRow>, Vec<CustomRow>) =
+        match stmt {
+            Statement::InsertInto {
+                table,
+                columns,
+                values,
+                ..
+            } => {
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    let Some(declared) = columns_for(table.as_str()) else {
+                        return Ok(());
+                    };
+                    let names: Vec<String> = declared.iter().map(|c| c.name.clone()).collect();
+                    cols = Some(declared);
+                    names
+                } else {
+                    columns.clone()
                 };
-                let names: Vec<String> = declared.iter().map(|c| c.name.clone()).collect();
-                cols = Some(declared);
-                names
-            } else {
-                columns.clone()
-            };
-            let rows = values
-                .iter()
-                .map(|tuple| {
-                    target_cols
+                let rows = values
+                    .iter()
+                    .map(|tuple| {
+                        target_cols
+                            .iter()
+                            .zip(tuple.iter())
+                            .filter_map(|(col, expr)| string_literal(expr).map(|v| (col.clone(), v)))
+                            .collect::<CustomRow>()
+                    })
+                    .collect();
+                let enum_rows = if check_enum {
+                    values
                         .iter()
-                        .zip(tuple.iter())
-                        .filter_map(|(col, expr)| string_literal(expr).map(|v| (col.clone(), v)))
-                        .collect::<CustomRow>()
-                })
-                .collect();
-            // `INSERT` applies the `Vector(N)` check on every replica.
-            (table.as_str(), rows, Vec::new())
-        }
-        Statement::UpdateTable {
-            table, assignments, ..
-        } => (
-            table.as_str(),
-            vec![row_of(assignments, string_literal)],
-            vec![row_of(assignments, vector_literal)],
-        ),
-        Statement::AlterTable { table, actions, .. } => {
-            let updates: Vec<&[(String, Expr)]> = actions
-                .iter()
-                .filter_map(|action| match action {
-                    AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            (
+                        .map(|tuple| {
+                            target_cols
+                                .iter()
+                                .zip(tuple.iter())
+                                .filter_map(|(col, expr)| {
+                                    pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                                })
+                                .collect::<CustomRow>()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // `INSERT` applies the `Vector(N)` check on every replica.
+                (table.as_str(), rows, Vec::new(), enum_rows)
+            }
+            Statement::UpdateTable {
+                table, assignments, ..
+            } => (
                 table.as_str(),
-                updates.iter().map(|a| row_of(a, string_literal)).collect(),
-                updates.iter().map(|a| row_of(a, vector_literal)).collect(),
-            )
-        }
-        _ => return Ok(()),
-    };
-    if rows.iter().chain(&vector_rows).all(|row| row.is_empty()) {
+                vec![row_of(assignments, string_literal)],
+                vec![row_of(assignments, vector_literal)],
+                if check_enum {
+                    vec![row_of(assignments, pre_check_enum_literal)]
+                } else {
+                    Vec::new()
+                },
+            ),
+            Statement::AlterTable { table, actions, .. } => {
+                let updates: Vec<&[(String, Expr)]> = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    table.as_str(),
+                    updates.iter().map(|a| row_of(a, string_literal)).collect(),
+                    updates.iter().map(|a| row_of(a, vector_literal)).collect(),
+                    if check_enum {
+                        updates
+                            .iter()
+                            .map(|a| row_of(a, pre_check_enum_literal))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }
+            _ => return Ok(()),
+        };
+    if rows
+        .iter()
+        .chain(&vector_rows)
+        .chain(&enum_rows)
+        .all(|row| row.is_empty())
+    {
         return Ok(());
     }
     let Some(cols) = cols.or_else(|| columns_for(table)) else {
@@ -5831,6 +5964,19 @@ pub(crate) fn pre_check_container_text_for_columns(
                     crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                 ) {
                     col.reject_invalid_temporal_value(value)?;
+                }
+            }
+        }
+    }
+    if check_enum {
+        for row in &enum_rows {
+            for col in &cols {
+                if let Some(value) = row.get(&col.name) {
+                    crate::storage::custom_tables::validate_enum_value_for_type(
+                        &col.name,
+                        &col.col_type,
+                        value,
+                    )?;
                 }
             }
         }
@@ -53525,9 +53671,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         Expr::CountDistinct(_) | Expr::Lambda { .. } => JsonValue::Null,
         Expr::Function { name, args } => {
             let fn_upper = name.to_ascii_uppercase();
-            if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
-            ) && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
+            if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                 && let Some(tz_arg) = args.get(tz_idx)
             {
                 let tz_val = eval_expr(tz_arg, row, ctx);
@@ -60666,6 +60810,34 @@ pub(crate) fn eval_temporal_literal_for_test(lit_fn: &str, raw: &str) -> Result<
     Ok(val)
 }
 
+#[cfg(test)]
+pub(crate) fn eval_format_datetime_tz_for_test(
+    ts_ns: i64,
+    fmt: &str,
+    tz: &str,
+) -> Result<JsonValue> {
+    let expr = Expr::Function {
+        name: "FORMATDATETIME".to_string(),
+        args: vec![
+            Expr::Literal(Literal::Int(ts_ns)),
+            Expr::Literal(Literal::Str(fmt.to_string())),
+            Expr::Literal(Literal::Str(tz.to_string())),
+        ],
+    };
+    let row = RowMap::new();
+    let ctx = EvalContext::default();
+    let val = eval_expr(&expr, &row, &ctx);
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+pub(crate) fn json_truthy_for_test(v: &JsonValue) -> bool {
+    json_truthy(v)
+}
+
 fn eval_pg_catalog_cast_value(
     v: JsonValue,
     target_type: &str,
@@ -62324,9 +62496,7 @@ fn json_truthy(v: &JsonValue) -> bool {
         JsonValue::Bool(b) => *b,
         JsonValue::Int(i) => *i != 0,
         JsonValue::UInt(u)
-            if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
-            ) =>
+            if !crate::cluster::apply_level::legacy_uint64_truthiness_active() =>
         {
             *u != 0
         }
@@ -62373,9 +62543,7 @@ fn numeric_int_str_is_nonzero(s: &str) -> bool {
 #[inline]
 fn expr_val_truthy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
     if let JsonValue::String(s) = v
-        && !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
-        )
+        && !crate::cluster::apply_level::legacy_uint64_truthiness_active()
         && expr_is_wide_int_or_uint64(expr, ctx)
     {
         return numeric_int_str_is_nonzero(s);
@@ -147015,6 +147183,118 @@ mod tests {
                     DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
                 ),
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decimal_string_join_fallback_level1_2_vs_level3_parity() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DECIMAL_STRING_ROW_FALLBACK,
+        };
+
+        let dir = test_temp_dir("decimal_string_join_fallback_l1_2_vs_l3");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE f_dec (id Int64, amt Decimal(38, 10)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE d_dec (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE out_dec (tag String, s String) ENGINE = MergeTree ORDER BY tag")
+            .unwrap();
+
+        // Insert a >15-digit Decimal value so standalone coercion preserves it as string text,
+        // producing a string-encoded `.ctseg` column block after flush.
+        db.query("INSERT INTO f_dec VALUES (1, '123456789012345678.5')").unwrap();
+        db.query("INSERT INTO d_dec VALUES (1)").unwrap();
+        db.query("INSERT INTO out_dec VALUES ('l1', ''), ('l2', ''), ('l3', '')")
+            .unwrap();
+        db.custom_tables().flush_all().unwrap();
+
+        let join_sql = "SELECT sum(f_dec.amt) FROM f_dec JOIN d_dec ON f_dec.id = d_dec.id";
+        let f_cols = vec!["id".to_string(), "amt".to_string()];
+
+        // Levels 1 and 2 replicated apply must preserve v1.13.2 columnar block views (returning
+        // NULL on the join fast path), including on morsel pool helper threads.
+        for (lvl, tag) in [(1u32, "l1"), (2u32, "l2")] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 80 + u64::from(lvl), || {
+                let _scope = ApplyLevelScope::enter(lvl);
+                let pool_loaded = crate::query::morsel::run_scoped_map(2, 4, |_| {
+                    db.custom_tables()
+                        .load_typed_columns_filtered("f_dec", false, &[], &f_cols)
+                        .unwrap()
+                        .is_some()
+                });
+                assert!(
+                    pool_loaded.iter().all(|&ok| ok),
+                    "level-{lvl} pool workers must keep columnar Decimal view"
+                );
+                assert_eq!(
+                    db.query(join_sql).unwrap().rows[0][0],
+                    JsonValue::Null,
+                    "level-{lvl} join over string-encoded Decimal segment must keep legacy fast path"
+                );
+                db.query(&format!(
+                    "UPDATE out_dec SET s = coalesce(toString(({join_sql})), 'null_fast_path') WHERE tag = '{tag}'"
+                ))
+                .unwrap();
+            });
+        }
+
+        // Level 3 replicated apply (and direct queries) decline string-encoded Decimal blocks and
+        // fall back to the exact row path.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _scope = ApplyLevelScope::enter(LEVEL_DECIMAL_STRING_ROW_FALLBACK);
+            let pool_declined = crate::query::morsel::run_scoped_map(2, 4, |_| {
+                db.custom_tables()
+                    .load_typed_columns_filtered("f_dec", false, &[], &f_cols)
+                    .unwrap()
+                    .is_none()
+            });
+            assert!(
+                pool_declined.iter().all(|&ok| ok),
+                "level-3 pool workers must decline string-encoded Decimal blocks"
+            );
+            let l3_val = db.query(join_sql).unwrap().rows[0][0].clone();
+            assert!(
+                !matches!(l3_val, JsonValue::Null),
+                "level-3 join over string-encoded Decimal segment must compute non-null sum, got {l3_val:?}"
+            );
+            db.query(&format!(
+                "UPDATE out_dec SET s = coalesce(toString(({join_sql})), 'null_fast_path') WHERE tag = 'l3'"
+            ))
+            .unwrap();
+        });
+
+        let out_rows = db
+            .query("SELECT tag, s FROM out_dec ORDER BY tag")
+            .unwrap()
+            .rows;
+        assert_eq!(out_rows[0][1], JsonValue::String("null_fast_path".into()));
+        assert_eq!(out_rows[1][1], JsonValue::String("null_fast_path".into()));
+        assert_ne!(
+            out_rows[2][1],
+            JsonValue::String("null_fast_path".into()),
+            "level-3 UPDATE must store computed Decimal sum: {:?}",
+            out_rows[2]
+        );
+        assert!(
+            !matches!(db.query(join_sql).unwrap().rows[0][0], JsonValue::Null),
+            "direct query must match level-3 Decimal row-path fallback"
+        );
+        {
+            let _standalone_mig = crate::engine::ReplicatedApplyGuard::enter(1);
+            assert!(
+                !matches!(db.query(join_sql).unwrap().rows[0][0], JsonValue::Null),
+                "standalone ReplicatedApplyGuard must use level-3 Decimal row-path fallback"
             );
         }
 

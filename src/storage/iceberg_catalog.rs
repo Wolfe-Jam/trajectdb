@@ -1934,7 +1934,10 @@ pub struct IcebergRestCatalog {
     warehouse_uri: String,
     state: RwLock<CatalogState>,
     state_generation: AtomicU64,
+    last_persisted_bytes: AtomicU64,
     in_flight_purges: Mutex<HashMap<String, Arc<InFlightPurge>>>,
+    #[cfg(test)]
+    max_state_bytes_override: AtomicU64,
     #[cfg(test)]
     after_persist_before_purge_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -1951,14 +1954,15 @@ impl IcebergRestCatalog {
             reject_control_and_nul(&warehouse_uri, "warehouse_uri")?;
         }
         let state_path = dir.join("catalog_state.json");
-        let loaded = if state_path.exists() {
+        let (loaded, initial_bytes) = if state_path.exists() {
             let raw = read_file_bounded_nofollow(&state_path, MAX_EXTERNAL_FILE_BYTES)?;
+            let len = raw.len() as u64;
             let text = std::str::from_utf8(&raw)
                 .map_err(|e| DbError::Corruption(format!("catalog_state.json UTF-8 error: {e}")))?;
             let parsed = json::parse(text)?;
-            CatalogState::from_json(&parsed)?
+            (CatalogState::from_json(&parsed)?, len)
         } else {
-            CatalogState::default()
+            (CatalogState::default(), 0)
         };
         Ok(Self {
             catalog_dir: dir,
@@ -1966,7 +1970,10 @@ impl IcebergRestCatalog {
             warehouse_uri,
             state: RwLock::new(loaded),
             state_generation: AtomicU64::new(0),
+            last_persisted_bytes: AtomicU64::new(initial_bytes),
             in_flight_purges: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            max_state_bytes_override: AtomicU64::new(0),
             #[cfg(test)]
             after_persist_before_purge_hook: Mutex::new(None),
             #[cfg(test)]
@@ -2055,23 +2062,86 @@ impl IcebergRestCatalog {
         })
     }
 
-    fn persist_state(&self, state: &CatalogState) -> Result<()> {
-        let serialized = state.to_json().to_canonical_string();
-        if (serialized.len() as u64) > MAX_EXTERNAL_FILE_BYTES {
-            return Err(DbError::InvalidArgument(format!(
-                "catalog_state.json exceeds maximum size ({} > {} bytes)",
-                serialized.len(),
-                MAX_EXTERNAL_FILE_BYTES
-            )));
+    #[inline]
+    fn max_state_bytes(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let ov = self.max_state_bytes_override.load(Ordering::Acquire);
+            if ov > 0 {
+                return ov;
+            }
         }
-        json::parse(&serialized).map_err(|e| {
-            DbError::InvalidArgument(format!(
-                "catalog_state.json failed serialization round-trip validation: {e}"
-            ))
-        })?;
+        MAX_EXTERNAL_FILE_BYTES
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_state_bytes_for_test(&self, max_bytes: u64) {
+        self.max_state_bytes_override
+            .store(max_bytes, Ordering::Release);
+    }
+
+    /// Fast O(1) conservative bound check used by Multi-Raft leader pre-checks to skip cloning
+    /// `CatalogState` when a request cannot possibly push `catalog_state.json` over the limit.
+    pub(crate) fn might_exceed_state_limit(&self, request_body_bytes: usize) -> bool {
+        let max_bytes = self.max_state_bytes();
+        let cur = self.last_persisted_bytes.load(Ordering::Acquire);
+        let upper = cur
+            .saturating_add((request_body_bytes as u64).saturating_mul(6))
+            .saturating_add(65_536);
+        upper > max_bytes
+    }
+
+    fn persist_state_error_response(e: DbError) -> (u16, JsonValue) {
+        match e {
+            DbError::PayloadTooLarge(msg) => iceberg_error(413, "PayloadTooLargeException", msg),
+            DbError::InvalidArgument(msg) => iceberg_error(400, "BadRequestException", msg),
+            other => iceberg_error(500, "InternalServerError", other.to_string()),
+        }
+    }
+
+    fn prepare_persist_state(
+        &self,
+        prev: Option<&CatalogState>,
+        state: &CatalogState,
+    ) -> Result<String> {
+        let serialized = state.to_json().to_canonical_string();
+        let max_bytes = self.max_state_bytes();
+        let enforce_limit = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_STATE_LIMIT,
+        );
+        if (serialized.len() as u64) > max_bytes && enforce_limit {
+            let shrinks_or_equal = prev.is_some_and(|p| {
+                serialized.len() <= p.to_json().to_canonical_string().len()
+            });
+            if !shrinks_or_equal {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "catalog_state.json exceeds maximum size ({} > {} bytes)",
+                    serialized.len(),
+                    max_bytes
+                )));
+            }
+        }
+        if enforce_limit && (serialized.len() as u64) <= max_bytes {
+            json::parse(&serialized).map_err(|e| {
+                DbError::InvalidArgument(format!(
+                    "catalog_state.json failed serialization round-trip validation: {e}"
+                ))
+            })?;
+        }
+        Ok(serialized)
+    }
+
+    fn write_persisted_state(&self, serialized: &str) -> Result<()> {
         atomic_write_file(&self.state_path, serialized.as_bytes())?;
+        self.last_persisted_bytes
+            .store(serialized.len() as u64, Ordering::Release);
         self.state_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    fn persist_state(&self, prev: Option<&CatalogState>, state: &CatalogState) -> Result<()> {
+        let serialized = self.prepare_persist_state(prev, state)?;
+        self.write_persisted_state(&serialized)
     }
 
     fn table_metadata_dir(&self, namespace: &str, name: &str) -> PathBuf {
@@ -2125,6 +2195,33 @@ impl IcebergRestCatalog {
         namespace: &str,
         properties: BTreeMap<String, String>,
     ) -> (u16, JsonValue) {
+        self.create_namespace_inner(namespace, properties, false)
+    }
+
+    pub(crate) fn pre_check_create_namespace_size(
+        &self,
+        namespace: &str,
+        properties: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let (status, val) = self.create_namespace_inner(namespace, properties, true);
+        if status == 413 {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("catalog_state.json exceeds maximum size")
+                .to_string();
+            return Err(DbError::PayloadTooLarge(msg));
+        }
+        Ok(())
+    }
+
+    fn create_namespace_inner(
+        &self,
+        namespace: &str,
+        properties: BTreeMap<String, String>,
+        dry_run: bool,
+    ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
@@ -2149,8 +2246,15 @@ impl IcebergRestCatalog {
                 tables: BTreeMap::new(),
             },
         );
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
+        let serialized = match self.prepare_persist_state(Some(&guard), &next) {
+            Ok(s) => s,
+            Err(e) => return Self::persist_state_error_response(e),
+        };
+        if dry_run {
+            return (200, JsonValue::Null);
+        }
+        if let Err(e) = self.write_persisted_state(&serialized) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
 
@@ -2217,8 +2321,8 @@ impl IcebergRestCatalog {
         }
         let mut next = guard.clone();
         next.namespaces.remove(namespace);
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
+        if let Err(e) = self.persist_state(Some(&guard), &next) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
         (204, JsonValue::Null)
@@ -2328,6 +2432,67 @@ impl IcebergRestCatalog {
         properties: BTreeMap<String, String>,
         location: Option<String>,
         table_uuid_override: Option<&str>,
+    ) -> (u16, JsonValue) {
+        self.create_table_from_spec_with_uuid_inner(
+            namespace,
+            name,
+            schema_json,
+            partition_spec_json,
+            write_order_json,
+            properties,
+            location,
+            table_uuid_override,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pre_check_create_table_size(
+        &self,
+        namespace: &str,
+        name: &str,
+        schema_json: Option<&JsonValue>,
+        partition_spec_json: Option<&JsonValue>,
+        write_order_json: Option<&JsonValue>,
+        properties: BTreeMap<String, String>,
+        location: Option<String>,
+        table_uuid_override: Option<&str>,
+    ) -> Result<()> {
+        let (status, val) = self.create_table_from_spec_with_uuid_inner(
+            namespace,
+            name,
+            schema_json,
+            partition_spec_json,
+            write_order_json,
+            properties,
+            location,
+            table_uuid_override,
+            true,
+        );
+        if status == 413 {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("catalog_state.json exceeds maximum size")
+                .to_string();
+            return Err(DbError::PayloadTooLarge(msg));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_table_from_spec_with_uuid_inner(
+        &self,
+        namespace: &str,
+        name: &str,
+        schema_json: Option<&JsonValue>,
+        partition_spec_json: Option<&JsonValue>,
+        write_order_json: Option<&JsonValue>,
+        properties: BTreeMap<String, String>,
+        location: Option<String>,
+        table_uuid_override: Option<&str>,
+        dry_run: bool,
     ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
@@ -2545,20 +2710,6 @@ impl IcebergRestCatalog {
         let metadata_val = JsonValue::Object(meta);
         let meta_file_path = meta_dir.join(format!("v{meta_ver}.metadata.json"));
         let hint_file_path = meta_dir.join("version-hint.text");
-        if let Err(e) =
-            atomic_write_file(&meta_file_path, metadata_val.to_canonical_string().as_bytes())
-        {
-            return iceberg_error(500, "InternalServerError", e.to_string());
-        }
-        let hint_bytes = if v2_semantics {
-            meta_ver.to_string()
-        } else {
-            format!("{meta_ver}\n")
-        };
-        if let Err(e) = atomic_write_file(&hint_file_path, hint_bytes.as_bytes()) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
-        }
-
         let metadata_location = meta_file_path.to_string_lossy().into_owned();
         let mut next = guard.clone();
         if v2_semantics {
@@ -2574,8 +2725,28 @@ impl IcebergRestCatalog {
                 },
             );
         }
-        if let Err(e) = self.persist_state(&next) {
+        let serialized = match self.prepare_persist_state(Some(&guard), &next) {
+            Ok(s) => s,
+            Err(e) => return Self::persist_state_error_response(e),
+        };
+        if dry_run {
+            return (200, JsonValue::Null);
+        }
+        if let Err(e) =
+            atomic_write_file(&meta_file_path, metadata_val.to_canonical_string().as_bytes())
+        {
             return iceberg_error(500, "InternalServerError", e.to_string());
+        }
+        let hint_bytes = if v2_semantics {
+            meta_ver.to_string()
+        } else {
+            format!("{meta_ver}\n")
+        };
+        if let Err(e) = atomic_write_file(&hint_file_path, hint_bytes.as_bytes()) {
+            return iceberg_error(500, "InternalServerError", e.to_string());
+        }
+        if let Err(e) = self.write_persisted_state(&serialized) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
 
@@ -2678,7 +2849,7 @@ impl IcebergRestCatalog {
                 metadata: metadata_json,
             },
         );
-        self.persist_state(&next)?;
+        self.persist_state(Some(&guard), &next)?;
         *guard = next;
         Ok(())
     }
@@ -2981,6 +3152,18 @@ impl IcebergRestCatalog {
         let new_metadata_val = JsonValue::Object(updated_meta);
         let new_meta_path = meta_dir.join(format!("v{next_ver}.metadata.json"));
         let hint_path = meta_dir.join("version-hint.text");
+        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
+        let mut next = guard.clone();
+        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
+            && let Some(tbl_mut) = ns_mut.tables.get_mut(name)
+        {
+            tbl_mut.metadata_location = new_metadata_location.clone();
+            tbl_mut.metadata = new_metadata_val.clone();
+        }
+        let serialized = match self.prepare_persist_state(Some(&guard), &next) {
+            Ok(s) => s,
+            Err(e) => return Self::persist_state_error_response(e),
+        };
 
         if let Err(e) = atomic_write_file(
             &new_meta_path,
@@ -2996,17 +3179,8 @@ impl IcebergRestCatalog {
         if let Err(e) = atomic_write_file(&hint_path, hint_bytes.as_bytes()) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
-
-        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
-        let mut next = guard.clone();
-        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
-            && let Some(tbl_mut) = ns_mut.tables.get_mut(name)
-        {
-            tbl_mut.metadata_location = new_metadata_location.clone();
-            tbl_mut.metadata = new_metadata_val.clone();
-        }
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
+        if let Err(e) = self.write_persisted_state(&serialized) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
 
@@ -3026,6 +3200,38 @@ impl IcebergRestCatalog {
         name: &str,
         requirements: &[JsonValue],
         updates: &[JsonValue],
+    ) -> (u16, JsonValue) {
+        self.commit_table_updates_inner(namespace, name, requirements, updates, false)
+    }
+
+    pub(crate) fn pre_check_commit_table_updates_size(
+        &self,
+        namespace: &str,
+        name: &str,
+        requirements: &[JsonValue],
+        updates: &[JsonValue],
+    ) -> Result<()> {
+        let (status, val) =
+            self.commit_table_updates_inner(namespace, name, requirements, updates, true);
+        if status == 413 {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("catalog_state.json exceeds maximum size")
+                .to_string();
+            return Err(DbError::PayloadTooLarge(msg));
+        }
+        Ok(())
+    }
+
+    fn commit_table_updates_inner(
+        &self,
+        namespace: &str,
+        name: &str,
+        requirements: &[JsonValue],
+        updates: &[JsonValue],
+        dry_run: bool,
     ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
@@ -4309,6 +4515,22 @@ impl IcebergRestCatalog {
         let new_metadata_val = JsonValue::Object(updated_meta);
         let new_meta_path = meta_dir.join(format!("v{next_ver}.metadata.json"));
         let hint_path = meta_dir.join("version-hint.text");
+        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
+        let mut next = guard.clone();
+        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
+            && let Some(tbl_mut) = ns_mut.tables.get_mut(name)
+        {
+            tbl_mut.table_location = updated_table_location;
+            tbl_mut.metadata_location = new_metadata_location.clone();
+            tbl_mut.metadata = new_metadata_val.clone();
+        }
+        let serialized = match self.prepare_persist_state(Some(&guard), &next) {
+            Ok(s) => s,
+            Err(e) => return Self::persist_state_error_response(e),
+        };
+        if dry_run {
+            return (200, JsonValue::Null);
+        }
 
         if let Err(e) = atomic_write_file(
             &new_meta_path,
@@ -4319,18 +4541,8 @@ impl IcebergRestCatalog {
         if let Err(e) = atomic_write_file(&hint_path, next_ver.to_string().as_bytes()) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
-
-        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
-        let mut next = guard.clone();
-        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
-            && let Some(tbl_mut) = ns_mut.tables.get_mut(name)
-        {
-            tbl_mut.table_location = updated_table_location;
-            tbl_mut.metadata_location = new_metadata_location.clone();
-            tbl_mut.metadata = new_metadata_val.clone();
-        }
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
+        if let Err(e) = self.write_persisted_state(&serialized) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
 
@@ -4378,6 +4590,63 @@ impl IcebergRestCatalog {
         snapshot_id: i64,
         min_snapshots_to_keep: Option<i32>,
         max_ref_age_ms: Option<i64>,
+    ) -> (u16, JsonValue) {
+        self.set_snapshot_ref_inner(
+            namespace,
+            table,
+            ref_name,
+            ref_type,
+            snapshot_id,
+            min_snapshots_to_keep,
+            max_ref_age_ms,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pre_check_set_snapshot_ref_size(
+        &self,
+        namespace: &str,
+        table: &str,
+        ref_name: &str,
+        ref_type: &str,
+        snapshot_id: i64,
+        min_snapshots_to_keep: Option<i32>,
+        max_ref_age_ms: Option<i64>,
+    ) -> Result<()> {
+        let (status, val) = self.set_snapshot_ref_inner(
+            namespace,
+            table,
+            ref_name,
+            ref_type,
+            snapshot_id,
+            min_snapshots_to_keep,
+            max_ref_age_ms,
+            true,
+        );
+        if status == 413 {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("catalog_state.json exceeds maximum size")
+                .to_string();
+            return Err(DbError::PayloadTooLarge(msg));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_snapshot_ref_inner(
+        &self,
+        namespace: &str,
+        table: &str,
+        ref_name: &str,
+        ref_type: &str,
+        snapshot_id: i64,
+        min_snapshots_to_keep: Option<i32>,
+        max_ref_age_ms: Option<i64>,
+        dry_run: bool,
     ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
@@ -4567,6 +4836,21 @@ impl IcebergRestCatalog {
         };
         let new_meta_path = meta_dir.join(&fname);
         let hint_path = meta_dir.join("version-hint.text");
+        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
+        let mut next = guard.clone();
+        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
+            && let Some(tbl_mut) = ns_mut.tables.get_mut(table)
+        {
+            tbl_mut.metadata_location = new_metadata_location.clone();
+            tbl_mut.metadata = new_metadata_val.clone();
+        }
+        let serialized = match self.prepare_persist_state(Some(&guard), &next) {
+            Ok(s) => s,
+            Err(e) => return Self::persist_state_error_response(e),
+        };
+        if dry_run {
+            return (200, JsonValue::Null);
+        }
 
         if let Err(e) = atomic_write_file(
             &new_meta_path,
@@ -4577,17 +4861,8 @@ impl IcebergRestCatalog {
         if let Err(e) = atomic_write_file(&hint_path, hint_bytes.as_bytes()) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
-
-        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
-        let mut next = guard.clone();
-        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
-            && let Some(tbl_mut) = ns_mut.tables.get_mut(table)
-        {
-            tbl_mut.metadata_location = new_metadata_location.clone();
-            tbl_mut.metadata = new_metadata_val.clone();
-        }
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
+        if let Err(e) = self.write_persisted_state(&serialized) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
 
@@ -4721,6 +4996,18 @@ impl IcebergRestCatalog {
         };
         let new_meta_path = meta_dir.join(&fname);
         let hint_path = meta_dir.join("version-hint.text");
+        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
+        let mut next = guard.clone();
+        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
+            && let Some(tbl_mut) = ns_mut.tables.get_mut(table)
+        {
+            tbl_mut.metadata_location = new_metadata_location.clone();
+            tbl_mut.metadata = new_metadata_val.clone();
+        }
+        let serialized = match self.prepare_persist_state(Some(&guard), &next) {
+            Ok(s) => s,
+            Err(e) => return Self::persist_state_error_response(e),
+        };
 
         if let Err(e) = atomic_write_file(
             &new_meta_path,
@@ -4731,17 +5018,8 @@ impl IcebergRestCatalog {
         if let Err(e) = atomic_write_file(&hint_path, hint_bytes.as_bytes()) {
             return iceberg_error(500, "InternalServerError", e.to_string());
         }
-
-        let new_metadata_location = new_meta_path.to_string_lossy().into_owned();
-        let mut next = guard.clone();
-        if let Some(ns_mut) = next.namespaces.get_mut(namespace)
-            && let Some(tbl_mut) = ns_mut.tables.get_mut(table)
-        {
-            tbl_mut.metadata_location = new_metadata_location.clone();
-            tbl_mut.metadata = new_metadata_val.clone();
-        }
-        if let Err(e) = self.persist_state(&next) {
-            return iceberg_error(500, "InternalServerError", e.to_string());
+        if let Err(e) = self.write_persisted_state(&serialized) {
+            return Self::persist_state_error_response(e);
         }
         *guard = next;
 
@@ -5042,7 +5320,7 @@ impl IcebergRestCatalog {
             cleared
                 .dropped_metadata_versions
                 .remove(&self.deterministic_meta_dir_key(&meta_dir));
-            if let Err(e) = self.persist_state(&cleared) {
+            if let Err(e) = self.persist_state(Some(&guard), &cleared) {
                 let msg = e.to_string();
                 purge_guard.finish(Err(msg.clone()));
                 return Err(msg);
@@ -5229,8 +5507,8 @@ impl IcebergRestCatalog {
                         }
                         None
                     };
-                    if let Err(e) = self.persist_state(&next) {
-                        return iceberg_error(500, "InternalServerError", e.to_string());
+                    if let Err(e) = self.persist_state(Some(&guard), &next) {
+                        return Self::persist_state_error_response(e);
                     }
                     *guard = next;
 

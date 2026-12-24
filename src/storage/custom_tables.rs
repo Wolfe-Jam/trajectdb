@@ -9332,7 +9332,21 @@ fn coerce_f64_with_specials(val: &JsonValue) -> JsonValue {
     coerce_f64(val)
 }
 
-fn validate_enum_value_for_type(
+pub(crate) fn col_type_contains_enum(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Enum8(_) | CustomColType::Enum16(_) => true,
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => col_type_contains_enum(inner),
+        CustomColType::Tuple(elems) | CustomColType::Variant(elems) => {
+            elems.iter().any(col_type_contains_enum)
+        }
+        CustomColType::Map(kty, vty) => col_type_contains_enum(kty) || col_type_contains_enum(vty),
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_enum_value_for_type(
     col_name: &str,
     ty: &CustomColType,
     val: &JsonValue,
@@ -18323,9 +18337,23 @@ impl CustomTableStore {
     /// coercion). The name resolves like an insert (exact, then ASCII case-insensitive); an
     /// unknown table is left to the insert itself to report.
     pub fn reject_undecodable_container_rows(&self, table: &str, rows: &[CustomRow]) -> Result<()> {
+        self.reject_undecodable_container_rows_at_level(
+            table,
+            rows,
+            crate::cluster::apply_level::current_apply_level(),
+        )
+    }
+
+    pub fn reject_undecodable_container_rows_at_level(
+        &self,
+        table: &str,
+        rows: &[CustomRow],
+        apply_level: u32,
+    ) -> Result<()> {
         let Some(state) = self.tables.lookup(table, true)? else {
             return Ok(());
         };
+        let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
         for row in rows {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
@@ -18335,10 +18363,38 @@ impl CustomTableStore {
                     ) {
                         col.reject_invalid_temporal_value(value)?;
                     }
+                    if check_enum {
+                        validate_enum_value_for_type(&col.name, &col.col_type, value)?;
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn reject_invalid_enum_rows(&self, table: &str, rows: &[CustomRow]) -> Result<()> {
+        let Some(state) = self.tables.lookup(table, true)? else {
+            return Ok(());
+        };
+        for row in rows {
+            for col in &state.schema.columns {
+                if let Some(value) = row.get(&col.name) {
+                    validate_enum_value_for_type(&col.name, &col.col_type, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn table_has_enum_column(&self, table: &str) -> Result<bool> {
+        let Some(state) = self.tables.lookup(table, true)? else {
+            return Ok(false);
+        };
+        Ok(state
+            .schema
+            .columns
+            .iter()
+            .any(|c| col_type_contains_enum(&c.col_type)))
     }
 
     /// TRA-238: reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
@@ -40970,6 +41026,7 @@ fn normalize_mutated_row(
     let strict = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let strict_enum = !crate::cluster::apply_level::legacy_strict_enum_values_active();
     let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
@@ -40980,6 +41037,8 @@ fn normalize_mutated_row(
             let changed = original.get(&col.name) != Some(existing);
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
+            }
+            if strict_enum && changed {
                 validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
             }
             let normalized_temporal;
@@ -60338,11 +60397,13 @@ impl<'a> CtBlockView<'a> {
         {
             return Ok(None);
         }
-        // Decline fast typed columnar views when a Decimal column block is stored in a string/JSON
-        // encoding (for example, >15-digit Decimal text preserved losslessly as JsonValue::String),
-        // so join, window, filter, and aggregate fast paths expecting Float64 views fall back to
-        // the exact row path instead of reading NULL from `f64_at`.
-        if raw_block_may_hold_string_values(raw)
+        // At apply level 3+ (and direct queries), decline fast typed columnar views when a Decimal
+        // column block is stored in a string/JSON encoding (for example, >15-digit Decimal text
+        // preserved losslessly as JsonValue::String), so join, window, filter, and aggregate fast
+        // paths expecting Float64 views fall back to the exact row path instead of reading NULL
+        // from `f64_at`. Below level 3 during replicated apply, preserve `v1.13.2` columnar views.
+        if !crate::cluster::apply_level::legacy_decimal_string_row_fallback_active()
+            && raw_block_may_hold_string_values(raw)
             && schema
                 .columns
                 .iter()
@@ -132694,6 +132755,7 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    let check_enum_values = !crate::cluster::apply_level::legacy_strict_enum_values_active();
     let check_temporal_values = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
@@ -132712,6 +132774,8 @@ fn coerce_custom_rows_for_schema(
             if let Some(existing) = row.get(&col.name) {
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
+                }
+                if check_enum_values {
                     validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
                 }
                 let normalized_temporal;

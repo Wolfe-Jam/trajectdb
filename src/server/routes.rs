@@ -4216,6 +4216,8 @@ fn authorize_existing_voice_session(
     let existing = db
         .get_voice_sessions_by_id(session_id)
         .map_err(|e| (e.http_status(), e.to_string()))?;
+    let check_all_matches =
+        !crate::cluster::apply_level::legacy_voice_session_all_match_auth_active();
     for ex in existing {
         if !preds.is_empty() && !attrs_match_rls(&ex.attributes, &ex.user_id, preds) {
             return Err((
@@ -4226,6 +4228,9 @@ fn authorize_existing_voice_session(
             ));
         }
         validate_trace_write_ownership(db, ex.trace_id, preds, table_name)?;
+        if !check_all_matches {
+            break;
+        }
     }
     Ok(())
 }
@@ -19878,6 +19883,11 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
             "X-TrajectDB-Error-Class".into(),
             "geo_residency_violation".into(),
         ));
+    } else if matches!(&e, crate::error::DbError::PayloadTooLarge(_)) {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "deterministic_client".into(),
+        ));
     }
     resp
 }
@@ -20615,7 +20625,246 @@ fn handle_iceberg_create_namespace(
         }
     }
     let (status, val) = db.iceberg_catalog().create_namespace(&ns_name, props);
-    HttpResponse::json(status, val.to_canonical_string())
+    iceberg_http_write_response(status, val)
+}
+
+fn iceberg_http_write_response(status: u16, val: JsonValue) -> HttpResponse {
+    if status == 204 {
+        return HttpResponse::bytes(204, "application/json", Vec::new());
+    }
+    let mut resp = HttpResponse::json(status, val.to_canonical_string());
+    if matches!(status, 400 | 409 | 413 | 422) {
+        resp = resp.with_header("X-TrajectDB-Error-Class", "deterministic_client");
+    } else if status >= 500 {
+        resp = resp.with_header("X-TrajectDB-Error-Class", "storage_io");
+    }
+    resp
+}
+
+pub(crate) fn is_iceberg_write_http_route(method: &str, path: &str) -> bool {
+    let method_upper = method.to_ascii_uppercase();
+    if !matches!(method_upper.as_str(), "POST" | "DELETE") {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    matches!(
+        (method_upper.as_str(), segs.as_slice()),
+        ("POST", ["v1", "namespaces"] | ["v1", "trajectdb", "namespaces"])
+            | ("DELETE", ["v1", "namespaces", _] | ["v1", "trajectdb", "namespaces", _])
+            | (
+                "POST",
+                ["v1", "namespaces", _, "tables"]
+                    | ["v1", "trajectdb", "namespaces", _, "tables"]
+                    | ["v1", "namespaces", _, "tables", _]
+                    | ["v1", "trajectdb", "namespaces", _, "tables", _]
+            )
+            | (
+                "DELETE",
+                ["v1", "namespaces", _, "tables", _]
+                    | ["v1", "trajectdb", "namespaces", _, "tables", _]
+            )
+            | (
+                "POST" | "DELETE",
+                ["api", "v1", "iceberg", "v1", "namespaces", _, "tables", _, "refs", ..]
+            )
+    )
+}
+
+/// Leader-side pre-check before proposing a replicated Iceberg catalog write: at apply level 3+,
+/// refuse growing mutations whose resulting `catalog_state.json` would exceed the catalog state
+/// size limit (`PayloadTooLarge` / HTTP 413) before appending to the Raft log. Shrinking writes
+/// (`DELETE` routes or shrinking table commits) are always allowed.
+pub(crate) fn pre_check_iceberg_http_write_state_size(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    apply_level: u32,
+) -> crate::error::Result<()> {
+    if apply_level < crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_STATE_LIMIT {
+        return Ok(());
+    }
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let cat = db.iceberg_catalog();
+    if !cat.might_exceed_state_limit(req.body.len()) {
+        return Ok(());
+    }
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    let _level_guard = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    match segs.as_slice() {
+        ["v1", "namespaces"] | ["v1", "trajectdb", "namespaces"] => {
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return Ok(());
+            };
+            let Ok(parsed) = json::parse(body_str) else {
+                return Ok(());
+            };
+            let ns_name = parsed
+                .get("namespace")
+                .and_then(|v| match v {
+                    JsonValue::Array(arr) => {
+                        arr.first().and_then(|x| x.as_str()).map(str::to_string)
+                    }
+                    JsonValue::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if ns_name.is_empty() {
+                return Ok(());
+            }
+            let mut props = BTreeMap::new();
+            if let Some(JsonValue::Object(map)) = parsed.get("properties") {
+                for (k, v) in map {
+                    if let Some(sv) = v.as_str() {
+                        props.insert(k.clone(), sv.to_string());
+                    }
+                }
+            }
+            cat.pre_check_create_namespace_size(&ns_name, props)
+        }
+        ["v1", "namespaces", ns_seg, "tables"]
+        | ["v1", "trajectdb", "namespaces", ns_seg, "tables"] => {
+            let ns = url_decode_path_segment(ns_seg);
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return Ok(());
+            };
+            let Ok(parsed) = json::parse(body_str) else {
+                return Ok(());
+            };
+            let Some(tname) = parsed.get("name").and_then(|v| v.as_str()) else {
+                return Ok(());
+            };
+            let schema_opt = parsed.get("schema").filter(|s| {
+                s.get("fields")
+                    .and_then(|f| f.as_array())
+                    .is_some_and(|arr| !arr.is_empty())
+            });
+            let partition_spec_opt = parsed
+                .get("partition-spec")
+                .filter(|v| !matches!(v, JsonValue::Null));
+            let write_order_opt = parsed
+                .get("write-order")
+                .filter(|v| !matches!(v, JsonValue::Null));
+            let mut props = BTreeMap::new();
+            if let Some(JsonValue::Object(map)) = parsed.get("properties") {
+                for (k, v) in map {
+                    if let Some(sv) = v.as_str() {
+                        props.insert(k.clone(), sv.to_string());
+                    }
+                }
+            }
+            let location = if principal.is_admin {
+                parsed
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            cat.pre_check_create_table_size(
+                &ns,
+                tname,
+                schema_opt,
+                partition_spec_opt,
+                write_order_opt,
+                props,
+                location,
+                None,
+            )
+        }
+        ["v1", "namespaces", ns_seg, "tables", tbl_seg]
+        | ["v1", "trajectdb", "namespaces", ns_seg, "tables", tbl_seg] => {
+            let ns = url_decode_path_segment(ns_seg);
+            let table = url_decode_path_segment(tbl_seg);
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return Ok(());
+            };
+            let Ok(parsed) = json::parse(body_str) else {
+                return Ok(());
+            };
+            let requirements = match parsed.get("requirements") {
+                Some(JsonValue::Array(arr)) => arr.clone(),
+                None | Some(JsonValue::Null) => {
+                    if let Some(exp) = parsed.get("expected_snapshot_id").and_then(|v| v.as_i64()) {
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "type".into(),
+                            JsonValue::String("assert-ref-snapshot-id".into()),
+                        );
+                        m.insert("ref".into(), JsonValue::String("main".into()));
+                        m.insert("snapshot-id".into(), JsonValue::Int(exp));
+                        vec![JsonValue::Object(m)]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Some(_) => return Ok(()),
+            };
+            let updates = match parsed.get("updates") {
+                Some(JsonValue::Array(arr)) if !arr.is_empty() => arr.clone(),
+                _ => return Ok(()),
+            };
+            cat.pre_check_commit_table_updates_size(&ns, &table, &requirements, &updates)
+        }
+        ["api", "v1", "iceberg", "v1", "namespaces", ns_seg, "tables", tbl_seg, "refs"] => {
+            let ns = url_decode_path_segment(ns_seg);
+            let tbl = url_decode_path_segment(tbl_seg);
+            let Ok(val) = parse_http_json_object_or_empty(req) else {
+                return Ok(());
+            };
+            let Ok(ref_name) = json_req_str(&val, &["ref_name", "name", "ref"], "ref_name") else {
+                return Ok(());
+            };
+            let ref_type = match val.get("ref_type").or_else(|| val.get("type")) {
+                None | Some(JsonValue::Null) => "branch",
+                Some(JsonValue::String(s)) if !s.trim().is_empty() => s.trim(),
+                Some(_) => return Ok(()),
+            };
+            let Some(snap_val) = val
+                .get("snapshot_id")
+                .or_else(|| val.get("snapshot-id"))
+                .filter(|v| !matches!(v, JsonValue::Null))
+            else {
+                return Ok(());
+            };
+            let Ok(snapshot_id) = json_parse_i64_strict(snap_val, "snapshot_id") else {
+                return Ok(());
+            };
+            let min_snapshots_to_keep = match val
+                .get("min_snapshots_to_keep")
+                .or_else(|| val.get("min-snapshots-to-keep"))
+            {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => match json_parse_i64_strict(v, "min_snapshots_to_keep") {
+                    Ok(n) if n >= i32::MIN as i64 && n <= i32::MAX as i64 => Some(n as i32),
+                    _ => return Ok(()),
+                },
+            };
+            let max_ref_age_ms = match val
+                .get("max_ref_age_ms")
+                .or_else(|| val.get("max-ref-age-ms"))
+            {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => match json_parse_i64_strict(v, "max_ref_age_ms") {
+                    Ok(n) => Some(n),
+                    Err(_) => return Ok(()),
+                },
+            };
+            cat.pre_check_set_snapshot_ref_size(
+                &ns,
+                &tbl,
+                ref_name,
+                ref_type,
+                snapshot_id,
+                min_snapshots_to_keep,
+                max_ref_age_ms,
+            )
+        }
+        _ => Ok(()),
+    }
 }
 
 fn handle_iceberg_rest_dynamic(
@@ -20657,11 +20906,7 @@ fn handle_iceberg_rest_dynamic(
                 return HttpResponse::error_json(403, "forbidden: role lacks write privileges");
             }
             let (status, val) = cat.drop_namespace(&ns);
-            if status == 204 {
-                HttpResponse::bytes(204, "application/json", Vec::new())
-            } else {
-                HttpResponse::json(status, val.to_canonical_string())
-            }
+            iceberg_http_write_response(status, val)
         }
         ("GET", 3) if segs[2] == "tables" => {
             let (status, val) = cat.list_tables(&ns);
@@ -20769,7 +21014,7 @@ fn handle_iceberg_rest_dynamic(
             if (200..300).contains(&status) {
                 db.bump_data_generation();
             }
-            HttpResponse::json(status, val.to_canonical_string())
+            iceberg_http_write_response(status, val)
         }
         ("GET", 4) if segs[2] == "tables" => {
             let table = url_decode_path_segment(segs[3]);
@@ -20901,7 +21146,7 @@ fn handle_iceberg_rest_dynamic(
                 if (200..300).contains(&status) {
                     db.bump_data_generation();
                 }
-                return HttpResponse::json(status, val.to_canonical_string());
+                return iceberg_http_write_response(status, val);
             }
             let requirements: Vec<JsonValue> = match parsed.get("requirements") {
                 Some(JsonValue::Array(reqs)) => reqs.clone(),
@@ -20999,7 +21244,7 @@ fn handle_iceberg_rest_dynamic(
             if (200..300).contains(&status) {
                 db.bump_data_generation();
             }
-            HttpResponse::json(status, val.to_canonical_string())
+            iceberg_http_write_response(status, val)
         }
         ("DELETE", 4) if segs[2] == "tables" => {
             if !principal_can_write_globally(db, principal) {
@@ -21012,16 +21257,11 @@ fn handle_iceberg_rest_dynamic(
             if (200..300).contains(&status) {
                 db.bump_data_generation();
             }
-            if status == 204 {
-                HttpResponse::bytes(204, "application/json", Vec::new())
+            if status == 501 {
+                HttpResponse::json(status, val.to_canonical_string())
+                    .with_header("X-TrajectDB-Error-Class", "deterministic_client")
             } else {
-                let mut resp = HttpResponse::json(status, val.to_canonical_string());
-                if status == 501 {
-                    resp = resp.with_header("X-TrajectDB-Error-Class", "deterministic_client");
-                } else if status >= 500 {
-                    resp = resp.with_header("X-TrajectDB-Error-Class", "storage_io");
-                }
-                resp
+                iceberg_http_write_response(status, val)
             }
         }
         _ => HttpResponse::error_json(404, "not found"),

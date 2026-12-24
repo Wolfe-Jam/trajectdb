@@ -2903,9 +2903,13 @@ impl TransactionState {
     }
 
     /// Enforce `MAX_TX_STAGED_BYTES` before accepting additional staged row bytes into this tx.
+    /// Replicated apply (including recorded migrations) skips the cap while preserving exact byte
+    /// accounting so committed entries never stall shards with `ResourceExhausted`.
     pub fn reserve_staged_bytes(&mut self, additional: usize) -> Result<()> {
+        let in_replicated_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let next = self.staged_bytes.saturating_add(additional);
-        if next > MAX_TX_STAGED_BYTES {
+        if !in_replicated_apply && next > MAX_TX_STAGED_BYTES {
             return Err(DbError::ResourceExhausted(format!(
                 "transaction staged data exceeds limit ({MAX_TX_STAGED_BYTES} bytes)"
             )));
@@ -2915,7 +2919,9 @@ impl TransactionState {
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
-        if self.savepoints.len() >= MAX_TX_SAVEPOINTS {
+        let in_replicated_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        if !in_replicated_apply && self.savepoints.len() >= MAX_TX_SAVEPOINTS {
             return Err(DbError::ResourceExhausted(format!(
                 "savepoint nesting depth exceeds limit ({MAX_TX_SAVEPOINTS})"
             )));

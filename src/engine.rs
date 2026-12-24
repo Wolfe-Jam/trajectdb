@@ -52580,6 +52580,7 @@ fn iceberg_status_to_result(status: u16, body: JsonValue) -> Result<JsonValue> {
         400 | 409 => Err(DbError::InvalidArgument(msg)),
         403 => Err(DbError::PermissionDenied(msg)),
         404 => Err(DbError::NotFound(msg)),
+        413 => Err(DbError::PayloadTooLarge(msg)),
         _ => Err(DbError::Storage(format!("Iceberg catalog error ({status}): {msg}"))),
     }
 }
