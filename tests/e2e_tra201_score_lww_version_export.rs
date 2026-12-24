@@ -271,18 +271,25 @@ fn test_tra201_multiraft_snapshot_catchup_preserves_score_lww_versions() {
     assert!(snap_idx >= target_commit);
 
     // Reconnect F -> catches up via snapshot.
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        Duration::from_secs(10),
+    );
     nodes[lag_idx].set_partitioned(false);
-    let wait_snap = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < wait_snap {
-        if let Ok(st) = nodes[lag_idx].shard_status(0)
-            && st.snapshot_index >= snap_idx
-            && st.last_applied >= snap_idx
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(nodes[lag_idx].shard_status(0).unwrap().snapshot_index >= snap_idx);
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        snap_idx,
+        snap_idx,
+        Duration::from_secs(15),
+        "F installs score LWW snapshot",
+    );
 
     // Now send post-catchup writes:
     // - Check 1: delayed older revision of eval-7 (version_ns=C+200, value=0.2) -> MUST stay 0.9 on all 3.
