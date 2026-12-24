@@ -58046,6 +58046,41 @@ impl TrajectDb {
         skip_zero_variance: bool,
         cursor_token: Option<&str>,
     ) -> Result<(Vec<GrpoMicroBatch>, Option<String>)> {
+        let (batches, next_cursor, _has_more) = self.stream_grpo_batches_paged(
+            tenant_id,
+            rank,
+            world_size,
+            batch_size,
+            epoch,
+            seed,
+            min_group_size,
+            min_policy_version,
+            skip_zero_variance,
+            cursor_token,
+            None,
+            None,
+        )?;
+        Ok((batches, next_cursor))
+    }
+
+    /// Stream one bounded page of tenant-isolated GRPO micro-batches for `(rank, world_size, epoch, seed)`
+    /// capped by `max_batches` and/or `max_wire_bytes`, returning `(batches, next_cursor, has_more)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_grpo_batches_paged(
+        &self,
+        tenant_id: &str,
+        rank: usize,
+        world_size: usize,
+        batch_size: usize,
+        epoch: u64,
+        seed: u64,
+        min_group_size: usize,
+        min_policy_version: u64,
+        skip_zero_variance: bool,
+        cursor_token: Option<&str>,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, Option<String>, bool)> {
         let tenant = validate_store_label("tenant_id", tenant_id)?;
         let rank_u32 = u32::try_from(rank)
             .map_err(|_| DbError::InvalidArgument(format!("rank {rank} exceeds u32::MAX")))?;
@@ -58063,7 +58098,7 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats) = {
+        let (batches, _stats, has_more) = {
             let stores = self
                 .training_stores
                 .read()
@@ -58102,9 +58137,17 @@ impl TrajectDb {
                         seed
                     )));
                 }
-                sampler.resume_rank_batches(&cfg, &decoded)?
+                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
             } else {
-                sampler.sample_rank_batches(&cfg, rank_u32, world_u32, epoch, seed)?
+                sampler.sample_rank_batches_paged(
+                    &cfg,
+                    rank_u32,
+                    world_u32,
+                    epoch,
+                    seed,
+                    max_batches,
+                    max_wire_bytes,
+                )?
             }
         };
 
@@ -58117,7 +58160,7 @@ impl TrajectDb {
                 .total_grpo_batches_streamed
                 .saturating_add(batches.len() as u64);
         }
-        Ok((batches, next_cursor))
+        Ok((batches, next_cursor, has_more))
     }
 
     /// Return live PER SumTree and GRPO distributed stream sampler telemetry scoped to `tenant_id`.
