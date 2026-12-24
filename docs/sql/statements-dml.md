@@ -453,7 +453,8 @@ A replayed write can create duplicates after cache expiry or process restart. Ch
 
 ## Not supported
 
-`INSERT ... SELECT` is unavailable. Use `COPY TO`/`COPY FROM` or the `JSONEachRow` backfill above.
+- `INSERT ... SELECT` is unavailable. Use `COPY TO`/`COPY FROM` or the `JSONEachRow` backfill above.
+- **Cross-shard DML subqueries:** On a multi-shard coordinator, `DELETE`, `UPDATE`, `ALTER TABLE ... DELETE`, and `ALTER TABLE ... UPDATE` statements (including when wrapped in `EXPLAIN ANALYZE` or `PREPARE`) whose `WHERE` or `SET` clauses contain a subquery reading sharded rows are refused with HTTP `400` before contacting any shard, because each shard would evaluate the subquery against only its local rows. Run the subquery first and pass its result as literal values instead. The one exception preserved on multi-shard coordinators (when no shard rebalance is in flight) is `WHERE trace_id IN (SELECT [DISTINCT] trace_id FROM spans|scores [WHERE ...])` (alone or combined with `AND`/`OR`) against bare `spans` in the `default` database, where `spans` and `scores` are co-located by `trace_id`; `NOT IN` and subqueries with `GROUP BY`, `HAVING`, `JOIN`, or `LIMIT` are still refused.
 
 ## See Also
 

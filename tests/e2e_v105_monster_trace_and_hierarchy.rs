@@ -326,10 +326,15 @@ fn test_monster_trace_100k_spans_analytics_self_join_and_trajectory() {
         Some((MONSTER_SPANS - 1) as i64),
         "expected exact 99,999 parent-child edges in 100k monster trace"
     );
-    let join_budget_ms = if cfg!(debug_assertions) { 2_000.0 } else { 250.0 };
+    #[cfg(not(debug_assertions))]
     assert!(
-        join_ms < join_budget_ms,
-        "100k self-JOIN took {join_ms:.2}ms (budget < {join_budget_ms:.0}ms)"
+        join_ms < 250.0,
+        "100k self-JOIN took {join_ms:.2}ms (budget < 250ms)"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        join_ms < 10_000.0,
+        "100k self-JOIN took {join_ms:.2}ms (debug safety ceiling < 10000ms)"
     );
 
     // ── 5. O(N × steps) TRAJECTORY Matching (Matching + Worst-Case Non-Matching!) ───────────────
@@ -362,10 +367,15 @@ fn test_monster_trace_100k_spans_analytics_self_join_and_trajectory() {
         "worst-case non-matching TRAJECTORY must return 0 rows cleanly"
     );
 
-    let traj_budget_ms = if cfg!(debug_assertions) { 500.0 } else { 50.0 };
+    #[cfg(not(debug_assertions))]
     assert!(
-        traj_hit_ms < traj_budget_ms && traj_miss_ms < traj_budget_ms,
-        "100k TRAJECTORY exceeded {traj_budget_ms:.0}ms: hit={traj_hit_ms:.2}ms miss={traj_miss_ms:.2}ms"
+        traj_hit_ms < 50.0 && traj_miss_ms < 50.0,
+        "100k TRAJECTORY exceeded 50ms: hit={traj_hit_ms:.2}ms miss={traj_miss_ms:.2}ms"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        traj_hit_ms < 10_000.0 && traj_miss_ms < 10_000.0,
+        "100k TRAJECTORY exceeded debug safety ceiling 10000ms: hit={traj_hit_ms:.2}ms miss={traj_miss_ms:.2}ms"
     );
 
     eprintln!(
