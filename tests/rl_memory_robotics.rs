@@ -431,3 +431,564 @@ fn test_rl_bitemporal_memory_robotics_and_bitrot_scrubber() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn seeded_base64_random_text(mut state: u64, len: usize) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let mut x = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        for _ in 0..10 {
+            if out.len() == len {
+                break;
+            }
+            out.push(ALPHABET[(x & 63) as usize]);
+            x >>= 6;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn make_mem_record(memory_id: &str, content: String, ts: u64) -> MemoryRecord {
+    MemoryRecord {
+        memory_id: memory_id.into(),
+        tier: MemoryTier::Semantic,
+        agent_name: "agent".into(),
+        user_id: "u1".into(),
+        conversation_id: "c1".into(),
+        content,
+        edges: Vec::new(),
+        confidence: 0.9,
+        salience: 0.8,
+        valid_from_ns: ts,
+        valid_until_ns: None,
+        recorded_ns: ts,
+        superseded_by: None,
+        source_trace_id: None,
+        source_span_id: None,
+        tags: Vec::new(),
+        attributes: BTreeMap::new(),
+    }
+}
+
+fn post_json(db: &TrajectDb, path: &str, body: Vec<u8>) -> trajectdb::server::http::HttpResponse {
+    trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body,
+        },
+    )
+}
+
+#[test]
+fn replicated_oversized_memory_survives_restart() {
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_repl_oversized_mem_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let big_content = seeded_base64_random_text(0x1122_3344_5566_7788, 70 * 1024 * 1024);
+    let mem = make_mem_record("mem_repl_70m", big_content.clone(), now_unix_nanos());
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let applied = db
+        .apply_replicated_wal_entries(vec![WalEntry {
+            lsn: 1,
+            record_type: WalRecordType::Memory,
+            payload: mem.encode_bin(),
+        }])
+        .unwrap();
+    assert_eq!(applied, 1);
+    db.flush().unwrap();
+    drop(db);
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let qr = reopened
+        .query("SELECT memory_id, content FROM memories WHERE memory_id = 'mem_repl_70m'")
+        .unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0], JsonValue::String("mem_repl_70m".into()));
+    assert_eq!(qr.rows[0][1].as_str(), Some(big_content.as_str()));
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_too_large_is_refused_before_wal() {
+    use trajectdb::error::DbError;
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_mem_too_large_refused_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let big_content = seeded_base64_random_text(0xA1B2_C3D4_E5F6_0718, 70 * 1024 * 1024);
+    let lsn_before = db.wal_last_lsn();
+
+    // 1. Direct engine API refuses with PayloadTooLarge before WAL.
+    let err = db
+        .put_memory(make_mem_record(
+            "mem_direct_70m",
+            big_content.clone(),
+            now_unix_nanos(),
+        ))
+        .expect_err("direct put_memory must refuse 70 MiB incompressible memory");
+    assert!(matches!(err, DbError::PayloadTooLarge(_)), "got {err:?}");
+    assert_eq!(db.wal_last_lsn(), lsn_before);
+
+    // 2. REST POST /api/v1/memories refuses with HTTP 413 before WAL.
+    let rest_body = format!(
+        r#"{{"memory_id":"mem_rest_70m","user_id":"u1","content":"{big_content}"}}"#
+    );
+    let rest_resp = post_json(&db, "/api/v1/memories", rest_body.into_bytes());
+    assert_eq!(
+        rest_resp.status, 413,
+        "REST oversized memory must return 413, got {} {:?}",
+        rest_resp.status,
+        String::from_utf8_lossy(&rest_resp.body)
+    );
+    assert_eq!(db.wal_last_lsn(), lsn_before);
+
+    // 3. MCP tools/call trajectdb_store_memory refuses before WAL.
+    let mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_store_memory","arguments":{{"memory_id":"mem_mcp_70m","user_id":"u1","content":"{big_content}"}}}}}}"#
+    );
+    let mcp_resp = post_json(&db, "/mcp", mcp_body.into_bytes());
+    let mcp_json = trajectdb::codec::json::parse(std::str::from_utf8(&mcp_resp.body).unwrap())
+        .expect("MCP JSON reply");
+    assert_eq!(
+        mcp_json
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "MCP oversized memory must return isError=true, got {mcp_json:?}"
+    );
+    assert_eq!(db.wal_last_lsn(), lsn_before);
+
+    drop(db);
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let cnt = reopened
+        .query("SELECT count() FROM memories")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cnt, 0);
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compressible_70mib_memory_still_accepted() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_mem_compressible_70m_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let comp_content = "a".repeat(70 * 1024 * 1024);
+    let rest_body = format!(
+        r#"{{"memory_id":"mem_comp_70m","user_id":"u1","content":"{comp_content}"}}"#
+    );
+    let resp = post_json(&db, "/api/v1/memories", rest_body.into_bytes());
+    assert_eq!(
+        resp.status, 201,
+        "compressible 70 MiB memory must return 201, got {} {:?}",
+        resp.status,
+        String::from_utf8_lossy(&resp.body)
+    );
+    db.flush().unwrap();
+    drop(db);
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let qr = reopened
+        .query("SELECT memory_id, content FROM memories WHERE memory_id = 'mem_comp_70m'")
+        .unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][1].as_str().map(str::len), Some(comp_content.len()));
+    assert_eq!(qr.rows[0][1].as_str(), Some(comp_content.as_str()));
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn supersede_oversized_stored_memory() {
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_supersede_oversized_mem_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let big_content = seeded_base64_random_text(0xDEAD_BEEF_CAFE_BABE, 70 * 1024 * 1024);
+    let ts = now_unix_nanos();
+    let old_engine = make_mem_record("mem_old_big_engine", big_content.clone(), ts);
+    let old_rest = make_mem_record("mem_old_big_rest", big_content, ts + 1);
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.apply_replicated_wal_entries(vec![
+        WalEntry {
+            lsn: 1,
+            record_type: WalRecordType::Memory,
+            payload: old_engine.encode_bin(),
+        },
+        WalEntry {
+            lsn: 2,
+            record_type: WalRecordType::Memory,
+            payload: old_rest.encode_bin(),
+        },
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    // 1. Engine supersede_memory succeeds when replacing an already-oversized stored memory.
+    let small_engine = make_mem_record("mem_new_small_engine", "compact replacement".into(), ts + 100);
+    reopened
+        .supersede_memory("mem_old_big_engine", small_engine)
+        .expect("superseding oversized stored memory via engine must succeed");
+
+    // 2. REST supersede also succeeds when replacing an already-oversized stored memory.
+    let rest_resp = post_json(
+        &reopened,
+        "/api/v1/memories",
+        br#"{"memory_id":"mem_new_small_rest","user_id":"u1","content":"compact rest replacement","supersedes":"mem_old_big_rest"}"#.to_vec(),
+    );
+    assert_eq!(
+        rest_resp.status, 201,
+        "REST supersede of oversized stored memory must return 201, got {} {:?}",
+        rest_resp.status,
+        String::from_utf8_lossy(&rest_resp.body)
+    );
+
+    reopened.flush().unwrap();
+    drop(reopened);
+
+    let final_db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let qr = final_db
+        .query("SELECT memory_id, active FROM memories ORDER BY memory_id")
+        .unwrap();
+    assert_eq!(
+        qr.rows,
+        vec![
+            vec![JsonValue::String("mem_new_small_engine".into()), JsonValue::Bool(true)],
+            vec![JsonValue::String("mem_new_small_rest".into()), JsonValue::Bool(true)],
+            vec![JsonValue::String("mem_old_big_engine".into()), JsonValue::Bool(false)],
+            vec![JsonValue::String("mem_old_big_rest".into()), JsonValue::Bool(false)],
+        ]
+    );
+
+    drop(final_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_push_oversized_content_blob() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use trajectdb::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_STATE_FILE, encode_apply_level_state};
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::blake3::hash as blake3_hash;
+    use trajectdb::error::DbError;
+
+    let big_text = seeded_base64_random_text(0x0123_4567_89AB_CDEF, 70 * 1024 * 1024);
+    let blob_hash = Hash256(blake3_hash(big_text.as_bytes())).to_hex();
+
+    // Split 70 MiB into 2.5 MiB chunks (1 chunk per page keeps double-base64 Multi-Raft
+    // ApplyLocalHttpWrite payloads ~4.5 MiB, well below the 8 MiB AppendEntries RPC cap).
+    let chunk_size = 2_500 * 1024;
+    let mut chunk_hashes = Vec::new();
+    let mut chunk_pages: Vec<Vec<u8>> = Vec::new();
+    let raw_bytes = big_text.as_bytes();
+    for part in raw_bytes.chunks(chunk_size) {
+        let h = Hash256(blake3_hash(part)).to_hex();
+        chunk_hashes.push(format!(r#""{h}""#));
+        let b64 = base64_encode(part);
+        let page = format!(r#"{{"mode":"push","chunks":[{{"hash":"{h}","data_b64":"{b64}"}}]}}"#);
+        chunk_pages.push(page.into_bytes());
+    }
+
+    let mem_push_body = format!(
+        r#"{{"mode":"push","blobs":[{{"hash":"{blob_hash}","chunk_hashes":[{}]}}],"memories":[{{"memory_id":"mem_edge_70m","user_id":"u1","content_blob":"{blob_hash}"}}]}}"#,
+        chunk_hashes.join(",")
+    )
+    .into_bytes();
+
+    // 1. Standalone POST /api/v1/edge/sync refuses with HTTP 413 before WAL.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_push_big_standalone_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for (i, page) in chunk_pages.iter().enumerate() {
+            let r = post_json(&db, "/api/v1/edge/sync", page.clone());
+            assert_eq!(
+                r.status, 200,
+                "standalone chunk page {i} failed: {} {:?}",
+                r.status,
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+        let lsn_before = db.wal_last_lsn();
+        let resp = post_json(&db, "/api/v1/edge/sync", mem_push_body.clone());
+        assert_eq!(
+            resp.status, 413,
+            "standalone oversized content_blob memory must return 413, got {} {:?}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(db.wal_last_lsn(), lsn_before);
+        drop(db);
+
+        let reopened = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let cnt = reopened
+            .query("SELECT count() FROM memories")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        assert_eq!(cnt, 0);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Multi-Raft shard leader propose refuses with DbError::PayloadTooLarge before appending to the Raft log.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_push_big_raft_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let raft_dir = dir.join("raft");
+        let shard_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::write(
+            shard_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(APPLY_LEVEL_MAX),
+        )
+        .unwrap();
+
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &raft_dir,
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = group.trigger_election().unwrap();
+        let admin_principal = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let make_edge_cmd = |body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/edge/sync".into(),
+            query: String::new(),
+            body_b64: base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_principal.clone()),
+        };
+
+        for (i, page) in chunk_pages.iter().enumerate() {
+            let (idx, term, notify) = group
+                .propose_cmd_local(make_edge_cmd(page), None)
+                .unwrap_or_else(|e| panic!("raft chunk page {i} propose error: {e}"))
+                .expect("leader present");
+            group
+                .wait_for_commit(idx, term, notify, Duration::from_secs(5))
+                .unwrap();
+            group.apply_committed().unwrap();
+        }
+
+        let log_before = group.status().unwrap().log_len;
+        let wal_before = db.wal_last_lsn();
+        let err = group
+            .propose_cmd_local(make_edge_cmd(&mem_push_body), None)
+            .expect_err("Multi-Raft propose must refuse oversized content_blob memory with PayloadTooLarge");
+        assert!(
+            matches!(err, DbError::PayloadTooLarge(_)),
+            "expected DbError::PayloadTooLarge directly from propose, got {err:?}"
+        );
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_before,
+            "refused oversized edge-sync push must not enter the Raft log"
+        );
+        assert_eq!(db.wal_last_lsn(), wal_before);
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn multi_raft_propose_refuses_supersedes_pushing_fitting_memory_over_limit() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_MAX, APPLY_LEVEL_STATE_FILE, encode_apply_level_state,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup,
+    };
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD;
+    use trajectdb::error::DbError;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_raft_supersedes_growth_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+    let limit = (64 * 1024 * 1024) - TAE_MAX_ENVELOPE_OVERHEAD;
+    let ts = now_unix_nanos();
+
+    // Seed a stored memory that fits just under `limit` (a ~120-byte `superseded_by` +
+    // `valid_until_ns` rewrite pushes its incompressible LZ4 block past `limit`).
+    let mut fit_mem = make_mem_record(
+        "mem_near_limit",
+        seeded_base64_random_text(0x0F1E_2D3C_4B5A_6978, limit - 400),
+        ts,
+    );
+    // Tune content length so `put_memory` accepts `fit_mem` while staying within ~80 bytes of `limit`.
+    let encoded_len = fit_mem.encode_bin().len();
+    let approx_raw = encoded_len + "7:mem_near_limit".len() + 20;
+    if approx_raw + 50 < limit {
+        let add = (limit - 50) - approx_raw;
+        fit_mem
+            .content
+            .push_str(&seeded_base64_random_text(0x9876_5432_10FE_DCBA, add));
+    }
+    db.put_memory(fit_mem.clone())
+        .expect("seeded near-limit memory must fit before superseding");
+
+    // Also seed an already-oversized 70 MiB stored memory via WAL replication (superseding it with
+    // a small memory must still be allowed on Multi-Raft propose!).
+    let big_mem = make_mem_record(
+        "mem_already_oversized",
+        seeded_base64_random_text(0xABCD_EF01_2345_6789, 70 * 1024 * 1024),
+        ts + 1,
+    );
+    db.apply_replicated_wal_entries(vec![WalEntry {
+        lsn: db.wal_last_lsn() + 1,
+        record_type: WalRecordType::Memory,
+        payload: big_mem.encode_bin(),
+    }])
+    .unwrap();
+
+    let raft_dir = dir.join("raft");
+    let shard_dir = raft_dir.join("multi_raft").join("shard_0");
+    fs::create_dir_all(&shard_dir).unwrap();
+    fs::write(
+        shard_dir.join(APPLY_LEVEL_STATE_FILE),
+        encode_apply_level_state(APPLY_LEVEL_MAX),
+    )
+    .unwrap();
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        &raft_dir,
+        db.clone(),
+    ))
+    .unwrap();
+    let _ = group.trigger_election().unwrap();
+    let admin_principal = ReplicatedPrincipal {
+        actor: "admin".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: Vec::new(),
+        unscoped_single_tenant: false,
+        auth_method: "api_key".into(),
+    };
+    let make_http_cmd = |path: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: path.into(),
+        query: String::new(),
+        body_b64: base64_encode(body),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: Some(admin_principal.clone()),
+    };
+
+    let long_new_id = format!("mem_sup_{}", "z".repeat(256));
+    let log_before = group.status().unwrap().log_len;
+
+    // 1. REST POST /api/v1/memories superseding `mem_near_limit` -> refused with PayloadTooLarge before Raft log.
+    let rest_body = format!(
+        r#"{{"memory_id":"{long_new_id}","user_id":"u1","content":"small","supersedes":"mem_near_limit"}}"#
+    );
+    let err_rest = group
+        .propose_cmd_local(make_http_cmd("/api/v1/memories", rest_body.as_bytes()), None)
+        .expect_err("REST supersedes pushing fitting memory over limit must fail on propose");
+    assert!(matches!(err_rest, DbError::PayloadTooLarge(_)), "got {err_rest:?}");
+    assert_eq!(group.status().unwrap().log_len, log_before);
+
+    // 2. MCP POST /mcp trajectdb_store_memory superseding `mem_near_limit` -> refused with PayloadTooLarge before Raft log.
+    let mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_store_memory","arguments":{{"memory_id":"{long_new_id}","user_id":"u1","content":"small","supersedes":"mem_near_limit"}}}}}}"#
+    );
+    let err_mcp = group
+        .propose_cmd_local(make_http_cmd("/mcp", mcp_body.as_bytes()), None)
+        .expect_err("MCP supersedes pushing fitting memory over limit must fail on propose");
+    assert!(matches!(err_mcp, DbError::PayloadTooLarge(_)), "got {err_mcp:?}");
+    assert_eq!(group.status().unwrap().log_len, log_before);
+
+    // 3. Superseding an already-oversized stored memory (`mem_already_oversized`) with a small memory succeeds!
+    let ok_body = br#"{"memory_id":"mem_small_repl","user_id":"u1","content":"small","supersedes":"mem_already_oversized"}"#;
+    let (idx, term, notify) = group
+        .propose_cmd_local(make_http_cmd("/api/v1/memories", ok_body), None)
+        .expect("superseding already-oversized stored memory must succeed on propose")
+        .expect("leader present");
+    group
+        .wait_for_commit(idx, term, notify, Duration::from_secs(5))
+        .unwrap();
+    group.apply_committed().unwrap();
+
+    drop(group);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

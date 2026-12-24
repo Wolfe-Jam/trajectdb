@@ -510,6 +510,14 @@ fn stateless_single_writer_rewrites_timv_once_per_checkpoint() {
         let baseline = db.rollup_snapshot_saves.load(Ordering::Relaxed);
         let mut per_batch_saves = Vec::with_capacity(total_batches as usize);
         for i in 0..total_batches {
+            // Keep the time-based checkpoint timestamp fresh after batch 0 so slow CI runners
+            // test exact batch-count checkpoints (0, 64, 128) without spurious 30s time triggers.
+            if i > 0 {
+                let mut cadence = db.stateless_rollup_cadence.lock().unwrap();
+                if cadence.1.is_some() {
+                    cadence.1 = Some(Instant::now());
+                }
+            }
             let before = db.rollup_snapshot_saves.load(Ordering::Relaxed);
             if mode.starts_with("lww") {
                 db.ingest_spans_lww(vec![lww_span(i, 1, 1.0, false)])

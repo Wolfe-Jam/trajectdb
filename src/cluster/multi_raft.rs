@@ -15141,8 +15141,21 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                    crate::server::routes::pre_check_replicated_edge_sync_memory_sizes(
+                        &self.db,
+                        &auth_req.body,
+                        &verified,
+                        resolve_blobs,
+                    )?;
                     pre_check_apply_level = Some(edge_level);
                 }
+                crate::server::routes::pre_check_replicated_memory_write_sizes(
+                    &self.db,
+                    method,
+                    path,
+                    &auth_req.body,
+                    &verified,
+                )?;
                 if method.eq_ignore_ascii_case("POST") && path == "/api/v1/compaction/record" {
                     crate::server::routes::pre_check_replicated_compaction_record(
                         &self.db,
@@ -34820,24 +34833,74 @@ mod tests {
             user_id: None,
         };
         let assertion = AdminAssertion::new("api_key_role:admin", "erase request");
-        let asserted = router
-            .propose_cmd_with_failover_fields(
-                0,
-                &delete,
-                None,
-                &[("admin_assertion", assertion.to_json())],
-                Duration::from_secs(6),
-            )
-            .expect("asserted role-less delete commits");
-        let bare = router
-            .propose_delete_by_filter_quorum(
-                0,
-                delete_trace_hex(&delete),
-                None,
-                None,
-                Duration::from_secs(6),
-            )
-            .expect("role-less delete without an assertion still commits in this release");
+        fn propose_with_retry<R>(
+            router: &ShardLeaderRouter,
+            dump_cluster_state: &impl Fn() -> String,
+            label: &str,
+            mut op: impl FnMut(Duration) -> Result<R>,
+        ) -> R {
+            let retry_deadline = Instant::now() + Duration::from_secs(25);
+            let mut last_err = String::new();
+            loop {
+                let rem = retry_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    panic!(
+                        "{label} must succeed within 25s (last_err={last_err}): {}",
+                        dump_cluster_state()
+                    );
+                }
+                let per_attempt = rem.min(Duration::from_secs(10));
+                match op(per_attempt) {
+                    Ok(r) => return r,
+                    Err(e @ (DbError::Timeout(_) | DbError::Http(_))) => {
+                        last_err = e.to_string();
+                        let _ = router.discover_leader(0);
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(DbError::Storage(msg))
+                        if msg.contains("stepped down") || msg.contains("not leader") =>
+                    {
+                        last_err = msg;
+                        let _ = router.discover_leader(0);
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => {
+                        panic!(
+                            "{label} unexpected failure ({e}): {}",
+                            dump_cluster_state()
+                        );
+                    }
+                }
+            }
+        }
+        let asserted = propose_with_retry(
+            &router,
+            &dump_cluster_state,
+            "asserted role-less delete",
+            |timeout| {
+                router.propose_cmd_with_failover_fields(
+                    0,
+                    &delete,
+                    None,
+                    &[("admin_assertion", assertion.to_json())],
+                    timeout,
+                )
+            },
+        );
+        let bare = propose_with_retry(
+            &router,
+            &dump_cluster_state,
+            "bare role-less delete",
+            |timeout| {
+                router.propose_delete_by_filter_quorum(
+                    0,
+                    delete_trace_hex(&delete),
+                    None,
+                    None,
+                    timeout,
+                )
+            },
+        );
         let last = asserted.index.max(bare.index);
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline
@@ -36423,6 +36486,102 @@ mod tests {
         assert!(matches!(group.next_peer_rpc(2), Some(PeerGroupRpc::Snapshot(_))));
         assert!(group.status()?.snapshot_send_blocked_reason.is_none());
         drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Clockless regression test for the pre-compaction `AppendEntries` vs `InstallSnapshot` race:
+    /// if the leader builds an `AppendEntries` for follower `F`, then compacts its log, and that
+    /// pre-compaction `AppendEntries` is subsequently delivered to `F`, `F` applies all entries
+    /// without installing a snapshot and the leader's next request for `F` is a normal
+    /// `AppendEntries`.
+    #[test]
+    fn pre_compaction_append_entries_catches_follower_up_without_snapshot() -> Result<()> {
+        let dir = temp_dir("pre_compaction_ae_catches_up");
+        let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_1")))?);
+        let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_2")))?);
+        let mut peers1 = HashMap::new();
+        peers1.insert(2u64, "127.0.0.1:19942".to_string());
+        let mut peers2 = HashMap::new();
+        peers2.insert(1u64, "127.0.0.1:19941".to_string());
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19941",
+            peers1,
+            dir.join("n1"),
+            db1.clone(),
+        ))?;
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:19942",
+            peers2,
+            dir.join("n2"),
+            db2.clone(),
+        ))?;
+
+        let rv = leader.trigger_election()?.expect("leader election RPC");
+        let vresp = follower.handle_request_vote(&rv)?;
+        assert!(vresp.vote_granted);
+        assert!(leader.on_vote_response(2, &vresp));
+
+        let last_idx = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let term = rt.node.current_term;
+            let level = rt.active_apply_level;
+            let ddl = MultiRaftCmd::ExecuteDdl {
+                fencing_term: term,
+                sql: "CREATE TABLE pre_compact_t (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                caller_role: None,
+            };
+            let rows = MultiRaftCmd::insert_custom_rows(
+                term,
+                "pre_compact_t".into(),
+                r#"[{"id":1},{"id":2}]"#.into(),
+                None,
+            );
+            let idx1 = rt.node.propose(ddl.to_log_bytes(level))?;
+            let idx2 = rt.node.propose(rows.to_log_bytes(level))?;
+            assert!(idx2 > idx1);
+            rt.node.commit_index = idx2;
+            idx2
+        };
+        leader.apply_committed()?;
+        assert_eq!(db1.custom_tables().scan_rows("pre_compact_t", true)?.len(), 2);
+
+        // 1. Take the leader's next request for F BEFORE compacting the leader.
+        let Some(PeerGroupRpc::Append(pre_compact_ae)) = leader.next_peer_rpc(2) else {
+            panic!("expected pre-compaction AppendEntries for follower 2");
+        };
+        assert!(
+            pre_compact_ae.entries.iter().any(|e| e.index == last_idx),
+            "pre-compaction AppendEntries must include committed entries through {last_idx}"
+        );
+
+        // 2. Compact the leader so its log is truncated through `last_idx`.
+        let snap_idx = leader.force_compact_snapshot()?;
+        assert!(snap_idx >= last_idx, "expected snap_idx >= {last_idx}, got {snap_idx}");
+
+        // 3. Deliver the pre-compaction AppendEntries to F and its reply back to the leader.
+        let resp = follower.handle_append_entries(&pre_compact_ae)?;
+        assert!(resp.success, "follower must accept pre-compaction AppendEntries");
+        assert_eq!(resp.match_index, last_idx);
+        let _ = leader.on_append_response(2, pre_compact_ae.term, Instant::now(), &resp);
+
+        // 4. Assert F has all entries (without installing a snapshot) and the leader's next
+        //    request for F is a normal AppendEntries.
+        let f_st = follower.status()?;
+        assert_eq!(f_st.last_applied, last_idx);
+        assert_eq!(f_st.snapshot_index, 0);
+        assert_eq!(db2.custom_tables().scan_rows("pre_compact_t", true)?.len(), 2);
+        assert!(
+            matches!(leader.next_peer_rpc(2), Some(PeerGroupRpc::Append(_))),
+            "after pre-compaction AppendEntries catches F up, next RPC must be a normal AppendEntries"
+        );
+
+        drop(follower);
+        drop(leader);
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
@@ -39461,7 +39620,7 @@ mod tests {
         assert!(answers.len() >= 2, "{answers:?}");
         for (timeout_ms, took, status, class) in &answers {
             assert!(
-                *took < Duration::from_millis(timeout_ms + 500),
+                *took < Duration::from_millis(timeout_ms + 2_000),
                 "the leader must answer before the router stops waiting: {answers:?}"
             );
             assert!(

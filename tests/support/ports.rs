@@ -53,25 +53,26 @@ fn process_slot() -> u16 {
     (std::process::id() % u32::from(SLOT_COUNT)) as u16
 }
 
-fn try_claim_port(port: u16) -> bool {
+fn try_claim_bound_port(port: u16) -> Option<TcpListener> {
     {
         let mut set = reserved_set().lock().unwrap_or_else(|e| e.into_inner());
         if !set.insert(port) {
-            return false;
+            return None;
         }
     }
-    if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-        true
-    } else {
-        let mut set = reserved_set().lock().unwrap_or_else(|e| e.into_inner());
-        set.remove(&port);
-        false
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            let mut set = reserved_set().lock().unwrap_or_else(|e| e.into_inner());
+            set.remove(&port);
+            None
+        }
     }
 }
 
-/// Reserve a currently-free localhost TCP port below the OS ephemeral range, preferring a
-/// disjoint port block keyed by `NEXTEST_TEST_GLOBAL_SLOT` (or PID outside nextest).
-pub fn reserve_port() -> u16 {
+/// Reserve a currently-free localhost TCP port below the OS ephemeral range and return its bound
+/// [`TcpListener`] so callers can keep the port claimed until immediately before a server binds.
+pub fn reserve_bound_port() -> (u16, TcpListener) {
     let slot = process_slot();
     let slot_base = PORT_RANGE_START + slot * PORTS_PER_SLOT;
 
@@ -80,8 +81,8 @@ pub fn reserve_port() -> u16 {
     for _ in 0..PORTS_PER_SLOT {
         let off = cursor.fetch_add(1, Ordering::Relaxed) % PORTS_PER_SLOT;
         let port = slot_base + off;
-        if try_claim_port(port) {
-            return port;
+        if let Some(listener) = try_claim_bound_port(port) {
+            return (port, listener);
         }
     }
 
@@ -90,22 +91,36 @@ pub fn reserve_port() -> u16 {
     let start_off = (slot * PORTS_PER_SLOT) % total;
     for step in 0..total {
         let port = PORT_RANGE_START + ((start_off + step) % total);
-        if try_claim_port(port) {
-            return port;
+        if let Some(listener) = try_claim_bound_port(port) {
+            return (port, listener);
         }
     }
 
     // 3. Last resort: ask the OS for an ephemeral port.
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind fallback ephemeral port")
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fallback ephemeral port");
+    let port = listener
         .local_addr()
         .expect("local_addr for fallback port")
-        .port()
+        .port();
+    (port, listener)
+}
+
+/// Reserve `n` distinct localhost TCP ports, keeping every listener bound until the caller drops
+/// each guard right before starting its server.
+pub fn reserve_bound_ports(n: usize) -> Vec<(u16, TcpListener)> {
+    (0..n).map(|_| reserve_bound_port()).collect()
+}
+
+/// Reserve a currently-free localhost TCP port below the OS ephemeral range, preferring a
+/// disjoint port block keyed by `NEXTEST_TEST_GLOBAL_SLOT` (or PID outside nextest).
+pub fn reserve_port() -> u16 {
+    reserve_bound_port().0
 }
 
 /// Reserve `n` distinct localhost TCP ports.
 pub fn reserve_ports(n: usize) -> Vec<u16> {
-    (0..n).map(|_| reserve_port()).collect()
+    let bound = reserve_bound_ports(n);
+    bound.into_iter().map(|(port, _)| port).collect()
 }
 
 /// Reason returned by [`wait_ready_or_addr_in_use`] when a spawned child exited early due to a
