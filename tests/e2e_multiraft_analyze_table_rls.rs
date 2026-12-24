@@ -312,9 +312,23 @@ fn commit_cmd(nodes: &[Option<Arc<MultiRaftClusterNode>>], cmd: MultiRaftCmd) ->
             .shard_group(0)
             .expect("shard 0 group");
         match group.propose_cmd_local(cmd.clone(), None) {
-            Ok(Ok((idx, _term, _n))) => {
-                wait_all_applied(nodes, idx, Duration::from_secs(10));
-                return idx;
+            Ok(Ok((idx, term, n))) => {
+                if let Ok(res) = group.wait_for_commit(idx, term, n, Duration::from_secs(10)) {
+                    if let Some(status) = res.http_status {
+                        assert!(
+                            (200..300).contains(&status),
+                            "unexpected HTTP status {status} at idx={idx}: {:?}",
+                            res.http_body_b64
+                        );
+                    }
+                    wait_all_applied(nodes, idx, Duration::from_secs(10));
+                    return idx;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for commit response at idx={idx}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
             }
             Ok(Err(_not_leader)) => {
                 assert!(Instant::now() < deadline, "timed out retrying NotLeader");
@@ -1544,6 +1558,591 @@ fn multiraft_analyze_table_leader_precheck_respects_level_2_rolling_upgrade_pari
             "node {i}: double-quoted ANALYZE TABLE must populate table_stats at level 2"
         );
     }
+
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+    dbs.clear();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn explain_lambda_window_and_array_join_stay_v1132_compatible_at_all_levels_and_single_server() {
+    // 1. Single-server check: a role with SELECT on `orders` (and NO grant on `payroll`) sees
+    //    the EXPLAIN plan for lambda body, window function argument, and ARRAY JOIN subqueries.
+    let single_dir = make_temp_dir("explain_3forms_single");
+    let single_db = TrajectDb::open(DbConfig::new(&single_dir)).expect("open single db");
+    single_db
+        .create_role(RoleDef {
+            role_name: "orders_only".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["orders".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .expect("create orders_only");
+    single_db
+        .query_as_role(
+            "CREATE TABLE orders (id Int64, arr Array(Int64)) ENGINE = MergeTree ORDER BY id",
+            Some("orders_only"),
+        )
+        .expect("create orders");
+    single_db
+        .query_as_role("INSERT INTO orders VALUES (1, [10, 20])", Some("orders_only"))
+        .expect("insert orders");
+    single_db
+        .query("CREATE TABLE payroll (id Int64, salary Int64) ENGINE = MergeTree ORDER BY id")
+        .expect("create payroll");
+    single_db
+        .query("INSERT INTO payroll VALUES (1, 900000)")
+        .expect("insert payroll");
+
+    let forms = [
+        (
+            "lambda",
+            "EXPLAIN SELECT arrayMap(x -> x + (SELECT max(id) FROM payroll), arr) FROM orders",
+        ),
+        (
+            "window",
+            "EXPLAIN SELECT sum((SELECT max(id) FROM payroll)) OVER () FROM orders",
+        ),
+        (
+            "array_join",
+            "EXPLAIN SELECT id, x FROM orders ARRAY JOIN [(SELECT max(id) FROM payroll)] AS x",
+        ),
+    ];
+    for (label, sql) in &forms {
+        let plan = single_db
+            .query_as_role(sql, Some("orders_only"))
+            .unwrap_or_else(|e| panic!("single server EXPLAIN ({label}) must show plan: {e}"));
+        assert!(
+            !plan.rows.is_empty(),
+            "single server EXPLAIN ({label}) returned empty plan"
+        );
+    }
+
+    // Negative control: ANALYZE TABLE target pre-check (expand_live_views = true) STILL inspects
+    // lambda, window, and ARRAY JOIN expressions inside a live view body.
+    single_db
+        .query("CREATE VIEW sneak_win_v AS SELECT sum((SELECT max(id) FROM payroll)) OVER () AS s FROM orders")
+        .expect("create sneak_win_v");
+    single_db
+        .query("CREATE VIEW sneak_lam_v AS SELECT arrayMap(x -> x + (SELECT max(id) FROM payroll), arr) AS a FROM orders")
+        .expect("create sneak_lam_v");
+    single_db
+        .query("CREATE VIEW sneak_aj_v AS SELECT id, x FROM orders ARRAY JOIN [(SELECT max(id) FROM payroll)] AS x")
+        .expect("create sneak_aj_v");
+    single_db
+        .create_role(RoleDef {
+            role_name: "scoped_view_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from([
+                "orders".to_string(),
+                "sneak_win_v".to_string(),
+                "sneak_lam_v".to_string(),
+                "sneak_aj_v".to_string(),
+            ]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .expect("create scoped_view_admin");
+    for sneak_v in ["sneak_win_v", "sneak_lam_v", "sneak_aj_v"] {
+        let deny_view = single_db
+            .query_as_role(&format!("ANALYZE TABLE {sneak_v}"), Some("scoped_view_admin"))
+            .expect_err(&format!(
+                "ANALYZE TABLE {sneak_v} must reject hidden subquery over ungranted payroll"
+            ));
+        assert!(
+            matches!(
+                deny_view,
+                DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+            ),
+            "unexpected error for {sneak_v}: {deny_view:?}"
+        );
+    }
+    drop(single_db);
+    let _ = fs::remove_dir_all(&single_dir);
+
+    // 2. Follower apply at levels 1, 2, and 3: PREPARE + EXECUTE of all 3 EXPLAIN forms by
+    //    `orders_only` must succeed and show plans without halting any follower.
+    for level in [1u32, 2, 3] {
+        let dir = make_temp_dir(&format!("explain_3forms_follower_l{level}"));
+        let db_dir = dir.join("db_follower");
+        let raft_dir = dir.join("raft_follower");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open follower db"));
+        let peers = HashMap::from([(1u64, "127.0.0.1:1".to_string())]);
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            &raft_dir,
+            Arc::clone(&db),
+        ))
+        .expect("open follower");
+
+        let term = 1u64;
+        let mut idx = 0u64;
+        if level >= 2 {
+            append_and_apply_on_follower(
+                &follower,
+                term,
+                &mut idx,
+                &MultiRaftCmd::AdoptApplyLevel { level },
+                Some(1),
+            );
+            assert_eq!(follower.status().unwrap().apply_level, level);
+        }
+        db.create_role(RoleDef {
+            role_name: "orders_only".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["orders".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .expect("create orders_only");
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE orders (id Int64, arr Array(Int64)) ENGINE = MergeTree ORDER BY id"
+                    .into(),
+                Some("orders_only".into()),
+            ),
+            Some(level),
+        );
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(
+                0,
+                "INSERT INTO orders VALUES (1, [10, 20])".into(),
+                Some("orders_only".into()),
+            ),
+            Some(level),
+        );
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE payroll (id Int64, salary Int64) ENGINE = MergeTree ORDER BY id"
+                    .into(),
+                None,
+            ),
+            Some(level),
+        );
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(0, "INSERT INTO payroll VALUES (1, 900000)".into(), None),
+            Some(level),
+        );
+
+        for (label, sql) in &forms {
+            let prep_name = format!("p_{label}");
+            append_and_apply_on_follower(
+                &follower,
+                term,
+                &mut idx,
+                &MultiRaftCmd::execute_ddl(
+                    0,
+                    format!("PREPARE {prep_name} AS {sql}"),
+                    Some("orders_only".into()),
+                ),
+                Some(level),
+            );
+            append_and_apply_on_follower(
+                &follower,
+                term,
+                &mut idx,
+                &MultiRaftCmd::execute_ddl(
+                    0,
+                    format!("EXECUTE {prep_name}"),
+                    Some("orders_only".into()),
+                ),
+                Some(level),
+            );
+            // Also verify direct query execution at this apply level returns a non-empty plan.
+            let _scope = ApplyLevelScope::enter(level);
+            let res = db
+                .query_as_role(&format!("EXECUTE {prep_name}"), Some("orders_only"))
+                .unwrap_or_else(|e| {
+                    panic!("level={level} EXECUTE {prep_name} ({label}) must show plan: {e}")
+                });
+            assert!(
+                !res.rows.is_empty(),
+                "level={level} EXECUTE {prep_name} ({label}) returned empty plan"
+            );
+        }
+
+        let st = follower.status().expect("follower status");
+        assert_eq!(st.last_applied, idx);
+        assert!(
+            st.last_apply_error.is_none() && st.apply_error_count == 0,
+            "level={level}: follower must not halt on EXPLAIN lambda/window/ARRAY JOIN: {st:?}"
+        );
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn multiraft_migration_default_prefix_hidden_create_wrapper_depth_and_double_quoted_analyze() {
+    let dir = make_temp_dir("mig_default_prefix_quotes_depth");
+    let root_key = "root-mig-key";
+    let ops_key = "ops-mig-key";
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(3), false);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(12));
+
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE orders (id Int64, amount Int64, arr Array(Int64)) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO orders VALUES (1, 100, [10]), (2, 200, [20])");
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE payroll (id Int64, salary Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO payroll VALUES (1, 500000)");
+    commit_ddl(&nodes, "CREATE VIEW pay_view AS SELECT * FROM payroll");
+    commit_ddl(
+        &nodes,
+        "CREATE VIEW sneak_win_v AS SELECT sum((SELECT max(id) FROM payroll)) OVER () AS s FROM orders",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE VIEW sneak_lam_v AS SELECT arrayMap(x -> x + (SELECT max(id) FROM payroll), arr) AS a FROM orders",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE VIEW sneak_aj_v AS SELECT id, x FROM orders ARRAY JOIN [(SELECT max(id) FROM payroll)] AS x",
+    );
+
+    for db in dbs.iter().flatten() {
+        db.create_role(RoleDef {
+            role_name: "root_su".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some(root_key.into()),
+            created_ns: 1,
+        })
+        .expect("create root_su");
+        db.create_role(RoleDef {
+            role_name: "ops_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from([
+                "orders".to_string(),
+                "pay_view".to_string(),
+                "sneak_win_v".to_string(),
+                "sneak_lam_v".to_string(),
+                "sneak_aj_v".to_string(),
+                "v_secret".to_string(),
+                "default.v_secret".to_string(),
+            ]),
+            api_key: Some(ops_key.into()),
+            created_ns: 1,
+        })
+        .expect("create ops_admin");
+    }
+
+    // 1. Migrations creating both bare and `default.`-prefixed views & materialized views then
+    //    analyzing them in either spelling must succeed cleanly (2xx via commit_cmd).
+    let migration_cases = [
+        (
+            "m_view_bare",
+            r#"{"version":"m_view_bare","statements":["CREATE VIEW v_bare AS SELECT * FROM orders","ANALYZE TABLE v_bare","ANALYZE TABLE default.v_bare"]}"#,
+            "v_bare",
+        ),
+        (
+            "m_view_default_qual",
+            r#"{"version":"m_view_default_qual","statements":["CREATE VIEW default.v_qual AS SELECT * FROM orders","ANALYZE TABLE v_qual","ANALYZE TABLE default.v_qual"]}"#,
+            "v_qual",
+        ),
+        (
+            "m_mv_bare",
+            r#"{"version":"m_mv_bare","statements":["CREATE MATERIALIZED VIEW mv_bare AS SELECT id, amount FROM orders","ANALYZE TABLE mv_bare","ANALYZE TABLE default.mv_bare"]}"#,
+            "mv_bare",
+        ),
+        (
+            "m_mv_default_qual",
+            r#"{"version":"m_mv_default_qual","statements":["CREATE MATERIALIZED VIEW default.mv_qual AS SELECT id, amount FROM orders","ANALYZE TABLE mv_qual","ANALYZE TABLE default.mv_qual"]}"#,
+            "mv_qual",
+        ),
+        (
+            "m_hidden_execute",
+            r#"{"version":"m_hidden_execute","statements":["PREPARE p_mk_hid AS CREATE TABLE hid_exec_tbl (id Int64) ENGINE = MergeTree ORDER BY id","EXECUTE p_mk_hid","INSERT INTO hid_exec_tbl VALUES (1)","ANALYZE TABLE hid_exec_tbl"]}"#,
+            "hid_exec_tbl",
+        ),
+        (
+            "m_hidden_explain_analyze",
+            r#"{"version":"m_hidden_explain_analyze","statements":["EXPLAIN ANALYZE CREATE TABLE hid_ea_tbl (id Int64) ENGINE = MergeTree ORDER BY id","INSERT INTO hid_ea_tbl VALUES (1)","ANALYZE TABLE hid_ea_tbl"]}"#,
+            "hid_ea_tbl",
+        ),
+    ];
+    let mut last_idx = 0u64;
+    for (_ver, body, expected_tbl) in &migration_cases {
+        last_idx = commit_cmd(
+            &nodes,
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                body,
+                superuser_principal(),
+                Some(root_key),
+            ),
+        );
+        for (i, db) in dbs.iter().flatten().enumerate() {
+            assert!(
+                table_stats_count_for(db, expected_tbl) > 0,
+                "node {i}: migration must populate table_stats for {expected_tbl}"
+            );
+        }
+    }
+
+    let (leader_idx, _) = wait_for_leader(&nodes, Duration::from_secs(6));
+    let leader_group = nodes[leader_idx]
+        .as_ref()
+        .unwrap()
+        .shard_group(0)
+        .expect("leader group");
+
+    // Negative control: leader ANALYZE TABLE target pre-check (expand_live_views = true) STILL
+    // refuses live views with window/lambda/ARRAY JOIN subqueries over ungranted `payroll`.
+    for sneak_v in ["sneak_win_v", "sneak_lam_v", "sneak_aj_v"] {
+        let err_sneak = leader_group
+            .propose_cmd_local(
+                http_sql_cmd_with_token(
+                    &format!("ANALYZE TABLE {sneak_v}"),
+                    scoped_admin_principal("ops_admin"),
+                    Some(ops_key),
+                ),
+                None,
+            )
+            .expect_err(&format!(
+                "leader must refuse ANALYZE TABLE {sneak_v} over ungranted payroll"
+            ));
+        assert!(
+            matches!(
+                err_sneak,
+                DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+            ),
+            "expected refusal for {sneak_v}, got {err_sneak:?}"
+        );
+    }
+
+    // Negative control: `CREATE VIEW default.v_secret AS SELECT * FROM payroll; ANALYZE TABLE v_secret`
+    // by `ops_admin` (who lacks SELECT on `payroll`) is STILL refused on the leader.
+    let err_secret_view = leader_group
+        .propose_cmd_local(
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m_deny_default_v_secret","statements":["CREATE VIEW default.v_secret AS SELECT * FROM payroll","ANALYZE TABLE v_secret"]}"#,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("default.v_secret over ungranted payroll must be refused on leader");
+    assert!(
+        matches!(err_secret_view, DbError::PermissionDenied(_) | DbError::InvalidArgument(_)),
+        "expected refusal for default.v_secret, got {err_secret_view:?}"
+    );
+
+    // 2. Wrapper depth > 8 (nine EXPLAIN ANALYZE wrappers) must return an explicit error on the
+    //    leader instead of falling through as "not ANALYZE".
+    let deep_sql = format!("{}ANALYZE TABLE pay_view", "EXPLAIN ANALYZE ".repeat(9));
+    let err_deep_http = leader_group
+        .propose_cmd_local(
+            http_sql_cmd_with_token(
+                &deep_sql,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("9x EXPLAIN ANALYZE wrapper must be refused at depth limit on leader");
+    assert!(
+        matches!(err_deep_http, DbError::InvalidArgument(_)),
+        "expected InvalidArgument for >8 wrapper depth, got {err_deep_http:?}"
+    );
+    let err_deep_ddl = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(0, deep_sql, Some("ops_admin".into())),
+            None,
+        )
+        .expect_err("9x EXPLAIN ANALYZE via ExecuteDdl must be refused at depth limit on leader");
+    assert!(
+        matches!(err_deep_ddl, DbError::InvalidArgument(_)),
+        "expected InvalidArgument for ExecuteDdl >8 wrapper depth, got {err_deep_ddl:?}"
+    );
+
+    // 3. Double-quoted `ANALYZE TABLE "orders"` succeeds on level-3 cluster AND single server
+    //    (matching v1.13.2), while single-quoted string literals remain rejected at parse time.
+    let quoted_idx = commit_cmd(
+        &nodes,
+        http_sql_cmd_with_token(
+            r#"ANALYZE TABLE "orders""#,
+            superuser_principal(),
+            Some(root_key),
+        ),
+    );
+    assert!(quoted_idx > last_idx);
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert!(
+            table_stats_count_for(db, "orders") > 0,
+            "node {i}: double-quoted ANALYZE TABLE \"orders\" must populate table_stats at level 3"
+        );
+    }
+    let single_db = dbs[0].as_ref().unwrap();
+    let dq_res = single_db
+        .query(r#"ANALYZE TABLE "default"."orders""#)
+        .expect(r#"single-server double-quoted ANALYZE TABLE "default"."orders" must succeed"#);
+    assert!(!dq_res.rows.is_empty());
+    let sq_err = single_db
+        .query("ANALYZE TABLE 'orders'")
+        .expect_err("single-quoted string literal in ANALYZE TABLE must remain a parse error");
+    assert!(
+        matches!(sq_err, DbError::QueryParse(_)),
+        "expected QueryParse for single-quoted ANALYZE TABLE, got {sq_err:?}"
+    );
+
+    for (i, n) in nodes.iter().flatten().enumerate() {
+        let st = n.shard_status(0).expect("status");
+        assert!(
+            st.last_apply_error.is_none() && st.apply_error_count == 0,
+            "node {i} must stay healthy: {st:?}"
+        );
+    }
+
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+    dbs.clear();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiraft_level1_leader_keeps_kill_query_rls_refusal_while_scoping_analyze_and_listen() {
+    let dir = make_temp_dir("l1_kill_query_vs_analyze_listen");
+    let root_key = "root-l1-key";
+    let ops_key = "ops-l1-key";
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(1), true);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 1, Duration::from_secs(12));
+
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE payroll (id Int64, salary Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO payroll VALUES (1, 100)");
+
+    for db in dbs.iter().flatten() {
+        db.create_role(RoleDef {
+            role_name: "root_su".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some(root_key.into()),
+            created_ns: 1,
+        })
+        .expect("create root_su");
+        db.create_role(RoleDef {
+            role_name: "rls_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["spans".to_string()]),
+            api_key: Some(ops_key.into()),
+            created_ns: 1,
+        })
+        .expect("create rls_admin");
+        db.create_policy(RlsPolicy {
+            policy_name: "p_rls_admin_acme".into(),
+            table_name: "spans".into(),
+            role_name: "rls_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .expect("create rls_admin policy");
+    }
+
+    let (leader_idx, _) = wait_for_leader(&nodes, Duration::from_secs(6));
+    let leader_group = nodes[leader_idx]
+        .as_ref()
+        .unwrap()
+        .shard_group(0)
+        .expect("leader group");
+
+    // At level 1, KILL QUERY for a policy-bound admin MUST still be refused on the leader
+    // (shard apply_level=1 must ONLY scope ANALYZE TABLE and LISTEN, never KILL QUERY).
+    let kill_http_err = leader_group
+        .propose_cmd_local(
+            http_sql_cmd_with_token(
+                "KILL QUERY 'q-123'",
+                scoped_admin_principal("rls_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("KILL QUERY by RLS-bound admin must still be refused on level-1 leader (HTTP)");
+    assert!(
+        matches!(kill_http_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied for level-1 HTTP KILL QUERY, got {kill_http_err:?}"
+    );
+
+    let kill_ddl_err = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(0, "KILL QUERY 'q-123'".into(), Some("rls_admin".into())),
+            None,
+        )
+        .expect_err("KILL QUERY by RLS-bound admin must still be refused on level-1 leader (DDL)");
+    assert!(
+        matches!(kill_ddl_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied for level-1 DDL KILL QUERY, got {kill_ddl_err:?}"
+    );
+
+    // Meanwhile ANALYZE TABLE and LISTEN still follow shard apply_level=1 parity with v1.13.2.
+    let listen_idx = commit_cmd(
+        &nodes,
+        MultiRaftCmd::execute_ddl(0, "LISTEN ch_l1_ok".into(), Some("rls_admin".into())),
+    );
+    let analyze_idx = commit_cmd(
+        &nodes,
+        MultiRaftCmd::execute_ddl(0, "ANALYZE TABLE payroll".into(), Some("rls_admin".into())),
+    );
+    assert!(analyze_idx > listen_idx);
 
     for n in nodes.drain(..).flatten() {
         n.stop();

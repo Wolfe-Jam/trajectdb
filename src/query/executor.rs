@@ -7740,8 +7740,17 @@ fn enforce_explain_expr_access_inner(
         | Expr::IsNull { expr: e, .. }
         | Expr::InList { expr: e, .. }
         | Expr::NotInList { expr: e, .. }
-        | Expr::CountDistinct(e)
-        | Expr::Lambda { body: e, .. } => {
+        | Expr::CountDistinct(e) => {
+            enforce_explain_expr_access_inner(
+                db,
+                e,
+                active_role,
+                cte_names,
+                depth,
+                expand_live_views,
+            )?;
+        }
+        Expr::Lambda { body: e, .. } if expand_live_views => {
             enforce_explain_expr_access_inner(
                 db,
                 e,
@@ -7794,7 +7803,7 @@ fn enforce_explain_expr_access_inner(
             partition_by_exprs,
             order_by,
             ..
-        } => {
+        } if expand_live_views => {
             for a in args {
                 enforce_explain_expr_access_inner(
                     db,
@@ -8232,15 +8241,17 @@ fn enforce_explain_select_access_inner(
             )?;
         }
     }
-    for aj in &sel.array_joins {
-        enforce_explain_expr_access_inner(
-            db,
-            &aj.expr,
-            active_role,
-            &ctes,
-            depth,
-            expand_live_views,
-        )?;
+    if expand_live_views {
+        for aj in &sel.array_joins {
+            enforce_explain_expr_access_inner(
+                db,
+                &aj.expr,
+                active_role,
+                &ctes,
+                depth,
+                expand_live_views,
+            )?;
+        }
     }
     if let Some(w) = &sel.where_clause {
         enforce_explain_expr_access_inner(db, w, active_role, &ctes, depth, expand_live_views)?;
@@ -8728,13 +8739,17 @@ fn resolve_analyze_table_stmt_with_pending(
             | Statement::ExplainAnalyze(child)
             | Statement::ExplainEstimate(child) => {
                 if depth >= MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
-                    return Ok(None);
+                    return Err(DbError::InvalidArgument(format!(
+                        "statement wrapper nesting depth exceeded maximum ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH})"
+                    )));
                 }
                 inner(db, child, active_role, pending_prepared, depth + 1)
             }
             Statement::ExecutePrepared { name, params } => {
                 if depth >= MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
-                    return Ok(None);
+                    return Err(DbError::InvalidArgument(format!(
+                        "statement wrapper nesting depth exceeded maximum ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH})"
+                    )));
                 }
                 let key = name.to_ascii_lowercase();
                 let entry = match pending_prepared.and_then(|m| m.get(&key)) {
@@ -8815,17 +8830,28 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
         String,
         Option<(String, crate::query::lexer::SqlDialect)>,
     > = HashMap::new();
-    let mut pending_created_tables: HashSet<String> = HashSet::new();
-    let mut pending_created_views: HashMap<String, String> = HashMap::new();
+    let mut pending_created_tables: HashSet<(String, String)> = HashSet::new();
+    let mut pending_created_views: HashMap<(String, String), String> = HashMap::new();
+    let mut may_create_hidden_objects = false;
     let mut found_analyze = false;
+
+    let norm_object_key = |explicit_db: Option<&str>, raw_name: &str| -> (String, String) {
+        if let Some(d) = explicit_db {
+            (d.to_ascii_lowercase(), raw_name.to_ascii_lowercase())
+        } else {
+            let (d, t) = crate::query::namespace::split_name(raw_name, "default");
+            (d.to_ascii_lowercase(), t.to_ascii_lowercase())
+        }
+    };
 
     let mut check_stmt = |stmt: &Statement,
                           pending_prepared: &mut HashMap<
                               String,
                               Option<(String, crate::query::lexer::SqlDialect)>,
                           >,
-                          pending_created_tables: &mut HashSet<String>,
-                          pending_created_views: &mut HashMap<String, String>|
+                          pending_created_tables: &mut HashSet<(String, String)>,
+                          pending_created_views: &mut HashMap<(String, String), String>,
+                          may_create_hidden_objects: &mut bool|
      -> Result<()> {
         match stmt {
             Statement::PrepareStmt { name, sql_template } => {
@@ -8837,26 +8863,34 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
             Statement::DeallocatePrepared { name } => {
                 pending_prepared.insert(name.to_ascii_lowercase(), None);
             }
+            Statement::CreateCustomTable { database, name, .. } => {
+                let key = norm_object_key(database.as_deref(), name);
+                pending_created_views.remove(&key);
+                pending_created_tables.insert(key);
+            }
             Statement::CreateTable { name, .. }
-            | Statement::CreateCustomTable { name, .. }
             | Statement::CreateMaterializedView { name, .. }
             | Statement::CreateClickHouseMv { name, .. }
             | Statement::CreateExternalTable { name, .. } => {
-                let low = name.to_ascii_lowercase();
-                pending_created_views.remove(&low);
-                pending_created_tables.insert(low);
+                let key = norm_object_key(None, name);
+                pending_created_views.remove(&key);
+                pending_created_tables.insert(key);
             }
-            Statement::RenameTable { new_name, .. } => {
-                let low = new_name.to_ascii_lowercase();
-                pending_created_views.remove(&low);
-                pending_created_tables.insert(low);
+            Statement::RenameTable {
+                new_database,
+                new_name,
+                ..
+            } => {
+                let key = norm_object_key(new_database.as_deref(), new_name);
+                pending_created_views.remove(&key);
+                pending_created_tables.insert(key);
             }
             Statement::CreateView {
                 name, query_sql, ..
             } => {
-                let low = name.to_ascii_lowercase();
-                pending_created_tables.remove(&low);
-                pending_created_views.insert(low, query_sql.clone());
+                let key = norm_object_key(None, name);
+                pending_created_tables.remove(&key);
+                pending_created_views.insert(key, query_sql.clone());
             }
             _ => {}
         }
@@ -8870,8 +8904,12 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
                 ref table_name,
             } = analyze_stmt
             {
-                let low = table_name.to_ascii_lowercase();
-                if let Some(view_sql) = pending_created_views.get(&low) {
+                let key = if legacy {
+                    ("default".to_string(), table_name.to_ascii_lowercase())
+                } else {
+                    norm_object_key(database.as_deref(), table_name)
+                };
+                if let Some(view_sql) = pending_created_views.get(&key) {
                     if !legacy {
                         let (mut parsed_view, _) = parse_view_sql_with_dialect(view_sql)?;
                         crate::query::namespace::bind_statement(
@@ -8889,18 +8927,28 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
                             true,
                         )?;
                     }
-                } else if pending_created_tables.contains(&low) {
+                } else if pending_created_tables.contains(&key) {
                     // Table created earlier in the same migration; statement privileges were checked above.
                 } else {
-                    pre_check_analyze_table_target(
+                    match pre_check_analyze_table_target(
                         db,
                         database.as_deref(),
                         None,
                         table_name,
                         active_role,
-                    )?;
+                    ) {
+                        Ok(()) => {}
+                        Err(DbError::NotFound(_)) if *may_create_hidden_objects => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
+        }
+        if matches!(
+            stmt,
+            Statement::ExecutePrepared { .. } | Statement::ExplainAnalyze(_)
+        ) {
+            *may_create_hidden_objects = true;
         }
         Ok(())
     };
@@ -8911,6 +8959,7 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
             &mut pending_prepared,
             &mut pending_created_tables,
             &mut pending_created_views,
+            &mut may_create_hidden_objects,
         )?;
     }
     for stmt in down_stmts {
@@ -8919,6 +8968,7 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
             &mut pending_prepared,
             &mut pending_created_tables,
             &mut pending_created_views,
+            &mut may_create_hidden_objects,
         )?;
     }
     Ok(found_analyze)

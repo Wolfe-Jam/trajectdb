@@ -7628,6 +7628,25 @@ fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a s
     }
 }
 
+/// Returns `true` when `pre_check_ddl_authorization` should evaluate the statement under the
+/// shard's active apply level (`ANALYZE TABLE` and `LISTEN`, directly or under `EXPLAIN*`).
+/// Other admin checks such as `KILL QUERY`, `SHOW PROCESSES`, and `SHOW QUERIES` stay at the
+/// leader's normal authorization rules so level-1 shards never disable RLS-bound admin checks.
+fn stmt_uses_shard_level_for_ddl_auth(stmt: &crate::query::ast::Statement) -> bool {
+    let mut cur = stmt;
+    for _ in 0..=crate::query::executor::MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
+        match cur {
+            crate::query::ast::Statement::Explain(inner)
+            | crate::query::ast::Statement::ExplainAnalyze(inner)
+            | crate::query::ast::Statement::ExplainEstimate(inner) => cur = inner,
+            crate::query::ast::Statement::AnalyzeTable { .. }
+            | crate::query::ast::Statement::Listen { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn is_analyze_table_http_sql(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -13588,9 +13607,15 @@ impl ShardRaftGroup {
                             ));
                         }
                     }
-                    {
+                    if stmt_uses_shard_level_for_ddl_auth(&stmt) {
                         let _level =
                             crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                        crate::query::executor::pre_check_ddl_authorization(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                        )?;
+                    } else {
                         crate::query::executor::pre_check_ddl_authorization(
                             &self.db,
                             &stmt,
@@ -14980,8 +15005,14 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft ExecuteDdl"
                     )));
                 }
-                {
+                if stmt_uses_shard_level_for_ddl_auth(&stmt) {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                    crate::query::executor::pre_check_ddl_authorization(
+                        &self.db,
+                        &stmt,
+                        caller_role.as_deref(),
+                    )?;
+                } else {
                     crate::query::executor::pre_check_ddl_authorization(
                         &self.db,
                         &stmt,
