@@ -206,7 +206,34 @@ impl AutomaticSplit {
             && self.controller.in_flight_record().is_none()
     }
 
+    fn require_not_stateless_s3(&self, id: u32, endpoints: &[String]) -> Result<()> {
+        let (status, body) = self.controller.transport().request_any_endpoint(
+            endpoints,
+            "GET",
+            "/api/v1/admin/doctor",
+            &[],
+            true,
+            true,
+        )?;
+        if status == 404 && String::from_utf8_lossy(&body).contains("route not found") {
+            return Ok(());
+        }
+        if !(200..300).contains(&status) {
+            return Err(DbError::Http(format!(
+                "doctor probe from shard {id} returned HTTP {status}"
+            )));
+        }
+        let data = json::parse(&String::from_utf8_lossy(&body))?;
+        if data.get("stateless_s3").and_then(JsonValue::as_bool) == Some(true) {
+            return Err(DbError::InvalidArgument(format!(
+                "online shard rebalance is not yet supported for --stateless-s3 shards (shard {id} is running in stateless S3 mode)"
+            )));
+        }
+        Ok(())
+    }
+
     fn stats(&self, id: u32, endpoints: &[String]) -> Result<ShardLoadSample> {
+        self.require_not_stateless_s3(id, endpoints)?;
         let (status, body) = self.controller.transport().request_any_endpoint(
             endpoints,
             "GET",

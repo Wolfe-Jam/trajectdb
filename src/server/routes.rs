@@ -1582,6 +1582,12 @@ fn dispatch_http_route(
                 }
                 Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
+            if db.is_stateless_s3() {
+                return HttpResponse::error_json(
+                    501,
+                    "shard span export is not yet supported on stateless S3 shards",
+                );
+            }
             let offset = parse_query_param(&req.query, "offset")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
@@ -1660,6 +1666,12 @@ fn dispatch_http_route(
                 }
                 Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
             }
+            if db.is_stateless_s3() {
+                return HttpResponse::error_json(
+                    501,
+                    "shard trace pruning for online rebalance is not yet supported on stateless S3 shards",
+                );
+            }
             let Ok(s) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::error_json(400, "invalid utf8");
             };
@@ -1684,12 +1696,15 @@ fn dispatch_http_route(
                     }
                 }
             }
-            if let Err(e) = db.purge_trace_spans_batch(&parsed_tids) {
-                return HttpResponse::error_json(
-                    e.http_status(),
-                    &format!("failed batch pruning {} traces: {e}", parsed_tids.len()),
-                );
-            }
+            let pruned_spans = match db.purge_trace_spans_batch(&parsed_tids) {
+                Ok(n) => n,
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        e.http_status(),
+                        &format!("failed batch pruning {} traces: {e}", parsed_tids.len()),
+                    );
+                }
+            };
             let prune_scores = val
                 .get("prune_scores")
                 .and_then(|v| v.as_bool())
@@ -1747,6 +1762,7 @@ fn dispatch_http_route(
             let pruned = parsed_tids.len();
             let mut out = BTreeMap::new();
             out.insert("pruned_traces".into(), JsonValue::Int(pruned as i64));
+            out.insert("pruned_spans".into(), JsonValue::Int(pruned_spans as i64));
             out.insert("pruned_scores".into(), JsonValue::Int(pruned_scores as i64));
             out.insert("pruned_aux".into(), JsonValue::Int(pruned_aux as i64));
             HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
