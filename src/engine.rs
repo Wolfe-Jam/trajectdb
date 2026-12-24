@@ -25254,6 +25254,22 @@ impl TrajectDb {
             .is_none_or(|role| !role.rls_policies.is_empty()))
     }
 
+    /// Whether callers acting as `role` may receive physical segment scan and pruning counters in
+    /// query replies and plan output. Only direct unscoped calls (`None`), superusers, and admin
+    /// roles with no row-level security policies on any table see these counters.
+    pub(crate) fn role_sees_scan_counters(&self, role: Option<&str>) -> bool {
+        let Some(role_name) = role else {
+            return true;
+        };
+        let low = role_name.trim().to_ascii_lowercase();
+        self.with_auth_cache(|c| {
+            c.roles_by_name
+                .get(&low)
+                .is_some_and(|r| r.is_superuser || (r.can_admin && r.rls_policies.is_empty()))
+        })
+        .unwrap_or(false)
+    }
+
     /// Returns `true` only for a superuser or an admin role that is not bound by any row-level
     /// security policy. Whole-store routes, caches, and unfiltered scans require this predicate.
     pub(crate) fn principal_is_unscoped_admin(
@@ -35051,7 +35067,8 @@ impl TrajectDb {
             .take(256)
             .collect();
         let mutating = audit::requires_intent(&stmt);
-        self.audited_statement(
+        let sees_scan_counters = self.role_sees_scan_counters(effective_role.as_deref());
+        let mut out = self.audited_statement(
             effective_role.as_deref(),
             active_actor,
             &safe_sql,
@@ -35306,7 +35323,12 @@ impl TrajectDb {
 
                 Ok(res)
             },
-        )
+        )?;
+        if !sees_scan_counters {
+            out.segments_scanned = 0;
+            out.segments_pruned = 0;
+        }
+        Ok(out)
     }
 
     pub fn verify_integrity(&self) -> Result<ScrubReport> {
