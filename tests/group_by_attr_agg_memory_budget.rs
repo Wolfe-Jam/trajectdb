@@ -255,7 +255,7 @@ fn group_by_attr_min_max_sum_avg_stay_within_memory_budget_and_preserve_types() 
         }
     }
 
-    // 6. Special float ordering matches row-path total_cmp (-Inf < finite < +Inf < NaN).
+    // 6. Special float ordering skips NaN and matches row-path ordering (-Inf < finite < +Inf).
     let res_special = db
         .query(
             "SELECT model, min(attributes.special_f), max(attributes.special_f) \
@@ -266,10 +266,7 @@ fn group_by_attr_min_max_sum_avg_stay_within_memory_budget_and_preserve_types() 
     for (mi, row) in res_special.rows.iter().enumerate() {
         assert_eq!(row[0], JsonValue::String(models[mi].into()));
         assert_eq!(row[1], JsonValue::Float(f64::NEG_INFINITY));
-        match row[2] {
-            JsonValue::Float(v) => assert!(v.is_nan(), "expected NaN max, got {v}"),
-            ref other => panic!("expected Float(NaN) max, got {other:?}"),
-        }
+        assert_eq!(row[2], JsonValue::Float(f64::INFINITY));
     }
 
     // 7. All-NULL attribute yields NULL for every group.

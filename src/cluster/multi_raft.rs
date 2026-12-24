@@ -7217,6 +7217,60 @@ fn is_recorded_migration_statement_error(
         )
 }
 
+/// `true` when `command` is a committed migration record or rollback HTTP write
+/// (`/api/v1/admin/migrations/record` or `/api/v1/admin/migrations/rollback`).
+///
+/// Fast-paths away non-migration entries with a byte scan before decoding the log entry; a decode
+/// error returns `false` so `apply_single_entry` still halts on it as before.
+fn is_migration_entry(command: &[u8]) -> bool {
+    const MIGRATION_PATH_PREFIX: &[u8] = b"/api/v1/admin/migrations/";
+    if !command
+        .windows(MIGRATION_PATH_PREFIX.len())
+        .any(|w| w == MIGRATION_PATH_PREFIX)
+    {
+        return false;
+    }
+    matches!(
+        MultiRaftCmd::decode_log_entry(command),
+        Ok((MultiRaftCmd::ApplyLocalHttpWrite { path, .. }, _))
+            if matches!(
+                path.trim_end_matches('/'),
+                "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+            )
+    )
+}
+
+/// `true` when [`ShardRaftGroup::apply_committed_pass`] must end its current pass right after
+/// this entry so `applied_index.state` is persisted before any later entry in the log runs.
+fn ends_apply_pass(command: &[u8]) -> bool {
+    is_migration_entry(command)
+}
+
+#[cfg(test)]
+type BeforeApplyEntryHook = Box<dyn FnMut(u64, &std::path::Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_APPLY_ENTRY_HOOK: std::cell::RefCell<Option<BeforeApplyEntryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_before_apply_entry_hook<R>(
+    hook: impl FnMut(u64, &std::path::Path) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<BeforeApplyEntryHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEFORE_APPLY_ENTRY_HOOK.with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = BEFORE_APPLY_ENTRY_HOOK.with(|h| h.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
 /// `true` when an Iceberg REST `DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}` reply at
 /// HTTP 501 reports an unsupported remote-location purge (`UnsupportedOperationException`) tagged
 /// `deterministic_client`. That outcome depends solely on the replicated catalog state (remote
@@ -11443,6 +11497,15 @@ impl ShardRaftGroup {
         }
     }
 
+    #[cfg(test)]
+    fn fire_before_apply_entry_hook(&self, entry_index: u64) {
+        BEFORE_APPLY_ENTRY_HOOK.with(|hook| {
+            if let Some(ref mut cb) = *hook.borrow_mut() {
+                cb(entry_index, &self.persist_dir);
+            }
+        });
+    }
+
     /// Apply all committed Raft log entries `(persisted_applied_index + 1 ..= commit_index)`
     /// in exact log index order to the local `TrajectDb`.
     ///
@@ -11456,12 +11519,23 @@ impl ShardRaftGroup {
     ///   position within multi-action `ALTER TABLE`) so branch-dependent early returns never shift
     ///   ordinals across crash-recovery replay.
     pub fn apply_committed(&self) -> Result<usize> {
+        let mut total_spans_applied = 0usize;
+        loop {
+            let (applied, cut) = self.apply_committed_pass()?;
+            total_spans_applied += applied;
+            if !cut {
+                return Ok(total_spans_applied);
+            }
+        }
+    }
+
+    fn apply_committed_pass(&self) -> Result<(usize, bool)> {
         let apply_guard = self
             .apply_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        let (entries, cur_term, leader_id, locally_proposed) = {
+        let (mut entries, cur_term, leader_id, locally_proposed) = {
             let rt = self
                 .runtime
                 .lock()
@@ -11491,8 +11565,23 @@ impl ShardRaftGroup {
 
         if entries.is_empty() {
             self.note_caught_up_if_current();
-            return Ok(0);
+            return Ok((0, false));
         }
+
+        // End the pass right behind the first entry that requires `applied_index.state` persisted
+        // before any later entry runs. Cutting before `apply_results.begin_pass` ensures the next
+        // pass hashes its own entries instead of treating them as a rerun.
+        let cut = {
+            let _supported_levels = self.supported_apply_level_scope();
+            if let Some(pos) = entries.iter().position(|e| ends_apply_pass(&e.command))
+                && pos + 1 < entries.len()
+            {
+                entries.truncate(pos + 1);
+                true
+            } else {
+                false
+            }
+        };
 
         // The apply results check does not hash an entry that an earlier pass may already have
         // applied (a retried pass after a halt or a failed watermark write): applying it again
@@ -11524,6 +11613,8 @@ impl ShardRaftGroup {
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
         for entry in &entries {
+            #[cfg(test)]
+            self.fire_before_apply_entry_hook(entry.index);
             let is_locally_proposed = locally_proposed.contains(&(entry.index, entry.term));
             match self.apply_single_entry(entry, is_locally_proposed) {
                 Ok(outcome) => {
@@ -11867,7 +11958,7 @@ impl ShardRaftGroup {
             self.spawn_background_compaction();
         }
 
-        Ok(total_spans_applied)
+        Ok((total_spans_applied, cut))
     }
 
     /// Start a background snapshot compaction unless one is already running.
@@ -54210,6 +54301,247 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn run_failed_migration_then_later_write_replay_test(
+        tag: &str,
+        version: &str,
+        migration_body: &[u8],
+    ) {
+        use std::sync::Mutex;
+
+        let mut follower_peers = HashMap::new();
+        follower_peers.insert(1u64, "127.0.0.1:19966".to_string());
+
+        for apply_level in [1u32, 2u32, 3u32] {
+            let dir = temp_dir(&format!("{tag}_l{apply_level}"));
+            let db_dir = dir.join("follower_db");
+            let raft_dir = dir.join("follower_raft");
+
+            let open_db = || Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let open_raft = |db: Arc<TrajectDb>| {
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    follower_peers.clone(),
+                    &raft_dir,
+                    db,
+                ))
+                .unwrap()
+            };
+
+            let follower_db = open_db();
+            follower_db
+                .query("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+                .unwrap();
+            follower_db
+                .query("CREATE TABLE u (id INT PRIMARY KEY, v INT)")
+                .unwrap();
+            follower_db.query("INSERT INTO t VALUES (1, 1)").unwrap();
+
+            let cmds = [
+                det_migration_admin_write("/api/v1/admin/migrations/record", migration_body),
+                det_migration_admin_write(
+                    "/api/v1/query",
+                    br#"{"query":"INSERT INTO t VALUES (3, 3)"}"#,
+                ),
+            ];
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: cmds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cmd)| RaftLogEntry {
+                        index: i as u64 + 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(apply_level),
+                    })
+                    .collect(),
+                leader_commit: cmds.len() as u64,
+            };
+            let last_entry_index = cmds.len() as u64;
+
+            let recorded_before_last: Arc<Mutex<Option<Option<Vec<u8>>>>> =
+                Arc::new(Mutex::new(None));
+            let recorded_clone = Arc::clone(&recorded_before_last);
+
+            let follower = open_raft(follower_db.clone());
+            let watermark = follower.persist_dir.join("applied_index.state");
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level {apply_level}");
+            with_before_apply_entry_hook(
+                move |idx, persist_dir| {
+                    if idx == last_entry_index {
+                        let on_disk = fs::read(persist_dir.join("applied_index.state")).ok();
+                        *recorded_clone.lock().unwrap() = Some(on_disk);
+                    }
+                },
+                || follower.apply_committed().unwrap(),
+            );
+            assert_eq!(follower.last_applied_index(), last_entry_index);
+            assert!(!follower_db.is_multi_raft_apply_halted());
+            assert!(
+                follower_db
+                    .query("SELECT id, v FROM u")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "level {apply_level}: initial failed migration must leave u empty"
+            );
+            assert!(
+                follower_db
+                    .migrations()
+                    .get_applied(version)
+                    .unwrap()
+                    .is_none(),
+                "level {apply_level}: initial failed migration must not be recorded"
+            );
+            assert_eq!(
+                follower_db
+                    .query("SELECT id, v FROM t ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Int(1)],
+                    vec![JsonValue::Int(3), JsonValue::Int(3)],
+                ],
+                "level {apply_level}: later write to t must apply"
+            );
+
+            drop(follower);
+            drop(follower_db);
+
+            // Simulate a crash after the last entry wrote to `t` but before its watermark save:
+            // restore `applied_index.state` to the exact on-disk value seen before the last entry.
+            let saved_before_last = recorded_before_last
+                .lock()
+                .unwrap()
+                .take()
+                .expect("hook must observe the last entry");
+            let persisted_before_last = saved_before_last
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("applied_index="))
+                        .and_then(|n| n.trim().parse::<u64>().ok())
+                });
+            assert_eq!(
+                persisted_before_last,
+                Some(1),
+                "level {apply_level}: applied_index.state must persist migration index 1 before the later write runs"
+            );
+            match saved_before_last {
+                Some(bytes) => fs::write(&watermark, bytes).unwrap(),
+                None => {
+                    let _ = fs::remove_file(&watermark);
+                }
+            }
+
+            let reopened_db = open_db();
+            let reopened = open_raft(reopened_db.clone());
+            let (resp, _) = reopened.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success, "level {apply_level}");
+            reopened
+                .apply_committed()
+                .expect("replay after crash before last entry must not halt");
+            assert_eq!(reopened.last_applied_index(), last_entry_index);
+            assert!(!reopened_db.is_multi_raft_apply_halted());
+
+            let u_rows = reopened_db.query("SELECT id, v FROM u ORDER BY id").unwrap().rows;
+            assert!(
+                u_rows.is_empty(),
+                "level {apply_level}: u must stay empty after crash-rewind replay, got {u_rows:?}"
+            );
+            assert!(
+                reopened_db
+                    .migrations()
+                    .get_applied(version)
+                    .unwrap()
+                    .is_none(),
+                "level {apply_level}: failed migration must not be recorded on crash-rewind replay"
+            );
+            assert_eq!(
+                reopened_db
+                    .query("SELECT id, v FROM t ORDER BY id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Int(1)],
+                    vec![JsonValue::Int(3), JsonValue::Int(3)],
+                ],
+                "level {apply_level}: t must retain (1, 1) and (3, 3) after replay"
+            );
+
+            drop(reopened);
+            drop(reopened_db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn failed_migration_then_later_write() {
+        run_failed_migration_then_later_write_replay_test(
+            "failed_mig_later_write",
+            "mig_replay_pk_1",
+            br#"{"version":"mig_replay_pk_1","statements":["INSERT INTO t VALUES (1, 1)","INSERT INTO u VALUES (5, 5)"]}"#,
+        );
+    }
+
+    #[test]
+    fn failed_migration_with_transaction_then_later_write() {
+        run_failed_migration_then_later_write_replay_test(
+            "failed_mig_tx_later_write",
+            "mig_replay_pk_tx_1",
+            br#"{"version":"mig_replay_pk_tx_1","statements":["BEGIN","INSERT INTO t VALUES (1, 1)","COMMIT","INSERT INTO u VALUES (5, 5)"]}"#,
+        );
+    }
+
+    #[test]
+    fn is_migration_entry_and_ends_apply_pass_match_exact_migration_paths() {
+        for level in [1u32, 2u32, 3u32] {
+            for path in [
+                "/api/v1/admin/migrations/record",
+                "/api/v1/admin/migrations/record/",
+                "/api/v1/admin/migrations/rollback",
+                "/api/v1/admin/migrations/rollback/",
+            ] {
+                let bytes = det_migration_admin_write(path, br#"{"version":"v1"}"#)
+                    .to_log_bytes(level);
+                assert!(is_migration_entry(&bytes), "level {level} path {path}");
+                assert!(ends_apply_pass(&bytes), "level {level} path {path}");
+            }
+            for non_mig_path in [
+                "/api/v1/admin/migrations",
+                "/api/v1/admin/migrations/other",
+                "/api/v1/query",
+            ] {
+                let bytes = det_migration_admin_write(
+                    non_mig_path,
+                    br#"{"query":"SELECT '/api/v1/admin/migrations/record'"}"#,
+                )
+                .to_log_bytes(level);
+                assert!(
+                    !is_migration_entry(&bytes),
+                    "level {level} non-migration path {non_mig_path}"
+                );
+                assert!(
+                    !ends_apply_pass(&bytes),
+                    "level {level} non-migration path {non_mig_path}"
+                );
+            }
+        }
+        assert!(!is_migration_entry(b""));
+        assert!(!is_migration_entry(
+            b"not-json /api/v1/admin/migrations/record"
+        ));
+        assert!(!ends_apply_pass(
+            b"not-json /api/v1/admin/migrations/rollback"
+        ));
+    }
+
     #[test]
     fn test_uniform_binary_versions_and_status_field_round_trip() {
         let rep = |addr: &str, v: Option<&str>| (addr.to_string(), v.map(str::to_string));
@@ -74263,6 +74595,41 @@ mod routed_replication_tests {
         ));
         assert_eq!(st_res, 200, "level-2 create reserves explicit schema field IDs: {body_res}");
 
+        // Level 2 through leader: 70 KiB field defaults succeed on both /v1/... and /v1/trajectdb/...
+        // and store identically across leader and all followers.
+        let big_default = "d".repeat(70 * 1024);
+        for (tbl, path, field_key) in [
+            ("b1", "/v1/namespaces/acme/tables", "initial-default"),
+            ("b2", "/v1/trajectdb/namespaces/acme/tables", "write-default"),
+        ] {
+            let big_body = format!(
+                r#"{{"name":"{tbl}","schema":{{"type":"struct","fields":[{{"id":1,"name":"v","type":"string","{field_key}":"{big_default}"}}]}}}}"#
+            );
+            let (st_big, body_big) =
+                apply_proposed(mk_write("POST", path, "", big_body.as_bytes()));
+            assert_eq!(st_big, 200, "level-2 {path} create {tbl} failed: {body_big}");
+            for (label, g) in [("leader", &leader), ("f1", &f1), ("f2", &f2)] {
+                let (s, v) = g.db.iceberg_catalog().load_table("acme", tbl);
+                assert_eq!(s, 200, "{label} missing {tbl}: {v:?}");
+                assert_eq!(
+                    v.get("metadata")
+                        .unwrap()
+                        .get("schemas")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()[0]
+                        .get("fields")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()[0]
+                        .get(field_key)
+                        .unwrap(),
+                    &JsonValue::String(big_default.clone()),
+                    "{label} mismatch for {tbl} {field_key}"
+                );
+            }
+        }
+
         // Level 2 remote-location purge returns 501 tagged deterministic_client and MUST NOT
         // halt Multi-Raft apply on leader or followers; subsequent writes keep applying.
         let (st_s3, body_s3) = apply_proposed(mk_write(
@@ -75218,6 +75585,250 @@ mod routed_replication_tests {
 
         drop(leader);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iceberg_defaults_and_statistics_apply_like_v1_13_2() {
+        let dir = temp_dir("iceberg_defaults_stats_v1_13_2");
+        let group = ShardRaftGroup::open(super::tests::apply_level_override_config(
+            &dir.join("n1"),
+            1,
+            2,
+            None,
+            None,
+        ))
+        .unwrap();
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let mut next_idx = 1u64;
+        let mut apply_follower = |apply_level: u32,
+                                  method: &str,
+                                  path: &str,
+                                  body: &[u8]|
+         -> (u16, String) {
+            let idx = next_idx;
+            next_idx += 1;
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            };
+            let entry = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: cmd.to_log_bytes(apply_level),
+            };
+            let out = group.apply_single_entry(&entry, false).unwrap();
+            assert!(
+                out.apply_error.is_none(),
+                "level-{apply_level} {method} {path} returned unexpected apply_error: {:?}",
+                out.apply_error
+            );
+            let (st, b) = out.http_response.expect("http response");
+            (st, String::from_utf8_lossy(&b).into_owned())
+        };
+
+        assert_eq!(
+            apply_follower(2, "POST", "/v1/namespaces", br#"{"namespace":["acme"]}"#).0,
+            200
+        );
+
+        let big_default = "x".repeat(70 * 1024);
+        let five_k_nulls = JsonValue::Array(vec![JsonValue::Null; 5_000]);
+        let arr40 =
+            crate::codec::json::parse(&format!("{}{}", "[".repeat(40), "]".repeat(40))).unwrap();
+        let arr124_one =
+            crate::codec::json::parse(&format!("{}1{}", "[".repeat(124), "]".repeat(124))).unwrap();
+        let big_stats = "s".repeat(300 * 1024);
+        let seventeen_k_nulls = JsonValue::Array(vec![JsonValue::Null; 17_000]);
+        let arr122_one =
+            crate::codec::json::parse(&format!("{}1{}", "[".repeat(122), "]".repeat(122))).unwrap();
+
+        let five_k_nulls_s = five_k_nulls.to_canonical_string();
+        let arr40_s = arr40.to_canonical_string();
+        let arr124_one_s = arr124_one.to_canonical_string();
+        let seventeen_k_nulls_s = seventeen_k_nulls.to_canonical_string();
+        let arr122_one_s = arr122_one.to_canonical_string();
+
+        for apply_level in [1u32, 2u32, 3u32] {
+            let tbl_d = format!("d_l{apply_level}");
+            let tbl_s = format!("s_l{apply_level}");
+
+            let create_d = format!(
+                r#"{{"name":"{tbl_d}","schema":{{"type":"struct","fields":[
+                    {{"id":1,"name":"c1","type":"string","initial-default":"{big_default}"}},
+                    {{"id":2,"name":"c2","type":"string","write-default":{five_k_nulls_s}}},
+                    {{"id":3,"name":"c3","type":"string","initial-default":{arr40_s}}},
+                    {{"id":4,"name":"c4","type":"string","write-default":{arr124_one_s}}}
+                ]}}}}"#
+            );
+            let create_s = format!(
+                r#"{{"name":"{tbl_s}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}}]}}}}"#
+            );
+
+            let (st_d, body_d) = apply_follower(
+                apply_level,
+                "POST",
+                "/v1/namespaces/acme/tables",
+                create_d.as_bytes(),
+            );
+            assert_eq!(st_d, 200, "level-{apply_level} create {tbl_d}: {body_d}");
+
+            let (st_s, body_s) = apply_follower(
+                apply_level,
+                "POST",
+                "/v1/namespaces/acme/tables",
+                create_s.as_bytes(),
+            );
+            assert_eq!(st_s, 200, "level-{apply_level} create {tbl_s}: {body_s}");
+
+            let s_path = format!("/v1/namespaces/acme/tables/{tbl_s}");
+            let d_path = format!("/v1/namespaces/acme/tables/{tbl_d}");
+
+            let commits_s = [
+                (
+                    "set-statistics-1",
+                    format!(
+                        r#"{{"updates":[{{"action":"set-statistics","statistics":{{"snapshot-id":1,"blob":"{big_stats}"}}}}]}}"#
+                    ),
+                ),
+                (
+                    "set-statistics-2",
+                    format!(
+                        r#"{{"updates":[{{"action":"set-statistics","statistics":{{"snapshot-id":2,"blob":{arr40_s}}}}}]}}"#
+                    ),
+                ),
+                (
+                    "set-partition-statistics-1",
+                    format!(
+                        r#"{{"updates":[{{"action":"set-partition-statistics","statistics":{{"snapshot-id":1,"blob":{seventeen_k_nulls_s}}}}}]}}"#
+                    ),
+                ),
+                (
+                    "add-schema",
+                    format!(
+                        r#"{{"updates":[{{"action":"add-schema","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}},{{"id":2,"name":"deep","type":"string","write-default":{arr122_one_s}}}]}}}}]}}"#
+                    ),
+                ),
+            ];
+
+            let expected_commit_status = if apply_level == 1 { 400 } else { 200 };
+            for (label, payload) in &commits_s {
+                let (st, body) =
+                    apply_follower(apply_level, "POST", &s_path, payload.as_bytes());
+                assert_eq!(
+                    st, expected_commit_status,
+                    "level-{apply_level} {label} on {tbl_s}: {body}"
+                );
+            }
+
+            let set_props = r#"{"updates":[{"action":"set-properties","updates":{"owner":"ops"}}]}"#;
+            let (st_prop, body_prop) =
+                apply_follower(apply_level, "POST", &d_path, set_props.as_bytes());
+            assert_eq!(
+                st_prop, expected_commit_status,
+                "level-{apply_level} set-properties on {tbl_d}: {body_prop}"
+            );
+
+            let (st_ld, val_d) = group.db.iceberg_catalog().load_table("acme", &tbl_d);
+            assert_eq!(st_ld, 200);
+            let d_meta = val_d.get("metadata").unwrap();
+            let d_fields = d_meta.get("schemas").unwrap().as_array().unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            if apply_level == 1 {
+                for f in d_fields {
+                    assert!(
+                        f.get("initial-default").is_none() && f.get("write-default").is_none(),
+                        "level-1 create must drop defaults like v1.13.2: {f:?}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    d_fields[0].get("initial-default").unwrap(),
+                    &JsonValue::String(big_default.clone())
+                );
+                assert_eq!(d_fields[1].get("write-default").unwrap(), &five_k_nulls);
+                assert_eq!(d_fields[2].get("initial-default").unwrap(), &arr40);
+                assert_eq!(d_fields[3].get("write-default").unwrap(), &arr124_one);
+                assert_eq!(
+                    d_meta.get("properties").unwrap().get("owner").unwrap(),
+                    &JsonValue::String("ops".into())
+                );
+
+                let (st_ls, val_s) = group.db.iceberg_catalog().load_table("acme", &tbl_s);
+                assert_eq!(st_ls, 200);
+                let s_meta = val_s.get("metadata").unwrap();
+                let s_stats = s_meta.get("statistics").unwrap().as_array().unwrap();
+                let s_pstats = s_meta
+                    .get("partition-statistics")
+                    .unwrap()
+                    .as_array()
+                    .unwrap();
+                let s_schemas = s_meta.get("schemas").unwrap().as_array().unwrap();
+                assert_eq!(
+                    s_stats[0].get("blob").unwrap(),
+                    &JsonValue::String(big_stats.clone())
+                );
+                assert_eq!(s_stats[1].get("blob").unwrap(), &arr40);
+                assert_eq!(s_pstats[0].get("blob").unwrap(), &seventeen_k_nulls);
+                assert_eq!(
+                    s_schemas[1].get("fields").unwrap().as_array().unwrap()[1]
+                        .get("write-default")
+                        .unwrap(),
+                    &arr122_one
+                );
+            }
+
+            let (st_del, body_del) = apply_follower(apply_level, "DELETE", &d_path, b"");
+            assert_eq!(st_del, 204, "level-{apply_level} DELETE {tbl_d}: {body_del}");
+            assert_eq!(group.db.iceberg_catalog().load_table("acme", &tbl_d).0, 404);
+        }
+
+        // Verify the follower's catalog_state.json reopens cleanly with the full deep schemas/statistics.
+        let cat_dir = group.db.iceberg_catalog().catalog_dir().to_path_buf();
+        let reopened = crate::storage::iceberg_catalog::IcebergRestCatalog::open(&cat_dir, "")
+            .expect("follower catalog_state.json must reopen cleanly at full request depth");
+        for apply_level in [2u32, 3u32] {
+            let tbl_s = format!("s_l{apply_level}");
+            let (st, val_s) = reopened.load_table("acme", &tbl_s);
+            assert_eq!(st, 200);
+            assert_eq!(
+                val_s
+                    .get("metadata")
+                    .unwrap()
+                    .get("schemas")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[1]
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[1]
+                    .get("write-default")
+                    .unwrap(),
+                &arr122_one
+            );
+        }
+
+        drop(group);
         let _ = fs::remove_dir_all(&dir);
     }
 

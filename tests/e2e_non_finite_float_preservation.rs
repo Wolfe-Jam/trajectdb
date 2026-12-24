@@ -1679,3 +1679,123 @@ fn state_and_merge_all_four_minmax_arg_forms_with_nan_single_node_l3_and_l2() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn lww_fast_agg_skips_nan_cost_usd_matching_max_if_and_having() {
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_lww_fast_agg_nan_cost_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_cost_estimation = false;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid = TraceId::new_random();
+    let make_cost_span = |cost: f64, ver: Option<i64>, ts_off: u64| {
+        let mut attrs = BTreeMap::new();
+        if let Some(v) = ver {
+            attrs.insert("_version".into(), JsonValue::Int(v));
+        }
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "llm".into(),
+            kind: SpanKind::Llm,
+            model: "m1".into(),
+            start_ns: 1_780_500_000_000_000_000 + ts_off,
+            end_ns: 1_780_500_000_000_001_000 + ts_off,
+            cost_usd: cost,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    // Insert 3 spans with cost_usd 10.0, 99.0, and NaN, with `_version` on one span so
+    // read-time LWW deduplication is active and plain `min`/`max(cost_usd)` uses `try_lww_fast_agg`.
+    db.ingest_spans(vec![
+        make_cost_span(10.0, Some(1), 1),
+        make_cost_span(99.0, None, 2),
+        make_cost_span(f64::NAN, None, 3),
+    ])
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        let plain_max = db.query("SELECT max(cost_usd) FROM spans").unwrap().rows;
+        let max_if = db
+            .query("SELECT maxIf(cost_usd, 1 = 1) FROM spans")
+            .unwrap()
+            .rows;
+        let max_having = db
+            .query("SELECT max(cost_usd) FROM spans HAVING count() > 0")
+            .unwrap()
+            .rows;
+        assert_eq!(plain_max, vec![vec![JsonValue::Float(99.0)]], "{phase} plain max");
+        assert_eq!(max_if, vec![vec![JsonValue::Float(99.0)]], "{phase} maxIf");
+        assert_eq!(max_having, vec![vec![JsonValue::Float(99.0)]], "{phase} max HAVING");
+
+        let plain_min = db.query("SELECT min(cost_usd) FROM spans").unwrap().rows;
+        let min_if = db
+            .query("SELECT minIf(cost_usd, 1 = 1) FROM spans")
+            .unwrap()
+            .rows;
+        let min_having = db
+            .query("SELECT min(cost_usd) FROM spans HAVING count() > 0")
+            .unwrap()
+            .rows;
+        assert_eq!(plain_min, vec![vec![JsonValue::Float(10.0)]], "{phase} plain min");
+        assert_eq!(min_if, vec![vec![JsonValue::Float(10.0)]], "{phase} minIf");
+        assert_eq!(min_having, vec![vec![JsonValue::Float(10.0)]], "{phase} min HAVING");
+
+        if phase == "memtable" {
+            db.flush().unwrap();
+        }
+    }
+
+    // All-NaN group with read-time LWW active must return NULL across all three forms.
+    let dir2 = std::env::temp_dir().join(format!(
+        "tdb_lww_fast_agg_all_nan_cost_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let mut cfg2 = DbConfig::new(&dir2);
+    cfg2.auto_cost_estimation = false;
+    cfg2.auto_sketch_embeddings = false;
+    cfg2.async_secondary_indexing = false;
+    cfg2.enable_query_cache = false;
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    db2.ingest_spans(vec![
+        make_cost_span(f64::NAN, Some(1), 10),
+        make_cost_span(f64::NAN, None, 11),
+    ])
+    .unwrap();
+    assert_eq!(
+        db2.query("SELECT min(cost_usd), max(cost_usd) FROM spans").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Null]]
+    );
+    assert_eq!(
+        db2.query("SELECT minIf(cost_usd, 1 = 1), maxIf(cost_usd, 1 = 1) FROM spans").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Null]]
+    );
+    assert_eq!(
+        db2.query("SELECT min(cost_usd), max(cost_usd) FROM spans HAVING count() > 0").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Null]]
+    );
+
+    drop(db);
+    drop(db2);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
