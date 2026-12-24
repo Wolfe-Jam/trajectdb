@@ -54348,6 +54348,37 @@ mod route_fence_cutover_tests {
         );
         assert_eq!(read_uuid_of(&db1, "idem_t"), ui0);
 
+        // Create with a 70 KiB field default succeeds through coordinator and stores on both shards.
+        let big_default = "c".repeat(70 * 1024);
+        let big_body = format!(
+            r#"{{"name":"big_def_t","schema":{{"type":"struct","fields":[{{"id":1,"name":"v","type":"string","initial-default":"{big_default}"}}]}}}}"#
+        );
+        let (st_big, body_big) = send("POST", "/v1/namespaces/acme/tables", None, &big_body);
+        assert_eq!(
+            st_big, 200,
+            "coordinator create with 70 KiB default must succeed: {body_big}"
+        );
+        for (label, db) in [("shard0", &db0), ("shard1", &db1)] {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "big_def_t");
+            assert_eq!(st, 200, "{label} missing big_def_t: {val:?}");
+            assert_eq!(
+                val.get("metadata")
+                    .unwrap()
+                    .get("schemas")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("initial-default")
+                    .unwrap(),
+                &JsonValue::String(big_default.clone()),
+                "{label} must store exact 70 KiB initial-default"
+            );
+        }
+
         drop(coord);
         srv0.stop();
         srv1.stop();
