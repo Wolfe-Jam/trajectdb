@@ -24991,12 +24991,25 @@ fn central_migration_value_check(
             crate::query::parser::parse_query(sql).ok().map(|stmt| (idx, stmt))
         })
         .collect();
-    let down_has_view = down_stmts
-        .iter()
-        .any(|(_, s)| matches!(s, Statement::CreateClickHouseMv { .. }));
+    let is_view_or_rollup = |s: &Statement| -> bool {
+        let mut cur = s;
+        for _ in 0..8 {
+            match cur {
+                Statement::CreateClickHouseMv { .. }
+                | Statement::CreateRollupView { .. }
+                | Statement::PrepareStmt { .. } => return true,
+                Statement::Explain(inner)
+                | Statement::ExplainAnalyze(inner)
+                | Statement::ExplainEstimate(inner) => cur = inner,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let down_has_view = down_stmts.iter().any(|(_, s)| is_view_or_rollup(s));
     let needs_check = stmts
         .iter()
-        .any(|s| matches!(s, Statement::CreateClickHouseMv { .. }) || writes_values(s));
+        .any(|s| is_view_or_rollup(s) || writes_values(s));
     if !needs_check && !down_has_view {
         return None;
     }

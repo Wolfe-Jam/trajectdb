@@ -29515,7 +29515,36 @@ fn exec_list_rollup_views_json(
 /// Leader-side JSON pre-check for `POST /api/v1/streaming/rollups` and MCP rollup `create`:
 /// rejects empty or duplicate `group_by` / `group_by_fields` dimensions before committing to the
 /// Multi-Raft log while level-1/2 apply stays identical to `v1.13.2`.
-pub(crate) fn pre_check_rollup_view_json(val: &JsonValue) -> crate::error::Result<()> {
+pub(crate) fn pre_check_rollup_view_json(
+    db: Option<&TrajectDb>,
+    principal: Option<&AuthenticatedPrincipal>,
+    val: &JsonValue,
+) -> crate::error::Result<()> {
+    if json_opt_bool(val, "if_not_exists", false).unwrap_or(false)
+        && let Some(db) = db
+        && let Ok(name) = json_req_str(val, &["name", "view_name"], "name")
+    {
+        let name = name.trim();
+        let eff_tenant = if let Some(principal) = principal {
+            json_opt_tenant(val)
+                .ok()
+                .and_then(|req| resolve_v190_tenant_filter(db, principal, req.as_deref()).ok())
+                .map(Option::unwrap_or_default)
+        } else {
+            json_opt_tenant(val).ok().map(Option::unwrap_or_default)
+        };
+        if let Some(eff_tenant) = eff_tenant
+            && db
+                .list_rollup_views(Some(&eff_tenant))
+                .is_ok_and(|existing| {
+                    existing
+                        .iter()
+                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                })
+        {
+            return Ok(());
+        }
+    }
     let group_by_fields =
         parse_string_array_opt(val, &["group_by", "group_by_fields"], 64, "group_by")?
             .unwrap_or_default();

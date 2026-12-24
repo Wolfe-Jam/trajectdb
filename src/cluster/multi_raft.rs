@@ -13231,10 +13231,15 @@ impl ShardRaftGroup {
         }
         if method == "POST"
             && path == "/api/v1/streaming/rollups"
+            && principal.can_write
             && let Ok(body_text) = std::str::from_utf8(&req.body)
             && let Ok(body_json) = json::parse(body_text)
         {
-            crate::server::routes::pre_check_rollup_view_json(&body_json)?;
+            crate::server::routes::pre_check_rollup_view_json(
+                Some(&self.db),
+                Some(principal),
+                &body_json,
+            )?;
         }
 
         // SQL endpoints (`/api/v1/query` and ClickHouse `POST /`): pre-authorize SQL privileges,
@@ -13428,7 +13433,16 @@ impl ShardRaftGroup {
                     .and_then(|v| v.as_str())
                     .is_some_and(|a| a.trim().eq_ignore_ascii_case("create"))
             {
-                crate::server::routes::pre_check_rollup_view_json(args)?;
+                if !principal.can_write {
+                    return Err(DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges to create rollup views".into(),
+                    ));
+                }
+                crate::server::routes::pre_check_rollup_view_json(
+                    Some(&self.db),
+                    Some(principal),
+                    args,
+                )?;
             }
         }
 
@@ -25521,7 +25535,7 @@ fn pre_check_http_write_container_text(
         && let Ok(body_text) = std::str::from_utf8(body)
         && let Ok(body_json) = json::parse(body_text)
     {
-        crate::server::routes::pre_check_rollup_view_json(&body_json)?;
+        crate::server::routes::pre_check_rollup_view_json(Some(db), None, &body_json)?;
         return Ok(());
     }
     if path == "/mcp"
@@ -25536,7 +25550,7 @@ fn pre_check_http_write_container_text(
             .and_then(|v| v.as_str())
             .is_some_and(|a| a.trim().eq_ignore_ascii_case("create"))
     {
-        crate::server::routes::pre_check_rollup_view_json(args)?;
+        crate::server::routes::pre_check_rollup_view_json(Some(db), None, args)?;
         return Ok(());
     }
     let Some(sql) = replicated_http_write_sql(path, query, body) else {
@@ -25548,7 +25562,12 @@ fn pre_check_http_write_container_text(
             // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
             // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
             crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
-            crate::query::executor::pre_check_rollup_view_create(&stmt)?;
+            crate::query::executor::pre_check_rollup_view_create_with_db(
+                db,
+                &stmt,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            )?;
             // Likewise for function names in `MATERIALIZED` / `ALIAS` column expressions.
             crate::query::executor::pre_check_computed_column_functions(&stmt)
         }
@@ -77373,11 +77392,93 @@ mod routed_replication_tests {
             "expected duplicate field InvalidArgument, got {mcp_err:?}"
         );
 
+        // Read-only principals must receive PermissionDenied (403) before InvalidArgument (400)
+        // on both HTTP POST /api/v1/streaming/rollups and MCP manage_rollup_view create.
+        let ro_principal = crate::engine::AuthenticatedPrincipal {
+            actor: "reader".into(),
+            resolved_role: Some("reader".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: false,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let mut ro_headers = HashMap::new();
+        ro_headers.insert("content-type".into(), "application/json".into());
+        let ro_http_req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/streaming/rollups".into(),
+            query: String::new(),
+            headers: ro_headers.clone(),
+            body: rest_body.to_vec(),
+        };
+        assert!(matches!(
+            group.pre_authorize_local_http_write(&ro_http_req, &ro_principal),
+            Err(DbError::PermissionDenied(_))
+        ));
+        let ro_mcp_req = crate::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            headers: ro_headers,
+            body: mcp_body.to_vec(),
+        };
+        assert!(matches!(
+            group.pre_authorize_local_http_write(&ro_mcp_req, &ro_principal),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // Rollup-only migration with duplicate GROUP BY is refused on the leader before commit.
+        let mig_err = pre_check_http_write_container_text(
+            &db,
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            br#"{"version":"20261224_dup_rollup","statements":["CREATE ROLLUP VIEW v_mig_bad BUCKET 60s GROUP BY model, model METRICS COUNT"]}"#,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
+        )
+        .expect_err("leader migration pre-check must refuse duplicate rollup GROUP BY");
+        assert!(matches!(mig_err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")));
+
         assert_eq!(
             group.status()?.log_len,
             base_log_len,
             "refused leader pre-checks must not append any entry to the Raft log"
         );
+
+        // PREPARE with two distinct placeholders in GROUP BY must NOT be rejected as duplicate.
+        let prep_2_stmt = crate::query::parser::parse_query(
+            "PREPARE p_two_ph AS CREATE ROLLUP VIEW v_ph BUCKET 60s GROUP BY $1, $2 METRICS COUNT",
+        )?;
+        crate::query::executor::pre_check_rollup_view_create_with_db(
+            &db,
+            &prep_2_stmt,
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("PREPARE with two distinct GROUP BY placeholders must pass leader pre-check");
+
+        // CREATE ROLLUP VIEW IF NOT EXISTS for an already-existing view must NOT be refused even
+        // when the repeated definition has duplicate GROUP BY fields (matching standalone behavior).
+        db.query("CREATE ROLLUP VIEW v_existing_ine BUCKET 60s GROUP BY model METRICS COUNT")?;
+        let ine_sql = crate::query::parser::parse_query(
+            "CREATE ROLLUP VIEW IF NOT EXISTS v_existing_ine BUCKET 60s GROUP BY model, model METRICS COUNT",
+        )?;
+        crate::query::executor::pre_check_rollup_view_create_with_db(
+            &db,
+            &ine_sql,
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("IF NOT EXISTS on existing rollup view must pass SQL leader pre-check");
+        let ine_json = json::parse(
+            r#"{"name":"v_existing_ine","if_not_exists":true,"bucket_secs":60,"group_by":["model","MODEL"],"metrics":["COUNT"]}"#,
+        )
+        .unwrap();
+        crate::server::routes::pre_check_rollup_view_json(Some(&db), None, &ine_json)
+            .expect("IF NOT EXISTS on existing rollup view must pass JSON leader pre-check");
 
         // 2. A committed level-2 entry from a v1.13.2 leader still applies identically at level 2.
         let l2_sql = "CREATE ROLLUP VIEW v_l2_dup BUCKET 60s GROUP BY model, model METRICS COUNT";

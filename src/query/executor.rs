@@ -24725,8 +24725,31 @@ fn pre_check_rollup_view_create_inner(
     }
     match stmt {
         Statement::CreateRollupView {
-            group_by_fields, ..
-        } => crate::streaming::incremental_mv::validate_rollup_group_by_fields(group_by_fields),
+            name,
+            if_not_exists,
+            tenant,
+            group_by_fields,
+            ..
+        } => {
+            if *if_not_exists
+                && let Some(db) = db
+                && let Ok(eff_tenant) =
+                    resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+            {
+                let eff_tenant = eff_tenant.unwrap_or_default();
+                if db
+                    .list_rollup_views(Some(&eff_tenant))
+                    .is_ok_and(|existing| {
+                        existing
+                            .iter()
+                            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            crate::streaming::incremental_mv::validate_rollup_group_by_fields(group_by_fields)
+        }
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
         | Statement::ExplainEstimate(inner) => {
@@ -24737,12 +24760,14 @@ fn pre_check_rollup_view_create_inner(
             let parsed = if max_idx == 0 {
                 crate::query::parser::parse_query_with_dialect(sql_template, dialect).ok()
             } else {
-                let num_params = vec!["0".to_string(); max_idx];
+                let num_params: Vec<String> = (1..=max_idx).map(|i| i.to_string()).collect();
                 crate::security::bind_prepared_params(sql_template, &num_params)
                     .ok()
                     .and_then(|s| crate::query::parser::parse_query_with_dialect(&s, dialect).ok())
                     .or_else(|| {
-                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+                        let str_params: Vec<String> = (1..=max_idx)
+                            .map(|i| format!("{PREPARED_PARAM_STR_SENTINEL}_{i}"))
+                            .collect();
                         crate::security::bind_prepared_params(sql_template, &str_params)
                             .ok()
                             .and_then(|s| {

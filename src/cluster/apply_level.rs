@@ -1063,7 +1063,7 @@ pub(crate) fn legacy_tuple_element_object_active() -> bool {
 /// scoped worker executing on its behalf.
 #[inline]
 pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
-    replicated_apply_below(LEVEL_VOICE_TELEMETRY_NULLS)
+    !apply_semantics_at_least(LEVEL_VOICE_TELEMETRY_NULLS)
         || WORKER_LEGACY_VOICE_TELEMETRY_NULLS.with(Cell::get)
 }
 
@@ -1071,7 +1071,7 @@ pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
 /// behavior on this thread or on a scoped worker executing on its behalf.
 #[inline]
 pub(crate) fn legacy_vector_width_mismatch_active() -> bool {
-    replicated_apply_below(LEVEL_VECTOR_WIDTH_MISMATCH_ERROR)
+    !apply_semantics_at_least(LEVEL_VECTOR_WIDTH_MISMATCH_ERROR)
         || WORKER_LEGACY_VECTOR_WIDTH_MISMATCH.with(Cell::get)
 }
 
@@ -1553,7 +1553,7 @@ pub fn check_apply_level_override(max: Option<u32>) -> Result<()> {
 
 /// Level of the entry applied on this thread: the level set by an enclosing [`ApplyLevelScope`],
 /// otherwise [`APPLY_LEVEL_UNSTAMPED`] inside a Multi-Raft entry, otherwise `None`.
-fn scoped_apply_level() -> Option<u32> {
+pub(crate) fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
@@ -2592,5 +2592,14 @@ mod tests {
             assert!(!w_vec);
         });
         assert!(helper_checked_l3.load(Ordering::SeqCst));
+
+        // Standalone migration / non-Raft ReplicatedApplyGuard (scoped_apply_level() == None)
+        // must keep level-3 semantics rather than downgrading to legacy level-1/2 behavior.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(scoped_apply_level().is_none());
+            assert!(!legacy_voice_telemetry_defaults_active());
+            assert!(!legacy_vector_width_mismatch_active());
+        }
     }
 }

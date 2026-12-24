@@ -577,7 +577,7 @@ impl RollupViewDef {
                 self.group_by_fields.len()
             )));
         }
-        if !crate::cluster::apply_level::replicated_apply_below(
+        if crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
         ) {
             validate_rollup_group_by_fields(&self.group_by_fields)?;
@@ -1980,7 +1980,9 @@ impl ViewMutableState {
         let mut freed = 0usize;
         for rec in self.seen.hot_values_mut() {
             if rec.bucket_start_ns < retained_from_bucket_ns
-                && (!rec.group_key.is_empty() || rec.contribs.len() > 1)
+                && (!rec.group_key.is_empty()
+                    || rec.contribs.len() > 1
+                    || (rec.contribs.len() == 1 && rec.contribs[0].is_none()))
             {
                 let before = rec.approx_bytes();
                 let had_contrib = !rec.group_key.is_empty() || !rec.contribs.is_empty();
@@ -1991,7 +1993,7 @@ impl ViewMutableState {
                         .iter()
                         .copied()
                         .find(Option::is_some)
-                        .unwrap_or(if rec.contribs.is_empty() { Some(0.0) } else { None });
+                        .unwrap_or(Some(0.0));
                     rec.contribs = vec![marker];
                 } else {
                     rec.contribs.clear();
@@ -2024,16 +2026,27 @@ pub(crate) enum RollupBudgetMode {
 impl RollupBudgetMode {
     #[inline]
     pub(crate) fn for_current_thread() -> Self {
-        let in_replicated = crate::engine::in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
-        if !in_replicated {
-            Self::Direct
-        } else if crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
-        ) {
-            Self::ReplicatedLegacy
+        Self::resolve(None)
+    }
+
+    /// Resolve rollup memory-budget mode from the active Raft entry apply level (when inside an
+    /// entry outside snapshot install) or the shard's persisted apply level (`shard_apply_level`).
+    /// During snapshot install, the temporary level-1 tombstone scope is ignored so snapshot
+    /// import follows the shard's persisted apply level. Returns `Direct` only when neither an
+    /// active entry scope nor a shard apply level exists (standalone single-server database).
+    #[inline]
+    pub(crate) fn resolve(shard_apply_level: Option<u32>) -> Self {
+        let level = if crate::engine::in_snapshot_install() {
+            shard_apply_level
         } else {
-            Self::ReplicatedPerView
+            crate::cluster::apply_level::scoped_apply_level().or(shard_apply_level)
+        };
+        match level {
+            None => Self::Direct,
+            Some(l) if l < crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION => {
+                Self::ReplicatedLegacy
+            }
+            Some(_) => Self::ReplicatedPerView,
         }
     }
 
@@ -2048,14 +2061,35 @@ impl RollupBudgetMode {
     }
 }
 
+/// Shared per-tenant rollup group byte accounting, effective upgrade-safe limit, and active view
+/// count (for per-view fair-share protection under single-server tenant caps).
+struct TenantBudget {
+    used_bytes: AtomicUsize,
+    limit_bytes: AtomicUsize,
+    view_count: AtomicUsize,
+}
+
+impl TenantBudget {
+    fn new() -> Self {
+        Self {
+            used_bytes: AtomicUsize::new(0),
+            limit_bytes: AtomicUsize::new(MAX_GROUP_BYTES_PER_TENANT),
+            view_count: AtomicUsize::new(0),
+        }
+    }
+}
+
 struct CompiledRollupView {
     def: RollupViewDef,
     dim_extractors: Vec<DimField>,
     filters: Vec<CompiledFilter>,
     metrics: Vec<CompiledMetric>,
     hll_metric_count: usize,
-    max_group_bytes: usize,
-    tenant_group_bytes: Arc<AtomicUsize>,
+    /// Per-view active group byte limit: starts at `DEFAULT_MAX_GROUP_BYTES_PER_VIEW` and is
+    /// raised to at least the loaded byte total on snapshot/page load so upgrading a server never
+    /// evicts existing history on its own.
+    max_group_bytes: AtomicUsize,
+    tenant_budget: Arc<TenantBudget>,
     state: RwLock<ViewMutableState>,
 }
 
@@ -2063,7 +2097,7 @@ impl Drop for CompiledRollupView {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.write() {
             let bytes = std::mem::take(&mut st.active_group_bytes);
-            release_tenant_bytes(&self.tenant_group_bytes, bytes);
+            release_tenant_bytes(&self.tenant_budget.used_bytes, bytes);
         }
     }
 }
@@ -2071,10 +2105,10 @@ impl Drop for CompiledRollupView {
 impl CompiledRollupView {
     #[cfg(test)]
     fn new(def: RollupViewDef) -> Self {
-        Self::new_with_budget(def, Arc::new(AtomicUsize::new(0)))
+        Self::new_with_budget(def, Arc::new(TenantBudget::new()))
     }
 
-    fn new_with_budget(def: RollupViewDef, tenant_group_bytes: Arc<AtomicUsize>) -> Self {
+    fn new_with_budget(def: RollupViewDef, tenant_budget: Arc<TenantBudget>) -> Self {
         let dim_extractors = def
             .group_by_fields
             .iter()
@@ -2096,8 +2130,8 @@ impl CompiledRollupView {
             filters,
             metrics,
             hll_metric_count,
-            max_group_bytes: DEFAULT_MAX_GROUP_BYTES_PER_VIEW,
-            tenant_group_bytes,
+            max_group_bytes: AtomicUsize::new(DEFAULT_MAX_GROUP_BYTES_PER_VIEW),
+            tenant_budget,
             state: RwLock::new(ViewMutableState::default()),
         }
     }
@@ -2107,7 +2141,7 @@ impl CompiledRollupView {
             st.buckets.clear();
             st.active_groups = 0;
             let bytes = std::mem::take(&mut st.active_group_bytes);
-            release_tenant_bytes(&self.tenant_group_bytes, bytes);
+            release_tenant_bytes(&self.tenant_budget.used_bytes, bytes);
         }
     }
 
@@ -2405,7 +2439,7 @@ impl CompiledRollupView {
                             st.active_groups = st.active_groups.saturating_sub(1);
                             st.active_group_bytes =
                                 st.active_group_bytes.saturating_sub(removed.approx_bytes);
-                            release_tenant_bytes(&self.tenant_group_bytes, removed.approx_bytes);
+                            release_tenant_bytes(&self.tenant_budget.used_bytes, removed.approx_bytes);
                         }
                         if bmap.is_empty() {
                             remove_bucket = true;
@@ -2541,24 +2575,37 @@ impl CompiledRollupView {
 
         let enforce_view_bytes = budget_mode.enforce_view_bytes();
         let enforce_tenant_bytes = budget_mode.enforce_tenant_bytes();
+        let view_limit = self.max_group_bytes.load(Ordering::Acquire);
+        let tenant_limit = self.tenant_budget.limit_bytes.load(Ordering::Acquire);
+        let tenant_views = self.tenant_budget.view_count.load(Ordering::Acquire).max(1);
+        let fair_share = tenant_limit / tenant_views;
 
         // New `(time_bucket, group_key)` — enforce bounded rolling retention by evicting
-        // oldest time buckets before counting an overflow drop.
+        // oldest time buckets before counting an overflow drop. The tenant-level limit never
+        // evicts from or marks overflow on a view that stays at or below its fair share.
+        let mut evicted_rf: Option<u64> = None;
         while (st.active_groups >= self.def.max_groups_per_view
             || (enforce_view_bytes
-                && st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes)
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > view_limit)
             || (enforce_tenant_bytes
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > fair_share
                 && self
-                    .tenant_group_bytes
+                    .tenant_budget
+                    .used_bytes
                     .load(Ordering::Relaxed)
                     .saturating_add(new_entry_bytes)
-                    > MAX_GROUP_BYTES_PER_TENANT))
+                    > tenant_limit))
             && st.buckets.len() > 1
         {
             let Some((&oldest_ts, _)) = st.buckets.first_key_value() else {
                 break;
             };
             if oldest_ts > bucket_start_ns {
+                if let Some(rf) = evicted_rf
+                    && st.hot_seen_bytes >= 1024 * 1024
+                {
+                    st.clear_evicted_seen_payloads(rf);
+                }
                 // Late key older than all retained buckets -> drop without overflow drop.
                 keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
                 return;
@@ -2568,39 +2615,49 @@ impl CompiledRollupView {
                 st.active_groups = st.active_groups.saturating_sub(evicted_map.len());
                 let evicted_bytes: usize = evicted_map.values().map(|e| e.approx_bytes).sum();
                 st.active_group_bytes = st.active_group_bytes.saturating_sub(evicted_bytes);
-                release_tenant_bytes(&self.tenant_group_bytes, evicted_bytes);
+                release_tenant_bytes(&self.tenant_budget.used_bytes, evicted_bytes);
                 let new_rf = oldest_ts.saturating_add(self.def.time_bucket_ns);
                 let updated_rf = st
                     .retained_from_bucket_ns
                     .map_or(new_rf, |cur| cur.max(new_rf));
                 st.retained_from_bucket_ns = Some(updated_rf);
-                // Records of the evicted bucket keep their LWW version metadata until a full run
-                // merge reclaims them, but their large `group_key` and `contribs` payloads can no
-                // longer be retracted from an evicted bucket and are cleared to bound hot memory.
-                if st.hot_seen_bytes >= 1024 * 1024 {
-                    st.clear_evicted_seen_payloads(updated_rf);
-                }
+                evicted_rf = Some(updated_rf);
             }
             if oldest_ts == bucket_start_ns {
+                if let Some(rf) = evicted_rf
+                    && st.hot_seen_bytes >= 1024 * 1024
+                {
+                    st.clear_evicted_seen_payloads(rf);
+                }
                 // Late key targeted the oldest bucket while full with multiple buckets:
                 // oldest bucket was expired cleanly; drop the late key without overflow poison.
                 keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
                 return;
             }
         }
+        // Records of evicted buckets keep their LWW version metadata until a full run merge
+        // reclaims them, while clearing their large payloads once after the eviction burst bounds
+        // hot memory in a single pass.
+        if let Some(rf) = evicted_rf
+            && st.hot_seen_bytes >= 1024 * 1024
+        {
+            st.clear_evicted_seen_payloads(rf);
+        }
         let exceeds_view = st.active_groups >= self.def.max_groups_per_view
             || (enforce_view_bytes
-                && st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes);
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > view_limit);
+        let over_fair_share = st.active_group_bytes.saturating_add(new_entry_bytes) > fair_share;
         let tenant_reserved = if exceeds_view {
             false
-        } else if enforce_tenant_bytes {
+        } else if enforce_tenant_bytes && over_fair_share {
             try_reserve_tenant_bytes(
-                &self.tenant_group_bytes,
+                &self.tenant_budget.used_bytes,
                 new_entry_bytes,
-                MAX_GROUP_BYTES_PER_TENANT,
+                tenant_limit,
             )
         } else {
-            self.tenant_group_bytes
+            self.tenant_budget
+                .used_bytes
                 .fetch_add(new_entry_bytes, Ordering::AcqRel);
             true
         };
@@ -3151,10 +3208,18 @@ fn load_view_aggregate_pages(
         .write()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
     let prev_bytes = std::mem::take(&mut st.active_group_bytes);
-    release_tenant_bytes(&view.tenant_group_bytes, prev_bytes);
+    release_tenant_bytes(&view.tenant_budget.used_bytes, prev_bytes);
     if failed.is_none() {
-        view.tenant_group_bytes
-            .fetch_add(decoded_bytes, Ordering::AcqRel);
+        view.max_group_bytes
+            .fetch_max(decoded_bytes, Ordering::AcqRel);
+        let tenant_total = view
+            .tenant_budget
+            .used_bytes
+            .fetch_add(decoded_bytes, Ordering::AcqRel)
+            .saturating_add(decoded_bytes);
+        view.tenant_budget
+            .limit_bytes
+            .fetch_max(tenant_total, Ordering::AcqRel);
     }
     match failed {
         None => {
@@ -3218,16 +3283,16 @@ struct ViewRegistry {
     views: BTreeMap<(String, String), Arc<CompiledRollupView>>,
     /// Tenant -> list of views owned by that tenant for O(1) ingest dispatch.
     by_tenant: HashMap<String, Vec<Arc<CompiledRollupView>>>,
-    /// Shared per-tenant active group byte counter across all views of that tenant.
-    tenant_group_bytes: HashMap<String, Arc<AtomicUsize>>,
+    /// Shared per-tenant byte accounting, upgrade-safe limit, and active view count.
+    tenant_budgets: HashMap<String, Arc<TenantBudget>>,
 }
 
 impl ViewRegistry {
-    fn tenant_budget(&mut self, tenant_id: &str) -> Arc<AtomicUsize> {
+    fn tenant_budget(&mut self, tenant_id: &str) -> Arc<TenantBudget> {
         Arc::clone(
-            self.tenant_group_bytes
+            self.tenant_budgets
                 .entry(tenant_id.to_string())
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
+                .or_insert_with(|| Arc::new(TenantBudget::new())),
         )
     }
 }
@@ -3264,6 +3329,10 @@ pub struct IncrementalRollupEngine {
     /// ([`Self::seed_saved_snapshot_hash`]). Cleared when a save starts, so it never names a
     /// file that a later save replaced. Written only under `save_lock`.
     last_saved_hash: Mutex<Option<SavedSnapshotHash>>,
+    /// Persisted Multi-Raft apply level of the owning shard (`u32::MAX` = standalone / none).
+    /// Set at open before WAL replay and updated whenever the shard adopts a higher level so
+    /// open-time replay, rebuilds, erasure rebuilds, and snapshot install match live apply limits.
+    shard_apply_level: std::sync::atomic::AtomicU32,
 }
 
 /// A rollup view in the filling state, from [`IncrementalRollupEngine::begin_backfill`] or
@@ -3320,7 +3389,27 @@ impl IncrementalRollupEngine {
             agg_page_writes: Mutex::new(Vec::new()),
             track_saved_hash: std::sync::atomic::AtomicBool::new(false),
             last_saved_hash: Mutex::new(None),
+            shard_apply_level: std::sync::atomic::AtomicU32::new(u32::MAX),
         }
+    }
+
+    /// Record the owning Multi-Raft shard's persisted apply level (`None` for standalone).
+    pub(crate) fn set_shard_apply_level(&self, level: Option<u32>) {
+        self.shard_apply_level
+            .store(level.unwrap_or(u32::MAX), Ordering::Release);
+    }
+
+    /// Return the owning Multi-Raft shard's persisted apply level, or `None` for standalone.
+    #[inline]
+    pub(crate) fn shard_apply_level(&self) -> Option<u32> {
+        let v = self.shard_apply_level.load(Ordering::Acquire);
+        (v != u32::MAX).then_some(v)
+    }
+
+    /// Resolve the active rollup memory-budget mode for this engine.
+    #[inline]
+    pub(crate) fn budget_mode(&self) -> RollupBudgetMode {
+        RollupBudgetMode::resolve(self.shard_apply_level())
     }
 
     /// Make every later save hash the snapshot file it writes, for
@@ -3439,7 +3528,7 @@ impl IncrementalRollupEngine {
     /// is held for this batch only, so live ingest and saves keep running during the fill.
     #[cfg(test)]
     pub(crate) fn backfill_batch(&self, fill: &RollupBackfill, batch: &[Span]) -> Result<()> {
-        self.backfill_batch_with_budget(fill, batch, RollupBudgetMode::for_current_thread())
+        self.backfill_batch_with_budget(fill, batch, self.budget_mode())
     }
 
     pub(crate) fn backfill_batch_with_budget(
@@ -3638,6 +3727,22 @@ impl IncrementalRollupEngine {
     }
 
     /// Whether any view refuses reads until it is rebuilt.
+    #[cfg(test)]
+    pub(crate) fn mark_all_views_needing_rebuild(&self) -> Result<()> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for view in reg.views.values() {
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.needs_rebuild = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_views_needing_rebuild(&self) -> bool {
         self.registry.read().is_ok_and(|reg| {
             reg.views
@@ -3764,11 +3869,18 @@ impl IncrementalRollupEngine {
         let mut fresh = ViewRegistry::default();
         let mut scratch = Vec::with_capacity(64);
         let kr = self.record_key_ring();
+        let budget_mode = self.budget_mode();
         for (key, old) in &reg.views {
             let budget = fresh.tenant_budget(&key.0);
             let view = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
             fresh.views.insert(key.clone(), Arc::clone(&view));
-            fresh.by_tenant.entry(key.0.clone()).or_default().push(view);
+            let list = fresh.by_tenant.entry(key.0.clone()).or_default();
+            list.push(view);
+            let count = list.len();
+            fresh
+                .tenant_budget(&key.0)
+                .view_count
+                .store(count, Ordering::Release);
         }
         scan(&mut |batch| {
             for (key, view) in &fresh.views {
@@ -3783,12 +3895,7 @@ impl IncrementalRollupEngine {
                     if !span.is_lww_deleted()
                         && (key.0.is_empty() || key.0.as_str() == span.routing_tenant().as_ref())
                     {
-                        view.ingest_one_locked(
-                            &mut state,
-                            span,
-                            &mut scratch,
-                            RollupBudgetMode::for_current_thread(),
-                        );
+                        view.ingest_one_locked(&mut state, span, &mut scratch, budget_mode);
                     }
                 }
             }
@@ -3820,7 +3927,7 @@ impl IncrementalRollupEngine {
                 def.name, def.tenant_id
             )));
         }
-        if crate::cluster::apply_level::replicated_apply_below(
+        if !crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
         ) {
             if reg.views.len() >= MAX_SNAPSHOT_VIEWS {
@@ -3855,10 +3962,15 @@ impl IncrementalRollupEngine {
                 .backfilling = true;
         }
         reg.views.insert(key, Arc::clone(&compiled));
-        reg.by_tenant
-            .entry(tenant)
-            .or_default()
-            .push(Arc::clone(&compiled));
+        let count = {
+            let list = reg.by_tenant.entry(tenant.clone()).or_default();
+            list.push(Arc::clone(&compiled));
+            list.len()
+        };
+        compiled
+            .tenant_budget
+            .view_count
+            .store(count, Ordering::Release);
         Ok(compiled)
     }
 
@@ -3874,9 +3986,15 @@ impl IncrementalRollupEngine {
         let removed = removed_view.is_some();
         if let Some(view) = removed_view {
             view.clear_buckets_and_release_budget();
-            if let Some(list) = reg.by_tenant.get_mut(tenant_id) {
+            let remaining = if let Some(list) = reg.by_tenant.get_mut(tenant_id) {
                 list.retain(|v| v.def.name != view_name);
-            }
+                list.len()
+            } else {
+                0
+            };
+            view.tenant_budget
+                .view_count
+                .store(remaining, Ordering::Release);
         }
         Ok(removed)
     }
@@ -3978,7 +4096,7 @@ impl IncrementalRollupEngine {
         let kr = self.record_key_ring();
         for (view, sp_list) in matched {
             applied += sp_list.len();
-            self.note_spill_request(view.ingest_slice(&sp_list, kr.as_ref())?);
+            self.note_spill_request(view.ingest_slice_with_budget(&sp_list, kr.as_ref(), self.budget_mode())?);
         }
         Ok(applied)
     }
@@ -4006,7 +4124,7 @@ impl IncrementalRollupEngine {
         let span_refs: Vec<&Span> = spans.iter().collect();
         let kr = self.record_key_ring();
         for view in &global_views {
-            self.note_spill_request(view.ingest_slice(&span_refs, kr.as_ref())?);
+            self.note_spill_request(view.ingest_slice_with_budget(&span_refs, kr.as_ref(), self.budget_mode())?);
         }
         Ok(spans.len())
     }
@@ -5081,8 +5199,17 @@ impl IncrementalRollupEngine {
                 .map(|e| e.approx_bytes)
                 .sum();
             compiled
-                .tenant_group_bytes
-                .fetch_add(computed_active_bytes, Ordering::AcqRel);
+                .max_group_bytes
+                .fetch_max(computed_active_bytes, Ordering::AcqRel);
+            let tenant_total = compiled
+                .tenant_budget
+                .used_bytes
+                .fetch_add(computed_active_bytes, Ordering::AcqRel)
+                .saturating_add(computed_active_bytes);
+            compiled
+                .tenant_budget
+                .limit_bytes
+                .fetch_max(tenant_total, Ordering::AcqRel);
             {
                 let mut st = compiled
                     .state
@@ -5098,7 +5225,15 @@ impl IncrementalRollupEngine {
             let tenant = compiled.def.tenant_id.clone();
             loaded_views.push(Arc::clone(&compiled));
             registry.views.insert(key, Arc::clone(&compiled));
-            registry.by_tenant.entry(tenant).or_default().push(compiled);
+            let count = {
+                let list = registry.by_tenant.entry(tenant).or_default();
+                list.push(Arc::clone(&compiled));
+                list.len()
+            };
+            compiled
+                .tenant_budget
+                .view_count
+                .store(count, Ordering::Release);
         }
 
         // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state (`TRA-282`).
@@ -7395,11 +7530,15 @@ mod rollup_quota_and_budget_tests {
                     .active_groups
             })
             .sum();
-        // With 3 views of 256 MiB each, the 512 MiB per-tenant budget must hold total groups well
-        // below 3 * ~1,000 (~3,000).
+        // With 3 views of 256 MiB each, each additional view is bounded by its fair share
+        // (512 MiB / 3 ~= 171 MiB -> < 750 groups), holding total groups well below 3 * ~1,000.
+        let st1 = eng.view_stats("v_heavy_1", "tenant_heavy").unwrap();
+        let st2 = eng.view_stats("v_heavy_2", "tenant_heavy").unwrap();
         assert!(
-            total_heavy_groups < 2_200,
-            "per-tenant byte budget must cap aggregate group memory across views (total_heavy_groups={total_heavy_groups})"
+            st1.active_groups < 750 && st2.active_groups < 750 && total_heavy_groups < 2_500,
+            "per-tenant byte budget must cap heavy views at fair share (st1={}, st2={}, total={total_heavy_groups})",
+            st1.active_groups,
+            st2.active_groups
         );
 
         // Separate tenant must not be affected by tenant_heavy hitting its byte budget.
@@ -7773,7 +7912,8 @@ mod rollup_quota_and_budget_tests {
                 .views
                 .get(&("tenant_iso_ctr".to_string(), "v_bg".to_string()))
                 .unwrap();
-            v_bg.tenant_group_bytes
+            v_bg.tenant_budget
+                .used_bytes
                 .store(MAX_GROUP_BYTES_PER_TENANT - 1024, Ordering::Release);
         }
 
@@ -7956,5 +8096,127 @@ mod rollup_quota_and_budget_tests {
             st_l3.active_groups,
             st_l3.cardinality_overflow_drops
         );
+    }
+    #[test]
+    fn clear_evicted_seen_payloads_preserves_cost_provenance_for_all_none_contribs_across_reload() {
+        use crate::model::span::CostProvenance;
+
+        const SEC: u64 = 1_000_000_000;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_evict_none_prov_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("rollups.bin");
+
+        let def = RollupViewDef {
+            name: "v_hll_none_prov".into(),
+            tenant_id: "t_none_prov".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: (0..8).map(|i| format!("attributes.k{i}")).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.0,
+            }],
+            metrics: vec![RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: "uniq_users".into(),
+            }],
+            max_groups_per_view: 2,
+            created_ns: 1,
+        };
+
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(def).unwrap();
+
+        let target_tid = TraceId::new_random();
+        let target_sid = SpanId::new_random();
+        let mut target = mk_span_with_attrs(
+            "t_none_prov",
+            1,
+            (0..8)
+                .map(|k| (format!("k{k}"), format!("none_prov_{k}_{}", "q".repeat(3800))))
+                .collect(),
+        );
+        target.trace_id = target_tid;
+        target.span_id = target_sid;
+        target.start_ns = SEC;
+        target.end_ns = SEC + 10;
+        target.attributes.insert("_version".into(), JsonValue::Int(3));
+        target.cost_usd = 0.05;
+        target.cost_provenance = CostProvenance::AutoEstimated;
+        target.user_id = String::new();
+        let lk_target = encode_rollup_lww_key(&target);
+
+        eng.ingest_batch(&[target]).unwrap();
+
+        for b in 2u64..=45 {
+            let mut sp = mk_span_with_attrs(
+                "t_none_prov",
+                100 + b,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("evict_{b}_{k}_{}", "r".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = b * SEC;
+            sp.end_ns = b * SEC + 10;
+            sp.cost_usd = 0.05;
+            sp.user_id = String::new();
+            eng.ingest_batch(&[sp]).unwrap();
+        }
+
+        {
+            let v = eng
+                .registry
+                .read()
+                .unwrap()
+                .views
+                .get(&("t_none_prov".into(), "v_hll_none_prov".into()))
+                .cloned()
+                .unwrap();
+            let st = v.state.read().unwrap();
+            let rec = st.seen.get(&lk_target).expect("evicted target seen record");
+            assert!(rec.group_key.is_empty(), "evicted group_key must be cleared");
+            assert_eq!(rec.contribs.len(), 1);
+            assert!(
+                rec.contribs[0].is_some(),
+                "cleared contributing record must carry a Some marker so encode_body writes cost_provenance"
+            );
+            assert_eq!(rec.cost_provenance, CostProvenance::AutoEstimated);
+        }
+
+        eng.save_snapshot(&snap, None).unwrap();
+        let reloaded = IncrementalRollupEngine::load_snapshot(&snap, None).unwrap();
+        {
+            let v = reloaded
+                .registry
+                .read()
+                .unwrap()
+                .views
+                .get(&("t_none_prov".into(), "v_hll_none_prov".into()))
+                .cloned()
+                .unwrap();
+            let st = v.state.read().unwrap();
+            let rec = st
+                .seen
+                .get(&lk_target)
+                .cloned()
+                .or_else(|| {
+                    st.seen
+                        .lookup([lk_target.clone()])
+                        .read::<RollupSeenRecord>(None)
+                        .unwrap()
+                        .remove(&lk_target)
+                })
+                .expect("reloaded evicted target seen record");
+            assert_eq!(
+                rec.cost_provenance,
+                CostProvenance::AutoEstimated,
+                "cost_provenance must survive snapshot save+reload even for all-None metric contribs"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
