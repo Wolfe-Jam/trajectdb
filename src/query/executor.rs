@@ -14709,6 +14709,7 @@ fn execute_statement_inner_body(
         }
         Statement::PurgeTrace { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
+            let mut overlay_branch_scope: Option<crate::engine::BranchTenantScope> = None;
             if !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             ) && let Some(rn) = active_role
@@ -14744,11 +14745,42 @@ fn execute_statement_inner_body(
                     });
                 }
                 let spans = db.get_trace_spans(&tid)?;
-                if spans.is_empty()
-                    || !spans
-                        .iter()
-                        .all(|sp| span_satisfies_rls_row(sp, &span_policies))
-                {
+                let authorized =
+                    if crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active() {
+                        !spans.is_empty()
+                            && spans
+                                .iter()
+                                .all(|sp| span_satisfies_rls_row(sp, &span_policies))
+                    } else {
+                        let overlay_matches = db.trace_overlay_matches(&tid)?;
+                        let branch_scope = match resolve_branch_tenant_scope_full(db, None, Some(rn))
+                        {
+                            Ok(s) => s,
+                            Err(DbError::PermissionDenied(_)) => None,
+                            Err(e) => return Err(e),
+                        };
+                        let has_any = !spans.is_empty() || !overlay_matches.is_empty();
+                        let main_ok = spans
+                            .iter()
+                            .all(|sp| span_satisfies_rls_row(sp, &span_policies));
+                        let overlays_ok = overlay_matches.iter().all(|m| {
+                            let tenant_ok = match branch_scope.as_ref() {
+                                Some(scope) => scope.matches_tenant(&m.tenant_id),
+                                None => !m.spans.is_empty(),
+                            };
+                            tenant_ok
+                                && m.spans
+                                    .iter()
+                                    .all(|sp| span_satisfies_rls_row(sp, &span_policies))
+                        });
+                        if has_any && main_ok && overlays_ok {
+                            overlay_branch_scope = branch_scope;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                if !authorized {
                     let mut noop = BTreeMap::new();
                     noop.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
                     noop.insert("spans_purged".into(), JsonValue::Int(0));
@@ -14775,7 +14807,11 @@ fn execute_statement_inner_body(
                     });
                 }
             }
-            let res = db.purge_trace_with_ctx(&tid, Some(qctx))?;
+            let res = db.purge_trace_with_ctx_and_branch_scope(
+                &tid,
+                Some(qctx),
+                overlay_branch_scope.as_ref(),
+            )?;
             Ok(QueryResult {
                 columns: vec![
                     "trace_id".into(),

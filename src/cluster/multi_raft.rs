@@ -12993,91 +12993,14 @@ impl ShardRaftGroup {
                         "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership".into(),
                     ));
                 }
-                let tid_hex = tid.to_hex();
-                for (col, expected) in &preds {
-                    if col == "trace_id" && !tid_hex.eq_ignore_ascii_case(expected) {
-                        return Err(DbError::PermissionDenied(format!(
-                            "cross-tenant write to 'spans' rejected: trace_id '{tid_hex}' violates policy 'trace_id={expected}'"
-                        )));
-                    }
-                }
-                let spans = self.db.get_trace_spans(&tid)?;
-                let attr_eq = |attrs: &BTreeMap<String, JsonValue>, key: &str, expected: &str| {
-                    attrs.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case(key)
-                            && match v {
-                                JsonValue::String(s) => s.trim() == expected,
-                                JsonValue::Int(i) => i.to_string() == expected,
-                                _ => false,
-                            }
-                    })
-                };
-                if !spans.is_empty()
-                    && !spans.iter().all(|sp| {
-                        preds.iter().all(|(col, expected)| match col.as_str() {
-                            "project_id" => {
-                                attr_eq(&sp.attributes, "project_id", expected)
-                                    || attr_eq(&sp.attributes, "project.id", expected)
-                                    || attr_eq(&sp.attributes, "fi.project_id", expected)
-                            }
-                            "user_id" => {
-                                sp.user_id == *expected
-                                    || attr_eq(&sp.attributes, "user_id", expected)
-                            }
-                            "agent_name" => {
-                                sp.agent_name == *expected
-                                    || attr_eq(&sp.attributes, "agent_name", expected)
-                            }
-                            "session_id" | "trace_session_id" => {
-                                sp.session_id == *expected
-                                    || attr_eq(&sp.attributes, "session_id", expected)
-                                    || attr_eq(&sp.attributes, "trace_session_id", expected)
-                            }
-                            "conversation_id" => {
-                                sp.conversation_id == *expected
-                                    || attr_eq(&sp.attributes, "conversation_id", expected)
-                            }
-                            "experiment_id" => {
-                                sp.experiment_id == *expected
-                                    || attr_eq(&sp.attributes, "experiment_id", expected)
-                            }
-                            "dataset_item_id" => {
-                                sp.dataset_item_id == *expected
-                                    || attr_eq(&sp.attributes, "dataset_item_id", expected)
-                            }
-                            "generation_id" => {
-                                sp.generation_id == *expected
-                                    || attr_eq(&sp.attributes, "generation_id", expected)
-                            }
-                            "rollout_group_id" => {
-                                sp.rollout_group_id == *expected
-                                    || attr_eq(&sp.attributes, "rollout_group_id", expected)
-                            }
-                            "embodiment_id" => {
-                                sp.embodiment_id == *expected
-                                    || attr_eq(&sp.attributes, "embodiment_id", expected)
-                            }
-                            "model" => {
-                                sp.model == *expected || attr_eq(&sp.attributes, "model", expected)
-                            }
-                            "provider" => {
-                                sp.provider == *expected
-                                    || attr_eq(&sp.attributes, "provider", expected)
-                            }
-                            "name" => {
-                                sp.name == *expected || attr_eq(&sp.attributes, "name", expected)
-                            }
-                            "trace_id" => {
-                                sp.trace_id.to_hex().eq_ignore_ascii_case(expected)
-                                    || sp.display_trace_id().eq_ignore_ascii_case(expected)
-                            }
-                            other => attr_eq(&sp.attributes, other, expected),
-                        })
-                    })
-                {
-                    return Err(DbError::PermissionDenied(format!(
-                        "cross-tenant write to 'spans' rejected: trace '{tid_hex}' belongs to another tenant"
-                    )));
+                if let Err((status, msg)) = crate::server::routes::validate_trace_purge_ownership(
+                    &self.db, principal, tid, &preds,
+                ) {
+                    return Err(match status {
+                        403 => DbError::PermissionDenied(msg),
+                        503 => DbError::ResourceExhausted(msg),
+                        _ => DbError::Storage(format!("HTTP {status}: {msg}")),
+                    });
                 }
             }
             return Ok(());
