@@ -386,8 +386,36 @@ impl TraceTree {
         &self,
         qctx: &crate::query::executor::QueryExecutionContext,
     ) -> crate::error::Result<JsonValue> {
+        const MAX_JSON_VALUE_NESTING_DEPTH: u32 = 256;
         qctx.check()?;
         let mut m = self.summary_json_fields();
+        if self.max_depth > MAX_JSON_VALUE_NESTING_DEPTH {
+            // Very deep parent chains would build a `JsonValue` tree whose recursive `Drop`
+            // overflows default worker stacks across HTTP, PGwire, and MCP. Emit a flat
+            // depth-1 node array with explicit `parent_span_id` links so all span metadata is
+            // preserved with O(1) `JsonValue` nesting depth.
+            let mut flat_nodes = Vec::with_capacity(self.span_count);
+            for root in &self.roots {
+                let mut stack: Vec<&TreeNode> = vec![root];
+                let mut visited = 0usize;
+                while let Some(node) = stack.pop() {
+                    visited += 1;
+                    if visited.is_multiple_of(256) {
+                        qctx.check()?;
+                    }
+                    let mut nm = node_json_fields(node);
+                    nm.insert("children".into(), JsonValue::Array(Vec::new()));
+                    qctx.reserve_memory(512 + node.materialized_path.len())?;
+                    flat_nodes.push(JsonValue::Object(nm));
+                    for child in node.children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
+            m.insert("flat_nodes".into(), JsonValue::Bool(true));
+            m.insert("roots".into(), JsonValue::Array(flat_nodes));
+            return Ok(JsonValue::Object(m));
+        }
         let mut roots = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
             roots.push(node_to_json_with_ctx(root, qctx)?);
