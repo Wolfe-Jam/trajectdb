@@ -733,6 +733,12 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
+/// First level at which Multi-Raft apply skips `Float64` `NaN` values consistently across
+/// `MIN`/`MAX`/`argMin`/`argMax` (including `*If`, `*State`, `*Merge`, window, spill, and
+/// distributed coordinator accumulators), matching direct queries. Below this level (levels 1
+/// and 2), replicated apply keeps the v1.13.2 `NaN` propagation semantics.
+pub const LEVEL_MINMAX_SKIP_NAN: u32 = 3;
+
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
 
@@ -777,6 +783,7 @@ std::thread_local! {
     static WORKER_LEGACY_SELECT_ALIAS_PRED_PUSHDOWN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_TUPLE_ELEMENT_OBJECT: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_MINMAX_SKIP_NAN: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -868,6 +875,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_select_alias_pred_pushdown: bool,
     legacy_expr_to_sql_like_regex: bool,
     legacy_tuple_element_object: bool,
+    legacy_minmax_skip_nan: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -897,6 +905,7 @@ impl ApplyContextSnapshot {
             || self.legacy_select_alias_pred_pushdown
             || self.legacy_expr_to_sql_like_regex
             || self.legacy_tuple_element_object
+            || self.legacy_minmax_skip_nan
     }
 }
 
@@ -1131,6 +1140,15 @@ pub(crate) fn legacy_tuple_element_object_active() -> bool {
         || WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(Cell::get)
 }
 
+/// Returns `true` when `MIN`/`MAX`/`argMin`/`argMax` accumulators must keep v1.13.2 (level 1/2)
+/// `NaN` propagation behavior on this thread or on a scoped worker executing on its behalf.
+/// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
+#[inline]
+pub(crate) fn legacy_minmax_skip_nan_active() -> bool {
+    !apply_semantics_at_least(LEVEL_MINMAX_SKIP_NAN)
+        || WORKER_LEGACY_MINMAX_SKIP_NAN.with(Cell::get)
+}
+
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
 /// `legacy`, restoring the previous value afterwards (also on unwind).
 pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
@@ -1176,6 +1194,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_select_alias_pred_pushdown: legacy_select_alias_pred_pushdown_active(),
         legacy_expr_to_sql_like_regex: legacy_expr_to_sql_like_regex_active(),
         legacy_tuple_element_object: legacy_tuple_element_object_active(),
+        legacy_minmax_skip_nan: legacy_minmax_skip_nan_active(),
     }
 }
 
@@ -1207,6 +1226,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_select_alias_pred_pushdown: bool,
         prev_expr_to_sql_like_regex: bool,
         prev_tuple_elem_obj: bool,
+        prev_minmax_skip_nan: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1239,6 +1259,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
                 .with(|c| c.set(self.prev_select_alias_pred_pushdown));
             WORKER_LEGACY_EXPR_TO_SQL_LIKE_REGEX.with(|c| c.set(self.prev_expr_to_sql_like_regex));
             WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(|c| c.set(self.prev_tuple_elem_obj));
+            WORKER_LEGACY_MINMAX_SKIP_NAN.with(|c| c.set(self.prev_minmax_skip_nan));
         }
     }
     let _restore = Restore {
@@ -1287,6 +1308,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_expr_to_sql_like_regex)),
         prev_tuple_elem_obj: WORKER_LEGACY_TUPLE_ELEMENT_OBJECT
             .with(|c| c.replace(ctx.legacy_tuple_element_object)),
+        prev_minmax_skip_nan: WORKER_LEGACY_MINMAX_SKIP_NAN
+            .with(|c| c.replace(ctx.legacy_minmax_skip_nan)),
     };
     f()
 }
@@ -2522,7 +2545,13 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         assert_eq!(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT, 3);
+        assert_eq!(LEVEL_MINMAX_SKIP_NAN, 3);
         assert!(!legacy_tuple_element_object_active());
+        assert!(!legacy_minmax_skip_nan_active());
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_minmax_skip_nan_active());
+        }
 
         let pool = crate::query::morsel::ScopedWorkerPool::new(2);
         let caller_tid = std::thread::current().id();
@@ -2541,7 +2570,9 @@ mod tests {
                 }
             });
             let worker_saw_l2 = std::thread::spawn(move || {
-                with_worker_apply_context(worker_ctx, legacy_tuple_element_object_active)
+                with_worker_apply_context(worker_ctx, || {
+                    legacy_tuple_element_object_active() && legacy_minmax_skip_nan_active()
+                })
             })
             .join()
             .unwrap();
@@ -2569,7 +2600,9 @@ mod tests {
                 }
             });
             let worker_saw_l3 = std::thread::spawn(move || {
-                with_worker_apply_context(worker_ctx, legacy_tuple_element_object_active)
+                with_worker_apply_context(worker_ctx, || {
+                    legacy_tuple_element_object_active() || legacy_minmax_skip_nan_active()
+                })
             })
             .join()
             .unwrap();

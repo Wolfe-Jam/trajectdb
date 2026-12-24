@@ -63951,6 +63951,13 @@ fn eval_regexp_replace_checked(
     }
 }
 
+#[inline]
+fn agg_minmax_skip_val(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Null)
+        || (matches!(v, JsonValue::Float(f) if f.is_nan())
+            && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
+}
+
 pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
@@ -68898,7 +68905,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Min(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if matches!(v, JsonValue::Null) {
+                    let opt = if agg_minmax_skip_val(&v) {
                         None
                     } else {
                         Some(v)
@@ -68913,7 +68920,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Max(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if matches!(v, JsonValue::Null) {
+                    let opt = if agg_minmax_skip_val(&v) {
                         None
                     } else {
                         Some(v)
@@ -70137,7 +70144,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70163,7 +70170,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70194,7 +70201,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70224,7 +70231,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -70772,7 +70779,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if matches!(k, JsonValue::Null) {
+                    if agg_minmax_skip_val(&k) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -71054,7 +71061,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -71074,7 +71081,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -71138,14 +71145,14 @@ fn eval_agg_expr(
                         "MINFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
                         "MAXFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
@@ -71495,7 +71502,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if matches!(k, JsonValue::Null) {
+                    if agg_minmax_skip_val(&k) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -71638,7 +71645,7 @@ fn eval_agg_expr(
                             continue;
                         }
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let take = best.as_ref().is_none_or(|b| {
@@ -71760,7 +71767,7 @@ fn eval_agg_expr(
                             for v in cell_vals {
                                 if let JsonValue::Object(m) = v {
                                     let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                    if matches!(k, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&k) {
                                         continue;
                                     }
                                     let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -71902,7 +71909,7 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -71917,7 +71924,7 @@ fn eval_agg_expr(
                     | "ARGMAXIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -72093,7 +72100,7 @@ fn eval_agg_expr(
                                 for v in cell_vals {
                                     if let JsonValue::Object(m) = v {
                                         let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                        if matches!(k, JsonValue::Null) {
+                                        if agg_minmax_skip_val(&k) {
                                             continue;
                                         }
                                         let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -72275,14 +72282,14 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .filter(|v| !agg_minmax_skip_val(v))
                         .min_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
                     | "ARGMAXIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .filter(|v| !agg_minmax_skip_val(v))
                         .max_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     _ => Ok(group
@@ -95948,25 +95955,29 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false))
+                        && !(skip_nan && v.is_nan())
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false, skip_nan))
                     {
                         *cur = Some(v);
                     }
                 }
                 (Self::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true))
+                        && !(skip_nan && v.is_nan())
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true, skip_nan))
                     {
                         *cur = Some(v);
                     }
@@ -96107,12 +96118,18 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
-                    if a.is_none_or(|c| f64_replaces_extremum(b, c, false)) {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                    if !(skip_nan && b.is_nan())
+                        && a.is_none_or(|c| f64_replaces_extremum(b, c, false, skip_nan))
+                    {
                         *a = Some(b);
                     }
                 }
                 (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
-                    if a.is_none_or(|c| f64_replaces_extremum(b, c, true)) {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                    if !(skip_nan && b.is_nan())
+                        && a.is_none_or(|c| f64_replaces_extremum(b, c, true, skip_nan))
+                    {
                         *a = Some(b);
                     }
                 }
@@ -102577,7 +102594,7 @@ fn update_json_extremum(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if matches!(cand, JsonValue::Null) {
+    if agg_minmax_skip_val(&cand) {
         return Ok(());
     }
     if matches!(
@@ -102587,7 +102604,7 @@ fn update_json_extremum(
                 || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
     ) {
         let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
-        if matches!(cand, JsonValue::Null) {
+        if agg_minmax_skip_val(&cand) {
             return Ok(());
         }
     }
@@ -102644,7 +102661,15 @@ fn update_i64_extremum(
 }
 
 #[inline(always)]
-fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool) -> bool {
+fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool, skip_nan: bool) -> bool {
+    if skip_nan {
+        if cand.is_nan() {
+            return false;
+        }
+        if cur_val.is_nan() {
+            return true;
+        }
+    }
     let ord = match (cand.is_nan(), cur_val.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -102665,9 +102690,13 @@ fn update_f64_extremum(
     is_max: bool,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
+    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+    if skip_nan && cand.is_nan() {
+        return Ok(());
+    }
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Float(cur_f) = cur {
-            if f64_replaces_extremum(cand, *cur_f, is_max) {
+            if f64_replaces_extremum(cand, *cur_f, is_max, skip_nan) {
                 *cur_f = cand;
             }
         } else {
@@ -102691,7 +102720,7 @@ fn update_f64_extremum(
 
 #[inline]
 fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
-    if matches!(*src, JsonValue::Null) {
+    if agg_minmax_skip_val(&src) {
         return;
     }
     if let Some(cur) = dst.as_deref() {
@@ -107170,11 +107199,15 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match (&col.repr, &mask_opt) {
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         if row_ids.last().is_none_or(|&r| (r as usize) < n) {
                                             for &v in vals {
+                                                if skip_nan && v.is_nan() {
+                                                    continue;
+                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -107184,8 +107217,11 @@ fn try_vectorized_span_aggregation(
                                                 if (rid as usize) >= n {
                                                     break;
                                                 }
+                                                if skip_nan && v.is_nan() {
+                                                    continue;
+                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -107196,6 +107232,7 @@ fn try_vectorized_span_aggregation(
                                         }
                                     }
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
                                             let i = rid as usize;
@@ -107203,8 +107240,9 @@ fn try_vectorized_span_aggregation(
                                                 break;
                                             }
                                             if (mask[i >> 6] & (1u64 << (i & 63))) != 0
+                                                && !(skip_nan && v.is_nan())
                                                 && best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 })
                                             {
                                                 best = Some(v);
@@ -107948,6 +107986,7 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         match &mask_opt {
@@ -107957,12 +107996,16 @@ fn try_vectorized_span_aggregation(
                                                     if i >= n {
                                                         break;
                                                     }
+                                                    if skip_nan && v.is_nan() {
+                                                        continue;
+                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
+                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -107979,12 +108022,16 @@ fn try_vectorized_span_aggregation(
                                                     if (mask[i >> 6] & (1u64 << (i & 63))) == 0 {
                                                         continue;
                                                     }
+                                                    if skip_nan && v.is_nan() {
+                                                        continue;
+                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
+                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -108549,6 +108596,7 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         let mut run_idx = 0usize;
@@ -108563,6 +108611,9 @@ fn try_vectorized_span_aggregation(
                                             {
                                                 continue;
                                             }
+                                            if skip_nan && v.is_nan() {
+                                                continue;
+                                            }
                                             while run_idx < num_runs
                                                 && (run_ends[run_idx] as usize) <= i
                                             {
@@ -108573,7 +108624,7 @@ fn try_vectorized_span_aggregation(
                                             }
                                             let gid = run_ids[run_idx] as usize;
                                             if seen[gid] == 0
-                                                || f64_replaces_extremum(v, vals[gid], is_max)
+                                                || f64_replaces_extremum(v, vals[gid], is_max, skip_nan)
                                             {
                                                 vals[gid] = v;
                                                 seen[gid] = 1;
@@ -123800,7 +123851,7 @@ fn compute_window_columns(
                 if need_float_sum {
                     pref_float_sum[i + 1] = pref_float_sum[i] + v.as_f64().unwrap_or(0.0);
                 }
-                if is_nn {
+                if !agg_minmax_skip_val(v) {
                     cur_min = Some(match cur_min {
                         Some(m) if compare_json_total(&m, v) != Ordering::Greater => m,
                         _ => v.clone(),
@@ -123814,7 +123865,7 @@ fn compute_window_columns(
                 pref_max.push(cur_max.clone());
                 if need_argmin {
                     if let Some(k) = part_keys.get(i)
-                        && !matches!(k, JsonValue::Null)
+                        && !agg_minmax_skip_val(k)
                         && cur_argmin_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
                     {
@@ -123825,7 +123876,7 @@ fn compute_window_columns(
                 }
                 if need_argmax {
                     if let Some(k) = part_keys.get(i)
-                        && !matches!(k, JsonValue::Null)
+                        && !agg_minmax_skip_val(k)
                         && cur_argmax_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Greater)
                     {
@@ -124279,7 +124330,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Less
                                     })
@@ -124300,7 +124351,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Greater
                                     })
@@ -124322,7 +124373,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if matches!(k, JsonValue::Null) {
+                                if agg_minmax_skip_val(k) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
@@ -124345,7 +124396,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if matches!(k, JsonValue::Null) {
+                                if agg_minmax_skip_val(k) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| {
