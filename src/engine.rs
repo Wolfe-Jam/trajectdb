@@ -7301,11 +7301,12 @@ impl TrajectDb {
                     let rec = UserTableWalRecord::decode_bin(&entry.payload)?;
                     max_seen_user_tx_id = max_seen_user_tx_id.max(rec.tx_id);
                     if rec.tx_id == 0 {
-                        eval_lsm.apply_user_table_delta(
+                        eval_lsm.apply_user_table_delta_with_raft(
                             &rec.op,
                             rec.updated_ns,
                             entry.lsn,
                             true,
+                            rec.raft_step,
                         )?;
                         if let Some(origin_lsn) = rec.origin_lsn {
                             last_replicated_user_delta_lsn =
@@ -7316,11 +7317,12 @@ impl TrajectDb {
                             UserTableDeltaOp::CommitTx => {
                                 if let Some(ops) = pending_user_tx_deltas.remove(&rec.tx_id) {
                                     for (op_lsn, op_rec) in ops {
-                                        eval_lsm.apply_user_table_delta(
+                                        eval_lsm.apply_user_table_delta_with_raft(
                                             &op_rec.op,
                                             op_rec.updated_ns,
                                             op_lsn,
                                             true,
+                                            op_rec.raft_step,
                                         )?;
                                     }
                                 }
@@ -19943,6 +19945,15 @@ impl TrajectDb {
         db.eval_lsm.all_voice_sessions()
     }
 
+    /// O(1) indexed lookup of voice sessions matching `session_id` without scanning all sessions.
+    pub fn get_voice_sessions_by_id(&self, session_id: &str) -> Result<Vec<VoiceSession>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.get_voice_sessions_by_id(session_id)
+    }
+
     /// Ingest a Voice AI turn with automatic latency waterfall derivation, PII redaction,
     /// BM25 + SQ8 HNSW indexing (using supplied audio/text embeddings when provided), and CDC triggers.
     pub fn put_voice_turn(&self, mut turn: VoiceTurn) -> Result<VoiceTurn> {
@@ -25672,8 +25683,7 @@ impl TrajectDb {
             .active_txs
             .get_mut(session_id)
             .ok_or_else(|| DbError::InvalidArgument("no active transaction for SAVEPOINT".into()))?;
-        tx.savepoint(name);
-        Ok(())
+        tx.savepoint(name)
     }
 
     pub fn release_savepoint(&self, name: &str) -> Result<()> {
@@ -26433,44 +26443,84 @@ impl TrajectDb {
             }
 
             if !finalized.is_empty() {
-                let mut table_vers: HashMap<String, u64> = HashMap::new();
-                let mut ops_with_vers: Vec<(UserTableDeltaOp, u64)> =
-                    Vec::with_capacity(finalized.len());
-                let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(finalized.len() + 1);
-                let mut max_ver = now_unix_nanos();
-                for op in finalized {
-                    let ver = if let Some(tname) = op.table_name() {
-                        let base = if let Some(&prev) = table_vers.get(tname) {
-                            now_unix_nanos().max(prev.saturating_add(1))
+                let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+                if let Some(step) = raft_step {
+                    let mut already_applied_tables: HashSet<String> = HashSet::new();
+                    for op in &finalized {
+                        if let Some(tname) = op.table_name() {
+                            let low = tname.to_ascii_lowercase();
+                            if !already_applied_tables.contains(&low)
+                                && let Some(live) = db.eval_lsm.ensure_user_table_cached(&low)?
+                                && live.table.raft_step_already_applied(step)
+                            {
+                                already_applied_tables.insert(low);
+                            }
+                        }
+                    }
+                    if !already_applied_tables.is_empty() {
+                        finalized.retain(|op| {
+                            op.table_name().is_none_or(|t| {
+                                !already_applied_tables.contains(&t.to_ascii_lowercase())
+                            })
+                        });
+                    }
+                }
+                if !finalized.is_empty() {
+                    let mut last_idx_by_table: HashMap<String, usize> = HashMap::new();
+                    for (i, op) in finalized.iter().enumerate() {
+                        if let Some(tname) = op.table_name() {
+                            last_idx_by_table.insert(tname.to_ascii_lowercase(), i);
+                        }
+                    }
+                    let mut table_vers: HashMap<String, u64> = HashMap::new();
+                    let mut ops_with_vers = Vec::with_capacity(finalized.len());
+                    let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(finalized.len() + 1);
+                    let mut max_ver = now_unix_nanos();
+                    for (i, op) in finalized.into_iter().enumerate() {
+                        let op_raft_step = op.table_name().and_then(|tname| {
+                            let low = tname.to_ascii_lowercase();
+                            (last_idx_by_table.get(&low) == Some(&i))
+                                .then_some(raft_step)
+                                .flatten()
+                        });
+                        let ver = if let Some(tname) = op.table_name() {
+                            let base = if let Some(&prev) = table_vers.get(tname) {
+                                now_unix_nanos().max(prev.saturating_add(1))
+                            } else {
+                                db.eval_lsm.next_user_table_version(tname)?
+                            };
+                            table_vers.insert(tname.to_string(), base);
+                            base
                         } else {
-                            db.eval_lsm.next_user_table_version(tname)?
+                            now_unix_nanos().max(max_ver.saturating_add(1))
                         };
-                        table_vers.insert(tname.to_string(), base);
-                        base
-                    } else {
-                        now_unix_nanos().max(max_ver.saturating_add(1))
-                    };
-                    max_ver = max_ver.max(ver);
-                    payloads.push(UserTableWalRecord::new(tx.tx_id, ver, op.clone()).encode_bin());
-                    ops_with_vers.push((op, ver));
+                        max_ver = max_ver.max(ver);
+                        payloads.push(
+                            UserTableWalRecord::new(tx.tx_id, ver, op.clone())
+                                .with_raft_step(op_raft_step)
+                                .encode_bin(),
+                        );
+                        ops_with_vers.push((op, ver, op_raft_step));
+                    }
+                    let commit_ver = now_unix_nanos().max(max_ver.saturating_add(1));
+                    payloads.push(
+                        UserTableWalRecord::new(tx.tx_id, commit_ver, UserTableDeltaOp::CommitTx)
+                            .encode_bin(),
+                    );
+                    let (min_lsn, _max_lsn) =
+                        db.wal.append_batch(WalRecordType::UserTableDelta, &payloads)?;
+                    db.wal.sync()?;
+                    for (idx, (op, ver, op_raft_step)) in ops_with_vers.into_iter().enumerate() {
+                        db.eval_lsm.apply_user_table_delta_with_raft(
+                            &op,
+                            ver,
+                            min_lsn + idx as u64,
+                            false,
+                            op_raft_step,
+                        )?;
+                    }
+                    committed = touched_tables.len();
                 }
-                let commit_ver = now_unix_nanos().max(max_ver.saturating_add(1));
-                payloads.push(
-                    UserTableWalRecord::new(tx.tx_id, commit_ver, UserTableDeltaOp::CommitTx)
-                        .encode_bin(),
-                );
-                let (min_lsn, _max_lsn) =
-                    db.wal.append_batch(WalRecordType::UserTableDelta, &payloads)?;
-                db.wal.sync()?;
-                for (idx, (op, ver)) in ops_with_vers.into_iter().enumerate() {
-                    db.eval_lsm.apply_user_table_delta(
-                        &op,
-                        ver,
-                        min_lsn + idx as u64,
-                        false,
-                    )?;
-                }
-                committed = touched_tables.len();
             }
         }
         if and_chain {
@@ -26543,23 +26593,30 @@ impl TrajectDb {
             }
             let tbl = UserTable::new(key.clone(), columns.clone());
             let created_ns = tbl.created_ns;
-            tx.overlays
-                .insert(key.clone(), StagedTableOverlay::new_created(tbl));
+            tx.insert_overlay(key.clone(), StagedTableOverlay::new_created(tbl));
             tx.deltas.push(TxDelta::CreateTable {
                 table: key,
                 columns,
                 created_ns,
             });
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+            if let Some(step) = raft_step
+                && let Some(live) = db.eval_lsm.ensure_user_table_cached(&key)?
+                && live.table.raft_step_already_applied(step)
+            {
+                return Ok(());
+            }
             let ver = db.eval_lsm.next_user_table_version(&key)?;
             let op = UserTableDeltaOp::CreateTable {
                 table: key,
                 columns,
                 created_ns: ver,
             };
-            let rec = UserTableWalRecord::new(0, ver, op.clone());
+            let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
             let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-            db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            db.eval_lsm
+                .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -26603,10 +26660,7 @@ impl TrajectDb {
             } else if committed_cols.is_none() {
                 return Err(DbError::NotFound(format!("table '{name}' not found")));
             }
-            let ov = tx
-                .overlays
-                .entry(key.clone())
-                .or_insert_with(StagedTableOverlay::new_for_existing);
+            let ov = tx.overlay_mut(&key);
             if ov.stage_alter_add_column(committed_cols.as_deref(), col.clone())? {
                 tx.deltas.push(TxDelta::AlterAddColumn {
                     table: key,
@@ -26614,11 +26668,17 @@ impl TrajectDb {
                 });
             }
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
             let needs_add = {
                 let live = db
                     .eval_lsm
                     .ensure_user_table_cached(&key)?
                     .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(());
+                }
                 !live.table.columns.iter().any(|c| c.name == col.name)
             };
             if needs_add {
@@ -26627,9 +26687,10 @@ impl TrajectDb {
                     table: key,
                     column: col,
                 };
-                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
                 let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+                db.eval_lsm
+                    .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
             }
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -26653,15 +26714,22 @@ impl TrajectDb {
                     "cannot execute write statement in a read-only transaction".into(),
                 ));
             }
-            tx.overlays
-                .insert(key.clone(), StagedTableOverlay::new_dropped());
+            tx.insert_overlay(key.clone(), StagedTableOverlay::new_dropped());
             tx.deltas.push(TxDelta::DropTable { table: key });
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+            if let Some(step) = raft_step
+                && let Some(live) = db.eval_lsm.ensure_user_table_cached(&key)?
+                && live.table.raft_step_already_applied(step)
+            {
+                return Ok(());
+            }
             let ver = db.eval_lsm.next_user_table_version(&key)?;
             let op = UserTableDeltaOp::DropTable { table: key };
-            let rec = UserTableWalRecord::new(0, ver, op.clone());
+            let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
             let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-            db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            db.eval_lsm
+                .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -26768,10 +26836,12 @@ impl TrajectDb {
                 return Err(DbError::NotFound(format!("table '{name}' not found")));
             }
             if !rows.is_empty() {
-                let ov = tx
-                    .overlays
-                    .entry(key.clone())
-                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                let added_bytes: usize = rows
+                    .iter()
+                    .map(crate::storage::relations::estimate_row_bytes)
+                    .fold(0usize, usize::saturating_add);
+                tx.reserve_staged_bytes(added_bytes)?;
+                let ov = tx.overlay_mut(&key);
                 let prepared = ov.stage_insert_cancellable(committed, name, rows, &mut check_cancel)?;
                 tx.deltas.push(TxDelta::InsertRows {
                     table: key,
@@ -26779,11 +26849,17 @@ impl TrajectDb {
                 });
             }
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
             let (prepared, next_rowid) = {
                 let live = db
                     .eval_lsm
                     .ensure_user_table_cached(&key)?
                     .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(0);
+                }
                 if rows.is_empty() {
                     (Vec::new(), live.table.next_rowid)
                 } else {
@@ -26798,9 +26874,10 @@ impl TrajectDb {
                     rows: prepared,
                     next_rowid,
                 };
-                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
                 let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+                db.eval_lsm
+                    .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
             }
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -26827,26 +26904,30 @@ impl TrajectDb {
                 .active_txs
                 .get_mut(session_id)
                 .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-            let ov = tx
-                .overlays
-                .entry(key.clone())
-                .or_insert_with(StagedTableOverlay::new_for_existing);
+            let ov = tx.overlay_mut(&key);
             ov.stage_truncate();
             tx.deltas.push(TxDelta::TruncateTable { table: key });
             n
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
             let n = {
                 let live = db
                     .eval_lsm
                     .ensure_user_table_cached(&key)?
                     .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(0);
+                }
                 live.table.rows.len()
             };
             let ver = db.eval_lsm.next_user_table_version(&key)?;
             let op = UserTableDeltaOp::TruncateTable { table: key };
-            let rec = UserTableWalRecord::new(0, ver, op.clone());
+            let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
             let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-            db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            db.eval_lsm
+                .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
             n
         };
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -26948,10 +27029,12 @@ impl TrajectDb {
                         },
                     )?;
                 }
-                let ov = tx
-                    .overlays
-                    .entry(key.clone())
-                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                let added_bytes: usize = updates
+                    .iter()
+                    .map(|u| crate::storage::relations::estimate_row_bytes(&u.row))
+                    .fold(0usize, usize::saturating_add);
+                tx.reserve_staged_bytes(added_bytes)?;
+                let ov = tx.overlay_mut(&key);
                 ov.stage_update(committed, &updates);
                 tx.deltas.push(TxDelta::UpdateRows {
                     table: key,
@@ -26960,11 +27043,17 @@ impl TrajectDb {
             }
             count
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
             let (updates, positions) = {
                 let live = db
                     .eval_lsm
                     .ensure_user_table_cached(&key)?
                     .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(0);
+                }
                 let state = prepare(&live.table.columns)?;
                 let mut updates: Vec<(i64, BTreeMap<String, JsonValue>)> = Vec::new();
                 let mut positions: Vec<usize> = Vec::new();
@@ -27017,9 +27106,10 @@ impl TrajectDb {
                     rows: updates,
                     positions,
                 };
-                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
                 let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+                db.eval_lsm
+                    .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
             }
             count
         };
@@ -27087,10 +27177,7 @@ impl TrajectDb {
                 let tx = active_txs
                     .get_mut(session_id)
                     .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-                let ov = tx
-                    .overlays
-                    .entry(key.clone())
-                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                let ov = tx.overlay_mut(&key);
                 ov.stage_delete(committed, &deletes);
                 tx.deltas.push(TxDelta::DeleteRows {
                     table: key,
@@ -27099,11 +27186,17 @@ impl TrajectDb {
             }
             count
         } else {
+            let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
             let (rowids, positions) = {
                 let live = db
                     .eval_lsm
                     .ensure_user_table_cached(&key)?
                     .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                if let Some(step) = raft_step
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(0);
+                }
                 let state = prepare(&live.table.columns)?;
                 let mut rowids: Vec<i64> = Vec::new();
                 let mut positions: Vec<usize> = Vec::new();
@@ -27129,9 +27222,10 @@ impl TrajectDb {
                     rowids,
                     positions,
                 };
-                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(raft_step);
                 let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+                db.eval_lsm
+                    .apply_user_table_delta_with_raft(&op, ver, lsn, false, raft_step)?;
             }
             count
         };
@@ -27274,30 +27368,42 @@ impl TrajectDb {
                 let tx = active_txs
                     .get_mut(session_id)
                     .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-                let ov = tx
-                    .overlays
-                    .entry(key.clone())
-                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                let mut added_bytes: usize = 0;
+                for op in &ops {
+                    if let UserTableDeltaOp::InsertRows { rows, .. } = op {
+                        for r in rows {
+                            added_bytes = added_bytes
+                                .saturating_add(crate::storage::relations::estimate_row_bytes(r));
+                        }
+                    }
+                }
+                for u in &tx_updates {
+                    added_bytes = added_bytes
+                        .saturating_add(crate::storage::relations::estimate_row_bytes(&u.row));
+                }
+                if added_bytes > 0 {
+                    tx.reserve_staged_bytes(added_bytes)?;
+                }
                 let mut tx_deletes_opt = Some(tx_deletes);
                 let mut tx_updates_opt = Some(tx_updates);
                 for op in ops {
                     match op {
                         UserTableDeltaOp::AlterAddColumn { table, column } => {
-                            let _ = ov.stage_alter_add_column(
+                            let _ = tx.overlay_mut(&key).stage_alter_add_column(
                                 committed.map(|c| c.table.columns.as_slice()),
                                 column.clone(),
                             )?;
                             tx.deltas.push(TxDelta::AlterAddColumn { table, column });
                         }
                         UserTableDeltaOp::TruncateTable { table } => {
-                            ov.stage_truncate();
+                            tx.overlay_mut(&key).stage_truncate();
                             tx.deltas.push(TxDelta::TruncateTable { table });
                         }
                         UserTableDeltaOp::DeleteRows { table, .. } => {
                             if let Some(entries) = tx_deletes_opt.take()
                                 && !entries.is_empty()
                             {
-                                ov.stage_delete(committed, &entries);
+                                tx.overlay_mut(&key).stage_delete(committed, &entries);
                                 tx.deltas.push(TxDelta::DeleteRows {
                                     table,
                                     rows: entries,
@@ -27308,7 +27414,7 @@ impl TrajectDb {
                             if let Some(entries) = tx_updates_opt.take()
                                 && !entries.is_empty()
                             {
-                                ov.stage_update(committed, &entries);
+                                tx.overlay_mut(&key).stage_update(committed, &entries);
                                 tx.deltas.push(TxDelta::UpdateRows {
                                     table,
                                     rows: entries,
@@ -27316,7 +27422,8 @@ impl TrajectDb {
                             }
                         }
                         UserTableDeltaOp::InsertRows { table, rows, .. } => {
-                            let staged = ov.stage_insert(committed, name, rows)?;
+                            let staged =
+                                tx.overlay_mut(&key).stage_insert(committed, name, rows)?;
                             tx.deltas.push(TxDelta::InsertRows {
                                 table,
                                 rows: staged,
@@ -27326,17 +27433,27 @@ impl TrajectDb {
                     }
                 }
             } else {
+                let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+                if let Some(step) = raft_step
+                    && let Some(live) = db.eval_lsm.ensure_user_table_cached(&key)?
+                    && live.table.raft_step_already_applied(step)
+                {
+                    return Ok(0);
+                }
+                let total_ops = ops.len();
                 let mut prev_ver = db.eval_lsm.next_user_table_version(&key)?;
                 for (i, op) in ops.into_iter().enumerate() {
+                    let op_raft_step = if i + 1 == total_ops { raft_step } else { None };
                     let ver = if i == 0 {
                         prev_ver
                     } else {
                         prev_ver = now_unix_nanos().max(prev_ver.saturating_add(1));
                         prev_ver
                     };
-                    let rec = UserTableWalRecord::new(0, ver, op.clone());
+                    let rec = UserTableWalRecord::new(0, ver, op.clone()).with_raft_step(op_raft_step);
                     let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
-                    db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+                    db.eval_lsm
+                        .apply_user_table_delta_with_raft(&op, ver, lsn, false, op_raft_step)?;
                 }
             }
         }
@@ -27373,7 +27490,7 @@ impl TrajectDb {
             .map(|t| (t.name.to_ascii_lowercase(), t))
             .collect();
         if let Some(tx) = db.active_txs.get(session_id) {
-            for (k, ov) in &tx.overlays {
+            for (k, ov) in tx.overlays.iter() {
                 let effective = if ov.created_or_dropped.is_some() {
                     ov.materialize_over_live(None)
                 } else if let Some(live) = db.eval_lsm.get_cached_live_user_table(k) {
@@ -28866,11 +28983,12 @@ impl TrajectDb {
                         let local_lsn =
                             db.wal.append(WalRecordType::UserTableDelta, &local_payload)?;
                         if rec.tx_id == 0 {
-                            db.eval_lsm.apply_user_table_delta(
+                            db.eval_lsm.apply_user_table_delta_with_raft(
                                 &rec.op,
                                 rec.updated_ns,
                                 local_lsn,
                                 false,
+                                rec.raft_step,
                             )?;
                             db.last_replicated_user_delta_lsn =
                                 db.last_replicated_user_delta_lsn.max(entry.lsn);
@@ -28881,11 +28999,12 @@ impl TrajectDb {
                                         db.pending_replicated_user_txs.remove(&rec.tx_id)
                                     {
                                         for (op_lsn, op_rec) in ops {
-                                            db.eval_lsm.apply_user_table_delta(
+                                            db.eval_lsm.apply_user_table_delta_with_raft(
                                                 &op_rec.op,
                                                 op_rec.updated_ns,
                                                 op_lsn,
                                                 false,
+                                                op_rec.raft_step,
                                             )?;
                                         }
                                     }

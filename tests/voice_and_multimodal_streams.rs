@@ -518,3 +518,187 @@ fn test_voice_telemetry_and_multimodal_media_streams_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_non_superuser_voice_turn_batch_auth_scales_with_session_count() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::time::Instant;
+    use trajectdb::codec::json::JsonValue;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+    use trajectdb::storage::wal::SyncMode;
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_voice_auth_scale_{}_{}",
+        std::process::id(),
+        now_unix_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.wal_sync_mode = SyncMode::Buffered;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    db.create_role(RoleDef {
+        role_name: "voice_super".into(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("key_voice_super".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .expect("create super role");
+
+    db.create_role(RoleDef {
+        role_name: "voice_tenant_a".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from([
+            "voice_sessions".into(),
+            "voice_turns".into(),
+            "media_tracks".into(),
+        ]),
+        api_key: Some("key_voice_a".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .expect("create role");
+    for tbl in ["voice_sessions", "voice_turns", "media_tracks"] {
+        db.create_policy(RlsPolicy {
+            policy_name: format!("rls_a_{tbl}"),
+            table_name: tbl.into(),
+            role_name: "voice_tenant_a".into(),
+            filter_column: "user_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create rls");
+    }
+
+    // Seed 2,000 voice sessions across two tenants.
+    let mut tenant_a_traces = Vec::with_capacity(200);
+    for i in 0..2000usize {
+        let tid = TraceId::new_random();
+        let is_a = i < 1000;
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "user_id".into(),
+            JsonValue::String(if is_a { "tenant_a" } else { "tenant_b" }.into()),
+        );
+        let sess = VoiceSession {
+            session_id: if is_a {
+                format!("sess_a_{i}")
+            } else {
+                format!("sess_b_{}", i - 1000)
+            },
+            trace_id: tid,
+            user_id: if is_a { "tenant_a" } else { "tenant_b" }.into(),
+            attributes: attrs,
+            ..VoiceSession::default()
+        };
+        if is_a && i < 200 {
+            tenant_a_traces.push((sess.session_id.clone(), tid.to_hex()));
+        }
+        db.put_voice_session(sess).expect("seed voice session");
+    }
+
+    let post_as = |path: &str, api_key: &str, body: Vec<u8>| {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        headers.insert("x-api-key".into(), api_key.into());
+        handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body,
+            },
+        )
+    };
+
+    // Positive control 1: cross-tenant turn write targeting tenant_b's session is rejected (403).
+    let cross_turn = format!(
+        r#"{{"turn_id":"t_cross","session_id":"sess_b_0","trace_id":"{}","user_id":"tenant_a","speaker":"user","spoken_text":"hi"}}"#,
+        TraceId::new_random().to_hex()
+    );
+    let r_cross_turn = post_as("/api/v1/voice/turns", "key_voice_a", cross_turn.into_bytes());
+    assert_eq!(
+        r_cross_turn.status, 403,
+        "cross-tenant voice turn targeting another tenant's session must return 403: {}",
+        String::from_utf8_lossy(&r_cross_turn.body)
+    );
+
+    // Positive control 2: cross-tenant session overwrite targeting tenant_b's session is rejected (403).
+    let cross_sess = format!(
+        r#"{{"session_id":"sess_b_0","trace_id":"{}","user_id":"tenant_a"}}"#,
+        TraceId::new_random().to_hex()
+    );
+    let r_cross_sess = post_as(
+        "/api/v1/voice/sessions",
+        "key_voice_a",
+        cross_sess.into_bytes(),
+    );
+    assert_eq!(
+        r_cross_sess.status, 403,
+        "cross-tenant voice session overwrite must return 403: {}",
+        String::from_utf8_lossy(&r_cross_sess.body)
+    );
+
+    // Repro: batch of 400 turns across 200 distinct tenant_a sessions with 2,000 sessions stored.
+    // Compare non-superuser write time against superuser control (eliminating disk fsync noise):
+    // O(sessions) scanning decodes 800,000 sessions (>5s); O(1) indexed lookup matches superuser (<500ms).
+    let build_batch = |prefix: &str| {
+        let mut batch_items = Vec::with_capacity(400);
+        for i in 0..400usize {
+            let (ref sid, ref tid_hex) = tenant_a_traces[i % tenant_a_traces.len()];
+            batch_items.push(format!(
+                r#"{{"turn_id":"{prefix}_{i}","session_id":"{sid}","trace_id":"{tid_hex}","user_id":"tenant_a","speaker":"user","spoken_text":"ok"}}"#
+            ));
+        }
+        format!("[{}]", batch_items.join(","))
+    };
+
+    let t_super_0 = Instant::now();
+    let r_super = post_as(
+        "/api/v1/voice/turns",
+        "key_voice_super",
+        build_batch("turn_super").into_bytes(),
+    );
+    let super_elapsed = t_super_0.elapsed();
+    assert_eq!(
+        r_super.status,
+        201,
+        "superuser control batch must succeed: {}",
+        String::from_utf8_lossy(&r_super.body)
+    );
+
+    let t0 = Instant::now();
+    let r_batch = post_as(
+        "/api/v1/voice/turns",
+        "key_voice_a",
+        build_batch("turn_batch").into_bytes(),
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        r_batch.status,
+        201,
+        "own-tenant voice turn batch must succeed: {}",
+        String::from_utf8_lossy(&r_batch.body)
+    );
+    assert!(
+        elapsed <= super_elapsed.saturating_mul(2) + std::time::Duration::from_millis(250),
+        "non-superuser 400-turn batch over 2,000 sessions took {:?} vs superuser {:?} (expected near-superuser parity with O(1) session authorization)",
+        elapsed,
+        super_elapsed
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
