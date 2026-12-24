@@ -417,45 +417,111 @@ fn capture_export(scheme: &str) {
             input.read_exact(&mut data).unwrap();
             let url = request.split_whitespace().nth(1).unwrap();
             let (path, query) = url.split_once('?').unwrap_or((url, ""));
-            let key = if request.starts_with("POST ") {
-                assert_eq!(path, "/upload/storage/v1/b/acme-data/o");
-                query
-                    .split('&')
-                    .find_map(|v| v.strip_prefix("name="))
-                    .unwrap()
-                    .replace("%2F", "/")
-            } else {
-                path.strip_prefix("/acme-data/")
-                    .or_else(|| path.strip_prefix("/storage/v1/b/acme-data/o/"))
-                    .unwrap()
-                    .replace("%2F", "/")
+            let decode_pct = |raw: &str| -> String {
+                let bytes = raw.as_bytes();
+                let mut out = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%'
+                        && i + 2 < bytes.len()
+                        && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                        && let Ok(val) = u8::from_str_radix(hex, 16)
+                    {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                String::from_utf8_lossy(&out).into_owned()
             };
+            let is_s3_list = request.starts_with("GET ")
+                && (path == "/acme-data" || path == "/acme-data/")
+                && query.split('&').any(|p| p == "list-type=2");
+            let is_gcs_list =
+                request.starts_with("GET ") && path == "/storage/v1/b/acme-data/o";
             let mut body = Vec::new();
             let mut status = "200 OK";
-            if request.starts_with("PUT ") || request.starts_with("POST ") {
-                if key.ends_with(".metadata.json") {
-                    conditional &= if_absent;
-                }
-                if if_absent && objects.contains_key(&key) {
-                    status = "412 Precondition Failed";
+            if is_s3_list || is_gcs_list {
+                let prefix = query
+                    .split('&')
+                    .find_map(|v| v.strip_prefix("prefix="))
+                    .map(&decode_pct)
+                    .unwrap_or_default();
+                let matching: Vec<&String> = objects
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .collect();
+                if is_s3_list {
+                    let mut xml = String::from(
+                        r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>"#,
+                    );
+                    for k in matching {
+                        let escaped = k
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        xml.push_str("<Contents><Key>");
+                        xml.push_str(&escaped);
+                        xml.push_str("</Key></Contents>");
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    body = xml.into_bytes();
                 } else {
-                    objects.insert(key, data);
-                }
-            } else if let Some(data) = objects.get(&key) {
-                if path.starts_with("/storage/") && !query.contains("alt=media") {
-                    body = format!(
-                        r#"{{"name":"{key}","size":"{}","generation":"1"}}"#,
-                        data.len()
-                    )
-                    .into_bytes();
-                } else if let Some((start, end)) = range {
-                    status = "206 Partial Content";
-                    body.extend_from_slice(&data[start..=end]);
-                } else {
-                    body.extend_from_slice(data);
+                    let items: Vec<J> = matching
+                        .into_iter()
+                        .map(|k| {
+                            let mut obj = BTreeMap::new();
+                            obj.insert("name".into(), J::String(k.clone()));
+                            J::Object(obj)
+                        })
+                        .collect();
+                    let mut resp = BTreeMap::new();
+                    resp.insert("items".into(), J::Array(items));
+                    body = J::Object(resp).to_canonical_string().into_bytes();
                 }
             } else {
-                status = "404 Not Found";
+                let key = if request.starts_with("POST ") {
+                    assert_eq!(path, "/upload/storage/v1/b/acme-data/o");
+                    decode_pct(
+                        query
+                            .split('&')
+                            .find_map(|v| v.strip_prefix("name="))
+                            .unwrap(),
+                    )
+                } else {
+                    decode_pct(
+                        path.strip_prefix("/acme-data/")
+                            .or_else(|| path.strip_prefix("/storage/v1/b/acme-data/o/"))
+                            .unwrap(),
+                    )
+                };
+                if request.starts_with("PUT ") || request.starts_with("POST ") {
+                    if key.ends_with(".metadata.json") {
+                        conditional &= if_absent;
+                    }
+                    if if_absent && objects.contains_key(&key) {
+                        status = "412 Precondition Failed";
+                    } else {
+                        objects.insert(key, data);
+                    }
+                } else if let Some(data) = objects.get(&key) {
+                    if path.starts_with("/storage/") && !query.contains("alt=media") {
+                        body = format!(
+                            r#"{{"name":"{key}","size":"{}","generation":"1"}}"#,
+                            data.len()
+                        )
+                        .into_bytes();
+                    } else if let Some((start, end)) = range {
+                        status = "206 Partial Content";
+                        body.extend_from_slice(&data[start..=end]);
+                    } else {
+                        body.extend_from_slice(data);
+                    }
+                } else {
+                    status = "404 Not Found";
+                }
             }
             write!(
                 stream,
