@@ -1121,26 +1121,110 @@ fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
     )
 }
 
-fn user_relation_exists_for_bare_pg(db: &TrajectDb, name_lower: &str) -> bool {
+#[cfg(test)]
+struct DbInnerReadHook {
+    fired: Arc<std::sync::atomic::AtomicBool>,
+    writer_done: Arc<std::sync::atomic::AtomicBool>,
+    writer_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic test hook: after taking a `DbInner` read lock, spawns a background thread
+    /// that calls `db.inner.write()` and waits up to 5 s for `db.inner.try_read()` to return
+    /// `WouldBlock`. Any subsequent nested `db.inner.read()` while the guard is still held
+    /// blocks behind the queued writer instead of silently succeeding.
+    static DB_INNER_READ_HOOK: std::cell::RefCell<Option<DbInnerReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct DbInnerReadHookGuard;
+
+#[cfg(test)]
+impl Drop for DbInnerReadHookGuard {
+    fn drop(&mut self) {
+        DB_INNER_READ_HOOK.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn arm_db_inner_read_hook(
+    fired: Arc<std::sync::atomic::AtomicBool>,
+    writer_done: Arc<std::sync::atomic::AtomicBool>,
+    writer_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+) -> DbInnerReadHookGuard {
+    DB_INNER_READ_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(DbInnerReadHook {
+            fired,
+            writer_done,
+            writer_handle,
+        });
+    });
+    DbInnerReadHookGuard
+}
+
+#[cfg(test)]
+fn maybe_fire_db_inner_read_hook(db: &TrajectDb) {
+    let hook = DB_INNER_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    let Some(hook) = hook else {
+        return;
+    };
+    hook.fired.store(true, std::sync::atomic::Ordering::Release);
+    let inner = Arc::clone(&db.inner);
+    let writer_done = Arc::clone(&hook.writer_done);
+    let writer_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_started_bg = Arc::clone(&writer_started);
+    let handle = std::thread::spawn(move || {
+        writer_started_bg.store(true, std::sync::atomic::Ordering::Release);
+        let _w = inner.write().expect("queued test writer lock");
+        writer_done.store(true, std::sync::atomic::Ordering::Release);
+    });
+    if let Ok(mut slot) = hook.writer_handle.lock() {
+        *slot = Some(handle);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if writer_started.load(std::sync::atomic::Ordering::Acquire)
+            && matches!(db.inner.try_read(), Err(std::sync::TryLockError::WouldBlock))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(db.inner.try_read(), Err(std::sync::TryLockError::WouldBlock)),
+        "queued DbInner writer did not cause try_read() to return WouldBlock within 5s"
+    );
+}
+
+fn user_relation_exists_for_bare_pg_locked(
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    name_lower: &str,
+) -> bool {
     if resolve_custom_table_name(db, name_lower).is_some()
         || db.mv_catalog().get_mv(name_lower).ok().flatten().is_some()
     {
         return true;
     }
-    if db
-        .list_user_table_schemas()
+    if guard
+        .eval_lsm
+        .all_user_table_schemas()
+        .unwrap_or_default()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(name_lower))
     {
         return true;
     }
-    if let Ok(guard) = db.inner.read()
-        && guard
-            .eval_lsm
-            .get_materialized_view(name_lower)
-            .ok()
-            .flatten()
-            .is_some()
+    if guard
+        .eval_lsm
+        .get_materialized_view(name_lower)
+        .ok()
+        .flatten()
+        .is_some()
     {
         return true;
     }
@@ -7759,6 +7843,8 @@ fn enforce_explain_table_access(
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    #[cfg(test)]
+    maybe_fire_db_inner_read_hook(db);
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::InvalidArgument(format!(
             "permission denied: unknown role '{role_name}'"
@@ -7816,7 +7902,7 @@ fn enforce_explain_table_access(
                 .strip_prefix("information_schema.")
                 .is_some_and(crate::server::pgwire::is_known_virtual_information_schema_table)
             || (is_bare_virtual_pg_catalog_table_lower(effective_lower)
-                && !user_relation_exists_for_bare_pg(db, effective_lower))))
+                && !user_relation_exists_for_bare_pg_locked(db, &guard, effective_lower))))
         || matches!(
         effective_lower,
         "system.tables"
@@ -20844,6 +20930,15 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<Vec<String>>> {
+    resolve_merkle_tenant_scope_candidates_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_merkle_tenant_scope_candidates_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<Option<Vec<String>>> {
     let req_clean: Option<String> = match requested_tenant {
         Some(raw) => {
             let t = raw.trim();
@@ -20861,10 +20956,15 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         return Ok(req_clean.map(|t| vec![t]));
     };
 
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let owned_guard = match held {
+        Some(_) => None,
+        None => Some(
+            db.inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+        ),
+    };
+    let guard: &crate::engine::DbInner = held.unwrap_or_else(|| owned_guard.as_deref().unwrap());
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::PermissionDenied(format!(
             "permission denied: unknown role '{role_name}'"
@@ -21087,8 +21187,17 @@ pub(crate) fn resolve_merkle_tenant_scope(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<String>> {
+    resolve_merkle_tenant_scope_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_merkle_tenant_scope_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<Option<String>> {
     Ok(
-        resolve_merkle_tenant_scope_candidates(db, requested_tenant, active_role)?
+        resolve_merkle_tenant_scope_candidates_with_inner(db, requested_tenant, active_role, held)?
             .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
     )
 }
@@ -21193,15 +21302,24 @@ pub(crate) fn resolve_branch_tenant_scope_full(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<crate::engine::BranchTenantScope>> {
+    resolve_branch_tenant_scope_full_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_branch_tenant_scope_full_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<Option<crate::engine::BranchTenantScope>> {
     if db.use_legacy_branch_tenant_keys() {
         return Ok(
-            resolve_merkle_tenant_scope(db, requested_tenant, active_role)?.map(|t| {
-                crate::engine::BranchTenantScope {
+            resolve_merkle_tenant_scope_with_inner(db, requested_tenant, active_role, held)?.map(
+                |t| crate::engine::BranchTenantScope {
                     canonical: t.clone(),
                     filter_spec: t,
                     legacy_bare: None,
-                }
-            }),
+                },
+            ),
         );
     }
 
@@ -21226,10 +21344,15 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         }));
     };
 
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let owned_guard = match held {
+        Some(_) => None,
+        None => Some(
+            db.inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+        ),
+    };
+    let guard: &crate::engine::DbInner = held.unwrap_or_else(|| owned_guard.as_deref().unwrap());
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::PermissionDenied(format!(
             "permission denied: unknown role '{role_name}'"
@@ -21319,14 +21442,22 @@ fn resolve_branch_tenant_scope_required(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<crate::engine::BranchTenantScope> {
+    resolve_branch_tenant_scope_required_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_branch_tenant_scope_required_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<crate::engine::BranchTenantScope> {
     Ok(
-        resolve_branch_tenant_scope_full(db, requested_tenant, active_role)?.unwrap_or_else(|| {
-            crate::engine::BranchTenantScope {
+        resolve_branch_tenant_scope_full_with_inner(db, requested_tenant, active_role, held)?
+            .unwrap_or_else(|| crate::engine::BranchTenantScope {
                 canonical: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
                 filter_spec: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
                 legacy_bare: None,
-            }
-        }),
+            }),
     )
 }
 
@@ -40631,6 +40762,8 @@ fn execute_select_leaf_inner(
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    #[cfg(test)]
+    maybe_fire_db_inner_read_hook(db);
 
     // Lazily populate spill directory / KMS KeyRing / threshold for queries with JOIN, GROUP BY,
     // or ORDER BY when not already explicitly set on `qctx` (zero overhead on simple point queries,
@@ -40758,7 +40891,7 @@ fn execute_select_leaf_inner(
                     .strip_prefix("information_schema.")
                     .is_some_and(crate::server::pgwire::is_known_virtual_information_schema_table)
                 || (is_bare_virtual_pg_catalog_table_lower(&table_name_lower)
-                    && !user_relation_exists_for_bare_pg(db, &table_name_lower))))
+                    && !user_relation_exists_for_bare_pg_locked(db, &guard, &table_name_lower))))
             || matches!(
             table_name_lower.as_str(),
             "system.tables"
@@ -41004,11 +41137,20 @@ fn execute_select_leaf_inner(
         .or(qctx.branch.as_deref())
         .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
         .map(str::to_string);
-    if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
-        let _ = db.branches.get_branch(br_name, &br_tenant)?;
-    }
+    let non_main_branch_scope: Option<crate::engine::BranchTenantScope> =
+        if let Some(ref br_name) = non_main_branch {
+            let br_scope = resolve_branch_tenant_scope_required_with_inner(
+                db,
+                None,
+                active_role,
+                Some(&guard),
+            )?;
+            let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+            let _ = db.branches.get_branch(br_name, &br_tenant)?;
+            Some(br_scope)
+        } else {
+            None
+        };
     let is_stateless_s3 = db.is_stateless_s3();
     let has_special_proj = stmt.projections.iter().any(|p| match p {
         SelectItem::Expr { expr, .. } => match expr {
@@ -44370,8 +44512,10 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+        let br_scope = non_main_branch_scope
+            .as_ref()
+            .expect("branch scope resolved for non-main branch");
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, br_scope);
         let view = db.branches.resolve_branch_view(
             br_name,
             &br_tenant,
@@ -44872,7 +45016,6 @@ fn execute_select_leaf_inner(
             _ => unreachable!(),
         }
     } else {
-        let guard = guard_opt.as_ref().unwrap();
         match &stmt.from {
             TableRef::Spans
             | TableRef::Traces
@@ -44904,7 +45047,7 @@ fn execute_select_leaf_inner(
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
                     && let Some(fast_res) = try_eval_scores_fast_agg(
-                        &guard.eval_lsm,
+                        &mut guard_opt,
                         &score_filter,
                         &stmt,
                         &ctx,
@@ -44949,11 +45092,17 @@ fn execute_select_leaf_inner(
                 let mut scores = if score_stat_empty {
                     Vec::new()
                 } else {
-                    guard.eval_lsm.query_scores_filtered(&eff_filter)?
+                    guard_opt
+                        .as_ref()
+                        .unwrap()
+                        .eval_lsm
+                        .query_scores_filtered(&eff_filter)?
                 };
                 if let Some(ref br_name) = non_main_branch {
-                    let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-                    let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+                    let br_scope = non_main_branch_scope
+                        .as_ref()
+                        .expect("branch scope resolved for non-main branch");
+                    let br_tenant = db.resolve_existing_branch_tenant(br_name, br_scope);
                     let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
                     scores = view.evals;
                 }
@@ -45018,6 +45167,7 @@ fn execute_select_leaf_inner(
                 (cols, rows)
             }
         TableRef::Datasets => {
+            let guard = guard_opt.as_ref().unwrap();
             let dss = guard.eval_lsm.all_datasets()?;
             let cols = vec!["name".into(), "version".into(), "parent_version".into(), "item_count".into(), "description".into()];
             let rows = dss
@@ -45035,6 +45185,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::DatasetNamed { name, version } => {
+            let guard = guard_opt.as_ref().unwrap();
             let ds = guard
                 .eval_lsm
                 .get_dataset(name, *version)?
@@ -45057,6 +45208,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Experiments => {
+            let guard = guard_opt.as_ref().unwrap();
             let exps = guard.eval_lsm.all_experiments()?;
             let cols = vec!["experiment_id".into(), "name".into(), "dataset_name".into(), "agent_name".into(), "agent_version".into(), "model".into()];
             let rows = exps
@@ -45076,6 +45228,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Checkpoints => {
+            let guard = guard_opt.as_ref().unwrap();
             let cps = guard.eval_lsm.all_checkpoints()?;
             let cols = vec!["checkpoint_id".into(), "trace_id".into(), "step_index".into(), "cassettes".into()];
             let rows = cps
@@ -45092,6 +45245,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Memories => {
+            let guard = guard_opt.as_ref().unwrap();
             let mems = guard.eval_lsm.all_memories()?;
             let cols = vec!["memory_id".into(), "tier".into(), "user_id".into(), "agent_name".into(), "confidence".into(), "active".into(), "content".into()];
             let rows = mems
@@ -45117,6 +45271,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Generations => {
+            let guard = guard_opt.as_ref().unwrap();
             let gens = guard.eval_lsm.all_generations()?;
             let cols = vec!["generation_id".into(), "parent_generation_id".into(), "model_name".into(), "training_method".into(), "training_dataset_ref".into()];
             let rows = gens
@@ -45135,6 +45290,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::RlSignals => {
+            let guard = guard_opt.as_ref().unwrap();
             let sigs = guard.eval_lsm.all_rl_signals()?;
             let cols = vec!["signal_id".into(), "trace_id".into(), "rollout_group_id".into(), "generation_id".into(), "prm_reward".into(), "outcome_reward".into(), "kl_divergence".into()];
             let rows = sigs
@@ -45157,6 +45313,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::SensorFrames => {
+            let guard = guard_opt.as_ref().unwrap();
             let frames = guard.eval_lsm.all_sensor_frames()?;
             let cols = vec!["frame_id".into(), "embodiment_id".into(), "episode_id".into(), "step_index".into(), "vla_latency_ms".into(), "safety_interlock".into(), "battery_pct".into(), "thermal_c".into(), "reward".into()];
             let rows = frames
@@ -45181,6 +45338,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Plans => {
+            let guard = guard_opt.as_ref().unwrap();
             let plans = guard.eval_lsm.all_plans()?;
             let cols = vec!["plan_id".into(), "trace_id".into(), "agent_name".into(), "version".into(), "step_count".into(), "mean_prediction_error".into(), "goal".into()];
             let rows = plans
@@ -45202,6 +45360,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::MediaAssets => {
+            let guard = guard_opt.as_ref().unwrap();
             let assets = guard.eval_lsm.all_media_assets()?;
             let cols = vec![
                 "asset_id".into(),
@@ -45243,6 +45402,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::ComputerActions => {
+            let guard = guard_opt.as_ref().unwrap();
             let acts = guard.eval_lsm.all_computer_actions()?;
             let cols = vec![
                 "action_id".into(),
@@ -45291,6 +45451,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::VoiceSessions => {
+            let guard = guard_opt.as_ref().unwrap();
             let sessions = guard.eval_lsm.all_voice_sessions()?;
             let cols = vec![
                 "session_id".into(),
@@ -45445,6 +45606,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::VoiceTurns => {
+            let guard = guard_opt.as_ref().unwrap();
             let turns = guard.eval_lsm.all_voice_turns()?;
             let cols = vec![
                 "turn_id".into(),
@@ -45628,6 +45790,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::MediaTracks => {
+            let guard = guard_opt.as_ref().unwrap();
             let tracks = guard.eval_lsm.all_media_tracks()?;
             // Chunk blobs are deduplicated across every tenant, so `dedup_chunks`,
             // `stored_bytes_total` and `compression_ratio` reveal whether another track already
@@ -45743,6 +45906,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::StorageTiers => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "segment_id".into(),
                 "file_name".into(),
@@ -45771,6 +45935,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::QueryLog => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "timestamp_ns".into(),
                 "elapsed_ms".into(),
@@ -45804,6 +45969,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::TableStats => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "table_name".into(),
                 "column_name".into(),
@@ -45830,6 +45996,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::AttributeCatalog => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "attr_key".into(),
                 "value_type".into(),
@@ -46068,7 +46235,7 @@ fn execute_select_leaf_inner(
                             if mv_def.source_table == MvSourceTable::Scores
                                 && let Some(role_name) = active_role
                             {
-                                for p in guard.policies_for_role_effective(role_name)? {
+                                for p in guard_opt.as_ref().unwrap().policies_for_role_effective(role_name)? {
                                     if p.table_name == "scores" {
                                         required_mv_policies.push(p);
                                     }
@@ -46077,7 +46244,7 @@ fn execute_select_leaf_inner(
                         }
                         MvSourceTable::Custom(src_tbl) => {
                             if let Some(role_name) = active_role {
-                                for p in guard.policies_for_role_effective(role_name)? {
+                                for p in guard_opt.as_ref().unwrap().policies_for_role_effective(role_name)? {
                                     if p.table_name.eq_ignore_ascii_case(src_tbl)
                                         || p.table_name == "*"
                                     {
@@ -46175,6 +46342,7 @@ fn execute_select_leaf_inner(
                 }
                 (cols, rows)
             } else if let Some(actual_name) = resolve_custom_table_name(db, view_name) {
+                drop(guard_opt.take());
                 let schema = db.custom_tables().describe_table(&actual_name)?;
                 if !caller_id.is_admin
                     && (schema.owner_role.is_some() || schema.tenant_scope.is_some())
@@ -47715,7 +47883,8 @@ fn execute_select_leaf_inner(
                     )?;
                 }
                 (cols, rows)
-            } else if let Some(mv) = guard.eval_lsm.get_materialized_view(&low)? {
+            } else if let Some(mv) = guard_opt.as_ref().unwrap().eval_lsm.get_materialized_view(&low)? {
+                let guard = guard_opt.as_ref().unwrap();
                 if let Some(role_name) = active_role
                     && let Some(role) = guard.get_role_effective(role_name)?
                     && !role.is_superuser
@@ -47815,7 +47984,7 @@ fn execute_select_leaf_inner(
                     }
                     (cols, rows)
                 }
-            } else if let Some(ut) = load_effective_table_in(guard, session_id, &low)? {
+            } else if let Some(ut) = load_effective_table_in(guard_opt.as_ref().unwrap(), session_id, &low)? {
                 if stmt.joins.is_empty() {
                     prepare_user_predicate(&mut stmt.where_clause, &ut.columns)?;
                 }
@@ -47891,7 +48060,7 @@ fn execute_select_leaf_inner(
                 if lake_exists {
                     let (scope_opt, is_super, _) = resolve_lake_tenant_scope_locked(
                         db,
-                        guard,
+                        guard_opt.as_ref().unwrap(),
                         None,
                         active_role,
                         Some(view_name),
@@ -74781,7 +74950,7 @@ fn extract_eval_score_filter(
 /// with `count()`, `sum/avg/min/max/stddev(value_num)`, `countIf(pass = true/false/1/0)`,
 /// `PASS_AT_K(pass, k)`, `PASS_POW_K(pass, k)`, post-agg arithmetic / `CASE`, `HAVING`, `ORDER BY`, `LIMIT`!
 fn try_eval_scores_fast_agg(
-    eval_lsm: &crate::storage::eval_lsm::EvalLsmStore,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     filter: &crate::storage::eval_lsm::EvalScoreFilter,
     stmt: &SelectStmt,
     ctx: &EvalContext,
@@ -75292,7 +75461,12 @@ fn try_eval_scores_fast_agg(
         order_rewrites.push((ScoreOrdKey::Synth(rw), ob.desc, ob.nulls_first));
     }
 
-    let groups: Vec<EvalScoreGroupAgg> = eval_lsm.aggregate_scores_filtered(filter, group_by)?;
+    let groups: Vec<EvalScoreGroupAgg> = guard_opt
+        .as_ref()
+        .expect("DbInner read guard must be held for score aggregation")
+        .eval_lsm
+        .aggregate_scores_filtered(filter, group_by)?;
+    drop(guard_opt.take());
 
     let eval_leaf = |lf: ScoreLeaf, g: &EvalScoreGroupAgg| -> JsonValue {
         match lf {
@@ -147359,6 +147533,488 @@ mod tests {
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn open_unhooked_test_db(tag: &str) -> (std::path::PathBuf, Arc<TrajectDb>) {
+        let dir = test_temp_dir(tag);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        (dir, Arc::new(TrajectDb::open(cfg).unwrap()))
+    }
+
+    fn run_with_queued_writer_check<F>(
+        db: &Arc<TrajectDb>,
+        label: &str,
+        run_query: F,
+    ) where
+        F: Fn(&TrajectDb) -> Result<QueryResult> + Send + Sync + 'static,
+    {
+        let expected = run_query(db)
+            .unwrap_or_else(|e| panic!("unhooked baseline failed for {label}: {e:?}"));
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+            let res = run_query(&db_bg);
+            let _ = tx.send(res);
+        });
+
+        let actual = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!("{label} timed out after 10s with a queued DbInner writer (nested read lock)")
+            })
+            .unwrap_or_else(|e| panic!("hooked query failed for {label}: {e:?}"));
+        runner.join().expect("query test thread panicked");
+
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().expect("queued writer thread panicked");
+        }
+        assert!(
+            fired.load(std::sync::atomic::Ordering::Acquire),
+            "DbInner read-lock hook must fire for {label}"
+        );
+        assert!(
+            writer_done.load(std::sync::atomic::Ordering::Acquire),
+            "queued DbInner writer must finish for {label}"
+        );
+        assert_eq!(actual.columns, expected.columns, "columns mismatch for {label}");
+        assert_eq!(actual.rows, expected.rows, "rows mismatch for {label}");
+    }
+
+    fn create_test_role(
+        db: &TrajectDb,
+        name: &str,
+        is_superuser: bool,
+        can_write: bool,
+        tables: &[&str],
+    ) {
+        db.create_role(crate::security::RoleDef {
+            role_name: name.into(),
+            is_superuser,
+            can_write,
+            can_admin: is_superuser,
+            allowed_tables: tables.iter().map(|s| (*s).to_string()).collect(),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_select_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_reader");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        run_with_queued_writer_check(&db, "SELECT pg_class as reader", |d| {
+            d.query_as_role("SELECT relname FROM pg_class ORDER BY relname", Some("reader"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_select_as_superuser() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_su");
+        create_test_role(&db, "su_admin", true, true, &["*"]);
+        run_with_queued_writer_check(&db, "SELECT pg_class as superuser", |d| {
+            d.query_as_role("SELECT relname FROM pg_class ORDER BY relname", Some("su_admin"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_select_via_set_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_set_role");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+
+        let db_base = Arc::clone(&db);
+        let expected = std::thread::spawn(move || {
+            db_base.query("SET ROLE reader").unwrap();
+            db_base
+                .query("SELECT relname FROM pg_class ORDER BY relname")
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            db_bg.query("SET ROLE reader").unwrap();
+            let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+            let res = db_bg.query("SELECT relname FROM pg_class ORDER BY relname");
+            let _ = tx.send(res);
+        });
+
+        let actual = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("SET ROLE reader + SELECT pg_class timed out after 10s with queued writer")
+            .unwrap();
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(actual.columns, expected.columns);
+        assert_eq!(actual.rows, expected.rows);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_explain_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_explain");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        run_with_queued_writer_check(&db, "EXPLAIN SELECT pg_class as reader", |d| {
+            d.query_as_role("EXPLAIN SELECT relname FROM pg_class", Some("reader"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_branch_pg_class_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_branch_pg_class");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        db.query("CREATE BRANCH 'b1' DESCRIPTION 'x'").unwrap();
+        run_with_queued_writer_check(&db, "SELECT pg_class on branch b1 as reader", |d| {
+            d.query_as_role_on_branch(
+                "SELECT relname FROM pg_class ORDER BY relname",
+                Some("b1"),
+                Some("reader"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_branch_scores_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_branch_scores");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        let tid = crate::model::ids::TraceId::new_random();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-branch-1".into(),
+            trace_id: tid,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        db.query("CREATE BRANCH 'b1' DESCRIPTION 'x'").unwrap();
+        run_with_queued_writer_check(&db, "SELECT name FROM scores BRANCH b1 as reader", |d| {
+            d.query_as_role("SELECT name FROM scores BRANCH 'b1' ORDER BY name", Some("reader"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_custom_join_ab_db(tag: &str) -> (std::path::PathBuf, Arc<TrajectDb>) {
+        let (dir, db) = open_unhooked_test_db(tag);
+        create_test_role(&db, "star_role", false, false, &["*"]);
+        db.query("CREATE TABLE a (k Int64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE b (k Int64, w Int64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO a VALUES (1, 'alpha'), (2, 'beta')").unwrap();
+        db.query("INSERT INTO b VALUES (1, 10, 'alpha'), (2, 20, 'beta')")
+            .unwrap();
+        db.custom_tables().flush_table("a").unwrap();
+        db.custom_tables().flush_table("b").unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_count_star_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_cnt");
+        run_with_queued_writer_check(&db, "custom JOIN count(*) with role", |d| {
+            d.query_as_role(
+                "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_count_distinct_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_cnt_dist");
+        run_with_queued_writer_check(&db, "custom JOIN count(DISTINCT) with role", |d| {
+            d.query_as_role(
+                "SELECT count(DISTINCT x.s) FROM a AS x JOIN b AS y ON x.s = y.s",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_left_join_group_count_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_ljoin_grp");
+        run_with_queued_writer_check(&db, "custom LEFT JOIN GROUP BY count with role", |d| {
+            d.query_as_role(
+                "SELECT x.k, count(y.w) FROM a AS x LEFT JOIN b AS y ON x.k = y.k GROUP BY x.k ORDER BY x.k",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_left_join_having_sum_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_ljoin_having");
+        run_with_queued_writer_check(&db, "custom LEFT JOIN HAVING sum with role", |d| {
+            d.query_as_role(
+                "SELECT sum(y.w) FROM a AS x LEFT JOIN b AS y ON x.k = y.k HAVING sum(y.w) > 0",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_agg_regclass_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_ct_agg_regclass");
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1), (2)").unwrap();
+        db.custom_tables().flush_table("orders").unwrap();
+        run_with_queued_writer_check(&db, "custom agg ::regclass no role", |d| {
+            d.query("SELECT count(*), 'orders'::regclass FROM orders")
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_scores_agg_regclass_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_scores_agg_regclass");
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let tid = crate::model::ids::TraceId::new_random();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-reg-1".into(),
+            trace_id: tid,
+            span_id: None,
+            name: "s1".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        run_with_queued_writer_check(&db, "scores agg ::regclass no role", |d| {
+            d.query("SELECT count(*), 'orders'::regclass FROM scores")
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_scores_agg_merkle_lca_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_scores_agg_merkle_lca");
+        let tid1 = crate::model::ids::TraceId::new_random();
+        let tid2 = crate::model::ids::TraceId::new_random();
+        let mk_span = |tid| crate::model::span::Span {
+            trace_id: tid,
+            span_id: crate::model::ids::SpanId::new_random(),
+            name: "llm".into(),
+            kind: crate::model::span::SpanKind::Llm,
+            model: "m1".into(),
+            start_ns: 1_780_000_000_000_000_000,
+            end_ns: 1_780_000_000_000_001_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..crate::model::span::Span::default()
+        };
+        db.ingest_spans(vec![mk_span(tid1), mk_span(tid2)]).unwrap();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-lca-1".into(),
+            trace_id: tid1,
+            span_id: None,
+            name: "s1".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        let sql = format!(
+            "SELECT count(*), MERKLE_LCA('{}', '{}') FROM scores",
+            tid1.to_hex(),
+            tid2.to_hex()
+        );
+        run_with_queued_writer_check(&db, "scores agg MERKLE_LCA no role", move |d| {
+            d.query(&sql)
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_replicated_apply_level2_delete_in_pg_class() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let (dir, db) = open_unhooked_test_db("no_nested_repl_l2_pg_class");
+        create_test_role(&db, "writer_star", false, true, &["*"]);
+        db.query_as_role(
+            "CREATE TABLE own (name String) ENGINE = MergeTree() ORDER BY name",
+            Some("writer_star"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO own VALUES ('spans'), ('zzz')",
+            Some("writer_star"),
+        )
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 824, || {
+                let _level = ApplyLevelScope::enter(2);
+                let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+                let res = db_bg.query_as_role(
+                    "DELETE FROM own WHERE name IN (SELECT relname FROM pg_class)",
+                    Some("writer_star"),
+                );
+                let _ = tx.send(res);
+            });
+        });
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("level-2 replicated DELETE IN (SELECT relname FROM pg_class) timed out after 10s with queued writer")
+            .unwrap();
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            db.query("SELECT name FROM own ORDER BY name").unwrap().rows,
+            vec![vec![JsonValue::String("zzz".into())]],
+            "level-2 replicated DELETE must delete spans and keep zzz"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_replicated_apply_level1_delete_in_pg_class_not_found() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let (dir, db) = open_unhooked_test_db("no_nested_repl_l1_pg_class");
+        create_test_role(&db, "writer_star", false, true, &["*"]);
+        db.query_as_role(
+            "CREATE TABLE own (name String) ENGINE = MergeTree() ORDER BY name",
+            Some("writer_star"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO own VALUES ('spans'), ('zzz')",
+            Some("writer_star"),
+        )
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 825, || {
+                let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+                let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+                let res = db_bg.query_as_role(
+                    "DELETE FROM own WHERE name IN (SELECT relname FROM pg_class)",
+                    Some("writer_star"),
+                );
+                let _ = tx.send(res);
+            });
+        });
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("level-1 replicated DELETE IN (SELECT relname FROM pg_class) must not time out");
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            matches!(res, Err(DbError::NotFound(_))),
+            "level-1 replicated apply must preserve NotFound for bare pg_class, got {res:?}"
+        );
+        assert_eq!(
+            db.query("SELECT name FROM own ORDER BY name").unwrap().rows,
+            vec![
+                vec![JsonValue::String("spans".into())],
+                vec![JsonValue::String("zzz".into())],
+            ],
+            "level-1 NotFound must leave own untouched"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
