@@ -278,6 +278,12 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
+    /// Optional total memory budget in bytes for the in-memory compaction edge index.
+    /// Defaults to a fraction of node/cgroup RAM (clamped to `[256 MiB, 2 GiB]`).
+    pub compaction_index_max_bytes: Option<usize>,
+    /// Optional per-tenant share in bytes of the compaction edge index memory budget
+    /// (defaults to 25% of `compaction_index_max_bytes`).
+    pub compaction_index_per_tenant_max_bytes: Option<usize>,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -430,6 +436,8 @@ impl DbConfig {
             cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
+            compaction_index_max_bytes: None,
+            compaction_index_per_tenant_max_bytes: None,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -1165,7 +1173,7 @@ impl AsyncIndexer {
                 .read()
                 .map(|g| {
                     (
-                        g.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                        g.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                         g.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
                     )
                 })
@@ -1216,7 +1224,7 @@ impl AsyncIndexer {
                                 }
                                 if !disable_inmem {
                                     ft_flag.store(
-                                        idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                                        idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                                         Ordering::Relaxed,
                                     );
                                     vec_flag.store(
@@ -1235,14 +1243,16 @@ impl AsyncIndexer {
                         IndexMsg::Remove(ids) => {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_remove_index_ids(&mut idx, &ids);
-                                ft_flag.store(
-                                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
-                                    Ordering::Relaxed,
-                                );
-                                vec_flag.store(
-                                    idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-                                    Ordering::Relaxed,
-                                );
+                                if !disable_inmem {
+                                    ft_flag.store(
+                                        idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
+                                        Ordering::Relaxed,
+                                    );
+                                    vec_flag.store(
+                                        idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                             }
                         }
                         IndexMsg::Sync(w) => {
@@ -1855,7 +1865,17 @@ fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>)
             idx.fulltext_complete = false;
         }
         if !item.chunks.is_empty() || !item.json_paths.is_empty() {
-            if item.append_mode || idx.fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS {
+            let can_index = if item.append_mode {
+                idx.fulltext
+                    .has_scoped_document(&item.tenant_scope, item.trace_id, item.span_id)
+                    || idx
+                        .fulltext
+                        .ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS)
+            } else {
+                idx.fulltext
+                    .ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS)
+            };
+            if can_index {
                 let refs: Vec<&str> = item.chunks.iter().map(|s| s.as_str()).collect();
                 if item.append_mode {
                     idx.fulltext.append_to_document_scoped(
@@ -5718,6 +5738,12 @@ impl TrajectDb {
         } else {
             merkle
         };
+        if let Some(max_b) = config.compaction_index_max_bytes {
+            merkle.set_compaction_index_budget(max_b, config.compaction_index_per_tenant_max_bytes);
+        } else if let Some(per_t) = config.compaction_index_per_tenant_max_bytes {
+            let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+            merkle.set_compaction_index_budget(def_total, Some(per_t));
+        }
         let mut columnar = ColumnarStore::open_with_lazy_catalog_mode(
             &segs_dir,
             key_ring.clone(),
@@ -6270,7 +6296,7 @@ impl TrajectDb {
                     if idx_watermark_lsn > 0 && seg.zonemap.max_lsn <= idx_watermark_lsn {
                         continue;
                     }
-                    if fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
+                    if !fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS) {
                         fulltext_complete = false;
                         if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
                             break;
@@ -6607,73 +6633,6 @@ impl TrajectDb {
         let mut indexes_dirty = need_index_rebuild;
         let mut replay_span_pos: HashMap<SpanLwwKey, usize> = HashMap::new();
         let mut replay_span_lsn: HashMap<(TraceId, SpanId), u64> = HashMap::new();
-        let mut replay_span_mergers: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> =
-            HashMap::new();
-        let mut replay_tombstone_barriers: HashMap<SpanLwwKey, (u64, u64)> = HashMap::new();
-        let mut replay_span_rank: u128 = 0;
-
-        fn open_replay_tombstone_barrier(
-            key: &SpanLwwKey,
-            use_durable_lww_at_open: bool,
-            lww_tombstones: &LwwTombstoneStore,
-            active_master_kr: Option<&KeyRing>,
-            flushed_tomb_events: &HashMap<SpanLwwKey, (u64, u64, bool)>,
-        ) -> Option<u64> {
-            let disk_tv = use_durable_lww_at_open
-                .then(|| lww_tombstones.get(key, active_master_kr).ok().flatten())
-                .flatten();
-            let flushed_tv = flushed_tomb_events
-                .get(key)
-                .and_then(|&(v, _, is_del)| is_del.then_some(v));
-            match (disk_tv, flushed_tv) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            }
-        }
-
-        fn sync_replay_mergers_into_memtable(
-            span_memtable: &mut [Arc<Span>],
-            replay_span_pos: &HashMap<SpanLwwKey, usize>,
-            replay_span_mergers: &HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger>,
-            use_durable_lww_at_open: bool,
-            lww_tombstones: &LwwTombstoneStore,
-            active_master_kr: Option<&KeyRing>,
-            flushed_tomb_events: &HashMap<SpanLwwKey, (u64, u64, bool)>,
-        ) {
-            for (key, merger) in replay_span_mergers {
-                if let Some(&idx) = replay_span_pos.get(key) {
-                    let mut m = merger.clone();
-                    if let Some(tv) = open_replay_tombstone_barrier(
-                        key,
-                        use_durable_lww_at_open,
-                        lww_tombstones,
-                        active_master_kr,
-                        flushed_tomb_events,
-                    ) && tv < m.best_ver()
-                    {
-                        m.push(tv, true, u128::MAX, Span::default());
-                    }
-                    let (_, _, _, merged) = m.finalize();
-                    span_memtable[idx] = Arc::new(merged);
-                }
-            }
-        }
-
-        fn rebuild_replay_span_pos_after_retain(
-            span_memtable: &[Arc<Span>],
-            replay_span_pos: &mut HashMap<SpanLwwKey, usize>,
-            replay_span_mergers: &mut HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger>,
-            replay_tombstone_barriers: &mut HashMap<SpanLwwKey, (u64, u64)>,
-        ) {
-            replay_span_pos.clear();
-            for (idx, s) in span_memtable.iter().enumerate() {
-                if !s.span_id.is_zero() {
-                    replay_span_pos.insert(s.lww_key(), idx);
-                }
-            }
-            replay_span_mergers.retain(|k, _| replay_span_pos.contains_key(k));
-            replay_tombstone_barriers.retain(|k, _| replay_span_pos.contains_key(k));
-        }
         // On-disk contract: `lww_unreconciled` present means read-time dedup is on, and it always
         // wins. `lww_reconciled` present without it means off. Neither present (a directory
         // written before these markers existed, or a new store) means derive the flag from the
@@ -7016,83 +6975,27 @@ impl TrajectDb {
                             memtable_max_lsn = memtable_max_lsn.max(entry.lsn);
                             memtable_approx_bytes = memtable_approx_bytes.saturating_add(entry.payload.len());
                             if !sp.span_id.is_zero() {
-                                replay_span_rank = replay_span_rank.saturating_add(1);
-                                let rank = replay_span_rank;
                                 let key = sp.lww_key();
-                                let new_ver = span_lww_version(&sp);
-                                let new_del = span_is_deleted(&sp);
-                                if new_del {
-                                    replay_tombstone_barriers
-                                        .entry(key.clone())
-                                        .and_modify(|(cur_ver, cur_lsn)| {
-                                            if new_ver > *cur_ver
-                                                || (new_ver == *cur_ver && entry.lsn > *cur_lsn)
-                                            {
-                                                *cur_ver = new_ver;
-                                                *cur_lsn = entry.lsn;
-                                            }
-                                        })
-                                        .or_insert((new_ver, entry.lsn));
-                                }
                                 if let Some(&existing_idx) = replay_span_pos.get(&key) {
-                                    if let Some(merger) = replay_span_mergers.get_mut(&key) {
-                                        let tid = sp.trace_id;
-                                        let sid = sp.span_id;
-                                        let won = merger.push(new_ver, new_del, rank, sp);
-                                        if won || merger.needs_older_backfill() {
-                                            replay_span_lsn
-                                                .entry((tid, sid))
-                                                .and_modify(|l| *l = (*l).max(entry.lsn))
-                                                .or_insert(entry.lsn);
-                                        }
-                                        if !merger.needs_older_backfill() {
-                                            let (_, _, _, final_sp) = replay_span_mergers
-                                                .remove(&key)
-                                                .expect("merger present for key")
-                                                .finalize();
-                                            span_memtable[existing_idx] = Arc::new(final_sp);
-                                        }
-                                    } else {
-                                        let existing = &span_memtable[existing_idx];
-                                        let old_ver = span_lww_version(existing);
-                                        let old_del = span_is_deleted(existing);
-                                        // Open-time WAL memtable replay always resolves equal-version
-                                        // live duplicates in WAL order (later wins), matching both
-                                        // level-1 and level-2 apply semantics (plain append paths can
-                                        // write equal-version live duplicates to the WAL at level 1).
-                                        let replaces = crate::model::span::lww_winner_replaces(
-                                            old_ver,
-                                            old_del,
-                                            0,
-                                            new_ver,
-                                            new_del,
-                                            1,
-                                        );
-                                        let winner_needs_backfill = if replaces {
-                                            !new_del && sp.has_incomplete_partial_mask()
-                                        } else {
-                                            !old_del && existing.has_incomplete_partial_mask()
-                                        };
-                                        if winner_needs_backfill {
-                                            let tid = sp.trace_id;
-                                            let sid = sp.span_id;
-                                            let mut merger = crate::model::span::SpanLwwMerger::new(
-                                                old_ver,
-                                                old_del,
-                                                0,
-                                                (**existing).clone(),
-                                            );
-                                            let _ = merger.push(new_ver, new_del, rank, sp);
-                                            replay_span_lsn
-                                                .entry((tid, sid))
-                                                .and_modify(|l| *l = (*l).max(entry.lsn))
-                                                .or_insert(entry.lsn);
-                                            replay_span_mergers.insert(key, merger);
-                                        } else if replaces {
-                                            replay_span_lsn
-                                                .insert((sp.trace_id, sp.span_id), entry.lsn);
-                                            span_memtable[existing_idx] = Arc::new(sp);
-                                        }
+                                    let existing = &span_memtable[existing_idx];
+                                    let new_ver = span_lww_version(&sp);
+                                    let old_ver = span_lww_version(existing);
+                                    let new_del = span_is_deleted(&sp);
+                                    let old_del = span_is_deleted(existing);
+                                    // Open-time WAL memtable replay always resolves equal-version
+                                    // live duplicates in WAL order (later wins), matching both
+                                    // level-1 and level-2 apply semantics (plain append paths can
+                                    // write equal-version live duplicates to the WAL at level 1).
+                                    if crate::model::span::lww_winner_replaces(
+                                        old_ver,
+                                        old_del,
+                                        0,
+                                        new_ver,
+                                        new_del,
+                                        1,
+                                    ) {
+                                        replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
+                                        span_memtable[existing_idx] = Arc::new(sp);
                                     }
                                 } else {
                                     let idx = span_memtable.len();
@@ -7116,16 +7019,14 @@ impl TrajectDb {
                             {
                                 let ver = span_lww_version(&sp);
                                 let is_del = span_is_deleted(&sp);
-                                if is_del || !sp.has_incomplete_partial_mask() {
-                                    flushed_tomb_events
-                                        .entry(sp.lww_key())
-                                        .and_modify(|e| {
-                                            if ver > e.0 || (ver == e.0 && is_del && !e.2) {
-                                                *e = (ver, entry.lsn, is_del);
-                                            }
-                                        })
-                                        .or_insert((ver, entry.lsn, is_del));
-                                }
+                                flushed_tomb_events
+                                    .entry(sp.lww_key())
+                                    .and_modify(|e| {
+                                        if ver > e.0 || (ver == e.0 && is_del && !e.2) {
+                                            *e = (ver, entry.lsn, is_del);
+                                        }
+                                    })
+                                    .or_insert((ver, entry.lsn, is_del));
                             }
                             if use_durable_lww_at_open
                                 && entry.lsn > idx_watermark_lsn
@@ -7273,17 +7174,6 @@ impl TrajectDb {
                             planned_media_keys: Some(&planned_media_keys),
                         },
                     );
-                    if entry.lsn > flushed_lsn && !replay_span_mergers.is_empty() {
-                        sync_replay_mergers_into_memtable(
-                            &mut span_memtable,
-                            &replay_span_pos,
-                            &replay_span_mergers,
-                            use_durable_lww_at_open,
-                            &lww_tombstones,
-                            active_master_kr,
-                            &flushed_tomb_events,
-                        );
-                    }
                     MerklePurgeTarget::User(uid).replay(
                         (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                         &mut eval_lsm,
@@ -7339,12 +7229,12 @@ impl TrajectDb {
                             }
                             true
                         });
-                        rebuild_replay_span_pos_after_retain(
-                            &span_memtable,
-                            &mut replay_span_pos,
-                            &mut replay_span_mergers,
-                            &mut replay_tombstone_barriers,
-                        );
+                        replay_span_pos.clear();
+                        for (idx, s) in span_memtable.iter().enumerate() {
+                            if !s.span_id.is_zero() {
+                                replay_span_pos.insert(s.lww_key(), idx);
+                            }
+                        }
                         gdpr_replayed = true;
                     } else if entry.lsn > idx_watermark_lsn {
                         gdpr_replayed = true;
@@ -7434,17 +7324,6 @@ impl TrajectDb {
                             Some(allowed) => PurgeKeyFilter::OnlyKeys(allowed),
                             None => PurgeKeyFilter::All,
                         };
-                        if entry.lsn > flushed_lsn && !replay_span_mergers.is_empty() {
-                            sync_replay_mergers_into_memtable(
-                                &mut span_memtable,
-                                &replay_span_pos,
-                                &replay_span_mergers,
-                                use_durable_lww_at_open,
-                                &lww_tombstones,
-                                active_master_kr,
-                                &flushed_tomb_events,
-                            );
-                        }
                         MerklePurgeTarget::Trace(tid).replay(
                             (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                             &mut eval_lsm,
@@ -7475,12 +7354,12 @@ impl TrajectDb {
                                 .and_modify(|v| *v = (*v).max(entry.lsn))
                                 .or_insert(entry.lsn);
                             span_memtable.retain(|s| s.trace_id != tid);
-                            rebuild_replay_span_pos_after_retain(
-                                &span_memtable,
-                                &mut replay_span_pos,
-                                &mut replay_span_mergers,
-                                &mut replay_tombstone_barriers,
-                            );
+                            replay_span_pos.clear();
+                            for (idx, s) in span_memtable.iter().enumerate() {
+                                if !s.span_id.is_zero() {
+                                    replay_span_pos.insert(s.lww_key(), idx);
+                                }
+                            }
                             columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
                             gdpr_replayed = true;
                         } else if entry.lsn > idx_watermark_lsn {
@@ -7557,12 +7436,12 @@ impl TrajectDb {
                             .and_modify(|v| *v = (*v).max(entry.lsn))
                             .or_insert(entry.lsn);
                         span_memtable.retain(|s| s.trace_id != tid);
-                        rebuild_replay_span_pos_after_retain(
-                            &span_memtable,
-                            &mut replay_span_pos,
-                            &mut replay_span_mergers,
-                            &mut replay_tombstone_barriers,
-                        );
+                        replay_span_pos.clear();
+                        for (idx, s) in span_memtable.iter().enumerate() {
+                            if !s.span_id.is_zero() {
+                                replay_span_pos.insert(s.lww_key(), idx);
+                            }
+                        }
                         let mut one = HashSet::with_capacity(1);
                         one.insert(tid);
                         columnar.purge_traces_during_replay_at_lsn(&one, entry.lsn)?;
@@ -7605,26 +7484,15 @@ impl TrajectDb {
                         // TRA-80: check every legacy segment before this delete (including a
                         // retention expiry) trusts a zonemap or Bloom.
                         columnar.verify_pending_legacy_segments_before_replay()?;
-                        if !replay_span_mergers.is_empty() {
-                            sync_replay_mergers_into_memtable(
-                                &mut span_memtable,
-                                &replay_span_pos,
-                                &replay_span_mergers,
-                                use_durable_lww_at_open,
-                                &lww_tombstones,
-                                active_master_kr,
-                                &flushed_tomb_events,
-                            );
-                        }
                         let mut batch_deleted_ids: HashSet<[u8; 24]> = HashSet::new();
                         span_memtable
                             .retain(|sp| delete.retain(sp, &mut batch_deleted_ids));
-                        rebuild_replay_span_pos_after_retain(
-                            &span_memtable,
-                            &mut replay_span_pos,
-                            &mut replay_span_mergers,
-                            &mut replay_tombstone_barriers,
-                        );
+                        replay_span_pos.clear();
+                        for (idx, s) in span_memtable.iter().enumerate() {
+                            if !s.span_id.is_zero() {
+                                replay_span_pos.insert(s.lww_key(), idx);
+                            }
+                        }
                         delete.replay_segments(
                             &mut columnar,
                             &mut batch_deleted_ids,
@@ -7860,22 +7728,6 @@ impl TrajectDb {
                 WalRecordType::FlushMarker => {}
             }
         }
-        for (key, mut merger) in replay_span_mergers.drain() {
-            if let Some(&idx) = replay_span_pos.get(&key) {
-                if let Some(tv) = open_replay_tombstone_barrier(
-                    &key,
-                    use_durable_lww_at_open,
-                    &lww_tombstones,
-                    active_master_kr,
-                    &flushed_tomb_events,
-                ) && tv < merger.best_ver()
-                {
-                    merger.push(tv, true, u128::MAX, Span::default());
-                }
-                let (_, _, _, merged) = merger.finalize();
-                span_memtable[idx] = Arc::new(merged);
-            }
-        }
         if tape_purges_dirty {
             columnar.persist_tape_purges()?;
         }
@@ -7997,40 +7849,22 @@ impl TrajectDb {
                 }
             } else {
                 if !sp.span_id.is_zero() {
-                    let key = sp.lww_key();
-                    let ver = span_lww_version(&sp);
-                    let is_partial = sp.has_incomplete_partial_mask();
                     if use_durable_lww_at_open {
-                        if !is_partial {
-                            let lsn = replay_span_lsn
-                                .get(&(sp.trace_id, sp.span_id))
-                                .copied()
-                                .unwrap_or(0);
-                            if lsn > tomb_persisted_lsn {
-                                memtable_durable_events.push((key, ver, lsn, false));
-                            }
-                        } else if let Some(&(tomb_ver, tomb_lsn)) =
-                            replay_tombstone_barriers.get(&key)
-                            && tomb_ver < ver
-                            && tomb_lsn > tomb_persisted_lsn
-                        {
-                            // Keep any WAL-replayed delete barrier below a live partial winner so
-                            // read-time LWW merging never backfills fields from older segments.
-                            memtable_durable_events.push((key, tomb_ver, tomb_lsn, true));
+                        let ver = span_lww_version(&sp);
+                        let lsn = replay_span_lsn
+                            .get(&(sp.trace_id, sp.span_id))
+                            .copied()
+                            .unwrap_or(0);
+                        if lsn > tomb_persisted_lsn {
+                            memtable_durable_events.push((sp.lww_key(), ver, lsn, false));
                         }
-                    } else if !is_partial {
+                    } else {
+                        let key = sp.lww_key();
                         if let Some(&tomb_ver) = legacy_lww_tombstones.get(&key)
-                            && ver > tomb_ver
+                            && span_lww_version(&sp) > tomb_ver
                         {
                             legacy_lww_tombstones.remove(&key);
                         }
-                    } else if let Some(&(tomb_ver, _)) = replay_tombstone_barriers.get(&key)
-                        && tomb_ver < ver
-                    {
-                        legacy_lww_tombstones
-                            .entry(key)
-                            .and_modify(|cur| *cur = (*cur).max(tomb_ver))
-                            .or_insert(tomb_ver);
                     }
                 }
                 retained_memtable.push(sp);
@@ -8087,7 +7921,7 @@ impl TrajectDb {
             let merkle_handle = merkle.read_handle();
             let mut seen_gdpr_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
             for seg in columnar.segments.iter().rev() {
-                if fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
+                if !fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS) {
                     fulltext_complete = false;
                     if vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
                         break;
@@ -8433,9 +8267,10 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time rollup WAL replay honours the database's recorded Multi-Raft apply level for
+        // equal-version live replacement and global MV retraction via `LegacyEqverViewReplayGuard`,
+        // while the `has_mvs_at_open` MV replay block below enters `ApplyLevelScope::enter` at the
+        // shard's saved `replay_apply_level`.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
         let replay_ingest_flags = IngestPrepFlags {
@@ -8445,6 +8280,8 @@ impl TrajectDb {
             async_secondary_indexing: config.async_secondary_indexing,
         };
         if has_mvs_at_open && !read_only {
+            let _mv_replay_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
             // Replay collects inserts before it sees later erasures. Never feed
             // those rows back into the MV when the final snapshot is authoritative.
@@ -9611,6 +9448,8 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _mv_rebuild_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9700,6 +9539,14 @@ impl TrajectDb {
             if max_seq <= min_seq && !has_unbridged_updates {
                 continue;
             }
+            let table_replay_level = load_custom_table_replay_apply_level(
+                &opened.storage_root,
+                &opened.custom_tables,
+                &table_name,
+                replay_apply_level,
+            );
+            let _mv_reconcile_level_scope =
+                table_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let table_schema = opened.custom_tables.describe_table(&table_name).ok();
             let needed_cols = opened
                 .mv_catalog
@@ -21884,6 +21731,10 @@ impl TrajectDb {
         // stale append handles pointing at replaced pack files cannot accept later writes and the
         // next restart rescans all packs cleanly (`TRA-19`).
         if any_chunk_written {
+            // Chunk files on disk changed: reset any persisted remote published watermark so
+            // restored and previously unpublished local bytes are streamed cleanly to object
+            // storage without ever being skipped.
+            MerkleDagStore::reset_persisted_remote_watermark(&chunks_dir);
             let merkle_idx_dir = chunks_dir.join("merkle_idx");
             let merkle_idx_bak = chunks_dir.join(format!("merkle_idx.restore_bak.{}", std::process::id()));
             let had_old_idx = if merkle_idx_dir.exists() {
@@ -21918,6 +21769,15 @@ impl TrajectDb {
             };
             if let Some(cache_b) = db.config.solid_block_cache_bytes {
                 reopened_merkle = reopened_merkle.with_solid_block_cache_bytes(cache_b);
+            }
+            if let Some(max_b) = db.config.compaction_index_max_bytes {
+                reopened_merkle.set_compaction_index_budget(
+                    max_b,
+                    db.config.compaction_index_per_tenant_max_bytes,
+                );
+            } else if let Some(per_t) = db.config.compaction_index_per_tenant_max_bytes {
+                let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+                reopened_merkle.set_compaction_index_budget(def_total, Some(per_t));
             }
             if db.config.object_store_primary
                 && let Some(cs) = db.cold_store.clone()
@@ -29618,14 +29478,12 @@ impl TrajectDb {
                                 )?;
                             } else if !sp.span_id.is_zero() {
                                 let ver = span_lww_version(&sp);
-                                if !sp.has_incomplete_partial_mask() {
-                                    let _ = db.lww_tombstones.clear_superseded(
-                                        &sp.lww_key(),
-                                        ver,
-                                        lsn,
-                                        tomb_kr.as_ref(),
-                                    )?;
-                                }
+                                let _ = db.lww_tombstones.clear_superseded(
+                                    &sp.lww_key(),
+                                    ver,
+                                    lsn,
+                                    tomb_kr.as_ref(),
+                                )?;
                                 shadowed_by_tombstone = db
                                     .lww_tombstones
                                     .get(&sp.lww_key(), tomb_kr.as_ref())?
@@ -29638,9 +29496,7 @@ impl TrajectDb {
                                     .entry(sp.lww_key())
                                     .and_modify(|cur| *cur = (*cur).max(ver))
                                     .or_insert(ver);
-                            } else if !sp.span_id.is_zero()
-                                && !sp.has_incomplete_partial_mask()
-                            {
+                            } else if !sp.span_id.is_zero() {
                                 let key = sp.lww_key();
                                 if let Some(&tomb_ver) = db.legacy_lww_tombstones.get(&key)
                                     && span_lww_version(&sp) > tomb_ver
@@ -35741,6 +35597,7 @@ impl TrajectDb {
             key_ring: Option<KeyRing>,
             target_lsn: u64,
             lsm_flushed: bool,
+            merkle_end_bound: Option<crate::storage::merkle_dag::RemotePublishEndBound>,
             merkle_batch: Option<crate::storage::merkle_dag::PendingRemoteMerkleBatch>,
             columnar_plan: crate::storage::columnar_seg::OffLockColumnarPublishPlan,
             local_sst_uploads: Vec<(u64, u8, String, PathBuf)>,
@@ -35776,7 +35633,17 @@ impl TrajectDb {
                 let prefix = db.config.object_store_prefix.clone();
                 let writer_id = db.config.node_id.clone();
                 let key_ring = db.config.resolved_key_ring();
-                let merkle_batch = match db.merkle.take_pending_remote_batch() {
+                let merkle_end_bound = match db.merkle.snapshot_remote_publish_end_bound() {
+                    Ok(bound) => Some(bound),
+                    Err(e) => {
+                        db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                let merkle_batch = match db
+                    .merkle
+                    .take_pending_remote_batch_bounded(merkle_end_bound)
+                {
                     Ok(b) => b,
                     Err(e) => {
                         db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -35812,6 +35679,7 @@ impl TrajectDb {
                     key_ring,
                     target_lsn,
                     lsm_flushed,
+                    merkle_end_bound,
                     merkle_batch,
                     columnar_plan,
                     local_sst_uploads,
@@ -35864,10 +35732,34 @@ impl TrajectDb {
 
         // Phase 2 (**ZERO `self.inner` LOCK HELD!**):
         // 2a. Upload batched 64 MiB Merkle `.tpak` + `.tidx` packfiles FIRST so remote readers
-        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk!
-        let uploaded_merkle = if let Some(mb) = ctx.merkle_batch {
+        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk! Bounded local backfill
+        //     windows are read and uploaded off-lock one window at a time, persisting the
+        //     published watermark after each window without holding the engine write lock.
+        let mut next_merkle_batch = ctx.merkle_batch;
+        while let Some(mb) = next_merkle_batch.take() {
+            let more_windows = mb.has_more_local_windows();
             match mb.upload() {
-                Ok(u) => Some(u),
+                Ok(u) => {
+                    let mut db = self
+                        .inner
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.merkle.record_uploaded_remote_batch(u);
+                    if more_windows {
+                        match db
+                            .merkle
+                            .take_pending_remote_batch_bounded(ctx.merkle_end_bound)
+                        {
+                            Ok(next_b) => next_merkle_batch = next_b,
+                            Err(e) => {
+                                ctx.columnar_plan.cleanup_materialized();
+                                db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                                db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
                 Err(boxed) => {
                     let (e, failed_batch) = *boxed;
                     ctx.columnar_plan.cleanup_materialized();
@@ -35879,9 +35771,7 @@ impl TrajectDb {
                     return Err(e);
                 }
             }
-        } else {
-            None
-        };
+        }
 
         // 2b. Upload local Eval LSM `.tsst` files completely off-lock!
         let uploaded_ssts = match upload_eval_ssts_offlock(
@@ -35892,10 +35782,7 @@ impl TrajectDb {
             Ok(v) => v,
             Err(e) => {
                 ctx.columnar_plan.cleanup_materialized();
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -35925,10 +35812,7 @@ impl TrajectDb {
         let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -36018,10 +35902,7 @@ impl TrajectDb {
                 }
             }
             if !committed_ct {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -36117,9 +35998,6 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(um) = uploaded_merkle {
-            db.merkle.record_uploaded_remote_batch(um);
-        }
         if let Err(e) = db.columnar.commit_offlock_publish(uploaded_columnar) {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
@@ -36783,6 +36661,17 @@ impl TrajectDb {
         Ok(db.config.node_id.clone())
     }
 
+    /// Number of in-memory BM25 tombstone compaction passes run since the database was opened.
+    pub fn fulltext_compaction_count(&self) -> u64 {
+        let Ok(db) = self.inner.read() else {
+            return 0;
+        };
+        let Ok(idx) = db.indexes.read() else {
+            return 0;
+        };
+        idx.fulltext.compaction_count()
+    }
+
     pub fn stats(&self) -> Result<DbStats> {
         self.stats_with_rebalance_filter(None)
     }
@@ -37154,6 +37043,8 @@ impl TrajectDb {
             || stateless_ingestor.is_some_and(|i| i.manifest_faulted());
         let manifest_faults = stateless_ingestor.map_or(0, |i| i.manifest_faults_total());
         let legacy_plaintext_keys = legacy_plaintext_attestation_key_paths(&self.storage_root).len();
+        let (compaction_idx_bytes, compaction_idx_limit, compaction_idx_tenant_limit) =
+            db.merkle.compaction_index_mem_stats();
         let mut out = format!(
             "# HELP trajectdb_spans_total Total stored AI agent spans\n\
              # TYPE trajectdb_spans_total gauge\n\
@@ -37170,6 +37061,13 @@ impl TrajectDb {
              trajectdb_columnar_disk_bytes {}\n\
              # TYPE trajectdb_merkle_dedup_ratio gauge\n\
              trajectdb_merkle_dedup_ratio {:.4}\n\
+             # HELP trajectdb_compaction_index_bytes Approximate RAM used by the compaction edge index\n\
+             # TYPE trajectdb_compaction_index_bytes gauge\n\
+             trajectdb_compaction_index_bytes {compaction_idx_bytes}\n\
+             # TYPE trajectdb_compaction_index_limit_bytes gauge\n\
+             trajectdb_compaction_index_limit_bytes {compaction_idx_limit}\n\
+             # TYPE trajectdb_compaction_index_per_tenant_limit_bytes gauge\n\
+             trajectdb_compaction_index_per_tenant_limit_bytes {compaction_idx_tenant_limit}\n\
              # TYPE trajectdb_eval_scores_total gauge\n\
              trajectdb_eval_scores_total {}\n\
              # TYPE trajectdb_memories_total gauge\n\
@@ -40384,7 +40282,7 @@ impl TrajectDb {
             {
                 apply_remove_index_ids(&mut idx, &superseded_ids);
                 db.indexer.fulltext_full.store(
-                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                    idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                     Ordering::Relaxed,
                 );
                 db.indexer.vector_full.store(
@@ -40982,7 +40880,7 @@ impl TrajectDb {
                     } else if let Ok(mut idx) = db.indexes.write() {
                         apply_remove_index_ids(&mut idx, &tomb_ids);
                         db.indexer.fulltext_full.store(
-                            idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                            idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                             Ordering::Relaxed,
                         );
                         db.indexer.vector_full.store(
@@ -42470,6 +42368,38 @@ fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
         }
     }
     level
+}
+
+/// Determine the Multi-Raft apply level to use when catching up materialized views for custom
+/// table `table_name` on open. When `table_name` records owning shard IDs, reads those shards'
+/// persisted `multi_raft/shard_<id>/apply_level.state` files (falling back to
+/// `raft_apply_level.state` / `fallback_level`) and takes their minimum so a shard at level 2
+/// never catches up views under level 3 rules.
+fn load_custom_table_replay_apply_level(
+    storage_root: &Path,
+    custom_tables: &CustomTableStore,
+    table_name: &str,
+    fallback_level: Option<u32>,
+) -> Option<u32> {
+    let owning_shards = custom_tables.owning_shard_ids(table_name);
+    if owning_shards.is_empty() {
+        return fallback_level;
+    }
+    let mr_dir = storage_root.join("multi_raft");
+    let mut level: Option<u32> = None;
+    for sid in owning_shards {
+        let shard_dir = mr_dir.join(format!("shard_{sid}"));
+        if shard_dir.is_dir() {
+            let state_path = shard_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            let shard_level =
+                match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                    Ok(Some(l)) => l,
+                    Ok(None) | Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+                };
+            level = Some(level.map_or(shard_level, |cur| cur.min(shard_level)));
+        }
+    }
+    level.or(fallback_level)
 }
 
 /// Drop replayed live spans that are logically identical to a pre-watermark stored span (from
@@ -47555,7 +47485,7 @@ fn prune_secondary_indexes_for_erasure(
         idx.dirty = true;
         idx.has_unpersisted_erasure = true;
         db.indexer.fulltext_full.store(
-            idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+            idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
             Ordering::Relaxed,
         );
         db.indexer.vector_full.store(
@@ -47627,7 +47557,7 @@ fn prune_secondary_indexes_for_erasure(
                     }
                 }
                 db.indexer.fulltext_full.store(
-                    idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                    idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                     Ordering::Relaxed,
                 );
                 db.indexer.vector_full.store(
@@ -47942,7 +47872,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
     // masked; drop the handle only on `DbError::Corruption` (`TRA-22`).
     if let Ok(mut idx) = db.indexes.write() {
         db.indexer.fulltext_full.store(
-            new_ft.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+            new_ft.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
             Ordering::Relaxed,
         );
         db.indexer.vector_full.store(
@@ -54609,6 +54539,44 @@ impl TrajectDb {
 
     // ── 1. Native AI Context Compaction Rehydration & Forensics ────────────────────────────────
 
+    /// Configure total and per-tenant memory budgets for the compaction edge index.
+    pub fn set_compaction_index_budget(
+        &self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle
+            .set_compaction_index_budget(max_bytes, per_tenant_max_bytes);
+        Ok(())
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, per_tenant_limit_bytes)` for the compaction index.
+    pub fn compaction_index_mem_stats(&self) -> Result<(usize, usize, usize)> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.merkle.compaction_index_mem_stats())
+    }
+
+    /// Leader pre-proposal validation for compaction edge recording (checks 512-byte identifier
+    /// limits and the leader's global and per-tenant index budgets without mutating state).
+    pub fn pre_check_compaction_edge_proposal(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle.pre_check_compaction_record(edge, trace_head)
+    }
+
     /// Durably record a first-class [`CompactionEdge`] in `MerkleDagStore` (`compaction_edges.log`),
     /// enforcing fail-closed tenant ownership, DAG-node authorization, acyclicity, and chain depth
     /// bounds, returning its canonical BLAKE3 `edge_id`.
@@ -58101,6 +58069,41 @@ impl TrajectDb {
         skip_zero_variance: bool,
         cursor_token: Option<&str>,
     ) -> Result<(Vec<GrpoMicroBatch>, Option<String>)> {
+        let (batches, next_cursor, _has_more) = self.stream_grpo_batches_paged(
+            tenant_id,
+            rank,
+            world_size,
+            batch_size,
+            epoch,
+            seed,
+            min_group_size,
+            min_policy_version,
+            skip_zero_variance,
+            cursor_token,
+            None,
+            None,
+        )?;
+        Ok((batches, next_cursor))
+    }
+
+    /// Stream one bounded page of tenant-isolated GRPO micro-batches for `(rank, world_size, epoch, seed)`
+    /// capped by `max_batches` and/or `max_wire_bytes`, returning `(batches, next_cursor, has_more)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_grpo_batches_paged(
+        &self,
+        tenant_id: &str,
+        rank: usize,
+        world_size: usize,
+        batch_size: usize,
+        epoch: u64,
+        seed: u64,
+        min_group_size: usize,
+        min_policy_version: u64,
+        skip_zero_variance: bool,
+        cursor_token: Option<&str>,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, Option<String>, bool)> {
         let tenant = validate_store_label("tenant_id", tenant_id)?;
         let rank_u32 = u32::try_from(rank)
             .map_err(|_| DbError::InvalidArgument(format!("rank {rank} exceeds u32::MAX")))?;
@@ -58118,7 +58121,7 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats) = {
+        let (batches, _stats, has_more) = {
             let stores = self
                 .training_stores
                 .read()
@@ -58157,9 +58160,17 @@ impl TrajectDb {
                         seed
                     )));
                 }
-                sampler.resume_rank_batches(&cfg, &decoded)?
+                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
             } else {
-                sampler.sample_rank_batches(&cfg, rank_u32, world_u32, epoch, seed)?
+                sampler.sample_rank_batches_paged(
+                    &cfg,
+                    rank_u32,
+                    world_u32,
+                    epoch,
+                    seed,
+                    max_batches,
+                    max_wire_bytes,
+                )?
             }
         };
 
@@ -58172,7 +58183,7 @@ impl TrajectDb {
                 .total_grpo_batches_streamed
                 .saturating_add(batches.len() as u64);
         }
-        Ok((batches, next_cursor))
+        Ok((batches, next_cursor, has_more))
     }
 
     /// Return live PER SumTree and GRPO distributed stream sampler telemetry scoped to `tenant_id`.
@@ -59054,7 +59065,7 @@ fn index_span_into_secondary_indexes(
     } else {
         idx.remove_span_vector_identity_preserving_linked(sp.trace_id, sp.span_id);
     }
-    let need_ft = idx.fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
+    let need_ft = idx.fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS);
     let need_sketch = !has_explicit_emb
         && auto_sketch
         && idx.vector.len() < MAX_AUTO_SKETCH_HNSW_NODES
@@ -59139,7 +59150,7 @@ fn index_span_with_handle_partitioned(
             vector_partition_dims.insert((sp.trace_id, sp.span_id), emb.len());
         }
     }
-    let need_ft = fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
+    let need_ft = fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS);
     let need_sketch = !has_explicit_emb
         && !preserve_linked
         && !already_placed
@@ -59166,7 +59177,7 @@ fn index_span_fulltext_only_with_handle(
     fulltext: &mut FullTextIndex,
     span_clear_epoch: u64,
 ) -> bool {
-    let need_ft = fulltext.doc_count() < MAX_INMEM_FULLTEXT_DOCS;
+    let need_ft = fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS);
     if !need_ft {
         return false;
     }

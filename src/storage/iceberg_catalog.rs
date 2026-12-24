@@ -614,19 +614,10 @@ fn next_replicated_metadata_version(
 }
 
 const MAX_ICEBERG_SCHEMA_DEPTH: usize = 32;
-const MAX_ICEBERG_DEFAULT_DEPTH: usize = 32;
-const MAX_ICEBERG_DEFAULT_NODES: usize = 4_096;
-const MAX_ICEBERG_DEFAULT_BYTES: usize = 64 * 1024;
-const MAX_ICEBERG_STATS_DEPTH: usize = 32;
-const MAX_ICEBERG_STATS_NODES: usize = 16_384;
-const MAX_ICEBERG_STATS_BYTES: usize = 256 * 1024;
 const MAX_ICEBERG_METADATA_DEPTH: usize = 96;
-/// Maximum total JSON container depth permitted inside `catalog_state.json` (strictly below the
-/// 128 container limit enforced by `json::parse` on reopen).
-const MAX_ICEBERG_CATALOG_JSON_DEPTH: usize = 120;
-/// Enclosing JSON containers wrapping top-level schema fields in `catalog_state.json`:
-/// root -> namespaces -> ns -> tables -> table -> metadata -> schemas -> schema -> fields -> field.
-const CATALOG_STATE_TOP_FIELD_JSON_DEPTH: usize = 10;
+/// Maximum JSON container nesting depth accepted when reading or validating `catalog_state.json`
+/// (`json::parse` request depth of 128 plus up to 6 catalog wrapper containers, rounded up).
+const MAX_CATALOG_STATE_JSON_DEPTH: usize = 160;
 
 /// Iteratively verify that a user-supplied JSON value stays within bounded nesting depth,
 /// total node count, and estimated serialized byte size so catalog state always stays parseable.
@@ -771,9 +762,8 @@ fn normalize_iceberg_type_json(
     next_auto_id: &mut i32,
     max_id: &mut i32,
     depth: usize,
-    json_depth: usize,
 ) -> Result<JsonValue> {
-    if depth > MAX_ICEBERG_SCHEMA_DEPTH || json_depth >= MAX_ICEBERG_CATALOG_JSON_DEPTH {
+    if depth > MAX_ICEBERG_SCHEMA_DEPTH {
         return Err(DbError::InvalidArgument(
             "Iceberg schema nesting depth exceeds safety limit".into(),
         ));
@@ -818,7 +808,6 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
-                        json_depth.saturating_add(1),
                     )?;
                     let mut out = BTreeMap::new();
                     out.insert("type".into(), JsonValue::String("list".into()));
@@ -863,7 +852,6 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
-                        json_depth.saturating_add(1),
                     )?;
                     let value = normalize_iceberg_type_json(
                         value_raw,
@@ -872,7 +860,6 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
-                        json_depth.saturating_add(1),
                     )?;
                     let mut out = BTreeMap::new();
                     out.insert("type".into(), JsonValue::String("map".into()));
@@ -892,8 +879,6 @@ fn normalize_iceberg_type_json(
                                 "Iceberg struct type missing required 'fields' array".into(),
                             )
                         })?;
-                    // Nested struct adds 3 JSON containers around its child field:
-                    // `type` object -> `fields` array -> child field object.
                     let norm_fields = normalize_iceberg_struct_fields(
                         fields_arr,
                         seen_ids,
@@ -901,7 +886,6 @@ fn normalize_iceberg_type_json(
                         next_auto_id,
                         max_id,
                         depth + 1,
-                        json_depth.saturating_add(3),
                     )?;
                     let mut out = BTreeMap::new();
                     out.insert("type".into(), JsonValue::String("struct".into()));
@@ -926,16 +910,12 @@ fn normalize_iceberg_struct_fields(
     next_auto_id: &mut i32,
     max_id: &mut i32,
     depth: usize,
-    json_depth: usize,
 ) -> Result<Vec<JsonValue>> {
-    if depth > MAX_ICEBERG_SCHEMA_DEPTH || json_depth >= MAX_ICEBERG_CATALOG_JSON_DEPTH {
+    if depth > MAX_ICEBERG_SCHEMA_DEPTH {
         return Err(DbError::InvalidArgument(
             "Iceberg schema nesting depth exceeds safety limit".into(),
         ));
     }
-    let remaining_default_depth = MAX_ICEBERG_CATALOG_JSON_DEPTH
-        .saturating_sub(json_depth)
-        .min(MAX_ICEBERG_DEFAULT_DEPTH);
     let mut normalized = Vec::with_capacity(fields.len());
     let mut seen_names = HashSet::with_capacity(fields.len());
     for f in fields {
@@ -978,7 +958,6 @@ fn normalize_iceberg_struct_fields(
             next_auto_id,
             max_id,
             depth + 1,
-            json_depth,
         )?;
         let mut out = BTreeMap::new();
         out.insert("id".into(), JsonValue::Int(id as i64));
@@ -990,23 +969,9 @@ fn normalize_iceberg_struct_fields(
             out.insert("doc".into(), JsonValue::String(doc.to_string()));
         }
         if let Some(init_def) = fobj.get("initial-default") {
-            validate_bounded_json_value(
-                init_def,
-                "field initial-default",
-                remaining_default_depth,
-                MAX_ICEBERG_DEFAULT_NODES,
-                MAX_ICEBERG_DEFAULT_BYTES,
-            )?;
             out.insert("initial-default".into(), init_def.clone());
         }
         if let Some(write_def) = fobj.get("write-default") {
-            validate_bounded_json_value(
-                write_def,
-                "field write-default",
-                remaining_default_depth,
-                MAX_ICEBERG_DEFAULT_NODES,
-                MAX_ICEBERG_DEFAULT_BYTES,
-            )?;
             out.insert("write-default".into(), write_def.clone());
         }
         normalized.push(JsonValue::Object(out));
@@ -1056,7 +1021,6 @@ fn normalize_iceberg_schema_json_with_reservation(
         &mut next_auto_id,
         &mut max_id,
         0,
-        CATALOG_STATE_TOP_FIELD_JSON_DEPTH,
     )?;
     let schema_id = schema_id_override
         .or_else(|| sobj.get("schema-id").and_then(|v| v.as_i64()))
@@ -1955,7 +1919,7 @@ impl IcebergRestCatalog {
             let raw = read_file_bounded_nofollow(&state_path, MAX_EXTERNAL_FILE_BYTES)?;
             let text = std::str::from_utf8(&raw)
                 .map_err(|e| DbError::Corruption(format!("catalog_state.json UTF-8 error: {e}")))?;
-            let parsed = json::parse(text)?;
+            let parsed = json::parse_with_depth_limit(text, MAX_CATALOG_STATE_JSON_DEPTH)?;
             CatalogState::from_json(&parsed)?
         } else {
             CatalogState::default()
@@ -2064,7 +2028,7 @@ impl IcebergRestCatalog {
                 MAX_EXTERNAL_FILE_BYTES
             )));
         }
-        json::parse(&serialized).map_err(|e| {
+        json::parse_with_depth_limit(&serialized, MAX_CATALOG_STATE_JSON_DEPTH).map_err(|e| {
             DbError::InvalidArgument(format!(
                 "catalog_state.json failed serialization round-trip validation: {e}"
             ))
@@ -4111,15 +4075,6 @@ impl IcebergRestCatalog {
                 }
                 "set-statistics" | "add-statistics" => {
                     if let Some(stats_val) = u.get("statistics") {
-                        if let Err(e) = validate_bounded_json_value(
-                            stats_val,
-                            "statistics payload",
-                            MAX_ICEBERG_STATS_DEPTH,
-                            MAX_ICEBERG_STATS_NODES,
-                            MAX_ICEBERG_STATS_BYTES,
-                        ) {
-                            return iceberg_error(400, "BadRequestException", e.to_string());
-                        }
                         let mut stats = updated_meta
                             .get("statistics")
                             .and_then(|v| v.as_array())
@@ -4146,15 +4101,6 @@ impl IcebergRestCatalog {
                 }
                 "set-partition-statistics" | "add-partition-statistics" => {
                     if let Some(stats_val) = u.get("statistics") {
-                        if let Err(e) = validate_bounded_json_value(
-                            stats_val,
-                            "partition-statistics payload",
-                            MAX_ICEBERG_STATS_DEPTH,
-                            MAX_ICEBERG_STATS_NODES,
-                            MAX_ICEBERG_STATS_BYTES,
-                        ) {
-                            return iceberg_error(400, "BadRequestException", e.to_string());
-                        }
                         let mut stats = updated_meta
                             .get("partition-statistics")
                             .and_then(|v| v.as_array())
@@ -10545,10 +10491,11 @@ mod tests {
             .expect("positive control catalog must reopen cleanly");
         assert_eq!(reopened_ok.load_table("acme", "valid_tbl").0, 200);
 
-        // Build 122 nested empty arrays: parses in request JSON, exceeds parser depth in catalog_state.json.
+        // Build 122 nested empty arrays: parses in request JSON and persists/reopens in catalog_state.json.
         let deep_arrays = format!("{}{}", "[".repeat(122), "]".repeat(122));
+        let deep_arrays_val = json::parse(&deep_arrays).unwrap();
 
-        // 1. create_table_from_spec with deeply nested write-default must be rejected (400) and not break reopen.
+        // 1. create_table_from_spec with deeply nested write-default succeeds (200), preserves value, and reopens.
         let deep_write_schema = json::parse(&format!(
             r#"{{"type":"struct","fields":[{{"id":1,"name":"a","type":"string","write-default":{deep_arrays}}}]}}"#
         ))
@@ -10563,13 +10510,31 @@ mod tests {
             None,
         );
         assert_eq!(
-            st_wd, 400,
-            "deeply nested write-default on create_table must be rejected with 400"
+            st_wd, 200,
+            "deeply nested write-default on create_table must succeed with 200"
         );
-        IcebergRestCatalog::open(&dir, "file:///tmp/wh")
-            .expect("catalog must remain reopenable after rejected write-default");
+        let reopened_wd = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested write-default");
+        let (st_load_wd, load_wd) = reopened_wd.load_table("acme", "deep_wd");
+        assert_eq!(st_load_wd, 200);
+        assert_eq!(
+            load_wd
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &deep_arrays_val
+        );
 
-        // 2. create_table_from_spec with deeply nested initial-default must be rejected (400).
+        // 2. create_table_from_spec with deeply nested initial-default succeeds (200), preserves value, and reopens.
         let deep_init_schema = json::parse(&format!(
             r#"{{"type":"struct","fields":[{{"id":1,"name":"a","type":"string","initial-default":{deep_arrays}}}]}}"#
         ))
@@ -10584,13 +10549,31 @@ mod tests {
             None,
         );
         assert_eq!(
-            st_id, 400,
-            "deeply nested initial-default on create_table must be rejected with 400"
+            st_id, 200,
+            "deeply nested initial-default on create_table must succeed with 200"
         );
-        IcebergRestCatalog::open(&dir, "file:///tmp/wh")
-            .expect("catalog must remain reopenable after rejected initial-default");
+        let reopened_id = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested initial-default");
+        let (st_load_id, load_id) = reopened_id.load_table("acme", "deep_id");
+        assert_eq!(st_load_id, 200);
+        assert_eq!(
+            load_id
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("initial-default")
+                .unwrap(),
+            &deep_arrays_val
+        );
 
-        // 3. commit_table_updates add-schema with deeply nested write-default must be rejected (400).
+        // 3. commit_table_updates add-schema with deeply nested write-default succeeds (200), preserves value, and reopens.
         let add_schema_updates = json::parse(&format!(
             r#"[{{"action":"add-schema","schema":{{"type":"struct","fields":[{{"id":1,"name":"a","type":"string","write-default":{deep_arrays}}}]}}}}]"#
         ))
@@ -10602,13 +10585,34 @@ mod tests {
             add_schema_updates.as_array().unwrap(),
         );
         assert_eq!(
-            st_add, 400,
-            "deeply nested write-default on add-schema must be rejected with 400"
+            st_add, 200,
+            "deeply nested write-default on add-schema must succeed with 200"
         );
-        IcebergRestCatalog::open(&dir, "file:///tmp/wh")
-            .expect("catalog must remain reopenable after rejected add-schema");
+        let reopened_add = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested add-schema");
+        let (st_load_add, load_add) = reopened_add.load_table("acme", "valid_tbl");
+        assert_eq!(st_load_add, 200);
+        let schemas_after_add = load_add
+            .get("metadata")
+            .unwrap()
+            .get("schemas")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            schemas_after_add
+                .last()
+                .unwrap()
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &deep_arrays_val
+        );
 
-        // 4. Sibling path: set-statistics and set-partition-statistics with deeply nested JSON.
+        // 4. Sibling path: set-statistics and set-partition-statistics with deeply nested JSON succeed (200) and reopen.
         let deep_stats = json::parse(&format!(
             r#"[{{"action":"set-statistics","statistics":{{"snapshot-id":1,"blob":{deep_arrays}}}}}]"#
         ))
@@ -10620,8 +10624,8 @@ mod tests {
             deep_stats.as_array().unwrap(),
         );
         assert_eq!(
-            st_stats, 400,
-            "deeply nested statistics payload must be rejected with 400"
+            st_stats, 200,
+            "deeply nested statistics payload must succeed with 200"
         );
         let deep_part_stats = json::parse(&format!(
             r#"[{{"action":"set-partition-statistics","statistics":{{"snapshot-id":1,"blob":{deep_arrays}}}}}]"#
@@ -10634,15 +10638,42 @@ mod tests {
             deep_part_stats.as_array().unwrap(),
         );
         assert_eq!(
-            st_pstats, 400,
-            "deeply nested partition-statistics payload must be rejected with 400"
+            st_pstats, 200,
+            "deeply nested partition-statistics payload must succeed with 200"
         );
-        // 5. Deeply nested struct combined with a nested default must be rejected cleanly with 400
-        //    (never 500 from persist_state) when total catalog_state.json depth would exceed budget.
+        let reopened_stats = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after deeply nested statistics updates");
+        let (_, load_stats) = reopened_stats.load_table("acme", "valid_tbl");
+        assert_eq!(
+            load_stats
+                .get("metadata")
+                .unwrap()
+                .get("statistics")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("blob")
+                .unwrap(),
+            &deep_arrays_val
+        );
+        assert_eq!(
+            load_stats
+                .get("metadata")
+                .unwrap()
+                .get("partition-statistics")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("blob")
+                .unwrap(),
+            &deep_arrays_val
+        );
+
+        // 5. Deeply nested struct combined with nested defaults succeeds (200), preserves leaf values, and reopens.
+        let arr30 = format!("{}{}", "[".repeat(30), "]".repeat(30));
+        let arr30_val = json::parse(&arr30).unwrap();
         let mut nested_struct = format!(
-            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{}{}}}]}}"#,
-            "[".repeat(30),
-            "]".repeat(30)
+            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{arr30}}}]}}"#
         );
         for lvl in (1..=15).rev() {
             nested_struct = format!(
@@ -10659,16 +10690,14 @@ mod tests {
             BTreeMap::new(),
             None,
         );
-        // 15 nested structs sit at json_depth = 10 + 15*3 = 55; remaining budget = min(32, 120 - 55) = 32 -> 30 arrays fit cleanly.
         assert_eq!(
             st_combo, 200,
-            "nested struct + default within combined budget must succeed"
+            "nested struct + 30-array default must succeed"
         );
-        // Pushing 33 arrays inside the nested struct exceeds the budget and returns clean 400.
+        let arr33 = format!("{}{}", "[".repeat(33), "]".repeat(33));
+        let arr33_val = json::parse(&arr33).unwrap();
         let mut over_budget = format!(
-            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{}{}}}]}}"#,
-            "[".repeat(33),
-            "]".repeat(33)
+            r#"{{"type":"struct","fields":[{{"id":100,"name":"leaf","type":"string","write-default":{arr33}}}]}}"#
         );
         for lvl in (1..=15).rev() {
             over_budget = format!(
@@ -10686,11 +10715,291 @@ mod tests {
             None,
         );
         assert_eq!(
-            st_over, 400,
-            "nested struct + default exceeding combined depth budget must return 400 before persist_state"
+            st_over, 200,
+            "nested struct + 33-array default must succeed with 200"
         );
-        IcebergRestCatalog::open(&dir, "file:///tmp/wh")
-            .expect("catalog must remain reopenable after rejected statistics and nested struct updates");
+        let reopened_final = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog must reopen cleanly after nested struct default updates");
+        let extract_leaf_default = |tbl: &str| -> JsonValue {
+            let (st, v) = reopened_final.load_table("acme", tbl);
+            assert_eq!(st, 200);
+            let mut cur = &v
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0];
+            for _ in 0..15 {
+                cur = cur
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("type")
+                    .unwrap();
+            }
+            cur.get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(extract_leaf_default("deep_combo_tbl"), arr30_val);
+        assert_eq!(extract_leaf_default("deep_over_tbl"), arr33_val);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_second_run_after_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_second_run_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let big_default = "x".repeat(70 * 1024);
+        let five_k_nulls = JsonValue::Array(vec![JsonValue::Null; 5_000]);
+        let arr40 = json::parse(&format!("{}{}", "[".repeat(40), "]".repeat(40))).unwrap();
+        let arr124_one = json::parse(&format!("{}1{}", "[".repeat(124), "]".repeat(124))).unwrap();
+        let big_stats = "s".repeat(300 * 1024);
+        let seventeen_k_nulls = JsonValue::Array(vec![JsonValue::Null; 17_000]);
+        let arr122_one = json::parse(&format!("{}1{}", "[".repeat(122), "]".repeat(122))).unwrap();
+
+        let schema_d = json::parse(&format!(
+            r#"{{"type":"struct","fields":[
+                {{"id":1,"name":"c1","type":"string","initial-default":"{big_default}"}},
+                {{"id":2,"name":"c2","type":"string","write-default":{}}},
+                {{"id":3,"name":"c3","type":"string","initial-default":{}}},
+                {{"id":4,"name":"c4","type":"string","write-default":{}}}
+            ]}}"#,
+            five_k_nulls.to_canonical_string(),
+            arr40.to_canonical_string(),
+            arr124_one.to_canonical_string(),
+        ))
+        .unwrap();
+        let schema_s = json::parse(
+            r#"{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}"#,
+        )
+        .unwrap();
+
+        let commit_stats_1 = json::parse(&format!(
+            r#"[{{"action":"set-statistics","statistics":{{"snapshot-id":1,"blob":"{big_stats}"}}}}]"#
+        ))
+        .unwrap();
+        let commit_stats_2 = json::parse(&format!(
+            r#"[{{"action":"set-statistics","statistics":{{"snapshot-id":2,"blob":{}}}}}]"#,
+            arr40.to_canonical_string()
+        ))
+        .unwrap();
+        let commit_pstats_1 = json::parse(&format!(
+            r#"[{{"action":"set-partition-statistics","statistics":{{"snapshot-id":1,"blob":{}}}}}]"#,
+            seventeen_k_nulls.to_canonical_string()
+        ))
+        .unwrap();
+        let commit_add_schema = json::parse(&format!(
+            r#"[{{"action":"add-schema","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}},{{"id":2,"name":"deep","type":"string","write-default":{}}}]}}}}]"#,
+            arr122_one.to_canonical_string()
+        ))
+        .unwrap();
+
+        let run_ops = |cat: &IcebergRestCatalog, expect_create_status: u16| {
+            let (st_d, _) = cat.create_table_from_spec(
+                "acme",
+                "d",
+                Some(&schema_d),
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            );
+            assert_eq!(st_d, expect_create_status, "create d status");
+            let (st_s, _) = cat.create_table_from_spec(
+                "acme",
+                "s",
+                Some(&schema_s),
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+            );
+            assert_eq!(st_s, expect_create_status, "create s status");
+
+            for (label, updates) in [
+                ("set-statistics-1", &commit_stats_1),
+                ("set-statistics-2", &commit_stats_2),
+                ("set-partition-statistics-1", &commit_pstats_1),
+                ("add-schema", &commit_add_schema),
+            ] {
+                let (st, body) =
+                    cat.commit_table_updates("acme", "s", &[], updates.as_array().unwrap());
+                assert_eq!(st, 200, "{label} commit failed: {body:?}");
+            }
+        };
+
+        let cat1 = IcebergRestCatalog::open(&dir, "file:///tmp/wh").unwrap();
+        assert_eq!(cat1.create_namespace("acme", BTreeMap::new()).0, 200);
+        run_ops(&cat1, 200);
+        drop(cat1);
+
+        let cat2 = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("first reopen must succeed");
+        let (_, load_s1) = cat2.load_table("acme", "s");
+        let s1_meta = load_s1.get("metadata").unwrap();
+        let schemas_len = s1_meta.get("schemas").unwrap().as_array().unwrap().len();
+        let stats_len = s1_meta.get("statistics").unwrap().as_array().unwrap().len();
+        let pstats_len = s1_meta
+            .get("partition-statistics")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!((schemas_len, stats_len, pstats_len), (2, 2, 1));
+
+        run_ops(&cat2, 409);
+        drop(cat2);
+
+        let cat3 = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("second reopen must succeed");
+        let (st_d3, load_d3) = cat3.load_table("acme", "d");
+        assert_eq!(st_d3, 200);
+        let d_fields = load_d3
+            .get("metadata")
+            .unwrap()
+            .get("schemas")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .get("fields")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            d_fields[0].get("initial-default").unwrap(),
+            &JsonValue::String(big_default)
+        );
+        assert_eq!(d_fields[1].get("write-default").unwrap(), &five_k_nulls);
+        assert_eq!(d_fields[2].get("initial-default").unwrap(), &arr40);
+        assert_eq!(d_fields[3].get("write-default").unwrap(), &arr124_one);
+
+        let (st_s3, load_s3) = cat3.load_table("acme", "s");
+        assert_eq!(st_s3, 200);
+        let s3_meta = load_s3.get("metadata").unwrap();
+        let s3_schemas = s3_meta.get("schemas").unwrap().as_array().unwrap();
+        let s3_stats = s3_meta.get("statistics").unwrap().as_array().unwrap();
+        let s3_pstats = s3_meta
+            .get("partition-statistics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(s3_schemas.len(), schemas_len);
+        assert_eq!(s3_stats.len(), stats_len);
+        assert_eq!(s3_pstats.len(), pstats_len);
+        assert_eq!(
+            s3_stats[0].get("blob").unwrap(),
+            &JsonValue::String(big_stats)
+        );
+        assert_eq!(s3_stats[1].get("blob").unwrap(), &arr40);
+        assert_eq!(s3_pstats[0].get("blob").unwrap(), &seventeen_k_nulls);
+        assert_eq!(
+            s3_schemas[1].get("fields").unwrap().as_array().unwrap()[1]
+                .get("write-default")
+                .unwrap(),
+            &arr122_one
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_state_opens_at_full_request_depth() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_full_depth_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let arr124_one_str = format!("{}1{}", "[".repeat(124), "]".repeat(124));
+        let arr124_one_val = json::parse(&arr124_one_str).unwrap();
+        let hand_written = format!(
+            r#"{{"version":1,"namespaces":{{"acme":{{"properties":{{}},"tables":{{"deep_t":{{"table_location":"file:///tmp/wh/acme/deep_t","metadata_location":"file:///tmp/wh/acme/deep_t/metadata/v0.metadata.json","metadata":{{"format-version":2,"table-uuid":"11111111-1111-4111-8111-111111111111","location":"file:///tmp/wh/acme/deep_t","last-sequence-number":0,"last-updated-ms":0,"last-column-id":1,"current-schema-id":0,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"a","type":"string","required":false,"write-default":{arr124_one_str}}}]}}],"default-spec-id":0,"partition-specs":[{{"spec-id":0,"fields":[]}}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{{"order-id":0,"fields":[]}}],"properties":{{}},"snapshots":[],"snapshot-log":[],"metadata-log":[],"refs":{{}}}}}}}}}}}}}}"#
+        );
+
+        // Global json::parse keeps its 128-level limit and refuses the wrapped state file.
+        assert!(
+            json::parse(&hand_written).is_err(),
+            "global json::parse must still refuse catalog_state.json nested beyond 128 containers"
+        );
+
+        let state_path = dir.join("catalog_state.json");
+        fs::write(&state_path, hand_written.as_bytes()).unwrap();
+
+        let cat = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("catalog open must accept full request nesting depth in catalog_state.json");
+        let (st_load, load_val) = cat.load_table("acme", "deep_t");
+        assert_eq!(st_load, 200);
+        assert_eq!(
+            load_val
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &arr124_one_val
+        );
+
+        // Saving a new namespace persists cleanly and reopens with full fidelity.
+        assert_eq!(cat.create_namespace("beta", BTreeMap::new()).0, 200);
+        drop(cat);
+
+        let persisted_raw = fs::read_to_string(&state_path).unwrap();
+        assert!(
+            json::parse(&persisted_raw).is_err(),
+            "global json::parse must still refuse persisted catalog_state.json nested beyond 128 containers"
+        );
+
+        let reopened = IcebergRestCatalog::open(&dir, "file:///tmp/wh")
+            .expect("reopening after saving a new namespace must succeed");
+        let (st_ns, ns_val) = reopened.list_namespaces(None);
+        assert_eq!(st_ns, 200);
+        let ns_list = ns_val.get("namespaces").unwrap().as_array().unwrap();
+        assert!(
+            ns_list
+                .iter()
+                .any(|n| n.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()) == Some("beta")),
+            "new namespace beta must persist across reopen: {ns_val:?}"
+        );
+        let (st_load2, load_val2) = reopened.load_table("acme", "deep_t");
+        assert_eq!(st_load2, 200);
+        assert_eq!(
+            load_val2
+                .get("metadata")
+                .unwrap()
+                .get("schemas")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .get("write-default")
+                .unwrap(),
+            &arr124_one_val
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

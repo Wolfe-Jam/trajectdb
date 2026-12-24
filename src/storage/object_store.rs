@@ -2276,6 +2276,29 @@ impl S3HttpObjectStore {
         data: &[u8],
         part_size: usize,
     ) -> Result<()> {
+        let _ = self.put_multipart_internal(key, data, part_size, None)?;
+        Ok(())
+    }
+
+    /// Multipart conditional upload (`If-None-Match: *` on `CompleteMultipartUpload`) so objects
+    /// larger than 5 MiB preserve per-part transfer deadlines and retries while atomically
+    /// preventing overwrites of existing keys.
+    pub fn put_if_none_match_multipart_with_part_size(
+        &self,
+        key: &str,
+        data: &[u8],
+        part_size: usize,
+    ) -> Result<bool> {
+        self.put_multipart_internal(key, data, part_size, Some("*"))
+    }
+
+    fn put_multipart_internal(
+        &self,
+        key: &str,
+        data: &[u8],
+        part_size: usize,
+        if_none_match: Option<&str>,
+    ) -> Result<bool> {
         let key = key.trim_start_matches('/');
         let multipart_key_lock = self.multipart_key_lock(key);
         let _multipart_key_guard = multipart_key_lock
@@ -2366,22 +2389,38 @@ impl S3HttpObjectStore {
             &format!("uploadId={enc_uid}"),
             complete_xml.as_bytes(),
             None,
-            None,
+            if_none_match,
         ) {
             Ok((comp_st, _, comp_body)) => {
                 let comp_str = String::from_utf8_lossy(&comp_body);
+                if if_none_match.is_some()
+                    && (comp_st == 412
+                        || comp_st == 409
+                        || comp_str.contains("<Code>PreconditionFailed</Code>")
+                        || comp_str.contains("<Code>ConditionalRequestConflict</Code>"))
+                {
+                    let _ = self.abort_known_multipart_upload(key, &upload_id);
+                    return Ok(false);
+                }
                 if !(200..300).contains(&comp_st) || comp_str.contains("<Error>") {
                     let _ = self.abort_known_multipart_upload(key, &upload_id);
                     return Err(DbError::Storage(format!(
                         "S3 CompleteMultipartUpload {key} failed (HTTP {comp_st})"
                     )));
                 }
-                Ok(())
+                Ok(true)
             }
             Err(e) => {
-                // Ambiguous transport error on CompleteMultipartUpload: check if object actually landed!
+                if if_none_match.is_some() {
+                    // For conditional multipart, never guess `Ok(true)` blindly on ambiguous
+                    // transport errors (another writer may have created the key): surface the
+                    // error so the caller verifies byte equality or retries cleanly.
+                    return Err(e);
+                }
+                // Ambiguous transport error on unconditional CompleteMultipartUpload: check if
+                // object actually landed.
                 if self.exists(key).unwrap_or(false) {
-                    Ok(())
+                    Ok(true)
                 } else {
                     let _ = self.abort_known_multipart_upload(key, &upload_id);
                     Err(e)
@@ -2408,9 +2447,18 @@ impl ObjectStore for S3HttpObjectStore {
         }
     }
 
-    /// Single-shot conditional `PUT If-None-Match: *` — NEVER blindly retries on ambiguous network/5xx
-    /// errors so a lost 200 response can never turn into a false 412 conflict!
+    /// Conditional `PUT If-None-Match: *` — switches to S3 conditional multipart upload above
+    /// 5 MiB (5 MiB parts with per-part deadlines and retries, plus `If-None-Match: *` on
+    /// `CompleteMultipartUpload`) and never blindly retries single-shot conditional PUTs so a
+    /// lost 200 response never turns into a false 412 conflict.
     fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        if data.len() > S3_MULTIPART_MIN_PART_BYTES {
+            return self.put_if_none_match_multipart_with_part_size(
+                key,
+                data,
+                S3_MULTIPART_MIN_PART_BYTES,
+            );
+        }
         let (status, _, _) =
             self.request_once("PUT", key, "", data, None, Some("*"))?;
         match status {
