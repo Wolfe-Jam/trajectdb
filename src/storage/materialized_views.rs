@@ -1375,6 +1375,9 @@ pub struct MaterializedViewDef {
     pub rls_filters: Vec<(String, String)>,
     /// Optional constant-literal `ARRAY JOIN ['k1', 'k2', ...] AS alias` expansions (`021_dashboard_attr_rollup`).
     pub const_array_joins: Vec<(String, Vec<String>)>,
+    /// Declared missing-key value defaults for `Map(K, V)` columns on custom source tables
+    /// (keyed by lowercase column name, e.g. `""` for `Map(String, String)`, `0` for `Map(String, Int64)`).
+    pub map_col_defaults: BTreeMap<String, JsonValue>,
 }
 
 const CUSTOM_MV_TENANT_COLS: &[&str] = &[
@@ -1479,11 +1482,17 @@ impl MaterializedViewDef {
             tenant_scope: None,
             rls_filters: Vec::new(),
             const_array_joins: Vec::new(),
+            map_col_defaults: BTreeMap::new(),
         }
     }
 
     pub fn with_const_array_joins(mut self, joins: Vec<(String, Vec<String>)>) -> Self {
         self.const_array_joins = joins;
+        self
+    }
+
+    pub fn with_map_col_defaults(mut self, defaults: BTreeMap<String, JsonValue>) -> Self {
+        self.map_col_defaults = defaults;
         self
     }
 
@@ -1869,6 +1878,60 @@ impl MaterializedViewDef {
         )
     }
 
+    /// Statically inspect every filter, group-key, and aggregate expression in this stored view
+    /// definition and return a diagnostic message if any expression cannot be computed by the
+    /// per-row MV evaluator (for example, a view persisted by an earlier release with
+    /// `WHERE input_tokens % 2 != 0` or an unsupported function in `GROUP BY` / `if(...)`).
+    pub fn unsupported_eval_reason(&self) -> Option<String> {
+        if let Some(ref wf) = self.where_filter
+            && let Some(reason) = validate_mv_filter_static(wf)
+        {
+            return Some(format!("WHERE filter: {reason}"));
+        }
+        for gk in &self.group_by_keys {
+            match gk {
+                MvGroupKey::Column(c) => {
+                    if let Some(reason) = validate_mv_expr_str_static(c, 0) {
+                        return Some(format!("GROUP BY column '{}': {reason}", c));
+                    }
+                }
+                MvGroupKey::TimeBucket { column, .. } => {
+                    if let Some(reason) = validate_mv_expr_str_static(column, 0) {
+                        return Some(format!("time bucket '{}': {reason}", column));
+                    }
+                }
+                MvGroupKey::Expr { expr, alias } => {
+                    if let Some(reason) = validate_mv_expr_str_static(expr, 0) {
+                        return Some(format!("GROUP BY expression '{}': {reason}", alias));
+                    }
+                }
+                MvGroupKey::Attribute { .. } => {}
+            }
+        }
+        for agg in &self.aggregates {
+            let trimmed = agg.expr.trim();
+            if !matches!(trimmed, "" | "*" | "1")
+                && let Some(reason) = validate_mv_expr_str_static(trimmed, 0)
+            {
+                return Some(format!("aggregate '{}': {reason}", agg.alias));
+            }
+            if let Some(ref cond) = agg.condition
+                && let Some(reason) = validate_mv_filter_static(cond)
+            {
+                return Some(format!("aggregate '{}' condition: {reason}", agg.alias));
+            }
+            match &agg.func {
+                MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
+                    if let Some(reason) = validate_mv_expr_str_static(arg_expr, 0) {
+                        return Some(format!("aggregate '{}' arg: {reason}", agg.alias));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("name".into(), JsonValue::String(self.name.clone()));
@@ -1929,6 +1992,12 @@ impl MaterializedViewDef {
                         })
                         .collect(),
                 ),
+            );
+        }
+        if !self.map_col_defaults.is_empty() {
+            m.insert(
+                "map_col_defaults".into(),
+                JsonValue::Object(self.map_col_defaults.clone()),
             );
         }
         JsonValue::Object(m)
@@ -2008,6 +2077,12 @@ impl MaterializedViewDef {
                 }
             }
         }
+        let mut map_col_defaults = BTreeMap::new();
+        if let Some(obj) = v.get("map_col_defaults").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                map_col_defaults.insert(k.to_ascii_lowercase(), val.clone());
+            }
+        }
         Ok(Self {
             name,
             source_table,
@@ -2020,6 +2095,7 @@ impl MaterializedViewDef {
             tenant_scope,
             rls_filters,
             const_array_joins,
+            map_col_defaults,
         })
     }
 }
@@ -4272,6 +4348,10 @@ struct LoadedMv {
     /// Distinct from `coverage_valid` so raw-span retention can disable transparent rewrites
     /// while preserving historical aggregate direct reads.
     state_corrupt: bool,
+    /// Diagnostic reason when this view definition contains an expression or filter that the
+    /// per-row MV evaluator cannot compute (e.g. a view created on an earlier release before
+    /// creation-time validation). Reported at open, in `SHOW` / `system.tables`, and on read.
+    unsupported_eval_reason: Option<String>,
     /// Highest Multi-Raft log index durably applied per `shard_id` to this MV (`TRA-63`).
     applied_raft_indices: BTreeMap<u32, u64>,
     /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV (`TRA-396`).
@@ -4449,6 +4529,7 @@ impl LoadedMv {
         } else {
             MvStaticInputRefs::default()
         };
+        let unsupported_eval_reason = def.unsupported_eval_reason();
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -4462,6 +4543,7 @@ impl LoadedMv {
             has_retraction: false,
             coverage_valid: true,
             state_corrupt: false,
+            unsupported_eval_reason,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_custom_seq: None,
@@ -5181,6 +5263,11 @@ impl LoadedMv {
         undo: Option<&mut HashMap<String, Option<MvGroupEntry>>>,
         canonical_mode: bool,
     ) -> Option<(String, Vec<Option<f64>>)> {
+        let def_row = MvDefRowAccessor {
+            inner: row,
+            def: &self.def,
+        };
+        let row: &dyn RowAccessor = &def_row;
         if !row.matches_mv_scope(&self.def) {
             return None;
         }
@@ -6165,6 +6252,11 @@ impl MvDefIndex {
     }
 }
 
+struct SpanRewriteDefsCache {
+    all: Arc<Vec<Arc<MaterializedViewDef>>>,
+    supported: Arc<Vec<Arc<MaterializedViewDef>>>,
+}
+
 /// Catalog and incremental execution engine for `AggregatingMergeTree` Materialized Views.
 pub struct MaterializedViewCatalog {
     catalog_log: super::catalog_log::CatalogLog,
@@ -6184,9 +6276,11 @@ pub struct MaterializedViewCatalog {
     /// A rebuild in this process completed an erasure it could not prove was applied
     /// to the base rows, and no later settled rebuild has recorded a newer position.
     span_erasure_unsettled: AtomicBool,
-    /// Cached sorted list of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
-    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import.
-    span_rewrite_defs_cache: RwLock<Arc<Vec<Arc<MaterializedViewDef>>>>,
+    /// Cached sorted lists of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
+    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import. Apply levels `< 3` read
+    /// `all` for `v1.13.2` rolling-upgrade parity; apply level `>= 3` and standalone reads use
+    /// `supported`.
+    span_rewrite_defs_cache: RwLock<SpanRewriteDefsCache>,
     /// Immutable definition lookup index rebuilt only on MV DDL/open/import so `get_mv`,
     /// `has_mv`, `list_mvs`, and attribute checks never contend with `mvs` ingest locks.
     defs_index_cache: RwLock<Arc<MvDefIndex>>,
@@ -6269,6 +6363,12 @@ impl MaterializedViewCatalog {
                 continue;
             }
             let mut loaded = LoadedMv::new(def);
+            if let Some(ref reason) = loaded.unsupported_eval_reason {
+                eprintln!(
+                    "[trajectdb] WARNING: materialized view '{}' contains an unsupported expression ({reason}) and cannot be evaluated accurately; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
+                    loaded.def.name
+                );
+            }
             let mut quarantined_on_open = false;
             let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
             let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
@@ -6433,7 +6533,7 @@ impl MaterializedViewCatalog {
             span_rebuild_pending: AtomicBool::new(false),
             span_rebuild_error: std::sync::Mutex::new(None),
             span_erasure_unsettled: AtomicBool::new(false),
-            span_rewrite_defs_cache: RwLock::new(Arc::new(init_rewrite_defs)),
+            span_rewrite_defs_cache: RwLock::new(init_rewrite_defs),
             defs_index_cache: RwLock::new(Arc::new(init_defs_index)),
             io_lock: std::sync::Mutex::new(()),
             score_io: std::sync::Mutex::new(()),
@@ -6448,20 +6548,27 @@ impl MaterializedViewCatalog {
         Ok(catalog)
     }
 
-    fn build_span_rewrite_defs_cache(
-        mvs: &HashMap<String, LoadedMv>,
-    ) -> Vec<Arc<MaterializedViewDef>> {
-        let mut defs: Vec<Arc<MaterializedViewDef>> = mvs
-            .values()
-            .filter(|mv| {
-                mv.def.source_table == MvSourceTable::Spans
-                    && mv.def.where_filter.is_none()
-                    && mv.uncond_count_idx.is_some()
-            })
-            .map(|mv| Arc::new(mv.def.clone()))
-            .collect();
-        defs.sort_by(|a, b| a.name.cmp(&b.name));
-        defs
+    fn build_span_rewrite_defs_cache(mvs: &HashMap<String, LoadedMv>) -> SpanRewriteDefsCache {
+        let mut all_defs: Vec<Arc<MaterializedViewDef>> = Vec::new();
+        let mut supported_defs: Vec<Arc<MaterializedViewDef>> = Vec::new();
+        for mv in mvs.values() {
+            if mv.def.source_table == MvSourceTable::Spans
+                && mv.def.where_filter.is_none()
+                && mv.uncond_count_idx.is_some()
+            {
+                let arc_def = Arc::new(mv.def.clone());
+                if mv.unsupported_eval_reason.is_none() {
+                    supported_defs.push(Arc::clone(&arc_def));
+                }
+                all_defs.push(arc_def);
+            }
+        }
+        all_defs.sort_by(|a, b| a.name.cmp(&b.name));
+        supported_defs.sort_by(|a, b| a.name.cmp(&b.name));
+        SpanRewriteDefsCache {
+            all: Arc::new(all_defs),
+            supported: Arc::new(supported_defs),
+        }
     }
 
     fn refresh_span_rewrite_cache_locked(&self, mvs: &HashMap<String, LoadedMv>) {
@@ -6472,7 +6579,7 @@ impl MaterializedViewCatalog {
         self.span_mv_count.store(span_cnt, AtomicOrdering::Release);
         let defs = Self::build_span_rewrite_defs_cache(mvs);
         if let Ok(mut cache) = self.span_rewrite_defs_cache.write() {
-            *cache = Arc::new(defs);
+            *cache = defs;
         }
     }
 
@@ -6482,9 +6589,16 @@ impl MaterializedViewCatalog {
         if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
             return Arc::new(Vec::new());
         }
+        let legacy_mv = crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         self.span_rewrite_defs_cache
             .read()
-            .map(|g| Arc::clone(&g))
+            .map(|g| {
+                if legacy_mv {
+                    Arc::clone(&g.all)
+                } else {
+                    Arc::clone(&g.supported)
+                }
+            })
             .unwrap_or_else(|_| Arc::new(Vec::new()))
     }
 
@@ -6852,8 +6966,11 @@ impl MaterializedViewCatalog {
         if self.span_rebuild_pending() {
             return Ok(out);
         }
+        let exclude_unsupported =
+            !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         for mv in guard.views.values() {
             if !mv.coverage_valid
+                || (exclude_unsupported && mv.unsupported_eval_reason.is_some())
                 || mv.def.source_table != MvSourceTable::Spans
                 || mv.def.where_filter.is_some()
                 || mv.uncond_count_idx.is_none()
@@ -6937,8 +7054,11 @@ impl MaterializedViewCatalog {
             return Ok(None);
         };
         let mv = &guard.views[&resolved];
+        let exclude_unsupported =
+            !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
         if self.span_rebuild_pending()
             || !mv.coverage_valid
+            || (exclude_unsupported && mv.unsupported_eval_reason.is_some())
             || mv.def.source_table != MvSourceTable::Spans
             || mv.def.where_filter.is_some()
         {
@@ -9138,6 +9258,14 @@ impl MaterializedViewCatalog {
                 mv.def.name
             )));
         }
+        if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+            && let Some(ref reason) = mv.unsupported_eval_reason
+        {
+            return Err(DbError::InvalidArgument(format!(
+                "materialized view '{}' contains an unsupported expression that cannot be evaluated per row ({reason}); drop or rebuild it with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
+                mv.def.name
+            )));
+        }
         let mut rows = mv.query_rows();
         if !is_admin
             && let Some(ct) = caller_tenant
@@ -9162,6 +9290,15 @@ impl MaterializedViewCatalog {
             });
         }
         Ok(rows)
+    }
+
+    /// Return the static unsupported-expression diagnostic for `mv_or_target_name`, if any
+    /// (set for pre-upgrade views whose filter, group key, or aggregate expression cannot be
+    /// evaluated per row).
+    pub fn mv_unsupported_eval_reason(&self, mv_or_target_name: &str) -> Option<String> {
+        let guard = self.mvs.read().ok()?;
+        let mv_name = find_mv_key(&guard, mv_or_target_name)?;
+        guard.views.get(&mv_name)?.unsupported_eval_reason.clone()
     }
 
     /// Combine multiple partial [`AggregateState`] values into one merged state.
@@ -10015,6 +10152,44 @@ trait RowAccessor {
     fn is_span_row(&self) -> bool {
         false
     }
+    fn map_missing_default(&self, _col: &str) -> Option<JsonValue> {
+        None
+    }
+}
+
+struct MvDefRowAccessor<'a> {
+    inner: &'a dyn RowAccessor,
+    def: &'a MaterializedViewDef,
+}
+
+impl RowAccessor for MvDefRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        self.inner.matches_mv_scope(def)
+    }
+
+    fn is_span_row(&self) -> bool {
+        self.inner.is_span_row()
+    }
+
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        self.inner.get_value(field)
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.inner.get_attribute(key)
+    }
+
+    fn map_missing_default(&self, col: &str) -> Option<JsonValue> {
+        let clean = col.trim().trim_matches('`');
+        let low = clean.to_ascii_lowercase();
+        let bare = low.rsplit('.').next().unwrap_or(&low);
+        self.def
+            .map_col_defaults
+            .get(&low)
+            .or_else(|| self.def.map_col_defaults.get(bare))
+            .cloned()
+            .or_else(|| self.inner.map_missing_default(col))
+    }
 }
 
 struct BoundRowAccessor<'a> {
@@ -10043,6 +10218,10 @@ impl RowAccessor for BoundRowAccessor<'_> {
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
         self.inner.get_attribute(key)
+    }
+
+    fn map_missing_default(&self, col: &str) -> Option<JsonValue> {
+        self.inner.map_missing_default(col)
     }
 }
 
@@ -10082,6 +10261,10 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
 
     fn get_attribute(&self, key: &str) -> Option<JsonValue> {
         self.inner.get_attribute(key)
+    }
+
+    fn map_missing_default(&self, col: &str) -> Option<JsonValue> {
+        self.inner.map_missing_default(col)
     }
 }
 
@@ -10233,6 +10416,9 @@ impl RowAccessor for CustomRowAccessor<'_> {
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
+        if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+            return self.0.get(field).cloned();
+        }
         self.0.get(field).cloned().or_else(|| {
             self.0
                 .iter()
@@ -10331,6 +10517,16 @@ fn mv_expr_references_column_depth(
                 .iter()
                 .any(|a| mv_expr_references_column_depth(a, target, ignored, depth + 1)),
         };
+    }
+
+    // Bracket subscript `col['key']` (active from apply level 3 so level 1/2 `RENAME COLUMN`
+    // retains pre-upgrade behaviour).
+    if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+        && let Some((col_part, key_part)) = split_mv_bracket_subscript(s)
+    {
+        let bare = mv_bare_column(strip_outer_parens(col_part));
+        return (!bare.is_empty() && !ignored.contains(&bare) && bare == target)
+            || mv_expr_references_column_depth(key_part, target, ignored, depth + 1);
     }
 
     // Exact bare / table-qualified column match before arithmetic splitting (handles
@@ -10543,20 +10739,26 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                 });
             }
             "coalesce" | "ifnull" => {
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 for a in &args {
                     match eval_mv_expr_outcome_depth(a, row, depth + 1) {
                         MvEvalOutcome::Value(v) if !matches!(v, JsonValue::Null) => {
                             return MvEvalOutcome::Value(v);
                         }
                         MvEvalOutcome::Value(_) | MvEvalOutcome::Missing => {}
+                        MvEvalOutcome::Unsupported(_) if legacy_mv => {}
                         u @ MvEvalOutcome::Unsupported(_) => return u,
                     }
                 }
                 return MvEvalOutcome::Value(JsonValue::Null);
             }
             "if" if args.len() == 3 => {
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 let cond = match eval_mv_condition_outcome(args[0], row, depth + 1) {
                     Ok(b) => b,
+                    Err(_) if legacy_mv => false,
                     Err(msg) => return MvEvalOutcome::Unsupported(msg),
                 };
                 return if cond {
@@ -10638,7 +10840,10 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                         "function '{func_name}' requires an argument"
                     ));
                 };
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 let is_empty = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Unsupported(_) if legacy_mv => true,
                     MvEvalOutcome::Unsupported(msg) => return MvEvalOutcome::Unsupported(msg),
                     MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => true,
                     MvEvalOutcome::Value(JsonValue::String(st)) => st.is_empty(),
@@ -10653,7 +10858,10 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                         "function '{func_name}' requires an argument"
                     ));
                 };
+                let legacy_mv =
+                    crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
                 let is_non_empty = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Unsupported(_) if legacy_mv => false,
                     MvEvalOutcome::Unsupported(msg) => return MvEvalOutcome::Unsupported(msg),
                     MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => false,
                     MvEvalOutcome::Value(JsonValue::String(st)) => !st.is_empty(),
@@ -10677,6 +10885,32 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     }
                 };
                 let col = strip_outer_parens(args[0].trim()).trim_matches('`');
+                if crate::cluster::apply_level::legacy_mv_map_custom_row_access_active() {
+                    let bare = col.rsplit('.').next().unwrap_or(col);
+                    if matches!(
+                        bare.to_ascii_lowercase().as_str(),
+                        "attributes"
+                            | "attrs_string"
+                            | "attrs_num"
+                            | "attrs_bool"
+                            | "metadata"
+                            | "resource_attrs"
+                            | "attr"
+                    ) {
+                        return MvEvalOutcome::Value(
+                            row.get_attribute(key_str)
+                                .unwrap_or_else(|| JsonValue::String(String::new())),
+                        );
+                    }
+                    if let Some(JsonValue::Object(map)) = row.get_value(col) {
+                        return MvEvalOutcome::Value(
+                            map.get(key_str).cloned().unwrap_or(JsonValue::Null),
+                        );
+                    }
+                    return MvEvalOutcome::Value(
+                        row.get_attribute(key_str).unwrap_or(JsonValue::Null),
+                    );
+                }
                 let bare = col.rsplit('.').next().unwrap_or(col).trim_matches('`');
                 if row.is_span_row() {
                     if matches!(
@@ -10710,11 +10944,32 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                     .get_value(col)
                     .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
                 {
-                    return MvEvalOutcome::Value(
-                        map.get(key_str).cloned().unwrap_or(JsonValue::Null),
-                    );
+                    return match map.get(key_str) {
+                        Some(v) => MvEvalOutcome::Value(v.clone()),
+                        None => match row
+                            .map_missing_default(col)
+                            .or_else(|| row.map_missing_default(bare))
+                        {
+                            Some(def) if !matches!(def, JsonValue::Null) => {
+                                MvEvalOutcome::Value(def)
+                            }
+                            _ => MvEvalOutcome::Missing,
+                        },
+                    };
                 }
-                return MvEvalOutcome::Value(JsonValue::Null);
+                if let Some(JsonValue::Null) = row
+                    .get_value(col)
+                    .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
+                {
+                    return MvEvalOutcome::Missing;
+                }
+                return match row
+                    .map_missing_default(col)
+                    .or_else(|| row.map_missing_default(bare))
+                {
+                    Some(def) if !matches!(def, JsonValue::Null) => MvEvalOutcome::Value(def),
+                    _ => MvEvalOutcome::Missing,
+                };
             }
             _ => {
                 return MvEvalOutcome::Unsupported(format!(
@@ -10722,6 +10977,83 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
                 ));
             }
         }
+    }
+
+    // Bracket map/attribute subscript `col['key']` (e.g. `attributes['region']`, `metadata['k']`).
+    if !crate::cluster::apply_level::legacy_mv_map_custom_row_access_active()
+        && let Some((col_part, key_part)) = split_mv_bracket_subscript(s)
+    {
+        let key_val = match eval_mv_expr_outcome_depth(key_part, row, depth + 1) {
+            MvEvalOutcome::Value(v) => v,
+            other => return other,
+        };
+        let key_str = match &key_val {
+            JsonValue::String(ks) => ks.as_str(),
+            JsonValue::Null => return MvEvalOutcome::Missing,
+            _ => {
+                return MvEvalOutcome::Unsupported(
+                    "map subscript key must be a string in MV expressions".into(),
+                );
+            }
+        };
+        let col = strip_outer_parens(col_part.trim()).trim_matches('`');
+        let bare = col.rsplit('.').next().unwrap_or(col).trim_matches('`');
+        if row.is_span_row() {
+            if matches!(
+                bare.to_ascii_lowercase().as_str(),
+                "attributes"
+                    | "attrs_string"
+                    | "attrs_number"
+                    | "attrs_num"
+                    | "attrs_bool"
+                    | "attributes_extra"
+                    | "metadata"
+                    | "resource_attrs"
+                    | "attr"
+            ) {
+                return match row.get_attribute(key_str) {
+                    Some(v) => MvEvalOutcome::Value(v),
+                    None => MvEvalOutcome::Missing,
+                };
+            }
+            if let Some(JsonValue::Object(map)) = row
+                .get_value(col)
+                .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
+            {
+                return match map.get(key_str) {
+                    Some(v) => MvEvalOutcome::Value(v.clone()),
+                    None => MvEvalOutcome::Missing,
+                };
+            }
+            return match row.get_attribute(key_str) {
+                Some(v) => MvEvalOutcome::Value(v),
+                None => MvEvalOutcome::Missing,
+            };
+        }
+        let cell = row
+            .get_value(col)
+            .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten());
+        return match cell {
+            Some(JsonValue::Object(map)) => match map.get(key_str) {
+                Some(v) => MvEvalOutcome::Value(v.clone()),
+                None => match row
+                    .map_missing_default(col)
+                    .or_else(|| row.map_missing_default(bare))
+                {
+                    Some(def) if !matches!(def, JsonValue::Null) => MvEvalOutcome::Value(def),
+                    _ => MvEvalOutcome::Missing,
+                },
+            },
+            Some(JsonValue::Null) => MvEvalOutcome::Missing,
+            None => match row
+                .map_missing_default(col)
+                .or_else(|| row.map_missing_default(bare))
+            {
+                Some(def) if !matches!(def, JsonValue::Null) => MvEvalOutcome::Value(def),
+                _ => MvEvalOutcome::Missing,
+            },
+            Some(_) => MvEvalOutcome::Missing,
+        };
     }
 
     // Binary arithmetic (+, -, *, /) outside quotes & parens
@@ -10788,16 +11120,175 @@ fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) ->
     MvEvalOutcome::Missing
 }
 
+fn validate_mv_filter_static(flt: &MvFilter) -> Option<String> {
+    match flt {
+        MvFilter::IsNotNull(f)
+        | MvFilter::IsNotEmpty(f)
+        | MvFilter::Equals { field: f, .. }
+        | MvFilter::NotEquals { field: f, .. }
+        | MvFilter::GreaterThan { field: f, .. }
+        | MvFilter::GreaterOrEqual { field: f, .. }
+        | MvFilter::LessThan { field: f, .. }
+        | MvFilter::LessOrEqual { field: f, .. } => validate_mv_expr_str_static(f, 0),
+        MvFilter::And(items) | MvFilter::Or(items) => {
+            items.iter().find_map(validate_mv_filter_static)
+        }
+        MvFilter::Not(inner) => validate_mv_filter_static(inner),
+    }
+}
+
+fn validate_mv_condition_str_static(raw: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return Some("MV condition exceeds maximum nesting depth".into());
+    }
+    let s = strip_outer_parens(raw.trim());
+    let upper = s.to_ascii_uppercase();
+    if let Some(pos) = upper.rfind(" IS NOT NULL") {
+        return validate_mv_expr_str_static(&s[..pos], depth + 1);
+    }
+    if let Some(pos) = upper.rfind(" IS NULL") {
+        return validate_mv_expr_str_static(&s[..pos], depth + 1);
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            return validate_mv_expr_str_static(lhs, depth + 1)
+                .or_else(|| validate_mv_expr_str_static(rhs, depth + 1));
+        }
+    }
+    validate_mv_expr_str_static(s, depth + 1)
+}
+
+fn validate_mv_expr_str_static(raw: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return Some("MV expression exceeds maximum nesting depth".into());
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("false")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return None;
+    }
+    if let Some((func_name, inner)) = split_func_call(s) {
+        let args = split_expr_args(inner);
+        let lower = func_name.to_ascii_lowercase();
+        return match lower.as_str() {
+            "toint64" | "toint32" | "toint16" | "toint8" | "toint64orzero" | "touint64"
+            | "touint32" | "touint16" | "touint8" | "touint64orzero" | "tofloat64"
+            | "tofloat32" | "tofloat64orzero" | "tostring" | "tostartofminute"
+            | "tostartofhour" | "tostartofday" | "empty" | "notempty" => match args.first() {
+                Some(a) => validate_mv_expr_str_static(a, depth + 1),
+                None => Some(format!("function '{func_name}' requires an argument")),
+            },
+            "coalesce" | "ifnull" if !args.is_empty() => args
+                .iter()
+                .find_map(|a| validate_mv_expr_str_static(a, depth + 1)),
+            "if" if args.len() == 3 => validate_mv_condition_str_static(args[0], depth + 1)
+                .or_else(|| validate_mv_expr_str_static(args[1], depth + 1))
+                .or_else(|| validate_mv_expr_str_static(args[2], depth + 1)),
+            "tostartofinterval" if args.len() == 2 => {
+                if parse_interval_granularity(args[1]).is_none() {
+                    Some(format!(
+                        "unsupported interval '{}' in toStartOfInterval",
+                        args[1]
+                    ))
+                } else {
+                    validate_mv_expr_str_static(args[0], depth + 1)
+                }
+            }
+            "arrayelement" if args.len() == 2 => validate_mv_expr_str_static(args[1], depth + 1),
+            _ => Some(format!("unsupported function '{func_name}' in MV expression")),
+        };
+    }
+    if let Some((_col_part, key_part)) = split_mv_bracket_subscript(s) {
+        return validate_mv_expr_str_static(key_part, depth + 1);
+    }
+    if let Some((lhs, _op, rhs)) = split_top_level_arith(s) {
+        return validate_mv_expr_str_static(lhs, depth + 1)
+            .or_else(|| validate_mv_expr_str_static(rhs, depth + 1));
+    }
+    let is_backticked =
+        s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
+    if !is_backticked && looks_like_unsupported_mv_expr_syntax(s) {
+        return Some(format!("unsupported MV expression '{s}'"));
+    }
+    None
+}
+
+/// Returns `true` when an unquoted leaf expression string contains SQL expression syntax
+/// (operators, quotes, parentheses, casts, or SQL clause keywords) rather than a plain column or
+/// span attribute key (including legitimate OTel attribute keys with spaces or `[0]` indices such
+/// as `user name` or `gen_ai.prompt[0]`).
+fn looks_like_unsupported_mv_expr_syntax(s: &str) -> bool {
+    if s.contains('\'')
+        || s.contains('(')
+        || s.contains(')')
+        || s.contains('%')
+        || s.contains("||")
+        || s.contains('=')
+        || s.contains('!')
+        || s.contains('<')
+        || s.contains('>')
+        || s.contains('~')
+        || s.contains(',')
+        || s.contains(';')
+        || s.contains("::")
+    {
+        return true;
+    }
+    if s.chars().any(char::is_whitespace) {
+        for tok in s.split_whitespace() {
+            if matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "AND"
+                    | "OR"
+                    | "NOT"
+                    | "LIKE"
+                    | "ILIKE"
+                    | "IN"
+                    | "IS"
+                    | "BETWEEN"
+                    | "CASE"
+                    | "WHEN"
+                    | "THEN"
+                    | "ELSE"
+                    | "END"
+                    | "CAST"
+                    | "AS"
+                    | "MOD"
+                    | "DIV"
+                    | "SIMILAR"
+                    | "REGEXP"
+                    | "RLIKE"
+                    | "MATCHES"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn eval_mv_condition_outcome(
     raw: &str,
     row: &dyn RowAccessor,
     depth: usize,
 ) -> std::result::Result<bool, String> {
+    let legacy_mv = crate::cluster::apply_level::legacy_mv_map_custom_row_access_active();
     let s = strip_outer_parens(raw.trim());
     let upper = s.to_ascii_uppercase();
     if let Some(pos) = upper.rfind(" IS NOT NULL") {
         let lhs = &s[..pos];
         return match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Unsupported(_) if legacy_mv => Ok(false),
             MvEvalOutcome::Unsupported(msg) => Err(msg),
             MvEvalOutcome::Value(v) => Ok(!matches!(v, JsonValue::Null)),
             MvEvalOutcome::Missing => Ok(false),
@@ -10806,6 +11297,7 @@ fn eval_mv_condition_outcome(
     if let Some(pos) = upper.rfind(" IS NULL") {
         let lhs = &s[..pos];
         return match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Unsupported(_) if legacy_mv => Ok(true),
             MvEvalOutcome::Unsupported(msg) => Err(msg),
             MvEvalOutcome::Value(v) => Ok(matches!(v, JsonValue::Null)),
             MvEvalOutcome::Missing => Ok(true),
@@ -10814,10 +11306,12 @@ fn eval_mv_condition_outcome(
     for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
         if let Some((lhs, rhs)) = split_top_level_op(s, op) {
             let lv = match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+                MvEvalOutcome::Unsupported(_) if legacy_mv => None,
                 MvEvalOutcome::Unsupported(msg) => return Err(msg),
                 other => other.into_option(),
             };
             let rv = match eval_mv_expr_outcome_depth(rhs, row, depth + 1) {
+                MvEvalOutcome::Unsupported(_) if legacy_mv => None,
                 MvEvalOutcome::Unsupported(msg) => return Err(msg),
                 other => other.into_option(),
             };
@@ -10851,6 +11345,7 @@ fn eval_mv_condition_outcome(
         }
     }
     match eval_mv_expr_outcome_depth(s, row, depth + 1) {
+        MvEvalOutcome::Unsupported(_) if legacy_mv => Ok(false),
         MvEvalOutcome::Unsupported(msg) => Err(msg),
         MvEvalOutcome::Value(JsonValue::Bool(b)) => Ok(b),
         MvEvalOutcome::Value(JsonValue::Int(i)) => Ok(i != 0),
@@ -10998,6 +11493,60 @@ fn split_func_call(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((name, &s[open + 1..last_idx]))
+}
+
+/// Split a bracket subscript expression `col['key']` (for example `attributes['region']` or
+/// `metadata['key']`) into `(col_expr, key_expr)` when the opening `[` matches the final `]`.
+fn split_mv_bracket_subscript(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim();
+    if !s.ends_with(']') {
+        return None;
+    }
+    let last_idx = s.len() - 1;
+    let mut in_quote = false;
+    let mut in_backtick = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut open_idx = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' if !in_backtick => in_quote = !in_quote,
+            '`' if !in_quote => in_backtick = !in_backtick,
+            '(' if !in_quote && !in_backtick => paren_depth += 1,
+            ')' if !in_quote && !in_backtick => paren_depth = paren_depth.saturating_sub(1),
+            '[' if !in_quote && !in_backtick && paren_depth == 0 => {
+                if bracket_depth == 0 {
+                    open_idx = Some(i);
+                }
+                bracket_depth += 1;
+            }
+            ']' if !in_quote && !in_backtick && paren_depth == 0 => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                if bracket_depth == 0 && i < last_idx {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_quote || in_backtick || paren_depth != 0 || bracket_depth != 0 {
+        return None;
+    }
+    let open = open_idx?;
+    let lhs = s[..open].trim();
+    let rhs = s[open + 1..last_idx].trim();
+    if lhs.is_empty() || rhs.len() < 2 || !rhs.starts_with('\'') || !rhs.ends_with('\'') {
+        return None;
+    }
+    let clean_lhs = lhs.trim_matches('`');
+    if clean_lhs.is_empty()
+        || !clean_lhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return None;
+    }
+    Some((lhs, rhs))
 }
 
 fn split_expr_args(s: &str) -> Vec<&str> {
@@ -12763,13 +13312,21 @@ mod tests {
             eval_mv_expr_outcome_on_span("nonexistent_attr", &span),
             MvEvalOutcome::Missing
         );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("toFloat64OrZero(attributes['score'])", &span),
+            MvEvalOutcome::Value(JsonValue::Float(0.9))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("coalesce(attributes['missing_key'], 'none')", &span),
+            MvEvalOutcome::Value(JsonValue::String("none".into()))
+        );
 
         // Unsupported functions, operators, and nested raw bracket lookups return Unsupported.
         for bad in [
             "toInt64OrNull(http_status)",
             "CAST(http_status AS Int64)",
             "step_index % 10",
-            "toFloat64OrZero(attributes['score'])",
+            "toFloat64OrZero(attributes['a']['b'])",
             "model || provider",
             "if((model LIKE 'gpt%'), 1, 0)",
         ] {
