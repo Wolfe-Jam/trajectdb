@@ -644,11 +644,11 @@ pub const LEVEL_ARRAY_TEMPORAL_NORMALIZATION: u32 = 2;
 pub const LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT: u32 = 3;
 
 /// First level at which Multi-Raft apply erases matching branch overlay spans, overlay evals, and
-/// trace-matching branch tombstones during `DELETE USER` and `PURGE TRACE` (and evaluates branch
-/// overlays during scoped `PURGE TRACE` and `DELETE /api/v1/traces/{id}` ownership checks),
-/// matching direct execution. Below it (including level-2 clusters running `v1.13.2`), replicated
-/// apply preserves `v1.13.2` behavior without touching branch overlays so rolling upgrades never
-/// diverge.
+/// trace-matching branch tombstones within the caller's authorized branch tenant namespaces during
+/// `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (while keeping main-store and
+/// branch-overlay decisions separate), matching direct and migration execution. Below it (including
+/// level-2 clusters running `v1.13.2`), replicated apply preserves `v1.13.2` behavior without
+/// touching branch overlays so rolling upgrades never diverge.
 pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
@@ -1030,12 +1030,15 @@ pub(crate) fn legacy_tuple_element_object_active() -> bool {
         || WORKER_LEGACY_TUPLE_ELEMENT_OBJECT.with(Cell::get)
 }
 
-/// Returns `true` when `DELETE USER`, `PURGE TRACE`, and scoped trace-purge ownership checks must
-/// keep pre-level-3 (`v1.13.2`) behavior without touching branch overlays on this thread or on a
-/// scoped worker executing on its behalf.
+/// Returns `true` when `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` must keep
+/// pre-level-3 (`v1.13.2`) behavior without touching branch overlays on this thread or on a scoped
+/// worker executing on its behalf.
+///
+/// Uses [`apply_semantics_at_least`] rather than [`replicated_apply_below`] so standalone
+/// migrations (which run outside any Multi-Raft [`ApplyLevelScope`]) execute at level 3.
 #[inline]
 pub(crate) fn legacy_gdpr_branch_overlay_erasure_active() -> bool {
-    replicated_apply_below(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE)
+    !apply_semantics_at_least(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE)
         || WORKER_LEGACY_GDPR_BRANCH_OVERLAY_ERASURE.with(Cell::get)
 }
 
@@ -2478,6 +2481,12 @@ mod tests {
 
         assert_eq!(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE, 3);
         assert!(!legacy_gdpr_branch_overlay_erasure_active());
+        {
+            // Standalone migrations enter `ReplicatedApplyGuard` with no `ApplyLevelScope` and must
+            // still execute at level 3.
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_gdpr_branch_overlay_erasure_active());
+        }
 
         let pool = crate::query::morsel::ScopedWorkerPool::new(2);
         let caller_tid = std::thread::current().id();

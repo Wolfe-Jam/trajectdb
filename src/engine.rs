@@ -7164,29 +7164,37 @@ impl TrajectDb {
                         extra_links,
                     )?;
                     // Replay branch-overlay erasure for level-3 / direct WAL records (even when
-                    // the purge record carries no extended LSM entries) whenever the branch catalog
-                    // has not yet persisted this purge LSN, BEFORE purging main spans so exclusive-
-                    // trace checks see pre-purge main spans.
-                    if purge.erase_branch_overlays
+                    // the purge record carries no extended LSM entries), scoped strictly to each
+                    // marker's authorized namespaces and `write_seq <= marker.catalog_seq`, BEFORE
+                    // purging main spans so exclusive-trace checks see pre-purge main spans.
+                    if !purge.branch_overlay_markers.is_empty()
                         && !uid.is_empty()
-                        && entry.lsn > branches.last_purge_wal_lsn()
+                        && branches.has_any_overlays()
                     {
-                        if branches.has_any_overlays() {
-                            let target = SpanUserMatch::purge(uid);
-                            let main_stores = (entry.lsn > flushed_lsn)
-                                .then_some((&columnar, span_memtable.as_slice()));
+                        let target = SpanUserMatch::purge(uid);
+                        let erased_main_stores = (entry.lsn > flushed_lsn)
+                            .then_some((&columnar, span_memtable.as_slice()));
+                        // Always inspect live main stores (even when `entry.lsn <= flushed_lsn`) so
+                        // surviving spans of other users on flushed segments keep shared-trace
+                        // overlay evals intact during crash recovery.
+                        let live_main_stores = Some((&columnar, span_memtable.as_slice()));
+                        for marker in &purge.branch_overlay_markers {
+                            if !marker.scope.allows_any() {
+                                continue;
+                            }
+                            let allowed = marker.scope.as_allowed_tenants();
                             let _ = erase_branch_overlays_for_user_with_options(
                                 &branches,
-                                main_stores,
+                                erased_main_stores,
+                                live_main_stores,
                                 target,
                                 None,
                                 None,
+                                allowed.as_deref(),
                                 None,
-                                Some(entry.lsn),
+                                Some(marker.catalog_seq),
                                 !read_only,
                             )?;
-                        } else {
-                            branches.note_purge_wal_lsn(entry.lsn);
                         }
                     }
                     // Replaying an older purge against segments flushed after the purge
@@ -7323,20 +7331,22 @@ impl TrajectDb {
                             include_trace_linked,
                             None,
                         )?;
-                        if purge.erase_branch_overlays
+                        if !purge.branch_overlay_markers.is_empty()
                             && purge.floor != Some(0)
-                            && entry.lsn > branches.last_purge_wal_lsn()
+                            && branches.has_any_overlays()
                         {
-                            if branches.has_any_overlays() {
+                            for marker in &purge.branch_overlay_markers {
+                                if !marker.scope.allows_any() {
+                                    continue;
+                                }
+                                let allowed = marker.scope.as_allowed_tenants();
                                 let _ = branches.purge_trace_overlays_with_options(
                                     &tid,
+                                    allowed.as_deref(),
                                     None,
-                                    None,
-                                    Some(entry.lsn),
+                                    Some(marker.catalog_seq),
                                     !read_only,
                                 )?;
-                            } else {
-                                branches.note_purge_wal_lsn(entry.lsn);
                             }
                         }
                         if entry.lsn > flushed_lsn {
@@ -23223,7 +23233,7 @@ impl TrajectDb {
                 };
                 let ver = purge.floor.unwrap_or_else(now_unix_nanos);
                 let include_trace_linked = purge.include_trace_linked && purge.plan.is_some();
-                let erase_branch_overlays = purge.erase_branch_overlays;
+                let branch_overlay_markers = std::mem::take(&mut purge.branch_overlay_markers);
                 let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                 if !ext_tombstones.is_empty() {
                     merkle_purge::queue_extended_blobs_for_keys(
@@ -23257,18 +23267,29 @@ impl TrajectDb {
                             include_trace_linked,
                             extra_links,
                         )?;
-                        if erase_branch_overlays && !uid.is_empty() && self.branches.has_any_overlays() {
+                        if !branch_overlay_markers.is_empty()
+                            && !uid.is_empty()
+                            && self.branches.has_any_overlays()
+                        {
                             let mem_snap = db.span_memtable.snapshot_all();
-                            let _ = erase_branch_overlays_for_user_with_options(
-                                &self.branches,
-                                Some((&db.columnar, &mem_snap)),
-                                SpanUserMatch::purge(uid),
-                                None,
-                                None,
-                                None,
-                                None,
-                                true,
-                            )?;
+                            for marker in &branch_overlay_markers {
+                                if !marker.scope.allows_any() {
+                                    continue;
+                                }
+                                let allowed = marker.scope.as_allowed_tenants();
+                                let _ = erase_branch_overlays_for_user_with_options(
+                                    &self.branches,
+                                    Some((&db.columnar, &mem_snap)),
+                                    Some((&db.columnar, &mem_snap)),
+                                    SpanUserMatch::purge(uid),
+                                    None,
+                                    None,
+                                    allowed.as_deref(),
+                                    None,
+                                    Some(marker.catalog_seq),
+                                    true,
+                                )?;
+                            }
                         }
                         if !ext_tombstones.is_empty() {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
@@ -23289,14 +23310,24 @@ impl TrajectDb {
                             include_trace_linked && !tid.is_zero(),
                             None,
                         )?;
-                        if erase_branch_overlays
+                        if !branch_overlay_markers.is_empty()
                             && purge.floor != Some(0)
                             && !tid.is_zero()
                             && self.branches.has_any_overlays()
                         {
-                            let _ = self.branches.purge_trace_overlays_with_options(
-                                &tid, None, None, None, true,
-                            )?;
+                            for marker in &branch_overlay_markers {
+                                if !marker.scope.allows_any() {
+                                    continue;
+                                }
+                                let allowed = marker.scope.as_allowed_tenants();
+                                let _ = self.branches.purge_trace_overlays_with_options(
+                                    &tid,
+                                    allowed.as_deref(),
+                                    None,
+                                    Some(marker.catalog_seq),
+                                    true,
+                                )?;
+                            }
                         }
                         if !ext_tombstones.is_empty() {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
@@ -23322,7 +23353,7 @@ impl TrajectDb {
     /// span + legacy Eval LSM (`user_id == ""`) semantics without touching trace-linked
     /// datasets, plans, sensor frames, RL signals, or experiments.
     pub(crate) fn delete_user_data_legacy_empty(&self) -> Result<JsonValue> {
-        self.delete_user_data_inner("", None, true)
+        self.delete_user_data_inner("", None, true, BranchOverlayEraseRequest::Restore(&[]))
     }
 
     pub(crate) fn delete_user_data_with_ctx(
@@ -23330,7 +23361,38 @@ impl TrajectDb {
         user_id: &str,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<JsonValue> {
-        self.delete_user_data_inner(user_id, qctx, false)
+        self.delete_user_data_with_ctx_and_branch_scope(
+            user_id,
+            qctx,
+            &BranchOverlayEraseScope::All,
+        )
+    }
+
+    pub(crate) fn delete_user_data_with_ctx_and_branch_scope(
+        &self,
+        user_id: &str,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        overlay_scope: &BranchOverlayEraseScope,
+    ) -> Result<JsonValue> {
+        self.delete_user_data_inner(
+            user_id,
+            qctx,
+            false,
+            BranchOverlayEraseRequest::Live(overlay_scope),
+        )
+    }
+
+    pub(crate) fn delete_user_data_for_erasure_restore(
+        &self,
+        user_id: &str,
+        branch_markers: &[BranchOverlayEraseWalMarker],
+    ) -> Result<JsonValue> {
+        self.delete_user_data_inner(
+            user_id,
+            None,
+            false,
+            BranchOverlayEraseRequest::Restore(branch_markers),
+        )
     }
 
     fn delete_user_data_inner(
@@ -23338,6 +23400,7 @@ impl TrajectDb {
         user_id: &str,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
         force_legacy_empty: bool,
+        overlay_request: BranchOverlayEraseRequest<'_>,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -23362,9 +23425,40 @@ impl TrajectDb {
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
             );
-        let erase_branch_overlays = !force_legacy_empty
-            && !user_id.is_empty()
-            && !crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active();
+        let branch_markers: Vec<BranchOverlayEraseWalMarker> = if force_legacy_empty
+            || user_id.is_empty()
+        {
+            Vec::new()
+        } else {
+            match overlay_request {
+                BranchOverlayEraseRequest::Live(scope) => {
+                    if !crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active()
+                        && scope.allows_any()
+                    {
+                        match self.branches.overlay_snapshot_seq()? {
+                            Some(catalog_seq) => vec![BranchOverlayEraseWalMarker {
+                                catalog_seq,
+                                scope: scope.clone(),
+                            }],
+                            None => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+                BranchOverlayEraseRequest::Restore(markers) => {
+                    if self.branches.has_any_overlays() {
+                        markers
+                            .iter()
+                            .filter(|m| m.scope.allows_any())
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+        };
         if user_id.is_empty() && include_trace_linked {
             return Err(DbError::InvalidArgument(
                 "DELETE USER requires a non-empty user_id".into(),
@@ -23417,7 +23511,7 @@ impl TrajectDb {
         let mut mv_score_deletes: Vec<(String, u64)> = Vec::new();
         let needs_trace_links =
             include_trace_linked && db.eval_lsm.has_trace_linked_purge_candidates()?;
-        let (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext, purge_lsn) = if !needs_trace_links
+        let (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext, _purge_lsn) = if !needs_trace_links
             && score_bound == 0
         {
             // Fast path when no span-link lookup is required before WAL commit (below
@@ -23435,7 +23529,7 @@ impl TrajectDb {
                 ver,
                 user_id,
                 &eval_plan.tombstones,
-                erase_branch_overlays,
+                &branch_markers,
             )?;
             self.begin_span_view_rebuild(&db)?;
             // Preserve deferred cold purge on read failure when no span-link lookup is needed.
@@ -23443,7 +23537,7 @@ impl TrajectDb {
             let (_, purge_lsn) = db
                 .wal
                 .append_records_atomic(&[(WalRecordType::GdprPurgeUser, &wal_payload)], true)?;
-            if self.is_stateless_s3() && include_trace_linked {
+            if self.is_stateless_s3() && (include_trace_linked || !branch_markers.is_empty()) {
                 db.pending_stateless_purges.push(PendingStatelessPurge {
                     record_type: WalRecordType::GdprPurgeUser,
                     dataset_payloads: Vec::new(),
@@ -23620,7 +23714,7 @@ impl TrajectDb {
                 ver,
                 user_id,
                 &logged_tombstones,
-                erase_branch_overlays,
+                &branch_markers,
             )?;
             self.begin_span_view_rebuild(&db)?;
             // Commit all WAL frames in ONE atomic write+sync ordered
@@ -23636,7 +23730,7 @@ impl TrajectDb {
             }
             wal_records.push((WalRecordType::GdprPurgeUser, wal_payload.as_slice()));
             let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
-            if self.is_stateless_s3() && include_trace_linked {
+            if self.is_stateless_s3() && (include_trace_linked || !branch_markers.is_empty()) {
                 db.pending_stateless_purges.push(PendingStatelessPurge {
                     record_type: WalRecordType::GdprPurgeUser,
                     dataset_payloads: dataset_payloads.clone(),
@@ -23691,26 +23785,35 @@ impl TrajectDb {
             include_trace_linked,
             extra_links,
         )?;
-        let (branch_spans_removed, branch_evals_removed) = if erase_branch_overlays {
-            if self.branches.has_any_overlays() {
+        let (branch_spans_removed, branch_evals_removed) =
+            if !branch_markers.is_empty() && self.branches.has_any_overlays() {
                 let mem_snap = db.span_memtable.snapshot_all();
-                erase_branch_overlays_for_user_with_options(
-                    &self.branches,
-                    Some((&db.columnar, &mem_snap)),
-                    target,
-                    merkle_links.as_ref(),
-                    Some(&ivf_excluded_ids),
-                    None,
-                    Some(purge_lsn),
-                    true,
-                )?
+                let mut total_s = 0usize;
+                let mut total_e = 0usize;
+                for marker in &branch_markers {
+                    if !marker.scope.allows_any() {
+                        continue;
+                    }
+                    let allowed = marker.scope.as_allowed_tenants();
+                    let (s, e) = erase_branch_overlays_for_user_with_options(
+                        &self.branches,
+                        Some((&db.columnar, &mem_snap)),
+                        Some((&db.columnar, &mem_snap)),
+                        target,
+                        merkle_links.as_ref(),
+                        Some(&ivf_excluded_ids),
+                        allowed.as_deref(),
+                        None,
+                        Some(marker.catalog_seq),
+                        true,
+                    )?;
+                    total_s += s;
+                    total_e += e;
+                }
+                (total_s, total_e)
             } else {
-                self.branches.note_purge_wal_lsn(purge_lsn);
                 (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
+            };
         let mem_removed =
             db.span_memtable.retain_active(|s| !target.matches(s)) + branch_spans_removed;
         lsm_deleted += branch_evals_removed;
@@ -24542,9 +24645,9 @@ impl TrajectDb {
     pub(crate) fn purge_trace_with_branch_scope(
         &self,
         trace_id: &TraceId,
-        overlay_tenant_scope: Option<&BranchTenantScope>,
+        overlay_scope: &BranchOverlayEraseScope,
     ) -> Result<JsonValue> {
-        self.purge_trace_with_ctx_and_branch_scope(trace_id, None, overlay_tenant_scope)
+        self.purge_trace_with_ctx_and_branch_scope(trace_id, None, overlay_scope)
     }
 
     /// During snapshot reconciliation a missing span does not imply deletion of
@@ -24576,14 +24679,14 @@ impl TrajectDb {
         trace_id: &TraceId,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<JsonValue> {
-        self.purge_trace_with_ctx_and_branch_scope(trace_id, qctx, None)
+        self.purge_trace_with_ctx_and_branch_scope(trace_id, qctx, &BranchOverlayEraseScope::All)
     }
 
     pub(crate) fn purge_trace_with_ctx_and_branch_scope(
         &self,
         trace_id: &TraceId,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
-        overlay_tenant_scope: Option<&BranchTenantScope>,
+        overlay_scope: &BranchOverlayEraseScope,
     ) -> Result<JsonValue> {
         let labels = audit::AuditLabels::current(None, None);
         let result = self
@@ -24595,7 +24698,7 @@ impl TrajectDb {
                     None,
                     qctx,
                     false,
-                    overlay_tenant_scope,
+                    BranchOverlayEraseRequest::Live(overlay_scope),
                 )
             });
         let action = if in_replicated_apply() {
@@ -24607,11 +24710,119 @@ impl TrajectDb {
         result
     }
 
+    /// Erase trace overlay spans, overlay evals, and trace-matching tombstones strictly within
+    /// `overlay_scope` without touching `main` spans, Eval LSM, or writing a `GdprPurgeTrace` WAL
+    /// record.
+    pub(crate) fn erase_trace_branch_overlays_scoped(
+        &self,
+        trace_id: &TraceId,
+        overlay_scope: &BranchOverlayEraseScope,
+    ) -> Result<(usize, usize)> {
+        if trace_id.is_zero()
+            || crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active()
+            || !overlay_scope.allows_any()
+            || !self.branches.has_any_overlays()
+        {
+            return Ok((0, 0));
+        }
+        self.ensure_writable()?;
+        let allowed = overlay_scope.as_allowed_tenants();
+        let (spans_removed, evals_removed) = self.branches.purge_trace_overlays_with_options(
+            trace_id,
+            allowed.as_deref(),
+            None,
+            None,
+            true,
+        )?;
+        if (spans_removed > 0 || evals_removed > 0)
+            && let Ok(db) = self.inner.read()
+        {
+            db.data_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok((spans_removed, evals_removed))
+    }
+
+    /// Branch-only trace purge (when `main` holds no spans for `trace_id`): validates writability,
+    /// cancellation, and audit intent, erases matching branch overlays strictly within
+    /// `overlay_scope`, and returns the standard purge summary JSON.
+    pub(crate) fn purge_trace_branch_overlays_only(
+        &self,
+        trace_id: &TraceId,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+        overlay_scope: &BranchOverlayEraseScope,
+    ) -> Result<JsonValue> {
+        let labels = audit::AuditLabels::current(None, None);
+        let result = self
+            .require_audit_intent(None, "trace.purge")
+            .and_then(|()| {
+                self.ensure_writable()?;
+                if let Some(qc) = qctx {
+                    qc.check()?;
+                }
+                let (branch_spans_removed, branch_evals_removed) =
+                    self.erase_trace_branch_overlays_scoped(trace_id, overlay_scope)?;
+                let mut m = BTreeMap::new();
+                m.insert("trace_id".into(), JsonValue::String(trace_id.to_hex()));
+                m.insert(
+                    "spans_purged".into(),
+                    JsonValue::Int(branch_spans_removed as i64),
+                );
+                m.insert("segments_rewritten".into(), JsonValue::Int(0));
+                m.insert(
+                    "lsm_records_purged".into(),
+                    JsonValue::Int(branch_evals_removed as i64),
+                );
+                Ok(JsonValue::Object(m))
+            });
+        let action = if in_replicated_apply() {
+            "trace.purge.apply"
+        } else {
+            "trace.purge"
+        };
+        labels.record(self, action, &trace_id.to_hex(), audit::outcome(&result), false);
+        result
+    }
+
+    pub(crate) fn purge_trace_for_erasure_restore(
+        &self,
+        trace_id: &TraceId,
+        branch_markers: &[BranchOverlayEraseWalMarker],
+    ) -> Result<JsonValue> {
+        let labels = audit::AuditLabels::current(None, None);
+        let result = self
+            .require_audit_intent(None, "trace.purge")
+            .and_then(|()| {
+                self.purge_trace_except_inner(
+                    trace_id,
+                    None,
+                    None,
+                    None,
+                    false,
+                    BranchOverlayEraseRequest::Restore(branch_markers),
+                )
+            });
+        labels.record(
+            self,
+            "trace.purge",
+            &trace_id.to_hex(),
+            audit::outcome(&result),
+            false,
+        );
+        result
+    }
+
     /// Legacy compatibility entry point for replaying an erasure-ledger record whose archived
     /// target was the zero trace ID (`0000...0000`, written by pre-validation builds). Preserves
     /// legacy span + legacy Eval LSM semantics without touching trace-linked namespaces.
     pub(crate) fn purge_trace_legacy_zero(&self) -> Result<JsonValue> {
-        self.purge_trace_except_inner(&TraceId::ZERO, None, None, None, true, None)
+        self.purge_trace_except_inner(
+            &TraceId::ZERO,
+            None,
+            None,
+            None,
+            true,
+            BranchOverlayEraseRequest::Restore(&[]),
+        )
     }
 
     fn purge_trace_except_with_ctx(
@@ -24627,7 +24838,7 @@ impl TrajectDb {
             snapshot_shard_id,
             qctx,
             false,
-            None,
+            BranchOverlayEraseRequest::Live(&BranchOverlayEraseScope::All),
         )
     }
 
@@ -24638,7 +24849,7 @@ impl TrajectDb {
         snapshot_shard_id: Option<u32>,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
         force_legacy_zero: bool,
-        overlay_tenant_scope: Option<&BranchTenantScope>,
+        overlay_request: BranchOverlayEraseRequest<'_>,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -24663,10 +24874,41 @@ impl TrajectDb {
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE,
             );
-        let erase_branch_overlays = snapshot_keys.is_none()
-            && !force_legacy_zero
-            && !trace_id.is_zero()
-            && !crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active();
+        let branch_markers: Vec<BranchOverlayEraseWalMarker> = if snapshot_keys.is_some()
+            || force_legacy_zero
+            || trace_id.is_zero()
+        {
+            Vec::new()
+        } else {
+            match overlay_request {
+                BranchOverlayEraseRequest::Live(scope) => {
+                    if !crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active()
+                        && scope.allows_any()
+                    {
+                        match self.branches.overlay_snapshot_seq()? {
+                            Some(catalog_seq) => vec![BranchOverlayEraseWalMarker {
+                                catalog_seq,
+                                scope: scope.clone(),
+                            }],
+                            None => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+                BranchOverlayEraseRequest::Restore(markers) => {
+                    if self.branches.has_any_overlays() {
+                        markers
+                            .iter()
+                            .filter(|m| m.scope.allows_any())
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+        };
         if trace_id.is_zero() && include_trace_linked {
             return Err(DbError::InvalidArgument(
                 "PURGE TRACE requires a non-zero trace_id".into(),
@@ -24756,7 +24998,7 @@ impl TrajectDb {
             ver,
             &hex,
             &logged_tombstones,
-            erase_branch_overlays,
+            &branch_markers,
         )?;
         let retry = self.mv_catalog.span_rebuild_pending();
         let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
@@ -24772,7 +25014,7 @@ impl TrajectDb {
         // Single atomic write+sync BEFORE destructive remote S3 segment rewrites so `GdprPurgeTrace`
         // (V3) is the final commit frame and a torn ledger append can be cut on reopen against retained WAL.
         let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
-        if self.is_stateless_s3() && include_trace_linked {
+        if self.is_stateless_s3() && (include_trace_linked || !branch_markers.is_empty()) {
             db.pending_stateless_purges.push(PendingStatelessPurge {
                 record_type: WalRecordType::GdprPurgeTrace,
                 dataset_payloads: dataset_payloads.clone(),
@@ -24829,23 +25071,29 @@ impl TrajectDb {
             include_trace_linked,
             None,
         )?;
-        let (branch_spans_removed, branch_evals_removed) = if erase_branch_overlays {
-            if self.branches.has_any_overlays() {
-                let allowed_tenants = overlay_tenant_scope.map(BranchTenantScope::tenant_keys);
-                self.branches.purge_trace_overlays_with_options(
-                    trace_id,
-                    allowed_tenants.as_deref(),
-                    None,
-                    Some(purge_lsn),
-                    true,
-                )?
+        let (branch_spans_removed, branch_evals_removed) =
+            if !branch_markers.is_empty() && self.branches.has_any_overlays() {
+                let mut total_s = 0usize;
+                let mut total_e = 0usize;
+                for marker in &branch_markers {
+                    if !marker.scope.allows_any() {
+                        continue;
+                    }
+                    let allowed = marker.scope.as_allowed_tenants();
+                    let (s, e) = self.branches.purge_trace_overlays_with_options(
+                        trace_id,
+                        allowed.as_deref(),
+                        None,
+                        Some(marker.catalog_seq),
+                        true,
+                    )?;
+                    total_s += s;
+                    total_e += e;
+                }
+                (total_s, total_e)
             } else {
-                self.branches.note_purge_wal_lsn(purge_lsn);
                 (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
+            };
         let mem_removed = db
             .span_memtable
             .retain_active_for_traces(&tset, |s| s.trace_id != *trace_id)
@@ -30096,21 +30344,28 @@ impl TrajectDb {
                             include_trace_linked,
                             extra_links,
                         )?;
-                        if purge.erase_branch_overlays && !uid.is_empty() {
-                            if self.branches.has_any_overlays() {
-                                let mem_snap = db.span_memtable.snapshot_all();
+                        if !purge.branch_overlay_markers.is_empty()
+                            && !uid.is_empty()
+                            && self.branches.has_any_overlays()
+                        {
+                            let mem_snap = db.span_memtable.snapshot_all();
+                            for marker in &purge.branch_overlay_markers {
+                                if !marker.scope.allows_any() {
+                                    continue;
+                                }
+                                let allowed = marker.scope.as_allowed_tenants();
                                 let _ = erase_branch_overlays_for_user_with_options(
                                     &self.branches,
+                                    Some((&db.columnar, &mem_snap)),
                                     Some((&db.columnar, &mem_snap)),
                                     span_target,
                                     None,
                                     Some(&replicated_ivf_excluded_ids),
+                                    allowed.as_deref(),
                                     None,
-                                    Some(wal_lsn),
+                                    Some(marker.catalog_seq),
                                     true,
                                 )?;
-                            } else {
-                                self.branches.note_purge_wal_lsn(wal_lsn);
                             }
                         }
                         db.span_memtable.retain_active(|s| !span_target.matches(s));
@@ -30172,20 +30427,23 @@ impl TrajectDb {
                             include_trace_linked,
                             None,
                         )?;
-                        if purge.erase_branch_overlays
+                        if !purge.branch_overlay_markers.is_empty()
                             && purge.floor != Some(0)
                             && !tid.is_zero()
+                            && self.branches.has_any_overlays()
                         {
-                            if self.branches.has_any_overlays() {
+                            for marker in &purge.branch_overlay_markers {
+                                if !marker.scope.allows_any() {
+                                    continue;
+                                }
+                                let allowed = marker.scope.as_allowed_tenants();
                                 let _ = self.branches.purge_trace_overlays_with_options(
                                     &tid,
+                                    allowed.as_deref(),
                                     None,
-                                    None,
-                                    Some(wal_lsn),
+                                    Some(marker.catalog_seq),
                                     true,
                                 )?;
-                            } else {
-                                self.branches.note_purge_wal_lsn(wal_lsn);
                             }
                         }
                         let mut tset = HashSet::new();
@@ -44541,7 +44799,128 @@ fn is_extended_tombstone_key(key: &str) -> bool {
     matches!(key.split_once(':'), Some(("3" | "4" | "6" | "8" | "9", _)))
 }
 
-const BRANCH_OVERLAY_ERASE_WAL_MARKER: &str = "branch_overlay_erase:v1";
+const BRANCH_OVERLAY_ERASE_WAL_MARKER_PREFIX: &str = "branch_overlay_erase:";
+const BRANCH_OVERLAY_ERASE_WAL_MARKER_V2_PREFIX: &str = "branch_overlay_erase:v2:";
+
+/// Authorized branch catalog tenant namespaces for branch overlay erasure during `DELETE USER`,
+/// `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BranchOverlayEraseScope {
+    /// Unrestricted admin / superuser: erase matching branch overlays across all tenant namespaces.
+    All,
+    /// Scoped caller: erase matching branch overlays strictly within these authorized tenant
+    /// namespaces (empty means erase no branch overlays).
+    Tenants(Vec<String>),
+}
+
+impl BranchOverlayEraseScope {
+    pub(crate) fn from_branch_tenant_scope(scope: Option<&BranchTenantScope>) -> Self {
+        match scope {
+            Some(s) => Self::Tenants(s.owned_tenant_keys()),
+            None => Self::Tenants(Vec::new()),
+        }
+    }
+
+    pub(crate) fn as_allowed_tenants(&self) -> Option<Vec<&str>> {
+        match self {
+            Self::All => None,
+            Self::Tenants(keys) => Some(keys.iter().map(String::as_str).collect()),
+        }
+    }
+
+    pub(crate) fn allows_any(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Tenants(keys) => !keys.is_empty(),
+        }
+    }
+}
+
+/// Self-contained branch-overlay erasure marker recorded inside a `V3\0` GDPR purge WAL record
+/// whenever branches with overlay rows exist at the time of the purge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchOverlayEraseWalMarker {
+    pub(crate) catalog_seq: u64,
+    pub(crate) scope: BranchOverlayEraseScope,
+}
+
+enum BranchOverlayEraseRequest<'a> {
+    Live(&'a BranchOverlayEraseScope),
+    Restore(&'a [BranchOverlayEraseWalMarker]),
+}
+
+fn encode_branch_overlay_erase_marker(marker: &BranchOverlayEraseWalMarker) -> Result<String> {
+    use std::fmt::Write as _;
+    match &marker.scope {
+        BranchOverlayEraseScope::All => Ok(format!(
+            "{BRANCH_OVERLAY_ERASE_WAL_MARKER_V2_PREFIX}{}:all",
+            marker.catalog_seq
+        )),
+        BranchOverlayEraseScope::Tenants(tenants) => {
+            if tenants.is_empty() {
+                return Err(DbError::Corruption(
+                    "empty tenant list in branch overlay erase WAL marker".into(),
+                ));
+            }
+            let mut out = format!(
+                "{BRANCH_OVERLAY_ERASE_WAL_MARKER_V2_PREFIX}{}:tenants",
+                marker.catalog_seq
+            );
+            for tenant in tenants {
+                if tenant.is_empty() || tenant.len() > crate::storage::branching::MAX_TENANT_ID_LEN
+                {
+                    return Err(DbError::Corruption(
+                        "invalid tenant key in branch overlay erase WAL marker".into(),
+                    ));
+                }
+                let _ = write!(&mut out, ":{}:{}", tenant.len(), tenant);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn decode_branch_overlay_erase_marker(key: &str) -> Result<Option<BranchOverlayEraseWalMarker>> {
+    if !key.starts_with(BRANCH_OVERLAY_ERASE_WAL_MARKER_PREFIX) {
+        return Ok(None);
+    }
+    let invalid = || DbError::Corruption("invalid branch overlay erase WAL marker".into());
+    let rest = key
+        .strip_prefix(BRANCH_OVERLAY_ERASE_WAL_MARKER_V2_PREFIX)
+        .ok_or_else(invalid)?;
+    let (seq_str, scope_str) = rest.split_once(':').ok_or_else(invalid)?;
+    let catalog_seq: u64 = seq_str.parse().map_err(|_| invalid())?;
+    let scope = if scope_str == "all" {
+        BranchOverlayEraseScope::All
+    } else if let Some(mut tail) = scope_str.strip_prefix("tenants:") {
+        let mut tenants = Vec::new();
+        while !tail.is_empty() {
+            let (len_str, after_colon) = tail.split_once(':').ok_or_else(invalid)?;
+            let len: usize = len_str.parse().map_err(|_| invalid())?;
+            if len == 0 || len > crate::storage::branching::MAX_TENANT_ID_LEN {
+                return Err(invalid());
+            }
+            let ns = after_colon.get(..len).ok_or_else(invalid)?;
+            tenants.push(ns.to_owned());
+            let rem = &after_colon[len..];
+            if rem.is_empty() {
+                tail = rem;
+            } else {
+                tail = rem.strip_prefix(':').ok_or_else(invalid)?;
+                if tail.is_empty() {
+                    return Err(invalid());
+                }
+            }
+        }
+        if tenants.is_empty() {
+            return Err(invalid());
+        }
+        BranchOverlayEraseScope::Tenants(tenants)
+    } else {
+        return Err(invalid());
+    };
+    Ok(Some(BranchOverlayEraseWalMarker { catalog_seq, scope }))
+}
 
 fn decode_eval_key_deletes_wal(payload: &[u8]) -> Result<Option<Vec<(String, u64)>>> {
     fn invalid() -> DbError {
@@ -44589,7 +44968,7 @@ fn encode_gdpr_wal_payload(
     ver: u64,
     target: &str,
     keys: &[(String, u64)],
-    erase_branch_overlays: bool,
+    branch_markers: &[BranchOverlayEraseWalMarker],
 ) -> Result<Vec<u8>> {
     use crate::codec::varint::encode_u64;
     let mut out = Vec::new();
@@ -44610,10 +44989,11 @@ fn encode_gdpr_wal_payload(
         encode_u64(key.len() as u64, &mut out);
         out.extend_from_slice(key.as_bytes());
     }
-    if erase_branch_overlays {
+    for marker in branch_markers {
+        let encoded = encode_branch_overlay_erase_marker(marker)?;
         encode_u64(0, &mut out);
-        encode_u64(BRANCH_OVERLAY_ERASE_WAL_MARKER.len() as u64, &mut out);
-        out.extend_from_slice(BRANCH_OVERLAY_ERASE_WAL_MARKER.as_bytes());
+        encode_u64(encoded.len() as u64, &mut out);
+        out.extend_from_slice(encoded.as_bytes());
     }
     Ok(out)
 }
@@ -44624,7 +45004,7 @@ struct GdprWal<'a> {
     plan: Option<PurgePlan>,
     ext_tombstones: Vec<(String, u64)>,
     include_trace_linked: bool,
-    erase_branch_overlays: bool,
+    branch_overlay_markers: Vec<BranchOverlayEraseWalMarker>,
 }
 
 impl GdprWal<'_> {
@@ -44644,7 +45024,7 @@ impl GdprWal<'_> {
         let plan =
             db.eval_lsm
                 .plan_purge_with_scope(target, PurgeVersion::Erase(floor), false)?;
-        let payload = encode_gdpr_wal_payload(floor, self.target, &plan.tombstones, false)?;
+        let payload = encode_gdpr_wal_payload(floor, self.target, &plan.tombstones, &[])?;
         let purge_lsn = db.wal.append(entry.record_type, &payload)?;
         self.plan = Some(plan);
         Ok(purge_lsn)
@@ -44713,17 +45093,17 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         let target = read_str(data, &mut pos)?;
         let mut tombstones = Vec::new();
         let mut ext_tombstones = Vec::new();
-        let mut erase_branch_overlays = false;
+        let mut branch_overlay_markers = Vec::new();
         while pos < data.len() {
             let version = floor
                 .checked_add(read_u64(data, &mut pos)?)
                 .ok_or_else(invalid)?;
             let key = read_str(data, &mut pos)?;
-            if key == BRANCH_OVERLAY_ERASE_WAL_MARKER {
+            if let Some(marker) = decode_branch_overlay_erase_marker(key)? {
                 if version != floor {
                     return Err(invalid());
                 }
-                erase_branch_overlays = true;
+                branch_overlay_markers.push(marker);
             } else if is_v3_tombstone_key(key) {
                 tombstones.push((key.to_owned(), version));
             } else if is_extended_tombstone_key(key) {
@@ -44742,7 +45122,7 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
             }),
             ext_tombstones,
             include_trace_linked,
-            erase_branch_overlays,
+            branch_overlay_markers,
         }));
     }
     // Keep skipping undecodable legacy records. A malformed V3 key list above
@@ -44761,7 +45141,7 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         plan: None,
         ext_tombstones: Vec::new(),
         include_trace_linked: false,
-        erase_branch_overlays: false,
+        branch_overlay_markers: Vec::new(),
     }))
 }
 
@@ -45280,12 +45660,14 @@ struct UserTraceLinks {
 #[allow(clippy::too_many_arguments)]
 fn erase_branch_overlays_for_user_with_options(
     branches: &BranchCatalog,
-    main_stores: Option<(&ColumnarStore, &[Arc<Span>])>,
+    erased_main_stores: Option<(&ColumnarStore, &[Arc<Span>])>,
+    live_main_stores: Option<(&ColumnarStore, &[Arc<Span>])>,
     target: SpanUserMatch<'_>,
     precomputed: Option<&UserTraceLinks>,
     erased_ids: Option<&HashSet<[u8; 24]>>,
+    allowed_tenants: Option<&[&str]>,
     max_updated_at_ns: Option<i64>,
-    purge_wal_lsn: Option<u64>,
+    max_write_seq: Option<u64>,
     persist: bool,
 ) -> Result<(usize, usize)> {
     let mut exclusive_traces: HashSet<TraceId> = precomputed
@@ -45297,7 +45679,7 @@ fn erase_branch_overlays_for_user_with_options(
 
     if branches.has_any_overlay_evals() {
         if precomputed.is_none()
-            && let Some((columnar, mem_spans)) = main_stores
+            && let Some((columnar, mem_spans)) = erased_main_stores
         {
             let mut local_ids: HashSet<[u8; 24]> = erased_ids.cloned().unwrap_or_default();
             if erased_ids.is_none() {
@@ -45330,12 +45712,16 @@ fn erase_branch_overlays_for_user_with_options(
             erased_spans.extend(links.erased_spans);
         }
         let mut branch_only_traces: HashSet<TraceId> = branches
-            .matching_overlay_span_traces(|sp| target.matches(sp))?
+            .matching_overlay_span_traces_with_options(
+                |sp| target.matches(sp),
+                allowed_tenants,
+                max_write_seq,
+            )?
             .into_iter()
             .filter(|tid| !exclusive_traces.contains(tid))
             .collect();
         if !branch_only_traces.is_empty() {
-            if let Some((columnar, mem_spans)) = main_stores {
+            if let Some((columnar, mem_spans)) = live_main_stores {
                 retain_exclusive_user_traces_in_stores(
                     columnar,
                     target,
@@ -45351,8 +45737,9 @@ fn erase_branch_overlays_for_user_with_options(
         |sp| target.matches(sp),
         &exclusive_traces,
         &erased_spans,
+        allowed_tenants,
         max_updated_at_ns,
-        purge_wal_lsn,
+        max_write_seq,
         persist,
     )
 }
@@ -51293,17 +51680,16 @@ pub(crate) struct BranchTenantScope {
 }
 
 impl BranchTenantScope {
-    #[inline]
-    pub(crate) fn matches_tenant(&self, tenant_id: &str) -> bool {
-        tenant_id == self.canonical || self.legacy_bare.as_deref() == Some(tenant_id)
-    }
-
-    pub(crate) fn tenant_keys(&self) -> Vec<&str> {
+    pub(crate) fn owned_tenant_keys(&self) -> Vec<String> {
         let mut keys = Vec::with_capacity(2);
-        keys.push(self.canonical.as_str());
-        if let Some(ref legacy) = self.legacy_bare {
-            keys.push(legacy.as_str());
+        keys.push(self.canonical.clone());
+        if let Some(ref legacy) = self.legacy_bare
+            && legacy != &self.canonical
+        {
+            keys.push(legacy.clone());
         }
+        keys.sort();
+        keys.dedup();
         keys
     }
 }
@@ -55299,17 +55685,6 @@ impl TrajectDb {
     /// Resolve which catalog tenant key holds an existing branch `branch`: prefers `scope.canonical`
     /// and falls back to `scope.legacy_bare` only when that unambiguous pre-upgrade bare key holds
     /// `branch` (and `scope.legacy_bare` is never `"default"`).
-    /// Collect read-only branch and main-overlay entries that reference `trace_id`.
-    pub(crate) fn trace_overlay_matches(
-        &self,
-        trace_id: &TraceId,
-    ) -> Result<Vec<crate::storage::branching::TraceOverlayMatch>> {
-        if trace_id.is_zero() || !self.branches.has_any_overlays() {
-            return Ok(Vec::new());
-        }
-        self.branches.trace_overlay_matches(trace_id)
-    }
-
     pub(crate) fn resolve_existing_branch_tenant(
         &self,
         branch: &str,
@@ -55324,6 +55699,20 @@ impl TrajectDb {
             return legacy.clone();
         }
         scope.canonical.clone()
+    }
+
+    /// Return `true` when any branch or main overlay within `scope` holds rows for `trace_id`.
+    pub(crate) fn has_trace_overlay_in_scope(
+        &self,
+        trace_id: &TraceId,
+        scope: &BranchOverlayEraseScope,
+    ) -> Result<bool> {
+        if trace_id.is_zero() || !scope.allows_any() || !self.branches.has_any_overlays() {
+            return Ok(false);
+        }
+        let allowed = scope.as_allowed_tenants();
+        self.branches
+            .has_trace_overlay_in_tenants(trace_id, allowed.as_deref())
     }
 
     /// Create a zero-copy CoW branch (`< 1 ms`, 0 bytes of segment data copied) atomically holding
@@ -76593,7 +76982,7 @@ mod tests {
                     "by_trace={by_trace}: purge WAL record must have zero extended LSM entries"
                 );
                 assert!(
-                    decoded.erase_branch_overlays,
+                    !decoded.branch_overlay_markers.is_empty(),
                     "by_trace={by_trace}: level-3/direct purge WAL record must record branch-overlay erasure"
                 );
             }
@@ -76660,7 +77049,7 @@ mod tests {
                 );
 
                 // Post-purge write on branch `alt` without flushing must survive a subsequent
-                // reopen because `last_purge_wal_lsn` prevents re-applying the older purge WAL.
+                // reopen because its `write_seq` exceeds `marker.catalog_seq`.
                 db.write_spans_to_branch(
                     "alt",
                     "default",
@@ -77108,5 +77497,663 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    #[test]
+    fn crash_after_purge_wal_with_second_purge_and_new_rows_replays_by_catalog_seq() {
+        let now = now_unix_nanos();
+        for by_trace in [false, true] {
+            // Subtest 1: Crash-after-WAL with a SECOND purge that DOES persist `branches/catalog.json`.
+            // Purge 1 must still replay on reopen because replay checks each row's `write_seq <= marker.catalog_seq`.
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_crash_second_purge_{}_{}",
+                    if by_trace { "trace" } else { "user" },
+                    SpanId::new_random().to_hex()
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                let tid1 = TraceId::new_random();
+                let tid2 = TraceId::new_random();
+                let tid_keep = TraceId::new_random();
+                let sid1 = SpanId::new_random();
+                let sid2 = SpanId::new_random();
+                let sid_keep = SpanId::new_random();
+                {
+                    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                    db.query("CREATE BRANCH alt").unwrap();
+                    db.write_spans_to_branch(
+                        "alt",
+                        "default",
+                        vec![
+                            Span {
+                                trace_id: tid1,
+                                span_id: sid1,
+                                name: "p1".into(),
+                                user_id: "alice".into(),
+                                start_ns: now + 10,
+                                end_ns: now + 20,
+                                ..Span::default()
+                            },
+                            Span {
+                                trace_id: tid2,
+                                span_id: sid2,
+                                name: "p2".into(),
+                                user_id: "bob".into(),
+                                start_ns: now + 30,
+                                end_ns: now + 40,
+                                ..Span::default()
+                            },
+                            Span {
+                                trace_id: tid_keep,
+                                span_id: sid_keep,
+                                name: "keep".into(),
+                                user_id: "carol".into(),
+                                start_ns: now + 50,
+                                end_ns: now + 60,
+                                ..Span::default()
+                            },
+                        ],
+                    )
+                    .unwrap();
+                    let catalog_path = dir.join("branches").join("catalog.json");
+                    let pre_purge1_catalog = fs::read(&catalog_path).unwrap();
+
+                    // Purge 1 commits WAL record with `marker1.catalog_seq`.
+                    if by_trace {
+                        db.purge_trace(&tid1).unwrap();
+                    } else {
+                        db.delete_user_data("alice").unwrap();
+                    }
+                    // Purge 2 commits WAL record with `marker2.catalog_seq` and saves catalog.
+                    if by_trace {
+                        db.purge_trace(&tid2).unwrap();
+                    } else {
+                        db.delete_user_data("bob").unwrap();
+                    }
+                    // Construct a catalog on disk where Purge 2's row is gone (saved by Purge 2)
+                    // while Purge 1's row (with its original `write_seq <= marker1.catalog_seq`)
+                    // is still present as if Purge 1's save was skipped before Purge 2 saved.
+                    let saved_after_p2 = fs::read(&catalog_path).unwrap();
+                    let _ = saved_after_p2;
+                    fs::write(&catalog_path, &pre_purge1_catalog).unwrap();
+                    let tmp_cat = BranchCatalog::open(&dir, None).unwrap();
+                    if by_trace {
+                        let _ = tmp_cat.purge_trace_overlays(&tid2, None).unwrap();
+                    } else {
+                        let _ = tmp_cat
+                            .purge_user_overlays(
+                                |sp| sp.user_id == "bob",
+                                &HashSet::new(),
+                                &HashSet::new(),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    drop(tmp_cat);
+                    drop(db);
+                }
+                {
+                    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                    let meta = db.branches.get_branch("alt", "default").unwrap();
+                    assert!(
+                        !meta.overlay_spans.values().any(|s| s.trace_id == tid1),
+                        "by_trace={by_trace}: Purge 1 branch row must be erased on replay even after Purge 2 saved catalog"
+                    );
+                    assert!(
+                        !meta.overlay_spans.values().any(|s| s.trace_id == tid2),
+                        "by_trace={by_trace}: Purge 2 branch row must stay erased"
+                    );
+                    assert!(
+                        meta.overlay_spans.values().any(|s| s.trace_id == tid_keep),
+                        "by_trace={by_trace}: unrelated branch row must survive"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Subtest 2: Crash-after-WAL with NEW rows written afterwards for the SAME user/trace.
+            // Replay must erase the pre-purge row (`write_seq <= marker.catalog_seq`) and preserve
+            // the post-purge row (`write_seq > marker.catalog_seq`).
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_crash_new_rows_{}_{}",
+                    if by_trace { "trace" } else { "user" },
+                    SpanId::new_random().to_hex()
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                let tid = TraceId::new_random();
+                let sid_old = SpanId::new_random();
+                let sid_new = SpanId::new_random();
+                {
+                    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                    db.query("CREATE BRANCH alt").unwrap();
+                    db.write_spans_to_branch(
+                        "alt",
+                        "default",
+                        vec![Span {
+                            trace_id: tid,
+                            span_id: sid_old,
+                            name: "old_before_purge".into(),
+                            user_id: "alice".into(),
+                            start_ns: now + 10,
+                            end_ns: now + 20,
+                            ..Span::default()
+                        }],
+                    )
+                    .unwrap();
+                    let catalog_path = dir.join("branches").join("catalog.json");
+                    let pre_purge_catalog = fs::read(&catalog_path).unwrap();
+
+                    if by_trace {
+                        db.purge_trace(&tid).unwrap();
+                    } else {
+                        db.delete_user_data("alice").unwrap();
+                    }
+
+                    // Restore pre-purge catalog (lost purge catalog save) and append a NEW branch
+                    // span for the SAME trace/user at a higher `write_seq > marker.catalog_seq`.
+                    fs::write(&catalog_path, &pre_purge_catalog).unwrap();
+                    let tmp_cat = BranchCatalog::open(&dir, None).unwrap();
+                    tmp_cat
+                        .write_spans_to_branch(
+                            "alt",
+                            "default",
+                            vec![Span {
+                                trace_id: tid,
+                                span_id: sid_new,
+                                name: "new_after_purge".into(),
+                                user_id: "alice".into(),
+                                start_ns: now + 100,
+                                end_ns: now + 110,
+                                ..Span::default()
+                            }],
+                        )
+                        .unwrap();
+                    drop(tmp_cat);
+                    drop(db);
+                }
+                {
+                    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                    let meta = db.branches.get_branch("alt", "default").unwrap();
+                    assert!(
+                        !meta.overlay_spans.values().any(|s| s.span_id == sid_old),
+                        "by_trace={by_trace}: pre-purge row (write_seq <= marker.catalog_seq) must be erased on replay"
+                    );
+                    assert!(
+                        meta.overlay_spans.values().any(|s| s.span_id == sid_new),
+                        "by_trace={by_trace}: post-purge row (write_seq > marker.catalog_seq) must survive replay"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn branchless_purge_omits_wal_marker_and_standalone_migration_erases_branches() {
+        let now = now_unix_nanos();
+        // 1. Store without branch rows emits NO branch-overlay WAL marker (v1.13.2-openable).
+        let dir_no_br = std::env::temp_dir().join(format!(
+            "tdb_branchless_wal_compat_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir_no_br);
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_no_br)).unwrap();
+            let tid = TraceId::new_random();
+            db.ingest_spans(vec![Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "plain".into(),
+                user_id: "alice".into(),
+                start_ns: now,
+                end_ns: now + 10,
+                ..Span::default()
+            }])
+            .unwrap();
+            let lsn_before = db.inner.read().unwrap().wal.last_lsn();
+            db.delete_user_data("alice").unwrap();
+            db.purge_trace(&tid).unwrap();
+            let purges: Vec<_> = db
+                .wal_entries_since(lsn_before, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e.record_type,
+                        WalRecordType::GdprPurgeUser | WalRecordType::GdprPurgeTrace
+                    )
+                })
+                .collect();
+            assert_eq!(purges.len(), 2);
+            for rec in &purges {
+                let decoded = decode_gdpr_wal_payload(&rec.payload).unwrap().unwrap();
+                assert!(
+                    decoded.branch_overlay_markers.is_empty(),
+                    "branchless store must emit zero branch overlay WAL markers"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir_no_br);
+
+        // 2. Standalone migration (`ReplicatedApplyGuard::enter(0)` with NO `ApplyLevelScope`)
+        // runs at level 3 and erases branch overlays on both DELETE USER and PURGE TRACE.
+        let dir_mig = std::env::temp_dir().join(format!(
+            "tdb_standalone_mig_l3_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir_mig);
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir_mig)).unwrap();
+            db.query("CREATE BRANCH alt").unwrap();
+            let tid_user = TraceId::new_random();
+            let tid_trace = TraceId::new_random();
+            db.write_spans_to_branch(
+                "alt",
+                "default",
+                vec![
+                    Span {
+                        trace_id: tid_user,
+                        span_id: SpanId::new_random(),
+                        name: "u_br".into(),
+                        user_id: "alice".into(),
+                        start_ns: now,
+                        end_ns: now + 10,
+                        ..Span::default()
+                    },
+                    Span {
+                        trace_id: tid_trace,
+                        span_id: SpanId::new_random(),
+                        name: "t_br".into(),
+                        user_id: "bob".into(),
+                        start_ns: now + 20,
+                        end_ns: now + 30,
+                        ..Span::default()
+                    },
+                ],
+            )
+            .unwrap();
+            {
+                let _mig_guard = ReplicatedApplyGuard::enter(0);
+                db.delete_user_data("alice").unwrap();
+                db.purge_trace(&tid_trace).unwrap();
+            }
+            let meta = db.branches.get_branch("alt", "default").unwrap();
+            assert!(
+                meta.overlay_spans.is_empty(),
+                "standalone migration must erase branch overlays at level 3"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir_mig);
+    }
+
+    #[test]
+    fn crash_recovery_after_flush_preserves_other_user_shared_trace_branch_eval() {
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let now = now_unix_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_crash_flush_shared_eval_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let shared_tid = TraceId::new_random();
+        let excl_tid = TraceId::new_random();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            // Bob has a flushed span on `main` sharing `shared_tid` with Alice's branch span.
+            db.ingest_spans(vec![Span {
+                trace_id: shared_tid,
+                span_id: SpanId::new_random(),
+                name: "bob_main_shared".into(),
+                user_id: "bob".into(),
+                start_ns: now,
+                end_ns: now + 10,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+
+            db.query("CREATE BRANCH alt").unwrap();
+            db.write_spans_to_branch(
+                "alt",
+                "default",
+                vec![
+                    Span {
+                        trace_id: shared_tid,
+                        span_id: SpanId::new_random(),
+                        name: "alice_branch_shared".into(),
+                        user_id: "alice".into(),
+                        start_ns: now + 20,
+                        end_ns: now + 30,
+                        ..Span::default()
+                    },
+                    Span {
+                        trace_id: excl_tid,
+                        span_id: SpanId::new_random(),
+                        name: "alice_branch_excl".into(),
+                        user_id: "alice".into(),
+                        start_ns: now + 40,
+                        end_ns: now + 50,
+                        ..Span::default()
+                    },
+                ],
+            )
+            .unwrap();
+            let mk_trace_eval = |id: &str, tid: TraceId| EvalScore {
+                score_id: id.into(),
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Human,
+                evaluator_version: "v1".into(),
+                rationale: "trace-level eval".into(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            };
+            db.branches
+                .write_evals_to_branch(
+                    "alt",
+                    "default",
+                    vec![
+                        mk_trace_eval("shared_trace_eval", shared_tid),
+                        mk_trace_eval("excl_trace_eval", excl_tid),
+                    ],
+                )
+                .unwrap();
+
+            let catalog_path = dir.join("branches").join("catalog.json");
+            let pre_purge_catalog = fs::read(&catalog_path).unwrap();
+
+            db.delete_user_data("alice").unwrap();
+            let purge_lsn = db.inner.read().unwrap().wal.last_lsn();
+            // Flush local segments & MANIFEST without pruning the WAL segment so `flushed_lsn >= purge_lsn`
+            // while open-time WAL replay still replays the `GdprPurgeUser` record (`entry.lsn <= flushed_lsn`).
+            db.ingest_spans(vec![Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "post_purge_flush_bump".into(),
+                user_id: "carol".into(),
+                start_ns: now + 100,
+                end_ns: now + 110,
+                ..Span::default()
+            }])
+            .unwrap();
+            {
+                let mut inner = db.inner.write().unwrap();
+                let _ = flush_local_data_inner(&mut inner, false).unwrap();
+                assert!(
+                    inner.columnar.flushed_lsn >= purge_lsn,
+                    "precondition: flushed_lsn ({}) must be >= purge_lsn ({purge_lsn})",
+                    inner.columnar.flushed_lsn
+                );
+            }
+
+            // Simulate crash before branch catalog was saved.
+            fs::write(&catalog_path, &pre_purge_catalog).unwrap();
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let meta = db.branches.get_branch("alt", "default").unwrap();
+            assert!(
+                !meta.overlay_spans.values().any(|s| s.user_id == "alice"),
+                "Alice's branch spans must be erased on crash recovery after flush"
+            );
+            assert!(
+                !meta.overlay_evals.values().any(|e| e.trace_id == excl_tid),
+                "Alice's exclusive trace-level branch eval must be erased on crash recovery"
+            );
+            assert!(
+                meta.overlay_evals.values().any(|e| e.trace_id == shared_tid),
+                "shared-trace branch eval must be preserved when Bob holds a flushed main span (`flushed_lsn >= purge_lsn`)"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erasure_ledger_restore_scopes_branch_erasure_and_preserves_branches_without_marker() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_GDPR_BRANCH_OVERLAY_ERASURE};
+        use crate::crypto::aead::KeyRing;
+
+        let now = now_unix_nanos();
+        let master_cfg = |path: &Path| {
+            let mut cfg = DbConfig::new(path);
+            cfg.key_ring = Some(KeyRing::new(1, [0x27; 32]));
+            cfg
+        };
+
+        // Part 1: Tenant B runs scoped PURGE TRACE and DELETE USER after backup while Tenant A
+        // has branch rows for the same trace & user. Erasure-ledger restore must erase Tenant B's
+        // main + branch rows while leaving Tenant A's branch rows intact.
+        {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_ledger_restore_scoped_br_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let db_dir = root.join("db");
+            let backup_dir = root.join("backup");
+            let restore_dir = root.join("restored");
+            let tid_shared = TraceId::new_random();
+            let tid_user_a = TraceId::new_random();
+            let tid_user_b = TraceId::new_random();
+            {
+                let db = TrajectDb::open(master_cfg(&db_dir)).unwrap();
+                db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+                db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+                for (role, proj) in [("admin_a", "tenant_a"), ("admin_b", "tenant_b")] {
+                    db.create_role(crate::security::RoleDef {
+                        role_name: role.into(),
+                        is_superuser: false,
+                        can_write: true,
+                        can_admin: true,
+                        allowed_tables: HashSet::from(["*".into()]),
+                        api_key: None,
+                        created_ns: now,
+                    })
+                    .unwrap();
+                    db.create_policy(crate::security::RlsPolicy {
+                        policy_name: format!("p_{role}"),
+                        table_name: "spans".into(),
+                        role_name: role.into(),
+                        filter_column: "project_id".into(),
+                        filter_value: proj.into(),
+                        created_ns: now,
+                    })
+                    .unwrap();
+                }
+                db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+                    .unwrap();
+                db.query_as_role("CREATE BRANCH alt", Some("admin_b"))
+                    .unwrap();
+
+                // Tenant A branch rows for `tid_shared` and user `alice`.
+                db.query_as_role(
+                    &format!(
+                        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id, project_id) VALUES ('{}', '{}', 'a_shared', 'carol', 'tenant_a'), ('{}', '{}', 'a_alice', 'alice', 'tenant_a')",
+                        tid_shared.to_hex(),
+                        SpanId::new_random().to_hex(),
+                        tid_user_a.to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ),
+                    Some("admin_a"),
+                )
+                .unwrap();
+                // Tenant B branch rows + main rows for `tid_shared` and user `alice`.
+                db.query_as_role(
+                    &format!(
+                        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id, project_id) VALUES ('{}', '{}', 'b_shared_br', 'dave', 'tenant_b'), ('{}', '{}', 'b_alice_br', 'alice', 'tenant_b')",
+                        tid_shared.to_hex(),
+                        SpanId::new_random().to_hex(),
+                        tid_user_b.to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ),
+                    Some("admin_b"),
+                )
+                .unwrap();
+                db.query_as_role(
+                    &format!(
+                        "INSERT INTO spans (trace_id, span_id, name, user_id, project_id) VALUES ('{}', '{}', 'b_shared_main', 'dave', 'tenant_b'), ('{}', '{}', 'b_alice_main', 'alice', 'tenant_b')",
+                        tid_shared.to_hex(),
+                        SpanId::new_random().to_hex(),
+                        TraceId::new_random().to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ),
+                    Some("admin_b"),
+                )
+                .unwrap();
+
+                db.backup_to(&backup_dir).unwrap();
+
+                db.query_as_role(
+                    &format!("PURGE TRACE '{}'", tid_shared.to_hex()),
+                    Some("admin_b"),
+                )
+                .unwrap();
+                db.query_as_role("DELETE USER 'alice'", Some("admin_b"))
+                    .unwrap();
+            }
+
+            let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+                &backup_dir,
+                &db_dir,
+                master_cfg(&restore_dir),
+            )
+            .unwrap();
+            assert!(report.erasure_history_checked);
+            assert_eq!(report.user_erasures_reapplied, 1);
+            assert_eq!(report.trace_purges_reapplied, 1);
+
+            let restored = TrajectDb::open(master_cfg(&restore_dir)).unwrap();
+            assert!(
+                restored
+                    .query_as_role("SELECT name FROM spans", Some("admin_b"))
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "restored Tenant B main spans must be erased"
+            );
+            assert!(
+                restored
+                    .query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_b"))
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "restored Tenant B branch spans must be erased"
+            );
+            let a_br_rows = restored
+                .query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_a"))
+                .unwrap()
+                .rows;
+            assert_eq!(
+                a_br_rows.len(),
+                2,
+                "restored Tenant A branch rows must remain intact after Tenant B erasure-ledger restore: {a_br_rows:?}"
+            );
+            drop(restored);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // Part 2: Without a WAL branch marker (e.g. level-2 / v1.13.2 ledger record), restore
+        // erases main and leaves branch overlays untouched.
+        {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_ledger_restore_no_marker_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let db_dir = root.join("db");
+            let backup_dir = root.join("backup");
+            let restore_dir = root.join("restored");
+            let tid_nomarker = TraceId::new_random();
+            {
+                let db = TrajectDb::open(master_cfg(&db_dir)).unwrap();
+                db.query("CREATE ENCRYPTION KEY 'spare'").unwrap();
+                db.query("SHRED ENCRYPTION KEY 'spare'").unwrap();
+                db.query("CREATE BRANCH alt").unwrap();
+                db.ingest_spans(vec![
+                    Span {
+                        trace_id: tid_nomarker,
+                        span_id: SpanId::new_random(),
+                        name: "main_t".into(),
+                        user_id: "bob".into(),
+                        start_ns: now,
+                        end_ns: now + 10,
+                        ..Span::default()
+                    },
+                    Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "main_u".into(),
+                        user_id: "alice".into(),
+                        start_ns: now + 20,
+                        end_ns: now + 30,
+                        ..Span::default()
+                    },
+                ])
+                .unwrap();
+                db.write_spans_to_branch(
+                    "alt",
+                    "default",
+                    vec![
+                        Span {
+                            trace_id: tid_nomarker,
+                            span_id: SpanId::new_random(),
+                            name: "br_t".into(),
+                            user_id: "bob".into(),
+                            start_ns: now + 40,
+                            end_ns: now + 50,
+                            ..Span::default()
+                        },
+                        Span {
+                            trace_id: TraceId::new_random(),
+                            span_id: SpanId::new_random(),
+                            name: "br_u".into(),
+                            user_id: "alice".into(),
+                            start_ns: now + 60,
+                            end_ns: now + 70,
+                            ..Span::default()
+                        },
+                    ],
+                )
+                .unwrap();
+                db.backup_to(&backup_dir).unwrap();
+                {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE - 1);
+                    db.purge_trace(&tid_nomarker).unwrap();
+                    db.delete_user_data("alice").unwrap();
+                }
+            }
+
+            TrajectDb::restore_from_backup_with_erasure_ledger(
+                &backup_dir,
+                &db_dir,
+                master_cfg(&restore_dir),
+            )
+            .unwrap();
+            let restored = TrajectDb::open(master_cfg(&restore_dir)).unwrap();
+            assert!(
+                restored
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "main spans must still be erased on marker-less restore"
+            );
+            let meta = restored.branches.get_branch("alt", "default").unwrap();
+            assert_eq!(
+                meta.overlay_spans.len(),
+                2,
+                "restore without WAL branch marker must leave branch overlays untouched"
+            );
+            drop(restored);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

@@ -12993,14 +12993,32 @@ impl ShardRaftGroup {
                         "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership".into(),
                     ));
                 }
-                if let Err((status, msg)) = crate::server::routes::validate_trace_purge_ownership(
-                    &self.db, principal, tid, &preds,
+                if let Err((status, msg)) = crate::server::routes::validate_trace_write_ownership(
+                    &self.db, tid, &preds, "spans",
                 ) {
-                    return Err(match status {
-                        403 => DbError::PermissionDenied(msg),
-                        503 => DbError::ResourceExhausted(msg),
-                        _ => DbError::Storage(format!("HTTP {status}: {msg}")),
-                    });
+                    let allow_for_caller_branch_erase = status == 403
+                        && !msg.contains("violates policy 'trace_id=")
+                        && self.effective_apply_level()
+                            >= crate::cluster::apply_level::LEVEL_GDPR_BRANCH_OVERLAY_ERASURE
+                        && match crate::server::routes::resolve_branch_overlay_erase_scope(
+                            &self.db, principal,
+                        ) {
+                            Ok(scope) => self.db.has_trace_overlay_in_scope(&tid, &scope)?,
+                            Err((st, emsg)) => {
+                                return Err(match st {
+                                    403 => DbError::PermissionDenied(emsg),
+                                    503 => DbError::ResourceExhausted(emsg),
+                                    _ => DbError::Storage(format!("HTTP {st}: {emsg}")),
+                                });
+                            }
+                        };
+                    if !allow_for_caller_branch_erase {
+                        return Err(match status {
+                            403 => DbError::PermissionDenied(msg),
+                            503 => DbError::ResourceExhausted(msg),
+                            _ => DbError::Storage(format!("HTTP {status}: {msg}")),
+                        });
+                    }
                 }
             }
             return Ok(());
