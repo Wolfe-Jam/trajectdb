@@ -25185,6 +25185,91 @@ fn parse_merge_policy_json(val: &JsonValue) -> crate::error::Result<crate::stora
 
 // ── 1. Context Compaction REST + MCP Core ────────────────────────────────────────────────────────
 
+/// Leader pre-proposal check for replicated `POST /api/v1/compaction/record`: enforces the
+/// 512-byte identifier caps and the leader's compaction edge index memory budgets BEFORE appending
+/// to the Multi-Raft log so node-local index usage never causes replicas to diverge during apply.
+pub(crate) fn pre_check_replicated_compaction_record(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    use crate::error::DbError;
+    if !principal_can_write_globally(db, principal) {
+        return Err(DbError::PermissionDenied(
+            "forbidden: role lacks write privileges".into(),
+        ));
+    }
+    let val = parse_http_json_object_or_empty(req)
+        .map_err(|r| DbError::InvalidArgument(String::from_utf8_lossy(&r.body).into_owned()))?;
+    let edge_src = match val.get("edge") {
+        Some(ev) if matches!(ev, JsonValue::Object(_)) => ev,
+        Some(_) => {
+            return Err(DbError::InvalidArgument(
+                "'edge' must be a JSON object".into(),
+            ));
+        }
+        None => &val,
+    };
+    let req_tenant = json_opt_tenant(edge_src)
+        .and_then(|t| if t.is_some() { Ok(t) } else { json_opt_tenant(&val) })?;
+    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    if let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
+        && tid.len() > 512
+    {
+        return Err(DbError::PayloadTooLarge(
+            "trace_id exceeds 512 byte limit".into(),
+        ));
+    }
+    if let Some(st) = edge_src.get("strategy").and_then(|v| v.as_str())
+        && st.len() > 512
+    {
+        return Err(DbError::PayloadTooLarge(
+            "strategy exceeds 512 byte limit".into(),
+        ));
+    }
+    if eff_tenant.len() > 512 {
+        return Err(DbError::PayloadTooLarge(
+            "tenant_id exceeds 512 byte limit".into(),
+        ));
+    }
+    if let Some(arr) = edge_src
+        .get("compacted_turn_hashes")
+        .and_then(|v| v.as_array())
+        && arr.len() > 100_000
+    {
+        return Err(DbError::InvalidArgument(
+            "compacted_turn_hashes exceeds 100000 limit".into(),
+        ));
+    }
+    let Some(mut edge_obj) = edge_src.as_object().cloned() else {
+        return Err(DbError::InvalidArgument(
+            "expected compaction edge JSON object".into(),
+        ));
+    };
+    edge_obj.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+    if edge_obj
+        .get("timestamp_ns")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        <= 0
+    {
+        edge_obj.insert("timestamp_ns".into(), JsonValue::Int(1));
+    }
+    let edge =
+        crate::storage::merkle_dag::CompactionEdge::from_json(&JsonValue::Object(edge_obj))?;
+    let trace_head_opt: Option<[u8; 32]> = match val.get("trace_head") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+        Some(JsonValue::String(s)) => Some(parse_hex_32_v190(s.as_str(), "trace_head")?),
+        Some(_) => {
+            return Err(DbError::InvalidArgument(
+                "'trace_head' must be a 64-character hex string".into(),
+            ));
+        }
+    };
+    db.pre_check_compaction_edge_proposal(&edge, trace_head_opt)
+}
+
 fn handle_compaction_record(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -25213,7 +25298,8 @@ fn handle_compaction_record(
         Err(e) => return db_err_to_http_resp(e),
     };
 
-    if let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
+    if !crate::cluster::apply_level::legacy_compaction_id_cap_active()
+        && let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
         && tid.len() > 512
     {
         return HttpResponse::error_json(413, "trace_id exceeds 512 byte limit");

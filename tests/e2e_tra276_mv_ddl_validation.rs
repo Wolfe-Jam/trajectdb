@@ -258,8 +258,18 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         ),
         (
             "mv_nested_attr",
-            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "SELECT coalesce(attributes['a']['b'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "arrayelement",
+        ),
+        (
+            "mv_arrow_json_path",
+            "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
+        ),
+        (
+            "mv_bad_if_neq_attr",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS b, countState() AS c FROM spans GROUP BY b",
+            "!=",
         ),
         (
             "mv_if_and",
@@ -314,6 +324,13 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         );
     }
 
+    // Positive control: single-level bracket subscript inside `coalesce` is computed per row.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_coalesce_attr TO mv_coalesce_attr_t \
+         AS SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c \
+         FROM spans GROUP BY b",
+    )
+    .expect("single-level attributes['team'] inside coalesce() must create");
     // Positive control: an `if` on one comparison and `+ - * /` arithmetic are computed per row.
     db.query(
         "CREATE MATERIALIZED VIEW mv_if TO mv_if_t \
@@ -509,8 +526,18 @@ fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
         ),
         (
             "mv_nested_attr",
-            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "SELECT coalesce(attributes['a']['b'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "arrayelement",
+        ),
+        (
+            "mv_arrow_json_path",
+            "SELECT coalesce(attributes->'a'->'b', 'none') AS b, countState() AS c FROM spans GROUP BY b",
             "attributes",
+        ),
+        (
+            "mv_bad_if_neq_attr",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS b, countState() AS c FROM spans GROUP BY b",
+            "!=",
         ),
         (
             "mv_if_and",
@@ -983,6 +1010,34 @@ fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
             "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) > 0.5 GROUP BY model",
         ),
         (
+            "mv_bad_or_zero_lt_attr",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) < 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_nested_attr_deep",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['a']['b']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_arrow_json_path",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes->'a'->'b') > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_if_neq_attr_where",
+            "SELECT if(attributes['region'] != 'eu', 'other', 'europe') AS r, countState() AS c FROM spans GROUP BY r",
+        ),
+        (
+            "mv_bad_where_coalesce_attr_neq",
+            "SELECT model, countState() AS c FROM spans WHERE coalesce(attributes['region'], attributes['geo']) != 'eu' GROUP BY model",
+        ),
+        (
+            "mv_bad_where_not_tofloat64_attr_gt",
+            "SELECT model, countState() AS c FROM spans WHERE NOT (toFloat64(attributes['score']) > 0.5) GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_tostring_attr_neq",
+            "SELECT model, countIfState(toString(attributes['region']) != 'eu') AS c FROM spans GROUP BY model",
+        ),
+        (
             "mv_bad_cast_attr",
             "SELECT model, countState() AS c FROM spans WHERE CAST(http_status AS Int64) >= 500 GROUP BY model",
         ),
@@ -1004,6 +1059,59 @@ fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
             "{name} must fail with an unsupported MV expression error, got: {err}"
         );
     }
+
+    // Verify direct SQL query semantics for the three rejected filter forms on spans missing the
+    // attribute keys (SQL three-valued NULL evaluates all three to 0 matches, whereas a per-row
+    // MV filter would over-count absent keys), plus a positive-control equality filter over
+    // `coalesce(attributes['region'], 'none') = 'eu'` that MV and direct SQL agree on.
+    assert!(
+        db.query("SELECT model, count() AS c FROM spans WHERE coalesce(attributes['region'], attributes['geo']) != 'eu' GROUP BY model")
+            .expect("direct coalesce != query")
+            .rows
+            .is_empty(),
+        "direct SQL query over spans without region/geo must match 0 rows"
+    );
+    assert!(
+        db.query("SELECT model, count() AS c FROM spans WHERE NOT (toFloat64(attributes['score']) > 0.5) GROUP BY model")
+            .expect("direct NOT(toFloat64 >) query")
+            .rows
+            .is_empty(),
+        "direct SQL query over spans without score must match 0 rows"
+    );
+    assert_eq!(
+        db.query("SELECT sum(cnt) FROM (SELECT model, countIf(toString(attributes['region']) != 'eu') AS cnt FROM spans GROUP BY model) s")
+            .expect("direct countIf(toString !=) query")
+            .rows,
+        vec![vec![JsonValue::Int(0)]],
+        "direct SQL countIf(toString(attributes['region']) != 'eu') over spans without region must be 0"
+    );
+
+    let mut sp_eu = make_span(98, "gpt-4", "core", 1_700_000_000_000_000_098);
+    sp_eu.input_tokens = 4;
+    sp_eu
+        .attributes
+        .insert("region".into(), JsonValue::String("eu".into()));
+    db.ingest_spans(vec![sp_eu]).expect("ingest eu span");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_where_coalesce_eq TO mv_ok_where_coalesce_eq_t POPULATE AS \
+         SELECT model, countState() AS c FROM spans \
+         WHERE coalesce(attributes['region'], 'none') = 'eu' GROUP BY model",
+    )
+    .expect("positive control: WHERE coalesce(attributes['region'], 'none') = 'eu' must succeed");
+    let mv_eq_rows = db
+        .query("SELECT model, countMerge(c) AS c FROM mv_ok_where_coalesce_eq_t GROUP BY model")
+        .expect("query mv_ok_where_coalesce_eq_t")
+        .rows;
+    let direct_eq_rows = db
+        .query("SELECT model, count() AS c FROM spans WHERE coalesce(attributes['region'], 'none') = 'eu' GROUP BY model")
+        .expect("query direct coalesce = eu")
+        .rows;
+    assert_eq!(mv_eq_rows, direct_eq_rows);
+    assert_eq!(
+        mv_eq_rows,
+        vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+    );
 
     // Positive control: span attributes whose keys contain spaces or brackets must still
     // resolve cleanly at POPULATE and live ingest time.

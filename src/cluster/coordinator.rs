@@ -37749,10 +37749,192 @@ fn resolve_derived_col_idx(
     None
 }
 
+fn resolve_derived_json_nested_path(cell: &JsonValue, path: &str) -> Option<JsonValue> {
+    let clean = path.trim().trim_start_matches("$.");
+    if clean.is_empty() {
+        return Some(cell.clone());
+    }
+    let mut cur: JsonValue = match cell {
+        JsonValue::String(s) => json::parse(s).ok()?,
+        other => other.clone(),
+    };
+    if let JsonValue::Object(ref m) = cur
+        && let Some(v) = m.get(clean)
+    {
+        return Some(v.clone());
+    }
+    for seg in clean.split('.') {
+        cur = match cur {
+            JsonValue::Object(ref m) => m.get(seg)?.clone(),
+            JsonValue::Array(ref arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                arr.get(idx)?.clone()
+            }
+            JsonValue::String(ref s) => {
+                let parsed = json::parse(s).ok()?;
+                match parsed {
+                    JsonValue::Object(ref m) => m.get(seg)?.clone(),
+                    JsonValue::Array(ref arr) => {
+                        let idx = seg.parse::<usize>().ok()?;
+                        arr.get(idx)?.clone()
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn resolve_derived_dot_path(
+    col_name: &str,
+    row: &[JsonValue],
+    ctx: &DerivedEvalCtx<'_>,
+) -> Option<JsonValue> {
+    // Strip optional outer `from_alias.` qualifier first (`s.p.name` -> `p.name`).
+    let stripped = if let Some(al) = ctx.from_alias
+        && let Some((first, rest)) = col_name.split_once('.')
+        && first.eq_ignore_ascii_case(al)
+    {
+        if let Some(idx) = ctx.in_cols.iter().position(|c| c.eq_ignore_ascii_case(rest)) {
+            return row.get(idx).cloned();
+        }
+        Some(rest)
+    } else {
+        None
+    };
+
+    for candidate in stripped.into_iter().chain(std::iter::once(col_name)) {
+        // Try longest matching prefix column first so `p.name` resolves `.name` on derived
+        // column `p` rather than binding to an unrelated `name` column.
+        let mut dot_positions: Vec<usize> = candidate
+            .char_indices()
+            .filter_map(|(i, ch)| (ch == '.').then_some(i))
+            .collect();
+        dot_positions.reverse();
+        for pos in dot_positions {
+            let prefix = &candidate[..pos];
+            let remainder = &candidate[pos + 1..];
+            if let Some(idx) = ctx
+                .in_cols
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(prefix))
+                && let Some(cell) = row.get(idx)
+            {
+                return Some(
+                    resolve_derived_json_nested_path(cell, remainder).unwrap_or(JsonValue::Null),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn expr_references_unqualified_col(e: &crate::query::ast::Expr, target: &str) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Column(c) => !c.contains('.') && c.eq_ignore_ascii_case(target),
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            (!column.contains('.') && column.eq_ignore_ascii_case(target))
+                || source_column
+                    .written_column(column)
+                    .is_some_and(|w| !w.contains('.') && w.eq_ignore_ascii_case(target))
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_references_unqualified_col(a, target)),
+        Expr::Binary { left, right, .. } => {
+            expr_references_unqualified_col(left, target)
+                || expr_references_unqualified_col(right, target)
+        }
+        Expr::UnaryNeg(inner)
+        | Expr::Not(inner)
+        | Expr::CountDistinct(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => expr_references_unqualified_col(inner, target),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_unqualified_col(expr, target)
+                || expr_references_unqualified_col(low, target)
+                || expr_references_unqualified_col(high, target)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_references_unqualified_col(o, target))
+                || branches.iter().any(|(c, v)| {
+                    expr_references_unqualified_col(c, target)
+                        || expr_references_unqualified_col(v, target)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|el| expr_references_unqualified_col(el, target))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_references_unqualified_col(a, target))
+                || partition_by
+                    .iter()
+                    .any(|p| !p.contains('.') && p.eq_ignore_ascii_case(target))
+                || order_by.iter().any(|ob| {
+                    (!ob.column.contains('.') && ob.column.eq_ignore_ascii_case(target))
+                        || ob
+                            .expr
+                            .as_ref()
+                            .is_some_and(|oe| expr_references_unqualified_col(oe, target))
+                })
+        }
+        _ => false,
+    }
+}
+
 fn eval_derived_row_expr(
     e: &crate::query::ast::Expr,
     row: &[JsonValue],
     ctx: &DerivedEvalCtx<'_>,
+    depth: usize,
+) -> JsonValue {
+    let mut active_projs = Vec::new();
+    let mut alias_cache = vec![None; ctx.outer_projs.len()];
+    let mut hit_cycle = false;
+    eval_derived_row_expr_guarded(
+        e,
+        row,
+        ctx,
+        &mut active_projs,
+        &mut alias_cache,
+        &mut hit_cycle,
+        depth,
+    )
+}
+
+fn eval_derived_row_expr_guarded(
+    e: &crate::query::ast::Expr,
+    row: &[JsonValue],
+    ctx: &DerivedEvalCtx<'_>,
+    active_projs: &mut Vec<usize>,
+    alias_cache: &mut [Option<JsonValue>],
+    hit_cycle: &mut bool,
     depth: usize,
 ) -> JsonValue {
     use crate::query::ast::Expr;
@@ -37762,38 +37944,167 @@ fn eval_derived_row_expr(
     }
     match e {
         Expr::Literal(lit) => eval_literal_json(lit),
-        Expr::Column(c) => resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols)
-            .and_then(|idx| row.get(idx).cloned())
-            .unwrap_or(JsonValue::Null),
+        Expr::Column(c) => {
+            if let Some(idx) = ctx.in_cols.iter().position(|col| col.eq_ignore_ascii_case(c)) {
+                return row.get(idx).cloned().unwrap_or(JsonValue::Null);
+            }
+            if c.contains('.')
+                && let Some(v) = resolve_derived_dot_path(c, row, ctx)
+            {
+                return v;
+            }
+            if let Some(idx) = resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols) {
+                return row.get(idx).cloned().unwrap_or(JsonValue::Null);
+            }
+            // Fall back to outer non-aggregate SELECT projection aliases (e.g. `WHERE uname LIKE ...`),
+            // refusing self-referential or cyclic alias definitions and memoizing each alias once
+            // per row so chained aliases stay O(N) instead of exponential.
+            if !c.contains('.')
+                && let Some((idx, (_, proj_expr))) =
+                    ctx.outer_projs.iter().enumerate().find(|(_, (alias, pe))| {
+                        alias.eq_ignore_ascii_case(c)
+                            && !expr_contains_any_agg(pe)
+                            && !expr_references_unqualified_col(pe, alias)
+                    })
+            {
+                if active_projs.contains(&idx) {
+                    *hit_cycle = true;
+                    return JsonValue::Null;
+                }
+                if let Some(cached) = alias_cache.get(idx).and_then(|o| o.as_ref()) {
+                    return cached.clone();
+                }
+                active_projs.push(idx);
+                let mut sub_cycle = false;
+                let v = eval_derived_row_expr_guarded(
+                    proj_expr,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    &mut sub_cycle,
+                    depth + 1,
+                );
+                active_projs.pop();
+                if sub_cycle {
+                    *hit_cycle = true;
+                } else if let Some(slot) = alias_cache.get_mut(idx) {
+                    *slot = Some(v.clone());
+                }
+                return v;
+            }
+            JsonValue::Null
+        }
         // A subscript reads the derived column it was written with when the input has one (a
         // custom table's own `Map` column), and the span `attributes` column otherwise.
         Expr::JsonExtract {
             column,
             path,
             source_column,
-        } => source_column
-            .written_column(column)
-            .and_then(|written| resolve_derived_col_idx(&written, ctx.from_alias, ctx.in_cols))
-            .or_else(|| resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols))
-            .and_then(|idx| row.get(idx))
-            .and_then(|cell| match cell {
-                JsonValue::Object(m) => m.get(path).cloned(),
-                JsonValue::String(s) => json::parse(s).ok().and_then(|v| v.get(path).cloned()),
-                _ => None,
-            })
-            .unwrap_or(JsonValue::Null),
+        } => {
+            let resolve_col_or_dot = |name: &str| -> Option<JsonValue> {
+                if let Some(idx) = ctx.in_cols.iter().position(|col| col.eq_ignore_ascii_case(name))
+                {
+                    return row.get(idx).cloned();
+                }
+                if name.contains('.')
+                    && let Some(v) = resolve_derived_dot_path(name, row, ctx)
+                {
+                    return Some(v);
+                }
+                resolve_derived_col_idx(name, ctx.from_alias, ctx.in_cols)
+                    .and_then(|idx| row.get(idx).cloned())
+            };
+            let cell_opt: Option<JsonValue> = source_column
+                .written_column(column)
+                .and_then(|written| resolve_col_or_dot(&written))
+                .or_else(|| resolve_col_or_dot(column))
+                .or_else(|| {
+                    if column.contains('.') {
+                        return None;
+                    }
+                    let (idx, (_, pe)) =
+                        ctx.outer_projs.iter().enumerate().find(|(_, (alias, pe))| {
+                            alias.eq_ignore_ascii_case(column)
+                                && !expr_contains_any_agg(pe)
+                                && !expr_references_unqualified_col(pe, alias)
+                        })?;
+                    if active_projs.contains(&idx) {
+                        *hit_cycle = true;
+                        return None;
+                    }
+                    if let Some(cached) = alias_cache.get(idx).and_then(|o| o.as_ref()) {
+                        return Some(cached.clone());
+                    }
+                    active_projs.push(idx);
+                    let mut sub_cycle = false;
+                    let v = eval_derived_row_expr_guarded(
+                        pe,
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        &mut sub_cycle,
+                        depth + 1,
+                    );
+                    active_projs.pop();
+                    if sub_cycle {
+                        *hit_cycle = true;
+                    } else if let Some(slot) = alias_cache.get_mut(idx) {
+                        *slot = Some(v.clone());
+                    }
+                    Some(v)
+                });
+            cell_opt
+                .and_then(|cell| resolve_derived_json_nested_path(&cell, path))
+                .unwrap_or(JsonValue::Null)
+        }
         Expr::Function { name, args } => {
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
-                let cond = eval_derived_row_expr(&args[0], row, ctx, depth + 1);
+                let cond = eval_derived_row_expr_guarded(
+                    &args[0],
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                );
                 return if json_val_is_truthy(&cond) {
-                    eval_derived_row_expr(&args[1], row, ctx, depth + 1)
+                    eval_derived_row_expr_guarded(
+                        &args[1],
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    )
                 } else {
-                    eval_derived_row_expr(&args[2], row, ctx, depth + 1)
+                    eval_derived_row_expr_guarded(
+                        &args[2],
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    )
                 };
             }
             let eval_args: Vec<JsonValue> = args
                 .iter()
-                .map(|a| eval_derived_row_expr(a, row, ctx, depth + 1))
+                .map(|a| {
+                    eval_derived_row_expr_guarded(
+                        a,
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    )
+                })
                 .collect();
             eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
@@ -37803,11 +38114,26 @@ fn eval_derived_row_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let ov = eval_derived_row_expr(op, row, ctx, depth + 1);
+                let ov = eval_derived_row_expr_guarded(
+                    op,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                );
                 if !matches!(ov, JsonValue::Null) {
                     for (when_expr, val) in branches {
-                        let wv =
-                            eval_derived_row_expr(when_expr, row, ctx, depth + 1);
+                        let wv = eval_derived_row_expr_guarded(
+                            when_expr,
+                            row,
+                            ctx,
+                            active_projs,
+                            alias_cache,
+                            hit_cycle,
+                            depth + 1,
+                        );
                         if !matches!(wv, JsonValue::Null)
                             && predicate_cmp(
                                 &ov,
@@ -37817,25 +38143,65 @@ fn eval_derived_row_expr(
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
-                            return eval_derived_row_expr(val, row, ctx, depth + 1);
+                            return eval_derived_row_expr_guarded(
+                                val,
+                                row,
+                                ctx,
+                                active_projs,
+                                alias_cache,
+                                hit_cycle,
+                                depth + 1,
+                            );
                         }
                     }
                 }
             } else {
                 for (cond, val) in branches {
-                    let cv = eval_derived_row_expr(cond, row, ctx, depth + 1);
+                    let cv = eval_derived_row_expr_guarded(
+                        cond,
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    );
                     if json_val_is_truthy(&cv) {
-                        return eval_derived_row_expr(val, row, ctx, depth + 1);
+                        return eval_derived_row_expr_guarded(
+                            val,
+                            row,
+                            ctx,
+                            active_projs,
+                            alias_cache,
+                            hit_cycle,
+                            depth + 1,
+                        );
                     }
                 }
             }
             match else_expr {
-                Some(el) => eval_derived_row_expr(el, row, ctx, depth + 1),
+                Some(el) => eval_derived_row_expr_guarded(
+                    el,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                ),
                 None => JsonValue::Null,
             }
         }
         Expr::Cast { expr, target_type } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             eval_dremel_cast_expr(expr, v, target_type, false)
         }
         Expr::Between {
@@ -37844,9 +38210,33 @@ fn eval_derived_row_expr(
             high,
             negated,
         } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
-            let lo = eval_derived_row_expr(low, row, ctx, depth + 1);
-            let hi = eval_derived_row_expr(high, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
+            let lo = eval_derived_row_expr_guarded(
+                low,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
+            let hi = eval_derived_row_expr_guarded(
+                high,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
@@ -37861,7 +38251,15 @@ fn eval_derived_row_expr(
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
         Expr::InList { expr, list } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
@@ -37875,7 +38273,15 @@ fn eval_derived_row_expr(
             JsonValue::Bool(found)
         }
         Expr::NotInList { expr, list } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
@@ -37888,18 +38294,42 @@ fn eval_derived_row_expr(
             });
             JsonValue::Bool(!found)
         }
-        Expr::UnaryNeg(x) => match eval_derived_row_expr(x, row, ctx, depth + 1) {
+        Expr::UnaryNeg(x) => match eval_derived_row_expr_guarded(
+            x,
+            row,
+            ctx,
+            active_projs,
+            alias_cache,
+            hit_cycle,
+            depth + 1,
+        ) {
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Not(x) => match eval_derived_row_expr(x, row, ctx, depth + 1) {
+        Expr::Not(x) => match eval_derived_row_expr_guarded(
+            x,
+            row,
+            ctx,
+            active_projs,
+            alias_cache,
+            hit_cycle,
+            depth + 1,
+        ) {
             JsonValue::Bool(b) => JsonValue::Bool(!b),
             _ => JsonValue::Null,
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
-                eval_derived_row_expr(expr, row, ctx, depth + 1),
+                eval_derived_row_expr_guarded(
+                    expr,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                ),
                 JsonValue::Null
             );
             JsonValue::Bool(if *negated { !is_n } else { is_n })
@@ -37908,11 +38338,37 @@ fn eval_derived_row_expr(
             // Calendar date shifts over derived rows (`TRA-87`); see `eval_having_val_guarded`.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
                 return shift
-                    .eval(|arg| eval_derived_row_expr(arg, row, ctx, depth + 1))
+                    .eval(|arg| {
+                        eval_derived_row_expr_guarded(
+                            arg,
+                            row,
+                            ctx,
+                            active_projs,
+                            alias_cache,
+                            hit_cycle,
+                            depth + 1,
+                        )
+                    })
                     .unwrap_or(JsonValue::Null);
             }
-            let lv = eval_derived_row_expr(left, row, ctx, depth + 1);
-            let rv = eval_derived_row_expr(right, row, ctx, depth + 1);
+            let lv = eval_derived_row_expr_guarded(
+                left,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
+            let rv = eval_derived_row_expr_guarded(
+                right,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
         }
         _ => JsonValue::Null,
@@ -39123,12 +39579,11 @@ fn eval_derived_group_expr(
                     .and_then(|r| r.get(col_idx).cloned())
                     .unwrap_or(JsonValue::Null));
             }
-            if let Some((idx, (_, pe))) = ctx
-                .outer_projs
-                .iter()
-                .enumerate()
-                .find(|(idx, (n, _))| n.eq_ignore_ascii_case(c) && !active_projs.contains(idx))
-            {
+            if let Some((idx, (_, pe))) = ctx.outer_projs.iter().enumerate().find(|(idx, (n, pe))| {
+                n.eq_ignore_ascii_case(c)
+                    && !active_projs.contains(idx)
+                    && !expr_references_unqualified_col(pe, n)
+            }) {
                 active_projs.insert(idx);
                 let val = eval_derived_group_expr(pe, group, ctx, active_projs, depth + 1);
                 active_projs.remove(&idx);
@@ -39404,11 +39859,37 @@ fn eval_select_over_derived_table_with_dialect(
     if !has_group_by && !has_any_agg {
         for r in &filtered {
             let mut vals = Vec::with_capacity(out_cols.len());
+            let mut alias_cache: Vec<Option<JsonValue>> = vec![None; outer_projs.len()];
+            let mut outer_proj_idx = 0usize;
             for p in &sel.projections {
                 match p {
                     SelectItem::Wildcard => vals.extend(r.iter().cloned()),
                     SelectItem::Expr { expr, .. } => {
-                        vals.push(eval_derived_row_expr(expr, r, ctx, 0));
+                        let v = if let Some(cached) =
+                            alias_cache.get(outer_proj_idx).and_then(|o| o.as_ref())
+                        {
+                            cached.clone()
+                        } else {
+                            let mut active_projs = vec![outer_proj_idx];
+                            let mut hit_cycle = false;
+                            let computed = eval_derived_row_expr_guarded(
+                                expr,
+                                r,
+                                ctx,
+                                &mut active_projs,
+                                &mut alias_cache,
+                                &mut hit_cycle,
+                                0,
+                            );
+                            if !hit_cycle
+                                && let Some(slot) = alias_cache.get_mut(outer_proj_idx)
+                            {
+                                *slot = Some(computed.clone());
+                            }
+                            computed
+                        };
+                        vals.push(v);
+                        outer_proj_idx += 1;
                     }
                 }
             }
@@ -39441,7 +39922,17 @@ fn eval_select_over_derived_table_with_dialect(
                         return vals[idx].clone();
                     }
                     if let Some(ref e) = ob.expr {
-                        return eval_derived_row_expr(e, r, ctx, 0);
+                        let mut active_projs = Vec::new();
+                        let mut hit_cycle = false;
+                        return eval_derived_row_expr_guarded(
+                            e,
+                            r,
+                            ctx,
+                            &mut active_projs,
+                            &mut alias_cache,
+                            &mut hit_cycle,
+                            0,
+                        );
                     }
                     resolve_derived_col_idx(&ob.column, ctx.from_alias, ctx.in_cols)
                         .and_then(|idx| r.get(idx).cloned())
