@@ -18891,7 +18891,7 @@ impl CustomTableStore {
                 }
             }
         }
-        let mut next_seq = state.next_seq;
+        let mut next_seq = state.next_seq.max(state.flushed_through_seq);
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
             let seq = next_seq;
@@ -18907,6 +18907,14 @@ impl CustomTableStore {
             .map(|(first, last)| (first.write_seq, last.write_seq));
 
         let wal_path = self.wal_path(&actual_table);
+        let mut retried_wal_reset = false;
+        if state.wal_reset_pending
+            && state.memtable.is_empty()
+            && remove_file_if_exists(&self.snap_path(&actual_table)).is_ok()
+            && init_wal_file(&wal_path).is_ok()
+        {
+            retried_wal_reset = true;
+        }
         let raft_op = op_id.map(|oid| (oid, prepared.len()));
         let written_bytes = append_wal_batch(
             &wal_path,
@@ -18935,6 +18943,11 @@ impl CustomTableStore {
         lease.append(
             |state| {
                 state.next_seq = next_seq;
+                if retried_wal_reset {
+                    state.wal_reset_pending = false;
+                    state.wal_frames = 0;
+                    state.wal_bytes = WAL_HEADER_LEN as u64;
+                }
                 state.memtable.extend(prepared);
                 if let Some((shard_id, raft_index, step)) = raft_step {
                     state.record_raft_step(shard_id, raft_index, step);
@@ -19019,7 +19032,7 @@ impl CustomTableStore {
                 }
             }
         }
-        let mut next_seq = state.next_seq;
+        let mut next_seq = state.next_seq.max(state.flushed_through_seq);
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
             let seq = next_seq;
@@ -21016,8 +21029,27 @@ impl CustomTableStore {
     /// Flush `table`, returning whether this flush wrote the table's first catalog record of
     /// flushed rows (`record_flushed_rows_in_catalog`).
     fn flush_slot(&self, table: &str, slot: &ct_registry::Slot) -> Result<bool> {
-        if slot.current()?.memtable.is_empty() {
-            return Ok(false);
+        let cur = slot.current()?;
+        if cur.memtable.is_empty() {
+            if !cur.wal_reset_pending {
+                return Ok(false);
+            }
+            drop(cur);
+            let _publish_guard = self
+                .publish_gate
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut edit = slot.edit(table)?;
+            if edit.memtable.is_empty() && edit.wal_reset_pending {
+                self.reset_wal_and_snap_after_manifest_commit(table, &mut edit, true);
+                return Ok(false);
+            }
+            edit.discard();
+            if slot.current()?.memtable.is_empty() {
+                return Ok(false);
+            }
+        } else {
+            drop(cur);
         }
         let _publish_guard = self
             .publish_gate
@@ -35040,8 +35072,9 @@ impl CustomTableStore {
             }
         };
 
-        // Flush pre-ALTER memtable so WAL & segments match exact schema versions.
-        self.flush_state_locked(table, state, false)?;
+        // Flush pre-ALTER memtable and ensure the WAL is cleanly reset BEFORE persisting a schema
+        // change (so pre-ALTER WAL frames can never conflict with new/encrypted columns on reopen).
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         col.col_id = state.schema.next_col_id;
         state.schema.next_col_id = state.schema.next_col_id.saturating_add(1);
@@ -35146,7 +35179,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let removed = state.schema.columns.remove(idx);
         if !state.schema.dropped_col_ids.contains(&removed.col_id) {
@@ -35212,7 +35245,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
@@ -35305,7 +35338,7 @@ impl CustomTableStore {
             }
         }
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         state.schema.columns[idx].name = new_name.to_string();
         for idx_def in &mut state.schema.indexes {
@@ -35418,7 +35451,7 @@ impl CustomTableStore {
             )));
         };
 
-        self.flush_state_locked(table, state, false)?;
+        self.ensure_wal_reset_for_schema_alter(table, state)?;
 
         let cutoff = state.next_seq;
         state
@@ -35621,11 +35654,22 @@ impl CustomTableStore {
                     false,
                     raft_step,
                 ) {
-                    state.update_seq_ranges = prev_update_ranges;
-                    state.next_seq = prev_next_seq;
+                    // Only roll back sequence tracking when the manifest did not commit;
+                    // once `flushed_through_seq >= next_seq`, the manifest is durable and
+                    // reverting `next_seq` would cause follow-up WAL inserts to be skipped
+                    // on reopen.
+                    if state.flushed_through_seq < next_seq {
+                        state.update_seq_ranges = prev_update_ranges;
+                        state.next_seq = prev_next_seq;
+                    }
                     return Err(err);
                 }
-                self.persist_entry(state, None)?;
+                if let Err(err) = self.persist_entry(state, None) {
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' update committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                        state.schema.name
+                    );
+                }
                 updated_count
             }
             CustomTableEngine::MergeTree
@@ -35769,8 +35813,13 @@ impl CustomTableStore {
         drop(guard);
         drop(_publish_guard);
         drop(lease);
-        if updated_count > 0 {
-            self.checkpoint_catalog_after_delta()?;
+        if updated_count > 0
+            && let Err(err) = self.checkpoint_catalog_after_delta()
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after update failed ({err}); will retry later",
+                table
+            );
         }
         Ok(updated_count)
     }
@@ -35908,11 +35957,16 @@ impl CustomTableStore {
             None,
         )?;
         if surviving.is_empty() {
-            self.persist_entry(state, None)?;
+            if let Err(err) = self.persist_entry(state, None) {
+                eprintln!(
+                    "[trajectdb] WARN: custom table '{}' delete committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                    state.schema.name
+                );
+            }
             drop(guard);
             drop(_publish_guard);
             drop(lease);
-            self.checkpoint_catalog_after_delta()?;
+            let _ = self.checkpoint_catalog_after_delta();
         }
         Ok(deleted_count)
     }
@@ -36376,6 +36430,21 @@ impl CustomTableStore {
         }
 
         let old_paths: Vec<PathBuf> = state.segments.iter().map(|s| s.path.clone()).collect();
+        let table_dir = self.table_dir(table);
+        fs::create_dir_all(&table_dir)?;
+        let kr = self.key_ring_clone();
+        let mut manifest = state.manifest_with_raft_step(raft_step);
+        manifest.active_seg_ids.clear();
+        manifest.flushed_through_seq = state.next_seq;
+        manifest.update_seq_ranges.clear();
+        manifest.clean_deduped = true;
+        manifest.clean_deduped_level2 = true;
+        manifest.temporal_zm_modes.clear();
+        write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
+
+        if let Some((shard_id, raft_index, step)) = raft_step {
+            state.record_raft_step(shard_id, raft_index, step);
+        }
         state.memtable.clear();
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
@@ -36385,26 +36454,24 @@ impl CustomTableStore {
         state.update_seq_ranges.clear();
         state.clean_deduped = true;
         state.clean_deduped_level2 = true;
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
-
-        let table_dir = self.table_dir(table);
-        fs::create_dir_all(&table_dir)?;
-        let kr = self.key_ring_clone();
-        let manifest = state.manifest_with_raft_step(raft_step);
-        write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
-        if let Some((shard_id, raft_index, step)) = raft_step {
-            state.record_raft_step(shard_id, raft_index, step);
-        }
-        self.persist_entry(state, None)?;
-
         state.retired_files.extend(old_paths);
-        remove_file_if_exists(&self.snap_path(table))?;
-        init_wal_file(&self.wal_path(table))?;
+        self.reset_wal_and_snap_after_manifest_commit(table, state, true);
         self.block_cache.invalidate_table(table);
+        if let Err(err) = self.persist_entry(state, None) {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' truncate committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                state.schema.name
+            );
+        }
         drop(guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after truncate failed ({err}); will retry later",
+                table
+            );
+        }
+        Ok(())
     }
 
     /// Merge all `.ctseg` segments + memtable into a single deduplicated,
@@ -36679,12 +36746,20 @@ impl CustomTableStore {
         let report = lease.rewrite(
             table,
             |state| self.compact_snapshot(table, state, opts, shutdown_cancel),
-            || init_wal_file(&self.wal_path(table)),
+            || {
+                init_wal_file(&self.wal_path(table))?;
+                remove_file_if_exists(&self.snap_path(table))
+            },
         )?;
         // A compaction to empty appends a catalog delta; checkpoint with no lease held.
         drop(_publish_guard);
         drop(lease);
-        self.checkpoint_catalog_after_delta()?;
+        if let Err(err) = self.checkpoint_catalog_after_delta() {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' catalog checkpoint after compaction failed ({err}); will retry later",
+                table
+            );
+        }
         Ok(report)
     }
 
@@ -37032,8 +37107,13 @@ impl CustomTableStore {
             raft_step,
             shutdown_cancel,
         )?;
-        if compacted.is_empty() {
-            self.persist_entry(state, None)?;
+        if compacted.is_empty()
+            && let Err(err) = self.persist_entry(state, None)
+        {
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' compaction committed to manifest, but catalog delta failed ({err}); will retry on next flush",
+                state.schema.name
+            );
         }
 
         Ok(CustomTableCompactionReport {
@@ -38579,13 +38659,7 @@ impl CustomTableStore {
         state.flushed_through_seq = next_write_seq;
         state.clean_deduped = all_order_keys_sorted;
         state.clean_deduped_level2 = clean_l2;
-        if state.defer_wal_reset {
-            state.wal_reset_pending = true;
-        } else {
-            init_wal_file(&self.wal_path(table))?;
-        }
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
+        self.reset_wal_and_snap_after_manifest_commit(table, state, false);
         self.block_cache.invalidate_table(table);
         state.retired_files.extend(old_paths);
         Ok(true)
@@ -40527,14 +40601,89 @@ impl CustomTableStore {
         state.tde_encrypted_memtable = false;
         state.shredded_memtable_col_ids.clear();
         self.record_flushed_rows_in_catalog(state);
+        self.reset_wal_and_snap_after_manifest_commit(table, state, false);
+        Ok(())
+    }
+
+    /// Flush any buffered memtable rows and require the table WAL file to be cleanly reset to an
+    /// empty header BEFORE persisting a schema `ALTER` (e.g. adding, renaming, or dropping an
+    /// encrypted column). If flushing committed a manifest whose WAL reset failed, or if prior
+    /// already-flushed WAL frames remain on disk, retry WAL reset strictly and return an error
+    /// without mutating the schema so crash-recovery reopen always decodes the WAL against its
+    /// matching schema.
+    fn ensure_wal_reset_for_schema_alter(
+        &self,
+        table: &str,
+        state: &mut TableState,
+    ) -> Result<()> {
+        self.flush_state_locked(table, state, false)?;
+        let wal_path = self.wal_path(table);
+        let wal_file_non_empty = wal_path
+            .metadata()
+            .is_ok_and(|m| m.len() > WAL_HEADER_LEN as u64);
+        if state.wal_reset_pending
+            || state.wal_frames > 0
+            || state.wal_bytes > WAL_HEADER_LEN as u64
+            || wal_file_non_empty
+        {
+            debug_assert!(
+                state.memtable.is_empty(),
+                "flush_state_locked must empty memtable before schema-alter WAL reset"
+            );
+            init_wal_file(&wal_path)?;
+            state.wal_reset_pending = false;
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
+        }
+        Ok(())
+    }
+
+    /// Best-effort WAL reset and optional legacy `.snap` removal after a table manifest has
+    /// already committed durably to disk with `flushed_through_seq = state.next_seq`. Because the
+    /// manifest is the commit point, a transient I/O error here must never abort the committed
+    /// operation or revert `state.next_seq`: older WAL records have `write_seq <
+    /// flushed_through_seq` and are skipped on reopen, while `wal_reset_pending` schedules a retry
+    /// on the next eligible flush or empty-memtable insert.
+    fn reset_wal_and_snap_after_manifest_commit(
+        &self,
+        table: &str,
+        state: &mut TableState,
+        remove_snap: bool,
+    ) {
         if state.defer_wal_reset {
             state.wal_reset_pending = true;
-        } else {
-            init_wal_file(&self.wal_path(table))?;
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
+            return;
         }
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
-        Ok(())
+        let snap_res = if remove_snap {
+            remove_file_if_exists(&self.snap_path(table))
+        } else {
+            Ok(())
+        };
+        let wal_res = init_wal_file(&self.wal_path(table));
+        match (snap_res, wal_res) {
+            (Ok(()), Ok(())) => {
+                state.wal_reset_pending = false;
+                state.wal_frames = 0;
+                state.wal_bytes = WAL_HEADER_LEN as u64;
+            }
+            (s_res, w_res) => {
+                state.wal_reset_pending = true;
+                if let Err(err) = s_res {
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' manifest committed, but removing legacy snapshot failed ({err}); retrying on next WAL reset",
+                        state.schema.name
+                    );
+                }
+                if let Err(err) = w_res {
+                    eprintln!(
+                        "[trajectdb] WARN: custom table '{}' manifest committed, but WAL reset failed ({err}); keeping sequence {} and retrying WAL reset later",
+                        state.schema.name, state.next_seq
+                    );
+                }
+            }
+        }
     }
 
     /// Called once rows live only in the table directory (a flush, or a segment written
@@ -40936,15 +41085,11 @@ impl CustomTableStore {
 
         state.retired_files.extend(old_paths);
         if reset_wal_and_snap {
-            remove_file_if_exists(&self.snap_path(table))?;
-            if state.defer_wal_reset {
-                state.wal_reset_pending = true;
-            } else {
-                init_wal_file(&self.wal_path(table))?;
-            }
+            self.reset_wal_and_snap_after_manifest_commit(table, state, true);
+        } else {
+            state.wal_frames = 0;
+            state.wal_bytes = WAL_HEADER_LEN as u64;
         }
-        state.wal_frames = 0;
-        state.wal_bytes = WAL_HEADER_LEN as u64;
         Ok(())
     }
 
@@ -105561,6 +105706,7 @@ fn execute_multi_seg_shape_a_1int(
             if fb_ref.load(AtomicOrdering::Relaxed) {
                 return Ok(None);
             }
+            crate::query::executor::check_active_query_limits()?;
             let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
             if idx >= active_segs.len() {
                 break;
@@ -105618,8 +105764,13 @@ fn execute_multi_seg_shape_a_1int(
                 }
                 let gv_nbm = view.null_bitmap();
                 let mut row = 0usize;
+                let mut batch_i = 0usize;
                 if let Some(bm) = gv_nbm {
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         let mut has_run = false;
@@ -105650,6 +105801,10 @@ fn execute_multi_seg_shape_a_1int(
                     let mut run_v = 0i64;
                     let mut run_len = 0u32;
                     while row < row_count {
+                        if (batch_i & 1) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
+                        batch_i += 1;
                         let take = (row_count - row).min(128);
                         view.unpack_i64_range(row, take, &mut ibuf[..take]);
                         for &v in &ibuf[..take] {
@@ -106016,6 +106171,7 @@ fn execute_multi_seg_shape_a_1int(
                 cmp_1int_topk(a, b, order_by)
             };
             loop {
+                crate::query::executor::check_active_query_limits()?;
                 let p = next_p_ref.fetch_add(1, AtomicOrdering::Relaxed);
                 if p >= num_parts {
                     break;
@@ -106028,7 +106184,10 @@ fn execute_multi_seg_shape_a_1int(
                 let part_items: usize = chunks.iter().map(IntRunChunk::len).sum();
                 map.reset_for_est(adaptive_part_est(part_items, seen_rows, seen_groups));
                 for chunk in chunks {
-                    for (&k, &c) in chunk.keys.iter().zip(chunk.cnts.iter()) {
+                    for (ci, (&k, &c)) in chunk.keys.iter().zip(chunk.cnts.iter()).enumerate() {
+                        if (ci & 1023) == 0 {
+                            crate::query::executor::check_active_query_limits()?;
+                        }
                         map.add(k, c as u64);
                     }
                 }
