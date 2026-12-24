@@ -18,6 +18,8 @@ mod e2e_apply_level_2_adoption;
 mod e2e_apply_level_3_rolling_upgrade;
 #[path = "e2e_compaction_limits_and_apply_parity.rs"]
 mod e2e_compaction_limits_and_apply_parity;
+#[path = "e2e_multiraft_legacy_alter_action_index.rs"]
+mod e2e_multiraft_legacy_alter_action_index;
 #[path = "e2e_cdc_live_tra250.rs"]
 mod e2e_cdc_live_tra250;
 #[path = "e2e_cdc_live_tra251.rs"]

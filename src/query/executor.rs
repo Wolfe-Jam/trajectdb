@@ -10325,6 +10325,9 @@ fn execute_statement_inner_body(
             }
             let mut affected = 0usize;
             for (action_idx, action) in actions.into_iter().enumerate() {
+                crate::cluster::multi_raft::set_raft_apply_action_index(
+                    (action_idx + 1) as u32,
+                );
                 let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                 // After action 0 commits, clear the regex deadline in both the thread hook
                 // and `ctx.extras` so a later action is never aborted as a retryable timeout.
