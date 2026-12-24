@@ -643,14 +643,12 @@ pub const LEVEL_ARRAY_TEMPORAL_NORMALIZATION: u32 = 2;
 /// rolling upgrades never diverge.
 pub const LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT: u32 = 3;
 
-/// First level at which Multi-Raft apply strips `.gz` before `.metadata.json` during numeric
-/// version parsing, probes `vN.gz.metadata.json` version hints, and gunzip-decompresses
-/// `.gz.metadata.json` Iceberg metadata files when reading or appending to tables whose newest
-/// metadata file is gzip-compressed (matching direct reads, single-node migrations, and exports).
-/// Below it (including level 2 clusters running `v1.13.2`), replicated apply preserves legacy
-/// `.metadata.json` suffix parsing and skips gzip decoding so mixed-version replicas match
-/// `v1.13.2` identically both when plain and `.gz` metadata files coexist and when only `.gz`
-/// metadata files exist.
+/// First level at which Multi-Raft apply uses unified numeric Iceberg metadata selection across
+/// `vN` and `NNNNN-<uuid>` filenames (including compressed suffixes), probes `vN.gz.metadata.json`
+/// version hints, gunzip-decompresses `.gz.metadata.json` metadata files, refuses unsupported
+/// compressed codecs with a clear error, refuses exports into `vN.gz.metadata.json` tables, and
+/// lists metadata directories on export (matching direct reads, single-node migrations, and
+/// exports). Below level 3, metadata selection and errors are exactly those of `v1.13.2`.
 pub const LEVEL_ICEBERG_GZIP_METADATA: u32 = 3;
 
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
