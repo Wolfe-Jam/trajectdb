@@ -310,6 +310,10 @@ pub(crate) struct Population<'a> {
     _serial: MutexGuard<'a, ()>,
     previous: Option<u64>,
     if_not_exists: bool,
+    local: bool,
+    caller_role: Option<String>,
+    caller_is_admin: bool,
+    caller_tenant_scope: Option<String>,
     staging: PathBuf,
     mv: Option<LoadedMv>,
     ctx: &'a QueryExecutionContext,
@@ -332,6 +336,7 @@ impl MaterializedViewCatalog {
     }
     /// Outside a replicated apply, return `None` for a same-scope `IF NOT EXISTS` retry.
     /// A preceding POPULATE can publish the name while this one waits for the serial lock.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_population_at_step<'a>(
         &'a self,
         def: MaterializedViewDef,
@@ -339,8 +344,15 @@ impl MaterializedViewCatalog {
         if_not_exists: bool,
         ctx: &'a QueryExecutionContext,
         raft_step: Option<(u32, u64, u32)>,
+        caller_role: Option<&str>,
+        caller_is_admin: bool,
+        caller_tenant_scope: Option<&str>,
     ) -> Result<Option<Population<'a>>> {
         Self::validate_definition(&def)?;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_SERIAL_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(self);
+        }
         let serial = self
             .populations
             .serial
@@ -357,25 +369,33 @@ impl MaterializedViewCatalog {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let existing = guard.views.get(&def.name);
-            if let Some(existing) = existing
-                && !replace
-            {
-                if local {
-                    check_create_owner(
-                        &def.name,
-                        existing.def.owner_role.as_deref(),
-                        existing.def.tenant_scope.as_deref(),
-                        def.owner_role.as_deref(),
-                        def.tenant_scope.as_deref(),
-                    )?;
+            if let Some(existing) = existing {
+                if replace {
+                    if local {
+                        existing.def.check_owner_access(
+                            caller_role,
+                            caller_is_admin,
+                            caller_tenant_scope,
+                        )?;
+                    }
+                } else {
+                    if local {
+                        check_create_owner(
+                            &def.name,
+                            existing.def.owner_role.as_deref(),
+                            existing.def.tenant_scope.as_deref(),
+                            def.owner_role.as_deref(),
+                            def.tenant_scope.as_deref(),
+                        )?;
+                    }
+                    if if_not_exists {
+                        return Ok(None);
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "materialized view '{}' already exists",
+                        def.name
+                    )));
                 }
-                if if_not_exists {
-                    return Ok(None);
-                }
-                return Err(DbError::InvalidArgument(format!(
-                    "materialized view '{}' already exists",
-                    def.name
-                )));
             }
             existing.map(|m| m.generation)
         };
@@ -394,6 +414,10 @@ impl MaterializedViewCatalog {
             _serial: serial,
             previous,
             if_not_exists,
+            local,
+            caller_role: caller_role.map(str::to_string),
+            caller_is_admin,
+            caller_tenant_scope: caller_tenant_scope.map(str::to_string),
             staging,
             mv: Some(mv),
             ctx,
@@ -677,6 +701,13 @@ impl<'a> Population<'a> {
                     return Ok(false);
                 }
                 (Some(old), Some(current)) if *old == current.generation => {
+                    if self.local {
+                        current.def.check_owner_access(
+                            self.caller_role.as_deref(),
+                            self.caller_is_admin,
+                            self.caller_tenant_scope.as_deref(),
+                        )?;
+                    }
                     mv.wal_seq = mv.wal_seq.max(current.wal_seq.saturating_add(1));
                 }
                 _ => {
@@ -758,9 +789,14 @@ type FoldHook = Box<dyn FnOnce(usize)>;
 type PublishHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
+type SerialLockHook = Box<dyn FnOnce(&MaterializedViewCatalog)>;
+
+#[cfg(test)]
 thread_local! {
     static FOLD_HOOK: std::cell::RefCell<Option<FoldHook>> = const { std::cell::RefCell::new(None) };
     static PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SERIAL_LOCK_HOOK: std::cell::RefCell<Option<SerialLockHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1448,7 +1484,7 @@ mod tests {
         let ctx = QueryExecutionContext::default();
         let total = SEEN_MEM_SPILL_THRESHOLD + 4_464;
         let mut build = catalog
-            .begin_population_at_step(def, false, false, &ctx, None)
+            .begin_population_at_step(def, false, false, &ctx, None, None, true, None)
             .unwrap()
             .expect("a new view starts a population");
         drop(build.cut().unwrap());
@@ -1710,5 +1746,127 @@ mod tests {
         }
         drop(db);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_populate_or_replace_waiting_on_serial_lock_enforces_owner_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_populate_replace_owner_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE ROLE role_a").unwrap();
+        db.query("CREATE ROLE role_b").unwrap();
+        for role in ["role_a", "role_b"] {
+            db.query(&format!("GRANT SELECT, INSERT, DELETE ON * TO {role}"))
+                .unwrap();
+        }
+        db.ingest_spans(vec![Span {
+            trace_id: TraceId([0x31; 16]),
+            span_id: SpanId([0x32; 8]),
+            model: "gpt-4o".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Default::default()
+        }])
+        .unwrap();
+        db.flush().unwrap();
+
+        let sql_a = "CREATE MATERIALIZED VIEW m TO a_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+        let sql_b = "CREATE OR REPLACE MATERIALIZED VIEW m TO b_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (b_at_lock_tx, b_at_lock_rx) = mpsc::channel::<()>();
+        let (b_done_tx, b_done_rx) = mpsc::channel::<()>();
+        let a_released = AtomicBool::new(false);
+        let b_reached_serial_lock = Arc::new(AtomicBool::new(false));
+
+        let (b_res, b_saw_a_released) = thread::scope(|scope| {
+            let db_ref = &db;
+            let a_released_ref = &a_released;
+            let b_reached_for_hook = Arc::clone(&b_reached_serial_lock);
+
+            let worker_a = scope.spawn(move || {
+                FOLD_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |_| {
+                        paused_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    })))
+                });
+                db_ref.query_as_role(sql_a, Some("role_a"))
+            });
+
+            paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(db_ref.mv_catalog().get_mv("m").unwrap().is_none());
+
+            let worker_b = scope.spawn(move || {
+                BEFORE_SERIAL_LOCK_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |catalog: &MaterializedViewCatalog| {
+                        assert!(
+                            catalog.get_mv("m").unwrap().is_none(),
+                            "view must not exist yet when role_b enters begin_population_at_step"
+                        );
+                        assert!(
+                            catalog.populations.serial.try_lock().is_err(),
+                            "role_a must still hold populations.serial when role_b arrives"
+                        );
+                        b_reached_for_hook.store(true, AtomicOrdering::Release);
+                        b_at_lock_tx.send(()).unwrap();
+                    })))
+                });
+                let res = db_ref.query_as_role(sql_b, Some("role_b"));
+                let saw_release = a_released_ref.load(AtomicOrdering::Acquire);
+                let _ = b_done_tx.send(());
+                (res, saw_release)
+            });
+
+            b_at_lock_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                b_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "role_b must remain blocked on populations.serial while role_a holds it"
+            );
+
+            a_released.store(true, AtomicOrdering::Release);
+            release_tx.send(()).unwrap();
+            worker_a.join().unwrap().unwrap();
+            worker_b.join().unwrap()
+        });
+
+        assert!(
+            b_reached_serial_lock.load(AtomicOrdering::Acquire),
+            "role_b must have entered begin_population_at_step before role_a published"
+        );
+        assert!(
+            b_saw_a_released,
+            "role_b must have waited until role_a released populations.serial"
+        );
+        assert!(
+            matches!(b_res, Err(DbError::PermissionDenied(_))),
+            "role_b's CREATE OR REPLACE POPULATE waiting on serial lock must be denied, got {b_res:?}"
+        );
+        let def = db
+            .mv_catalog()
+            .get_mv("m")
+            .unwrap()
+            .expect("role_a's view must remain intact");
+        assert_eq!(def.owner_role.as_deref(), Some("role_a"));
+        assert_eq!(def.target_table.as_deref(), Some("a_t"));
+
+        let b_after = db.query_as_role(sql_b, Some("role_b"));
+        assert!(matches!(b_after, Err(DbError::PermissionDenied(_))));
+        let a_replace = db.query_as_role(
+            "CREATE OR REPLACE MATERIALIZED VIEW m TO a_t2 POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model",
+            Some("role_a"),
+        );
+        assert!(
+            a_replace.is_ok(),
+            "owner role_a must be allowed to replace: {a_replace:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

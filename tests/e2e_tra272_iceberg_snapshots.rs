@@ -447,7 +447,7 @@ fn capture_export(scheme: &str) {
                 let prefix = query
                     .split('&')
                     .find_map(|v| v.strip_prefix("prefix="))
-                    .map(&decode_pct)
+                    .map(decode_pct)
                     .unwrap_or_default();
                 let matching: Vec<&String> = objects
                     .keys()

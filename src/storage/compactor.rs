@@ -10,7 +10,8 @@
 //!   into deleting its own newly committed live segment!
 //! - Compaction NEVER deletes replaced input segments immediately; instead it appends them to the
 //!   manifest's `retired_segments` tombstone queue with `retired_at_ns`. `gc_retired_segments(grace_period_ns)`
-//!   ONLY deletes objects after the grace period elapses AND after committing the tombstone removal via CAS!
+//!   waits for the grace period to elapse, deletes retired objects first, and commits tombstone removal via CAS
+//!   only for confirmed deletions so failed deletes remain queued for retry!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -2914,8 +2915,9 @@ impl StatelessCompactor {
     }
 
     /// Deferred grace-period garbage collector: deletes ONLY retired segments whose
-    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest,
-    /// committing the updated manifest via CAS BEFORE physically removing objects!
+    /// `retired_at_ns + grace_period_ns <= now` AND are not active in the latest manifest.
+    /// Deletes objects BEFORE dropping their queue entries from the manifest so a failed
+    /// `DeleteObject` (403/503/IO) keeps the entry queued for retry and surfaces an error.
     pub fn gc_retired_segments(&self, grace_period_ns: u64) -> Result<Vec<String>> {
         let Some(base) = self.catalog.load_latest()? else {
             return Ok(Vec::new());
@@ -2923,49 +2925,97 @@ impl StatelessCompactor {
         let now_ns = now_unix_nanos();
         let all_active = base.all_segments(self.store.as_ref())?;
         let active: HashSet<&str> = all_active.iter().map(|s| s.object_key.as_str()).collect();
-        let mut to_delete = Vec::new();
-        let mut keep_retired = Vec::new();
+        let mut eligible = Vec::new();
         for r in &base.retired_segments {
             if !active.contains(r.object_key.as_str())
                 && !self.is_object_key_pinned(&r.object_key)
                 && r.retired_at_ns.saturating_add(grace_period_ns) <= now_ns
             {
-                to_delete.push(r.object_key.clone());
-            } else {
-                keep_retired.push(r.clone());
+                eligible.push(r.clone());
             }
         }
-        if to_delete.is_empty() {
+        if eligible.is_empty() {
             return Ok(Vec::new());
         }
-        let next = ObjectStoreManifest {
-            epoch: base.epoch + 1,
-            parent_epoch: base.epoch,
-            raft_checkpoint: base.raft_checkpoint,
-            flushed_lsn: base.flushed_lsn,
-            next_segment_id: base.next_segment_id,
-            created_ns: now_ns,
-            writer_id: self.worker_id.clone(),
-            owner_id: Some(base.owner_id.unwrap_or(base.writer_id)),
-            commit_nonce: SpanId::new_random().to_hex(),
-            segments: base.segments,
-            segment_list_refs: base.segment_list_refs,
-            eval_ssts: base.eval_ssts,
-            retired_segments: keep_retired,
-            catalog_v3_root_key: base.catalog_v3_root_key,
-            custom_tables_manifest_key: base.custom_tables_manifest_key,
-            span_dedup_needed: base.span_dedup_needed,
-        };
-        if !self.catalog.try_commit(&next)? {
-            return Ok(Vec::new());
+
+        let mut deleted_keys: HashSet<String> = HashSet::new();
+        let mut deleted_list: Vec<String> = Vec::new();
+        let mut failed_count = 0usize;
+        let mut first_err: Option<String> = None;
+
+        for r in &eligible {
+            let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&r.object_key);
+            let seg_res = match self.store.delete(&r.object_key) {
+                Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            let tidx_res = match self.store.delete(&tidx_key) {
+                Ok(()) | Err(DbError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match (seg_res, tidx_res) {
+                (Ok(()), Ok(())) => {
+                    self.store.invalidate_cached(&r.object_key);
+                    self.store.invalidate_cached(&tidx_key);
+                    deleted_keys.insert(r.object_key.clone());
+                    deleted_list.push(r.object_key.clone());
+                }
+                (Err(e), _) | (Ok(()), Err(e)) => {
+                    failed_count += 1;
+                    if first_err.is_none() {
+                        first_err = Some(format!("{}: {e}", r.object_key));
+                    }
+                }
+            }
         }
-        for k in &to_delete {
-            let _ = self.store.delete(k);
-            let _ = self
-                .store
-                .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+
+        if !deleted_keys.is_empty() {
+            for _ in 0..4 {
+                let Some(cur) = self.catalog.load_latest()? else {
+                    break;
+                };
+                let cur_now_ns = now_unix_nanos();
+                let before_len = cur.retired_segments.len();
+                let keep_retired: Vec<_> = cur
+                    .retired_segments
+                    .into_iter()
+                    .filter(|r| !deleted_keys.contains(&r.object_key))
+                    .collect();
+                if keep_retired.len() == before_len {
+                    break;
+                }
+                let next = ObjectStoreManifest {
+                    epoch: cur.epoch + 1,
+                    parent_epoch: cur.epoch,
+                    raft_checkpoint: cur.raft_checkpoint,
+                    flushed_lsn: cur.flushed_lsn,
+                    next_segment_id: cur.next_segment_id,
+                    created_ns: cur_now_ns,
+                    writer_id: self.worker_id.clone(),
+                    owner_id: Some(cur.owner_id.unwrap_or(cur.writer_id)),
+                    commit_nonce: SpanId::new_random().to_hex(),
+                    segments: cur.segments,
+                    segment_list_refs: cur.segment_list_refs,
+                    eval_ssts: cur.eval_ssts,
+                    retired_segments: keep_retired,
+                    catalog_v3_root_key: cur.catalog_v3_root_key,
+                    custom_tables_manifest_key: cur.custom_tables_manifest_key,
+                    span_dedup_needed: cur.span_dedup_needed,
+                };
+                if self.catalog.try_commit(&next)? {
+                    break;
+                }
+            }
         }
-        Ok(to_delete)
+
+        if failed_count > 0 {
+            return Err(DbError::Storage(format!(
+                "gc_retired_segments: failed to delete {failed_count} retired segment(s) (deleted {}); kept failed entries in manifest queue for retry (first error: {})",
+                deleted_list.len(),
+                first_err.unwrap_or_default()
+            )));
+        }
+        Ok(deleted_list)
     }
 
     /// Retry compaction on transient CAS conflicts up to `max_attempts`.

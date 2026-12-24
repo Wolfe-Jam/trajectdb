@@ -360,7 +360,7 @@ Every manifest commit (`{prefix}/manifests/v{epoch:016}.json` or `{prefix}/state
 
 #### Safe Deferred Retired & Orphan Garbage Collection
 
-1. **Retired Segment Tombstone Queue (`compactor.rs`):** Compaction never deletes replaced input segments immediately. It appends them to `retired_segments` with `retired_at_ns`, and `gc_retired_segments(grace_period_ns)` (default `gcGraceSecs: 3600` in Helm) deletes objects **only after** the grace period elapses and tombstone removal commits via CAS.
+1. **Retired Segment Tombstone Queue (`compactor.rs`):** Compaction never deletes replaced input segments immediately. It appends them to `retired_segments` with `retired_at_ns`, and `gc_retired_segments(grace_period_ns)` (default `gcGraceSecs: 3600` in Helm) waits for the grace period to elapse, deletes the retired `.tseg` and `.tidx` objects first, and commits tombstone removal via CAS only for confirmed deletions (retaining entries whose deletion failed for retry and returning an error).
 2. **Stateless Orphan Segment GC (`stateless_ingest.rs`):** `gc_orphan_segments` enforces a strict **snapshot-after-list barrier**:
    - Lists all keys under `<prefix>/stateless_segments/` first and records `now_secs`.
    - Reads the latest resolved manifest **and every manifest in the active `last_full_version..=latest_version` delta chain** *after* listing, guaranteeing concurrent commits landing during the list call are protected.
