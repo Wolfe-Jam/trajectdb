@@ -10012,6 +10012,9 @@ trait RowAccessor {
         self.get_value(key)
     }
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool;
+    fn is_span_row(&self) -> bool {
+        false
+    }
 }
 
 struct BoundRowAccessor<'a> {
@@ -10022,6 +10025,10 @@ struct BoundRowAccessor<'a> {
 impl RowAccessor for BoundRowAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
         self.inner.matches_mv_scope(def)
+    }
+
+    fn is_span_row(&self) -> bool {
+        self.inner.is_span_row()
     }
 
     fn get_value(&self, field: &str) -> Option<JsonValue> {
@@ -10062,6 +10069,10 @@ impl RowAccessor for CostReadProbeRowAccessor<'_> {
         self.inner.matches_mv_scope(def)
     }
 
+    fn is_span_row(&self) -> bool {
+        self.inner.is_span_row()
+    }
+
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         if matches!(field, "cost" | "cost_usd") {
             self.read_cost.set(true);
@@ -10079,6 +10090,9 @@ struct SpanAccessor<'a>(&'a Span);
 impl RowAccessor for SpanAccessor<'_> {
     fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
         def.span_matches_live_scope(self.0)
+    }
+    fn is_span_row(&self) -> bool {
+        true
     }
     fn get_value(&self, field: &str) -> Option<JsonValue> {
         let s = self.0;
@@ -10219,7 +10233,12 @@ impl RowAccessor for CustomRowAccessor<'_> {
         if field == "1" {
             return Some(JsonValue::Int(1));
         }
-        self.0.get(field).cloned()
+        self.0.get(field).cloned().or_else(|| {
+            self.0
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(field))
+                .map(|(_, v)| v.clone())
+        })
     }
 }
 
@@ -10362,9 +10381,36 @@ fn mv_condition_references_column(
     mv_expr_references_column_depth(s, target, ignored, depth + 1)
 }
 
+/// Outcome of evaluating a per-row materialized view expression.
+/// Distinguishes an absent/missing column or attribute (`Missing`) from an expression the
+/// per-row MV evaluator cannot compute (`Unsupported`), so callers never conflate unsupported
+/// SQL syntax or functions with `NULL`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MvEvalOutcome {
+    Value(JsonValue),
+    Missing,
+    Unsupported(String),
+}
+
+impl MvEvalOutcome {
+    #[inline]
+    pub fn into_option(self) -> Option<JsonValue> {
+        match self {
+            MvEvalOutcome::Value(v) => Some(v),
+            MvEvalOutcome::Missing | MvEvalOutcome::Unsupported(_) => None,
+        }
+    }
+}
+
 /// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).
 pub fn eval_mv_expr_on_span(expr: &str, span: &Span) -> Option<JsonValue> {
     eval_mv_expr(expr, &SpanAccessor(span))
+}
+
+/// Evaluate a nested ClickHouse MV expression against a [`Span`], distinguishing missing values
+/// from expressions the per-row evaluator does not support.
+pub fn eval_mv_expr_outcome_on_span(expr: &str, span: &Span) -> MvEvalOutcome {
+    eval_mv_expr_outcome_depth(expr, &SpanAccessor(span), 0)
 }
 
 /// Evaluate a nested ClickHouse MV expression against a [`CustomRow`] (P0 #13).
@@ -10372,44 +10418,50 @@ pub fn eval_mv_expr_on_row(expr: &str, row: &CustomRow) -> Option<JsonValue> {
     eval_mv_expr(expr, &CustomRowAccessor(row))
 }
 
+/// Evaluate a nested ClickHouse MV expression against a [`CustomRow`], distinguishing missing
+/// values from expressions the per-row evaluator does not support.
+pub fn eval_mv_expr_outcome_on_row(expr: &str, row: &CustomRow) -> MvEvalOutcome {
+    eval_mv_expr_outcome_depth(expr, &CustomRowAccessor(row), 0)
+}
+
 /// Recursive evaluator for ClickHouse MV expressions (`toInt64(...)`,
 /// `toFloat64(...)`, `toUInt64(...)`, `toString(...)`, `coalesce(...)`,
 /// `ifNull(...)`, `if(cond, a, b)`, `toStartOfMinute`/`Hour`/`Day`,
 /// `toStartOfInterval(ts, INTERVAL N UNIT)`, literals, and `+`/`-`/`*`/`/`).
 fn eval_mv_expr(expr: &str, row: &dyn RowAccessor) -> Option<JsonValue> {
-    eval_mv_expr_depth(expr, row, 0)
+    eval_mv_expr_outcome_depth(expr, row, 0).into_option()
 }
 
-fn eval_mv_expr_depth(raw: &str, row: &dyn RowAccessor, depth: usize) -> Option<JsonValue> {
+fn eval_mv_expr_outcome_depth(raw: &str, row: &dyn RowAccessor, depth: usize) -> MvEvalOutcome {
     if depth > 16 {
-        return None;
+        return MvEvalOutcome::Unsupported("MV expression exceeds maximum nesting depth".into());
     }
     let s = strip_outer_parens(raw.trim());
     if s.is_empty() {
-        return None;
+        return MvEvalOutcome::Missing;
     }
 
     // String literal
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        return Some(JsonValue::String(s[1..s.len() - 1].replace("''", "'")));
+        return MvEvalOutcome::Value(JsonValue::String(s[1..s.len() - 1].replace("''", "'")));
     }
     // Null / bool / numeric literals
     if s.eq_ignore_ascii_case("null") {
-        return Some(JsonValue::Null);
+        return MvEvalOutcome::Value(JsonValue::Null);
     }
     if s.eq_ignore_ascii_case("true") {
-        return Some(JsonValue::Bool(true));
+        return MvEvalOutcome::Value(JsonValue::Bool(true));
     }
     if s.eq_ignore_ascii_case("false") {
-        return Some(JsonValue::Bool(false));
+        return MvEvalOutcome::Value(JsonValue::Bool(false));
     }
     if let Ok(i) = s.parse::<i64>() {
-        return Some(JsonValue::Int(i));
+        return MvEvalOutcome::Value(JsonValue::Int(i));
     }
     if let Ok(f) = s.parse::<f64>()
         && f.is_finite()
     {
-        return Some(JsonValue::Float(f));
+        return MvEvalOutcome::Value(JsonValue::Float(f));
     }
 
     // Function call `func(arg1, arg2, ...)`
@@ -10418,40 +10470,73 @@ fn eval_mv_expr_depth(raw: &str, row: &dyn RowAccessor, depth: usize) -> Option<
         let lower = func_name.to_ascii_lowercase();
         match lower.as_str() {
             "toint64" | "toint32" | "toint16" | "toint8" | "toint64orzero" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                return v
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match v
                     .as_i64()
                     .or_else(|| v.as_f64().map(|f| f as i64))
                     .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-                    .map(JsonValue::Int);
+                {
+                    Some(i) => MvEvalOutcome::Value(JsonValue::Int(i)),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "touint64" | "touint32" | "touint16" | "touint8" | "touint64orzero" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                let u = v
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match v
                     .as_u64()
                     .or_else(|| v.as_i64().map(|i| i.max(0) as u64))
                     .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
-                    .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))?;
-                return Some(JsonValue::Int(u as i64));
+                    .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
+                {
+                    Some(u) => MvEvalOutcome::Value(JsonValue::Int(u as i64)),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "tofloat64" | "tofloat32" | "tofloat64orzero" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                return v
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match v
                     .as_f64()
                     .or_else(|| v.as_bool().map(|b| if b { 1.0 } else { 0.0 }))
-                    .map(JsonValue::Float);
+                {
+                    Some(f) => MvEvalOutcome::Value(JsonValue::Float(f)),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "tostring" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                return Some(match v {
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return MvEvalOutcome::Value(match v {
                     JsonValue::String(st) => JsonValue::String(st),
                     JsonValue::Null => JsonValue::String(String::new()),
                     other => JsonValue::String(other.to_canonical_string()),
@@ -10459,157 +10544,284 @@ fn eval_mv_expr_depth(raw: &str, row: &dyn RowAccessor, depth: usize) -> Option<
             }
             "coalesce" | "ifnull" => {
                 for a in &args {
-                    if let Some(v) = eval_mv_expr_depth(a, row, depth + 1)
-                        && !matches!(v, JsonValue::Null)
-                    {
-                        return Some(v);
+                    match eval_mv_expr_outcome_depth(a, row, depth + 1) {
+                        MvEvalOutcome::Value(v) if !matches!(v, JsonValue::Null) => {
+                            return MvEvalOutcome::Value(v);
+                        }
+                        MvEvalOutcome::Value(_) | MvEvalOutcome::Missing => {}
+                        u @ MvEvalOutcome::Unsupported(_) => return u,
                     }
                 }
-                return Some(JsonValue::Null);
+                return MvEvalOutcome::Value(JsonValue::Null);
             }
             "if" if args.len() == 3 => {
-                let cond = eval_mv_condition(args[0], row, depth + 1);
+                let cond = match eval_mv_condition_outcome(args[0], row, depth + 1) {
+                    Ok(b) => b,
+                    Err(msg) => return MvEvalOutcome::Unsupported(msg),
+                };
                 return if cond {
-                    eval_mv_expr_depth(args[1], row, depth + 1)
+                    eval_mv_expr_outcome_depth(args[1], row, depth + 1)
                 } else {
-                    eval_mv_expr_depth(args[2], row, depth + 1)
+                    eval_mv_expr_outcome_depth(args[2], row, depth + 1)
                 };
             }
             "tostartofminute" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                let ns = normalize_timestamp_ns(&v)?;
-                return Some(JsonValue::Int(
-                    TimeBucketGranularity::Minute.floor_ns(ns) as i64
-                ));
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match normalize_timestamp_ns(&v) {
+                    Some(ns) => MvEvalOutcome::Value(JsonValue::Int(
+                        TimeBucketGranularity::Minute.floor_ns(ns) as i64,
+                    )),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "tostartofhour" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                let ns = normalize_timestamp_ns(&v)?;
-                return Some(JsonValue::Int(
-                    TimeBucketGranularity::Hour.floor_ns(ns) as i64
-                ));
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match normalize_timestamp_ns(&v) {
+                    Some(ns) => MvEvalOutcome::Value(JsonValue::Int(
+                        TimeBucketGranularity::Hour.floor_ns(ns) as i64,
+                    )),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "tostartofday" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
-                let ns = normalize_timestamp_ns(&v)?;
-                return Some(JsonValue::Int(
-                    TimeBucketGranularity::Day.floor_ns(ns) as i64
-                ));
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match normalize_timestamp_ns(&v) {
+                    Some(ns) => MvEvalOutcome::Value(JsonValue::Int(
+                        TimeBucketGranularity::Day.floor_ns(ns) as i64,
+                    )),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "tostartofinterval" if args.len() == 2 => {
-                let v = eval_mv_expr_depth(args[0], row, depth + 1)?;
-                let ns = normalize_timestamp_ns(&v)?;
-                let gran = parse_interval_granularity(args[1])?;
-                return Some(JsonValue::Int(gran.floor_ns(ns) as i64));
+                let Some(gran) = parse_interval_granularity(args[1]) else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "unsupported interval '{}' in toStartOfInterval",
+                        args[1]
+                    ));
+                };
+                let v = match eval_mv_expr_outcome_depth(args[0], row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
+                return match normalize_timestamp_ns(&v) {
+                    Some(ns) => MvEvalOutcome::Value(JsonValue::Int(gran.floor_ns(ns) as i64)),
+                    None => MvEvalOutcome::Missing,
+                };
             }
             "empty" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1));
-                let is_empty = match v {
-                    None | Some(JsonValue::Null) => true,
-                    Some(JsonValue::String(s)) => s.is_empty(),
-                    Some(JsonValue::Array(a)) => a.is_empty(),
-                    _ => false,
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
                 };
-                return Some(JsonValue::Int(if is_empty { 1 } else { 0 }));
+                let is_empty = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Unsupported(msg) => return MvEvalOutcome::Unsupported(msg),
+                    MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => true,
+                    MvEvalOutcome::Value(JsonValue::String(st)) => st.is_empty(),
+                    MvEvalOutcome::Value(JsonValue::Array(a)) => a.is_empty(),
+                    MvEvalOutcome::Value(_) => false,
+                };
+                return MvEvalOutcome::Value(JsonValue::Int(if is_empty { 1 } else { 0 }));
             }
             "notempty" => {
-                let v = args
-                    .first()
-                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1));
-                let is_non_empty = match v {
-                    None | Some(JsonValue::Null) => false,
-                    Some(JsonValue::String(s)) => !s.is_empty(),
-                    Some(JsonValue::Array(a)) => !a.is_empty(),
-                    _ => true,
+                let Some(arg0) = args.first() else {
+                    return MvEvalOutcome::Unsupported(format!(
+                        "function '{func_name}' requires an argument"
+                    ));
                 };
-                return Some(JsonValue::Int(if is_non_empty { 1 } else { 0 }));
+                let is_non_empty = match eval_mv_expr_outcome_depth(arg0, row, depth + 1) {
+                    MvEvalOutcome::Unsupported(msg) => return MvEvalOutcome::Unsupported(msg),
+                    MvEvalOutcome::Missing | MvEvalOutcome::Value(JsonValue::Null) => false,
+                    MvEvalOutcome::Value(JsonValue::String(st)) => !st.is_empty(),
+                    MvEvalOutcome::Value(JsonValue::Array(a)) => !a.is_empty(),
+                    MvEvalOutcome::Value(_) => true,
+                };
+                return MvEvalOutcome::Value(JsonValue::Int(if is_non_empty { 1 } else { 0 }));
             }
             "arrayelement" if args.len() == 2 => {
-                let key_val = eval_mv_expr_depth(args[1], row, depth + 1)?;
+                let key_val = match eval_mv_expr_outcome_depth(args[1], row, depth + 1) {
+                    MvEvalOutcome::Value(v) => v,
+                    other => return other,
+                };
                 let key_str = match &key_val {
                     JsonValue::String(s) => s.as_str(),
-                    JsonValue::Null => return Some(JsonValue::Null),
-                    _ => return None,
+                    JsonValue::Null => return MvEvalOutcome::Value(JsonValue::Null),
+                    _ => {
+                        return MvEvalOutcome::Unsupported(
+                            "arrayElement key must be a string in MV expressions".into(),
+                        );
+                    }
                 };
                 let col = strip_outer_parens(args[0].trim()).trim_matches('`');
-                let bare = col.rsplit('.').next().unwrap_or(col);
-                if matches!(
-                    bare.to_ascii_lowercase().as_str(),
-                    "attributes"
-                        | "attrs_string"
-                        | "attrs_num"
-                        | "attrs_bool"
-                        | "metadata"
-                        | "resource_attrs"
-                        | "attr"
-                ) {
-                    return Some(
-                        row.get_attribute(key_str)
-                            .unwrap_or_else(|| JsonValue::String(String::new())),
+                let bare = col.rsplit('.').next().unwrap_or(col).trim_matches('`');
+                if row.is_span_row() {
+                    if matches!(
+                        bare.to_ascii_lowercase().as_str(),
+                        "attributes"
+                            | "attrs_string"
+                            | "attrs_num"
+                            | "attrs_bool"
+                            | "metadata"
+                            | "resource_attrs"
+                            | "attr"
+                    ) {
+                        return MvEvalOutcome::Value(
+                            row.get_attribute(key_str)
+                                .unwrap_or_else(|| JsonValue::String(String::new())),
+                        );
+                    }
+                    if let Some(JsonValue::Object(map)) = row
+                        .get_value(col)
+                        .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
+                    {
+                        return MvEvalOutcome::Value(
+                            map.get(key_str).cloned().unwrap_or(JsonValue::Null),
+                        );
+                    }
+                    return MvEvalOutcome::Value(
+                        row.get_attribute(key_str).unwrap_or(JsonValue::Null),
                     );
                 }
-                if let Some(JsonValue::Object(map)) = row.get_value(col) {
-                    return Some(map.get(key_str).cloned().unwrap_or(JsonValue::Null));
+                if let Some(JsonValue::Object(map)) = row
+                    .get_value(col)
+                    .or_else(|| (bare != col).then(|| row.get_value(bare)).flatten())
+                {
+                    return MvEvalOutcome::Value(
+                        map.get(key_str).cloned().unwrap_or(JsonValue::Null),
+                    );
                 }
-                return Some(row.get_attribute(key_str).unwrap_or(JsonValue::Null));
+                return MvEvalOutcome::Value(JsonValue::Null);
             }
-            _ => return None,
+            _ => {
+                return MvEvalOutcome::Unsupported(format!(
+                    "unsupported function '{func_name}' in MV expression"
+                ));
+            }
         }
     }
 
     // Binary arithmetic (+, -, *, /) outside quotes & parens
     if let Some((lhs, op, rhs)) = split_top_level_arith(s) {
-        let lv = eval_mv_expr_depth(lhs, row, depth + 1)?.as_f64()?;
-        let rv = eval_mv_expr_depth(rhs, row, depth + 1)?.as_f64()?;
+        let lv = match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Value(v) => match v.as_f64() {
+                Some(n) => n,
+                None => return MvEvalOutcome::Missing,
+            },
+            other => return other,
+        };
+        let rv = match eval_mv_expr_outcome_depth(rhs, row, depth + 1) {
+            MvEvalOutcome::Value(v) => match v.as_f64() {
+                Some(n) => n,
+                None => return MvEvalOutcome::Missing,
+            },
+            other => return other,
+        };
         let res = match op {
             '+' => lv + rv,
             '-' => lv - rv,
             '*' => lv * rv,
             '/' => {
                 if rv.abs() <= f64::EPSILON {
-                    return Some(JsonValue::Null);
+                    return MvEvalOutcome::Value(JsonValue::Null);
                 }
                 lv / rv
             }
-            _ => return None,
+            _ => {
+                return MvEvalOutcome::Unsupported(format!(
+                    "unsupported arithmetic operator '{op}' in MV expression"
+                ));
+            }
         };
         if res.is_finite() {
-            return Some(JsonValue::Float(res));
+            return MvEvalOutcome::Value(JsonValue::Float(res));
         }
-        return Some(JsonValue::Null);
+        return MvEvalOutcome::Value(JsonValue::Null);
     }
 
-    // Fallback: direct column / attribute lookup (strip optional backticks)
+    // Fallback: direct column / attribute lookup (strip optional backticks).
+    // Probe `row.get_value(col)` first so legitimate span attributes or backtick-quoted
+    // custom-table columns whose names contain spaces or brackets (e.g. `gen_ai.prompt[0]`)
+    // continue to resolve cleanly; otherwise classify unquoted expression syntax as `Unsupported`
+    // rather than silently treating it as `Missing`.
+    let is_backticked =
+        s.starts_with('`') && s.ends_with('`') && s.len() >= 2 && !s[1..s.len() - 1].contains('`');
     let col = s.trim_matches('`');
-    row.get_value(col)
+    if let Some(v) = row.get_value(col) {
+        return MvEvalOutcome::Value(v);
+    }
+    if !is_backticked
+        && (col.chars().any(char::is_whitespace)
+            || col.contains('[')
+            || col.contains(']')
+            || col.contains('\'')
+            || col.contains('(')
+            || col.contains(')')
+            || col.contains('%')
+            || col.contains("||"))
+    {
+        return MvEvalOutcome::Unsupported(format!("unsupported MV expression '{s}'"));
+    }
+    MvEvalOutcome::Missing
 }
 
-fn eval_mv_condition(raw: &str, row: &dyn RowAccessor, depth: usize) -> bool {
+fn eval_mv_condition_outcome(
+    raw: &str,
+    row: &dyn RowAccessor,
+    depth: usize,
+) -> std::result::Result<bool, String> {
     let s = strip_outer_parens(raw.trim());
     let upper = s.to_ascii_uppercase();
     if let Some(pos) = upper.rfind(" IS NOT NULL") {
         let lhs = &s[..pos];
-        return eval_mv_expr_depth(lhs, row, depth + 1)
-            .is_some_and(|v| !matches!(v, JsonValue::Null));
+        return match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Unsupported(msg) => Err(msg),
+            MvEvalOutcome::Value(v) => Ok(!matches!(v, JsonValue::Null)),
+            MvEvalOutcome::Missing => Ok(false),
+        };
     }
     if let Some(pos) = upper.rfind(" IS NULL") {
         let lhs = &s[..pos];
-        return eval_mv_expr_depth(lhs, row, depth + 1)
-            .is_none_or(|v| matches!(v, JsonValue::Null));
+        return match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+            MvEvalOutcome::Unsupported(msg) => Err(msg),
+            MvEvalOutcome::Value(v) => Ok(matches!(v, JsonValue::Null)),
+            MvEvalOutcome::Missing => Ok(true),
+        };
     }
     for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
         if let Some((lhs, rhs)) = split_top_level_op(s, op) {
-            let lv = eval_mv_expr_depth(lhs, row, depth + 1);
-            let rv = eval_mv_expr_depth(rhs, row, depth + 1);
-            return match op {
+            let lv = match eval_mv_expr_outcome_depth(lhs, row, depth + 1) {
+                MvEvalOutcome::Unsupported(msg) => return Err(msg),
+                other => other.into_option(),
+            };
+            let rv = match eval_mv_expr_outcome_depth(rhs, row, depth + 1) {
+                MvEvalOutcome::Unsupported(msg) => return Err(msg),
+                other => other.into_option(),
+            };
+            return Ok(match op {
                 "=" => match (lv, rv) {
                     (Some(l), Some(r)) => json_values_equal(&l, &r),
                     _ => false,
@@ -10635,15 +10847,18 @@ fn eval_mv_condition(raw: &str, row: &dyn RowAccessor, depth: usize) -> bool {
                     .zip(rv.and_then(|v| v.as_f64()))
                     .is_some_and(|(a, b)| a <= b),
                 _ => false,
-            };
+            });
         }
     }
-    match eval_mv_expr_depth(s, row, depth + 1) {
-        Some(JsonValue::Bool(b)) => b,
-        Some(JsonValue::Int(i)) => i != 0,
-        Some(JsonValue::Float(f)) => f != 0.0 && f.is_finite(),
-        Some(JsonValue::String(st)) => !st.is_empty() && st != "0" && !st.eq_ignore_ascii_case("false"),
-        _ => false,
+    match eval_mv_expr_outcome_depth(s, row, depth + 1) {
+        MvEvalOutcome::Unsupported(msg) => Err(msg),
+        MvEvalOutcome::Value(JsonValue::Bool(b)) => Ok(b),
+        MvEvalOutcome::Value(JsonValue::Int(i)) => Ok(i != 0),
+        MvEvalOutcome::Value(JsonValue::Float(f)) => Ok(f != 0.0 && f.is_finite()),
+        MvEvalOutcome::Value(JsonValue::String(st)) => {
+            Ok(!st.is_empty() && st != "0" && !st.eq_ignore_ascii_case("false"))
+        }
+        MvEvalOutcome::Value(_) | MvEvalOutcome::Missing => Ok(false),
     }
 }
 
@@ -12507,5 +12722,62 @@ mod tests {
         assert!(MvStateImport::assemble_document(&defs, &[r#"{"groups":[],"mv":"ghost"}"#.to_string()]).is_err());
         drop(src);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mv_eval_outcome_distinguishes_unsupported_expressions_from_missing_values() {
+        let mut span = Span {
+            model: "gpt-4".into(),
+            input_tokens: 12,
+            step_index: 10,
+            ..Default::default()
+        };
+        span.attributes
+            .insert("http_status".into(), JsonValue::String("503".into()));
+        span.attributes
+            .insert("score".into(), JsonValue::String("0.9".into()));
+        span.attributes
+            .insert("user name".into(), JsonValue::String("ann".into()));
+        span.attributes
+            .insert("gen_ai.prompt[0]".into(), JsonValue::String("hi".into()));
+
+        // Positive controls: supported expressions and real attribute keys with spaces/brackets
+        // return Value, while absent plain attributes return Missing.
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("input_tokens + 1", &span),
+            MvEvalOutcome::Value(JsonValue::Float(13.0))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("toFloat64OrZero(score)", &span),
+            MvEvalOutcome::Value(JsonValue::Float(0.9))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("user name", &span),
+            MvEvalOutcome::Value(JsonValue::String("ann".into()))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("gen_ai.prompt[0]", &span),
+            MvEvalOutcome::Value(JsonValue::String("hi".into()))
+        );
+        assert_eq!(
+            eval_mv_expr_outcome_on_span("nonexistent_attr", &span),
+            MvEvalOutcome::Missing
+        );
+
+        // Unsupported functions, operators, and nested raw bracket lookups return Unsupported.
+        for bad in [
+            "toInt64OrNull(http_status)",
+            "CAST(http_status AS Int64)",
+            "step_index % 10",
+            "toFloat64OrZero(attributes['score'])",
+            "model || provider",
+            "if((model LIKE 'gpt%'), 1, 0)",
+        ] {
+            let out = eval_mv_expr_outcome_on_span(bad, &span);
+            assert!(
+                matches!(out, MvEvalOutcome::Unsupported(_)),
+                "expected Unsupported for `{bad}`, got {out:?}"
+            );
+        }
     }
 }

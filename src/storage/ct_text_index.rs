@@ -26,13 +26,14 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::codec::compress::zstd_decompress_bounded;
 use crate::codec::varint;
@@ -233,15 +234,59 @@ const MAX_DOC_LEN_CACHED_TILES: usize = 256;
 
 static CTIDX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-// ── Fast Non-Cryptographic Hasher (Zero External Crates) ─────────────────────────────────────────
+// ── Fast Seeded Non-Cryptographic Hasher (Zero External Crates) ──────────────────────────────────
 
-#[derive(Default)]
+#[inline]
+fn next_fx_seed() -> u64 {
+    static PROCESS_SEED: OnceLock<u64> = OnceLock::new();
+    static MAP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let base = *PROCESS_SEED.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        h.finish()
+    });
+    let c = MAP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut z = base ^ c.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[derive(Clone, Copy)]
+struct FxBuildHasher {
+    seed: u64,
+}
+
+impl Default for FxBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seed: next_fx_seed(),
+        }
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(self.seed)
+    }
+}
+
 struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^= h >> 33;
+        h
     }
 
     #[inline]
@@ -269,10 +314,16 @@ impl Hasher for FxHasher {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
     }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 // ── Sidecar Path & Key Helpers ───────────────────────────────────────────────────────────────────
 
@@ -28533,5 +28584,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_ctidx_term_map_shared_prefix_scaling() {
+        use std::time::{Duration, Instant};
+
+        let make_docs = |shared_prefix: bool| -> Vec<String> {
+            let mut docs = Vec::with_capacity(8);
+            let mut word_id = 0u32;
+            for _ in 0..8usize {
+                let mut text = String::with_capacity(2048 * 9);
+                for j in 0..2048usize {
+                    if j > 0 {
+                        text.push(' ');
+                    }
+                    if shared_prefix {
+                        text.push_str(&format!("aaa{:05x}", word_id));
+                    } else {
+                        text.push_str(&format!("{:05x}aaa", word_id));
+                    }
+                    word_id += 1;
+                }
+                docs.push(text);
+            }
+            docs
+        };
+
+        // Positive control: 16,384 distinct 8-byte words with varied leading bytes.
+        let varied_docs = make_docs(false);
+        let t0 = Instant::now();
+        let varied_img =
+            build_ctidx_bytes(&varied_docs, None, CtIndexBuildOptions::default()).unwrap();
+        let varied_elapsed = t0.elapsed();
+        let varied_reader = CtTextIndexReader::from_bytes(varied_img).unwrap();
+        assert_eq!(
+            varied_reader
+                .match_doc_ids(&CtTextQuery::Term("00000aaa".into()), None)
+                .unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            varied_reader
+                .match_doc_ids(&CtTextQuery::Term("03fffaaa".into()), None)
+                .unwrap(),
+            vec![7]
+        );
+
+        // Shared 3-byte prefix: 16,384 distinct 8-byte words ("aaa00000".."aaa03fff").
+        let map: FxHashMap<String, u32> = FxHashMap::default();
+        let map2: FxHashMap<String, u32> = FxHashMap::default();
+        assert_ne!(
+            map.hasher().hash_one("aaa00000"),
+            map2.hasher().hash_one("aaa00000"),
+            "independent term maps should receive distinct per-map seeds"
+        );
+        let bh = map.hasher();
+        let mut low16_buckets = HashSet::new();
+        for i in 0..1024u32 {
+            let w = format!("aaa{:05x}", i);
+            let h = bh.hash_one(w.as_str());
+            low16_buckets.insert(h & 0xFFFF);
+        }
+        assert!(
+            low16_buckets.len() >= 512,
+            "8-byte terms sharing a 3-byte prefix must spread across low hash bits (got {} unique 16-bit buckets out of 1024)",
+            low16_buckets.len()
+        );
+
+        let prefixed_docs = make_docs(true);
+        let t1 = Instant::now();
+        let prefixed_img =
+            build_ctidx_bytes(&prefixed_docs, None, CtIndexBuildOptions::default()).unwrap();
+        let prefixed_elapsed = t1.elapsed();
+        let prefixed_reader = CtTextIndexReader::from_bytes(prefixed_img).unwrap();
+        assert_eq!(
+            prefixed_reader
+                .match_doc_ids(&CtTextQuery::Term("aaa00000".into()), None)
+                .unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            prefixed_reader
+                .match_doc_ids(&CtTextQuery::Term("aaa03fff".into()), None)
+                .unwrap(),
+            vec![7]
+        );
+
+        assert!(
+            prefixed_elapsed <= varied_elapsed.saturating_mul(4) + Duration::from_millis(200),
+            "shared-prefix 8-byte terms should index near linear parity with varied-prefix terms (prefixed={prefixed_elapsed:?}, varied={varied_elapsed:?})"
+        );
     }
 }

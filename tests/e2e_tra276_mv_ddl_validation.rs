@@ -897,3 +897,271 @@ fn custom_table_mv_rename_column_guard_handles_case_only_and_temporal_column_nam
     db.query("ALTER TABLE ev_kw_neg RENAME COLUMN `not` TO not_renamed")
         .expect("renaming unreferenced `not` column must not be blocked by IS NOT NULL");
 }
+
+#[test]
+fn incremental_mv_rejects_unevaluable_where_and_if_conditions() {
+    let dir = TempDirGuard::new("tdb_mv_where_if_validation");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).expect("open db");
+
+    let mut spans = Vec::new();
+    for i in 1..=10u64 {
+        let mut s = make_span(i, "gpt-4", "core", 1_700_000_000_000_000_000 + i);
+        s.input_tokens = i;
+        s.cost_usd = i as f64;
+        s.provider = "openai".to_string();
+        s.step_index = i as u32;
+        s.attributes.insert(
+            "http_status".to_string(),
+            JsonValue::String(if i > 5 { "503" } else { "200" }.into()),
+        );
+        s.attributes
+            .insert("score".to_string(), JsonValue::String("0.9".into()));
+        spans.push(s);
+    }
+    db.ingest_spans(spans).expect("ingest spans");
+
+    // Positive controls: evaluable WHERE and -If conditions succeed and match base SELECT.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_where TO mv_ok_where_t POPULATE AS \
+         SELECT model, countState() AS c, countIfState(input_tokens > 7) AS hi \
+         FROM spans WHERE input_tokens > 5 GROUP BY model",
+    )
+    .expect("evaluable WHERE and countIfState must succeed");
+    let ok_rows = db
+        .query("SELECT model, countMerge(c), countMerge(hi) FROM mv_ok_where_t GROUP BY model")
+        .expect("query mv_ok_where_t")
+        .rows;
+    assert_eq!(
+        ok_rows,
+        vec![vec![
+            JsonValue::String("gpt-4".into()),
+            JsonValue::Int(5),
+            JsonValue::Int(3),
+        ]]
+    );
+
+    // Every unevaluable WHERE or -If condition must be rejected at CREATE time.
+    let bad_views = [
+        (
+            "mv_bad_mod_eq",
+            "SELECT model, countState() AS c FROM spans WHERE input_tokens % 2 = 0 GROUP BY model",
+        ),
+        (
+            "mv_bad_mod_neq",
+            "SELECT model, countState() AS c FROM spans WHERE input_tokens % 2 != 0 GROUP BY model",
+        ),
+        (
+            "mv_bad_toint64ornull",
+            "SELECT model, countState() AS c FROM spans WHERE toInt64OrNull(http_status) >= 500 GROUP BY model",
+        ),
+        (
+            "mv_bad_cast",
+            "SELECT model, countState() AS c FROM spans WHERE CAST(input_tokens AS Int64) > 5 GROUP BY model",
+        ),
+        (
+            "mv_bad_if_like",
+            "SELECT model, countState() AS c FROM spans WHERE if(model LIKE 'gpt%', 1, 0) = 1 GROUP BY model",
+        ),
+        (
+            "mv_bad_concat",
+            "SELECT model, countState() AS c FROM spans WHERE model || provider = 'gpt-4openai' GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_mod",
+            "SELECT model, countIfState(input_tokens % 2 = 0) AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_sumif_mod",
+            "SELECT model, sumIfState(input_tokens, input_tokens % 2 = 0) AS s FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_countif_toint64ornull",
+            "SELECT model, countIfState(toInt64OrNull(http_status) >= 500) AS c FROM spans GROUP BY model",
+        ),
+        (
+            "mv_bad_nested_attr_fn",
+            "SELECT model, countState() AS c FROM spans WHERE toFloat64OrZero(attributes['score']) > 0.5 GROUP BY model",
+        ),
+        (
+            "mv_bad_cast_attr",
+            "SELECT model, countState() AS c FROM spans WHERE CAST(http_status AS Int64) >= 500 GROUP BY model",
+        ),
+        (
+            "mv_bad_step_mod",
+            "SELECT model, countState() AS c FROM spans WHERE step_index % 10 = 0 GROUP BY model",
+        ),
+    ];
+
+    for (name, body) in bad_views {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} TO {name}_t POPULATE AS {body}");
+        let err = match db.query(&sql) {
+            Ok(ok) => panic!("{name} must be rejected at CREATE time, got Ok({ok:?}) for: {sql}"),
+            Err(err) => err,
+        };
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("unsupported") || msg.contains("cannot compute"),
+            "{name} must fail with an unsupported MV expression error, got: {err}"
+        );
+    }
+
+    // Positive control: span attributes whose keys contain spaces or brackets must still
+    // resolve cleanly at POPULATE and live ingest time.
+    let mut sp_attr = make_span(99, "gpt-4", "core", 1_700_000_000_000_000_099);
+    sp_attr.input_tokens = 5;
+    sp_attr.provider = "openai".to_string();
+    sp_attr
+        .attributes
+        .insert("user name".into(), JsonValue::String("ann".into()));
+    sp_attr
+        .attributes
+        .insert("gen_ai.prompt[0]".into(), JsonValue::String("hi".into()));
+    db.ingest_spans(vec![sp_attr])
+        .expect("ingest special-key span");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_ok_attr_space TO mv_ok_attr_space_t POPULATE AS \
+         SELECT model, countState() AS c FROM spans \
+         WHERE attributes['user name'] = 'ann' AND attributes['gen_ai.prompt[0]'] = 'hi' \
+         GROUP BY model",
+    )
+    .expect("MV over attributes with spaces/brackets must succeed");
+    let special_rows = db
+        .query("SELECT model, countMerge(c) AS c FROM mv_ok_attr_space_t GROUP BY model")
+        .expect("query mv_ok_attr_space_t");
+    assert_eq!(
+        special_rows.rows,
+        vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]]
+    );
+}
+
+#[test]
+fn incremental_mv_custom_table_array_element_map_columns_and_aliases() {
+    let dir = TempDirGuard::new("tdb_mv_custom_map_array_elem");
+    let db = TrajectDb::open(DbConfig::new(dir.0.clone())).expect("open db");
+
+    db.query(
+        "CREATE TABLE ev_maps (\
+            id Int64, \
+            region String, \
+            team String, \
+            metadata Map(String, String), \
+            resource_attrs Map(String, String), \
+            attr Map(String, String), \
+            attrs_num Map(String, String), \
+            labels Map(String, String)\
+         ) ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create ev_maps");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_meta TO mv_meta_t AS \
+         SELECT metadata['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_meta");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_res_attrs TO mv_res_attrs_t AS \
+         SELECT resource_attrs['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_res_attrs");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_attr TO mv_attr_t AS \
+         SELECT attr['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_attr");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_attrs_num TO mv_attrs_num_t AS \
+         SELECT attrs_num['region'] AS r, countState() AS c FROM ev_maps GROUP BY r",
+    )
+    .expect("create mv_attrs_num");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_alias_labels TO mv_alias_labels_t AS \
+         SELECT e.labels['team'] AS t, countState() AS c FROM ev_maps AS e GROUP BY t",
+    )
+    .expect("create mv_alias_labels");
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_alias_meta_where TO mv_alias_meta_where_t AS \
+         SELECT e.metadata['region'] AS r, countState() AS c \
+         FROM ev_maps AS e WHERE e.metadata['region'] = 'eu' GROUP BY r",
+    )
+    .expect("create mv_alias_meta_where");
+
+    db.query(
+        "INSERT INTO ev_maps VALUES \
+         (1, 'top_wrong', 'top_wrong', map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('team', 'core')), \
+         (2, 'top_wrong', 'top_wrong', map('region', 'us'), map('region', 'us'), map('region', 'us'), map('region', 'us'), map('team', 'ml')), \
+         (3, 'top_wrong', 'top_wrong', map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('region', 'eu'), map('team', 'core'))",
+    )
+    .expect("insert ev_maps");
+
+    let expected_regions = vec![
+        vec![JsonValue::String("eu".into()), JsonValue::Int(2)],
+        vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+    ];
+    for target in ["mv_meta_t", "mv_res_attrs_t", "mv_attr_t", "mv_attrs_num_t"] {
+        let got = db
+            .query(&format!(
+                "SELECT r, countMerge(c) FROM {target} GROUP BY r ORDER BY r"
+            ))
+            .expect("query region MV")
+            .rows;
+        assert_eq!(got, expected_regions, "{target} must read its Map column, not top-level region");
+    }
+
+    let got_labels = db
+        .query("SELECT t, countMerge(c) FROM mv_alias_labels_t GROUP BY t ORDER BY t")
+        .expect("query mv_alias_labels_t")
+        .rows;
+    assert_eq!(
+        got_labels,
+        vec![
+            vec![JsonValue::String("core".into()), JsonValue::Int(2)],
+            vec![JsonValue::String("ml".into()), JsonValue::Int(1)],
+        ],
+        "alias-qualified e.labels['team'] must read labels Map, not top-level team"
+    );
+
+    let got_where = db
+        .query("SELECT r, countMerge(c) FROM mv_alias_meta_where_t GROUP BY r ORDER BY r")
+        .expect("query mv_alias_meta_where_t")
+        .rows;
+    assert_eq!(
+        got_where,
+        vec![vec![JsonValue::String("eu".into()), JsonValue::Int(2)]],
+        "alias-qualified WHERE e.metadata['region'] = 'eu' must filter on metadata Map"
+    );
+
+    // Positive control: POPULATE over existing custom rows matches live ingest.
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_meta_pop TO mv_meta_pop_t POPULATE AS \
+         SELECT e.metadata['region'] AS r, countState() AS c FROM ev_maps AS e GROUP BY r",
+    )
+    .expect("create mv_meta_pop");
+    let got_pop = db
+        .query("SELECT r, countMerge(c) FROM mv_meta_pop_t GROUP BY r ORDER BY r")
+        .expect("query mv_meta_pop_t")
+        .rows;
+    assert_eq!(got_pop, expected_regions, "POPULATE must match live ingest");
+
+    // Positive control: spans MV using arrayElement(metadata, 'env') keeps reading span attributes.
+    let mut sp = make_span(10, "gpt-4", "core", 1_700_000_000_000_000_010);
+    sp.input_tokens = 10;
+    sp.cost_usd = 1.0;
+    sp.attributes
+        .insert("env".to_string(), JsonValue::String("prod".into()));
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_span_meta TO mv_span_meta_t AS \
+         SELECT arrayElement(metadata, 'env') AS env, countState() AS c FROM spans GROUP BY env",
+    )
+    .expect("create mv_span_meta");
+    db.ingest_spans(vec![sp]).expect("ingest span");
+    let got_span = db
+        .query("SELECT env, countMerge(c) FROM mv_span_meta_t GROUP BY env ORDER BY env")
+        .expect("query mv_span_meta_t")
+        .rows;
+    assert_eq!(
+        got_span,
+        vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+        "span MV must keep reading span attributes"
+    );
+}
