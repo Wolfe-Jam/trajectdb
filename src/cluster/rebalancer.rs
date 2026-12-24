@@ -1728,15 +1728,50 @@ pub trait ShardSplitTransport: Send + Sync {
         target_shard_id: u32,
         page_size: usize,
     ) -> Result<PartitionDigest> {
-        const MAX_DIGEST_EXPORT_ATTEMPTS: u32 = 5;
+        self.compute_migrating_digest_with_attempts(
+            shard_id,
+            endpoints,
+            export_id,
+            target_ring,
+            target_shard_id,
+            page_size,
+            5,
+        )
+    }
+
+    /// Like [`Self::compute_migrating_digest`], bounding total export attempts (for example `1`
+    /// while holding the cutover lock so conflicts fail fast without prolonging the lock hold).
+    #[allow(clippy::too_many_arguments)]
+    fn compute_migrating_digest_with_attempts(
+        &self,
+        shard_id: u32,
+        endpoints: &[String],
+        export_id: &str,
+        target_ring: &ConsistentHashRing,
+        target_shard_id: u32,
+        page_size: usize,
+        max_attempts: u32,
+    ) -> Result<PartitionDigest> {
+        let max_attempts = max_attempts.max(1);
         let limit = page_size.clamp(1, 2_000);
         let mut attempt = 1u32;
         loop {
+            let attempt_export_id = if attempt == 1 {
+                export_id.to_string()
+            } else {
+                format!("{export_id}-a{attempt}")
+            };
             let mut offset = 0usize;
             let mut acc = PartitionDigestAccumulator::default();
             let mut restart = false;
             loop {
-                match self.export_spans_page(shard_id, endpoints, export_id, offset, limit) {
+                match self.export_spans_page(
+                    shard_id,
+                    endpoints,
+                    &attempt_export_id,
+                    offset,
+                    limit,
+                ) {
                     Ok(page) => {
                         let count = page.spans.len();
                         for sp in &page.spans {
@@ -1750,17 +1785,17 @@ pub trait ShardSplitTransport: Send + Sync {
                             break;
                         }
                     }
-                    Err(DbError::Conflict(msg)) if attempt < MAX_DIGEST_EXPORT_ATTEMPTS => {
-                        self.release_export_snapshot(shard_id, endpoints, export_id);
+                    Err(DbError::Conflict(msg)) if attempt < max_attempts => {
+                        self.release_export_snapshot(shard_id, endpoints, &attempt_export_id);
                         eprintln!(
-                            "[trajectdb][rebalancer] digest export from shard {shard_id} (export_id={export_id}) attempt {attempt}/{MAX_DIGEST_EXPORT_ATTEMPTS} conflicted: {msg}; restarting from offset 0"
+                            "[trajectdb][rebalancer] digest export from shard {shard_id} (export_id={attempt_export_id}) attempt {attempt}/{max_attempts} conflicted: {msg}; restarting from offset 0"
                         );
                         attempt += 1;
                         restart = true;
                         break;
                     }
                     Err(e) => {
-                        self.release_export_snapshot(shard_id, endpoints, export_id);
+                        self.release_export_snapshot(shard_id, endpoints, &attempt_export_id);
                         return Err(e);
                     }
                 }
@@ -1768,7 +1803,7 @@ pub trait ShardSplitTransport: Send + Sync {
             if restart {
                 continue;
             }
-            self.release_export_snapshot(shard_id, endpoints, export_id);
+            self.release_export_snapshot(shard_id, endpoints, &attempt_export_id);
             return Ok(acc.finish());
         }
     }
@@ -4113,6 +4148,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             &rec,
             page_size,
             "v",
+            5,
             &mut migrated_traces,
         ) {
             Ok(pair) => pair,
@@ -4209,6 +4245,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                             &rec,
                             page_size,
                             "vq",
+                            1,
                             &mut migrated_traces,
                         ),
                     }
@@ -4541,6 +4578,7 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         rec: &MigrationRecord,
         page_size: usize,
         tag: &str,
+        max_attempts: u32,
         migrated_traces: &mut BTreeMap<u32, BTreeSet<String>>,
     ) -> std::result::Result<
         (PartitionDigest, PartitionDigest),
@@ -4552,14 +4590,27 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         let mut source_parts = Vec::with_capacity(source_endpoints.len());
         for (src_sid, src_eps) in source_endpoints {
             let vid = format!("rebal-e{}-{tag}src-s{src_sid}", rec.rebalance_epoch);
-            match self.transport.compute_migrating_digest(
-                *src_sid,
-                src_eps,
-                &vid,
-                &rec.target_ring,
-                rec.new_shard_id,
-                page_size,
-            ) {
+            let src_res = if max_attempts == 1 {
+                self.transport.compute_migrating_digest_with_attempts(
+                    *src_sid,
+                    src_eps,
+                    &vid,
+                    &rec.target_ring,
+                    rec.new_shard_id,
+                    page_size,
+                    1,
+                )
+            } else {
+                self.transport.compute_migrating_digest(
+                    *src_sid,
+                    src_eps,
+                    &vid,
+                    &rec.target_ring,
+                    rec.new_shard_id,
+                    page_size,
+                )
+            };
+            match src_res {
                 Ok(d) => {
                     migrated_traces
                         .entry(*src_sid)
@@ -4578,14 +4629,27 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         }
         let source_digest = PartitionDigest::merge(&source_parts);
         let target_vid = format!("rebal-e{}-{tag}tgt-s{}", rec.rebalance_epoch, rec.new_shard_id);
-        match self.transport.compute_migrating_digest(
-            rec.new_shard_id,
-            &rec.new_endpoints,
-            &target_vid,
-            &rec.target_ring,
-            rec.new_shard_id,
-            page_size,
-        ) {
+        let tgt_res = if max_attempts == 1 {
+            self.transport.compute_migrating_digest_with_attempts(
+                rec.new_shard_id,
+                &rec.new_endpoints,
+                &target_vid,
+                &rec.target_ring,
+                rec.new_shard_id,
+                page_size,
+                1,
+            )
+        } else {
+            self.transport.compute_migrating_digest(
+                rec.new_shard_id,
+                &rec.new_endpoints,
+                &target_vid,
+                &rec.target_ring,
+                rec.new_shard_id,
+                page_size,
+            )
+        };
+        match tgt_res {
             Err(e) => Err((
                 format!(
                     "target shard {} verification digest failed: {e}",

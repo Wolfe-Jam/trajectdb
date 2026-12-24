@@ -23862,7 +23862,6 @@ impl TrajectDb {
             Ok(())
         };
         let rebuild_res = rebuild_res.and(ivf_res);
-        self.clear_rebalance_export_snapshots();
         let audit_outcome = if rebuild_res.is_ok() { "success" } else { "partial_index_error" };
         let _ = self.audit_logger.log_event(
             current_audit_actor(),
@@ -37739,8 +37738,12 @@ impl TrajectDb {
 
     /// Release a pinned export snapshot early (e.g. if a caller aborts mid-pagination).
     pub fn release_export_snapshot(&self, export_id: &str) {
+        let key = export_id.trim();
+        if key.is_empty() {
+            return;
+        }
         if let Ok(mut snaps) = self.rebalance_export_snaps.lock() {
-            snaps.entries.remove(export_id);
+            snaps.entries.remove(key);
         }
     }
 
@@ -37753,12 +37756,67 @@ impl TrajectDb {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_export_snapshot_pin_count(&self) -> usize {
+        self.rebalance_export_snaps
+            .lock()
+            .map(|s| s.entries.len())
+            .unwrap_or(0)
+    }
+
+    /// Pin an isolated MVCC `Arc<ColumnarSegment>` + `Arc<Span>` export snapshot under `export_id`
+    /// and return its total live span row count without reading any rows yet. Callers that must
+    /// capture span state atomically alongside external state (such as Multi-Raft compaction under
+    /// `apply_lock`) call this first and then paginate via
+    /// [`Self::export_pinned_spans_page_for_with_total`].
+    pub fn pin_export_snapshot(&self, export_id: &str) -> Result<usize> {
+        let key = export_id.trim();
+        if key.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "export_id must not be empty when pinning an export snapshot".into(),
+            ));
+        }
+        // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`).
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let segs = db.columnar.segments.clone();
+        let mem = db.snapshot_all_memtable();
+        let expected_live_rows = segs
+            .iter()
+            .map(|s| s.live_row_count() as usize)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(mem.len());
+        let mut snaps = self
+            .rebalance_export_snaps
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        snaps.evict_expired();
+        if !snaps.entries.contains_key(key) {
+            snaps.enforce_cap();
+        }
+        let now_ms = snaps.now_ms();
+        snaps.entries.insert(
+            key.to_string(),
+            ExportSnapshotEntry {
+                last_used_ms: now_ms,
+                expected_live_rows,
+                segments: segs,
+                memtable: mem,
+            },
+        );
+        Ok(expected_live_rows)
+    }
+
     /// Concurrent-safe paginated hydrated span export keyed by caller-provided `export_id`.
     /// Pins an isolated MVCC `Arc<ColumnarSegment>` + `Arc<Span>` snapshot per `export_id` on
     /// `offset == 0` (bounded to `MAX_EXPORT_SNAPSHOTS = 64` with automatic 120s idle TTL cleanup
     /// and immediate release on EOF). Calling with `offset > 0` when the pin is missing (evicted
-    /// by an erasure, idle expiry, or the cap) returns `DbError::Conflict` rather than creating a
-    /// new pin at the old offset so callers never skip live spans.
+    /// by an erasure, VACUUM repack, idle expiry, or the cap) returns `DbError::Conflict` rather
+    /// than creating a new pin at the old offset so callers never skip live spans. When
+    /// `export_id` is empty/whitespace, `offset == 0` is served without storing any pin and
+    /// `offset > 0` returns `DbError::InvalidArgument` (HTTP 400).
     pub fn export_hydrated_spans_page_for(
         &self,
         export_id: &str,
@@ -37778,38 +37836,43 @@ impl TrajectDb {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<Span>, usize)> {
+        self.export_spans_page_inner(export_id, offset, limit, false)
+    }
+
+    /// Paginate a span snapshot previously pinned via [`Self::pin_export_snapshot`]. Unlike
+    /// [`Self::export_hydrated_spans_page_for_with_total`], this NEVER creates a new pin even at
+    /// `offset == 0`; if the pre-existing pin was invalidated or evicted before any page read,
+    /// it immediately returns `DbError::Conflict`.
+    pub fn export_pinned_spans_page_for_with_total(
+        &self,
+        export_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<Span>, usize)> {
+        self.export_spans_page_inner(export_id, offset, limit, true)
+    }
+
+    fn export_spans_page_inner(
+        &self,
+        export_id: &str,
+        offset: usize,
+        limit: usize,
+        require_existing_pin: bool,
+    ) -> Result<(Vec<Span>, usize)> {
         let limit = limit.clamp(1, 2_000);
-        let key = if export_id.is_empty() {
-            "default"
-        } else {
-            export_id
-        };
-        let (segments, memtable_snap, expected_live_rows) = if offset > 0 {
-            let mut snaps = self
-                .rebalance_export_snaps
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            snaps.evict_expired();
-            let now_ms = snaps.now_ms();
-            match snaps.entries.get_mut(key) {
-                Some(entry) => {
-                    entry.last_used_ms = now_ms;
-                    (
-                        entry.segments.clone(),
-                        entry.memtable.clone(),
-                        entry.expected_live_rows,
-                    )
-                }
-                None => {
-                    return Err(DbError::Conflict(format!(
-                        "span export snapshot pin '{key}' was invalidated or evicted before offset {offset}; restart export from offset 0"
-                    )));
-                }
+        let key = export_id.trim();
+        let (segments, memtable_snap, expected_live_rows, merkle_handle, pin_key) = if key.is_empty()
+        {
+            if require_existing_pin {
+                return Err(DbError::InvalidArgument(
+                    "export_id is required for pinned span export".into(),
+                ));
             }
-        } else {
-            // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) so
-            // concurrent `purge_*`/`delete_*` holding `inner.write()` never deadlock with
-            // `clear_rebalance_export_snapshots()`.
+            if offset > 0 {
+                return Err(DbError::InvalidArgument(
+                    "export_id query parameter is required when offset > 0".into(),
+                ));
+            }
             let db = self
                 .inner
                 .read()
@@ -37821,32 +37884,62 @@ impl TrajectDb {
                 .map(|s| s.live_row_count() as usize)
                 .fold(0usize, usize::saturating_add)
                 .saturating_add(mem.len());
+            let merkle_handle = db.merkle.read_handle();
+            (segs, mem, expected_live_rows, merkle_handle, None)
+        } else {
+            // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) and capture
+            // both the export pin and the Merkle read handle under ONE `self.inner.read()` lock so
+            // a concurrent VACUUM repack cannot swap the Merkle handle between pin lookup and read.
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let merkle_handle = db.merkle.read_handle();
             let mut snaps = self
                 .rebalance_export_snaps
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             snaps.evict_expired();
-            if !snaps.entries.contains_key(key) {
-                snaps.enforce_cap();
-            }
             let now_ms = snaps.now_ms();
-            snaps.entries.insert(
-                key.to_string(),
-                ExportSnapshotEntry {
-                    last_used_ms: now_ms,
-                    expected_live_rows,
-                    segments: segs.clone(),
-                    memtable: mem.clone(),
-                },
-            );
-            (segs, mem, expected_live_rows)
-        };
-        let merkle_handle = {
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            db.merkle.read_handle()
+            let (segs, mem, expected_live_rows) = if require_existing_pin || offset > 0 {
+                match snaps.entries.get_mut(key) {
+                    Some(entry) => {
+                        entry.last_used_ms = now_ms;
+                        (
+                            entry.segments.clone(),
+                            entry.memtable.clone(),
+                            entry.expected_live_rows,
+                        )
+                    }
+                    None => {
+                        return Err(DbError::Conflict(format!(
+                            "span export snapshot pin '{key}' was invalidated or evicted before offset {offset}; restart export from offset 0"
+                        )));
+                    }
+                }
+            } else {
+                let segs = db.columnar.segments.clone();
+                let mem = db.snapshot_all_memtable();
+                let expected_live_rows = segs
+                    .iter()
+                    .map(|s| s.live_row_count() as usize)
+                    .fold(0usize, usize::saturating_add)
+                    .saturating_add(mem.len());
+                if !snaps.entries.contains_key(key) {
+                    snaps.enforce_cap();
+                }
+                snaps.entries.insert(
+                    key.to_string(),
+                    ExportSnapshotEntry {
+                        last_used_ms: now_ms,
+                        expected_live_rows,
+                        segments: segs.clone(),
+                        memtable: mem.clone(),
+                    },
+                );
+                (segs, mem, expected_live_rows)
+            };
+            (segs, mem, expected_live_rows, merkle_handle, Some(key))
         };
 
         let mut page = Vec::with_capacity(limit.min(512));
@@ -37917,9 +38010,10 @@ impl TrajectDb {
         }
         // True EOF: we returned fewer than `limit` live rows across ALL segments + memtable
         if page.len() < limit
+            && let Some(pin_key) = pin_key
             && let Ok(mut snaps) = self.rebalance_export_snaps.lock()
         {
-            snaps.entries.remove(key);
+            snaps.entries.remove(pin_key);
         }
         Ok((page, expected_live_rows))
     }
@@ -76927,6 +77021,139 @@ mod tests {
         assert_eq!(
             http_p1.status, 409,
             "HTTP export route must map evicted pin at offset > 0 to 409 Conflict"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_pin_empty_export_id_serves_page_zero_unpinned_and_rejects_nonzero_offset_with_400() {
+        let dir = export_pin_test_dir("empty_export_id");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["test-admin-key".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let spans: Vec<Span> = (0..10usize)
+            .map(|i| Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("unpinned_{i}"),
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1000,
+                ..Span::default()
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        assert_eq!(db.test_export_snapshot_pin_count(), 0);
+        let p0a = db.export_hydrated_spans_page_for("", 0, 4).unwrap();
+        let p0b = db.export_hydrated_spans_page_for("   ", 0, 4).unwrap();
+        assert_eq!(p0a.len(), 4);
+        assert_eq!(p0b.len(), 4);
+        assert_eq!(
+            db.test_export_snapshot_pin_count(),
+            0,
+            "missing/empty export_id must never store a shared pin"
+        );
+
+        let err = db.export_hydrated_spans_page_for("", 4, 4).unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "empty export_id with offset > 0 must return InvalidArgument (400), got {err:?}"
+        );
+
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), "Bearer test-admin-key".into());
+        let http_p0 = crate::server::routes::handle_request(
+            &db,
+            &crate::server::http::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/internal/shard/export".into(),
+                query: "offset=0&limit=4".into(),
+                headers: headers.clone(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(http_p0.status, 200);
+        assert_eq!(
+            db.test_export_snapshot_pin_count(),
+            0,
+            "HTTP export without export_id at offset=0 must not leave a pin"
+        );
+
+        let http_p1 = crate::server::routes::handle_request(
+            &db,
+            &crate::server::http::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/internal/shard/export".into(),
+                query: "offset=4&limit=4".into(),
+                headers,
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(
+            http_p1.status, 400,
+            "HTTP export without export_id at offset > 0 must return 400 Bad Request"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_pin_vacuum_merkle_repack_invalidates_active_pin_with_conflict() {
+        let dir = export_pin_test_dir("vacuum_repack");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let dead_tid = TraceId::new_random();
+        let mut spans = Vec::with_capacity(300);
+        for i in 0..300usize {
+            let tid = if i < 20 {
+                dead_tid
+            } else {
+                TraceId::new_random()
+            };
+            spans.push(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: format!("vac_{i}"),
+                output_text: format!("merkle-payload-text-{i:04}-{}", "x".repeat(256)),
+                start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1000,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        // Purge one trace so Merkle has dead payload chunks eligible for VACUUM reclaim.
+        db.query(&format!("PURGE TRACE '{}'", dead_tid.to_hex()))
+            .unwrap();
+        db.flush().unwrap();
+
+        // Start a paginated export AFTER the purge so the pin is live across VACUUM.
+        let p0 = db.export_hydrated_spans_page_for("vac-pin", 0, 128).unwrap();
+        assert_eq!(p0.len(), 128);
+        assert_eq!(db.test_export_snapshot_pin_count(), 1);
+
+        let report = db.vacuum().unwrap();
+        assert_eq!(
+            report.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local"),
+            "expected local Merkle repack during vacuum, got: {report:?}"
+        );
+        assert_eq!(
+            db.test_export_snapshot_pin_count(),
+            0,
+            "VACUUM Merkle repack must clear active export pins under the write lock"
+        );
+
+        let err = db
+            .export_hydrated_spans_page_for("vac-pin", 128, 128)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "post-VACUUM paginated export must return Conflict (not NotFound), got {err:?}"
         );
 
         drop(db);
