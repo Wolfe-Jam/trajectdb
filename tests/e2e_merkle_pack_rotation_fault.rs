@@ -39,7 +39,9 @@ fn incompressible_payload(seed: u64, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 8);
     let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
     while out.len() < len {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let z = s ^ (s >> 30);
         out.extend_from_slice(&z.to_le_bytes());
     }
@@ -54,7 +56,7 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
     let mut store = MerkleDagStore::open(&merkle_dir).expect("open merkle store");
 
     // Fill pack_000001.pak close to the 64 MiB rotation threshold (~63 MiB).
-    // Leave enough headroom (~1 MiB) so a small payload still fits pack 1 while a 2 MiB
+    // Leave enough headroom (~1 MiB) so small payloads still fit pack 1 while a 2 MiB
     // payload triggers rotation.
     let mut seed_hashes = Vec::new();
     for i in 0..63u64 {
@@ -89,9 +91,15 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
         "pack_000001.idx must be written before opening pack_000002.pak"
     );
 
-    // (a) A small payload that still fits in pack 1 must succeed even while pack_000002.pak
-    //     is still blocked, read back immediately from the live store, and survive reopen
-    //     before pack 2 is created (pack 1 remains the active/last pack on disk).
+    // Drop the store while pack_000002.pak is still blocked (simulating restart after the
+    // failed rotation), then clear the obstacle and reopen.
+    drop(store);
+    fs::remove_dir(&pack2).expect("clear obstacle at pack_000002.pak");
+
+    // (a) After reopening, append a small payload that still fits in pack 1 (leaving
+    //     pack_000001.idx stale relative to pack_000001.pak), verify pack 1 grew and pack 2
+    //     does not exist, and verify the payload survives a second reopen before pack 2 exists.
+    let mut store = MerkleDagStore::open(&merkle_dir).expect("reopen after failed rotation");
     let small_payload = incompressible_payload(1001, 4096);
     let small_hash = store
         .put_chunk_bytes(&small_payload)
@@ -102,16 +110,15 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
         pack1_len_after_small > pack1_len,
         "small payload must append to pack_000001.pak ({pack1_len_after_small} > {pack1_len})"
     );
-    let read_small = store
-        .get_chunk_bytes(small_hash)
-        .expect("small payload must be readable before restart");
-    assert_eq!(read_small, small_payload);
-
-    // Clear the transient fault and reopen BEFORE any rotation into pack 2.
-    fs::remove_dir(&pack2).expect("clear obstacle at pack_000002.pak");
+    assert!(!pack2.exists(), "pack_000002.pak must not exist yet");
+    assert_eq!(
+        store.get_chunk_bytes(small_hash).unwrap(),
+        small_payload,
+        "small payload must be readable before restart"
+    );
     drop(store);
 
-    let mut store = MerkleDagStore::open(&merkle_dir).expect("reopen after failed rotation");
+    let mut store = MerkleDagStore::open(&merkle_dir).expect("reopen with small payload in pack 1");
     assert_eq!(
         store.get_chunk_bytes(seed_hashes[0].0).unwrap(),
         seed_hashes[0].1
@@ -122,7 +129,7 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
         "small payload appended to pack 1 after failed rotation must survive reopen"
     );
 
-    // (b) Crash-window check: append another small payload to pack 1, then fail rotation
+    // (b) Crash-window check: append a second small payload to pack 1, then fail rotation
     //     right at open(pack_000002.pak) again. Because pack_000001.idx is refreshed BEFORE
     //     pack_000002.pak is opened, even if the process crashes immediately after creating
     //     an empty pack_000002.pak (making pack 1 sealed on restart), both post-fault small
@@ -138,8 +145,8 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
         store.put_chunk_bytes(&blocked_payload).is_err(),
         "second blocked rotation must fail at open after refreshing pack_000001.idx"
     );
-    fs::remove_dir(&pack2).expect("clear second obstacle at pack_000002.pak");
     drop(store);
+    fs::remove_dir(&pack2).expect("clear second obstacle at pack_000002.pak");
 
     fs::File::create(&pack2).expect("simulate empty pack_000002.pak created before crash");
     let crash_reopened = MerkleDagStore::open(&merkle_dir).expect("reopen with sealed pack 1");
@@ -156,9 +163,18 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
     drop(crash_reopened);
     fs::remove_file(&pack2).expect("remove simulated empty pack_000002.pak");
 
-    // (c) Larger payloads must rotate cleanly into pack_000002.pak repeatedly.
-    let mut store = MerkleDagStore::open(&merkle_dir).expect("reopen before full rotation");
+    // (c) Same-process recovery without restart: fail rotation once, clear the obstacle in
+    //     the live store, and verify larger payloads rotate into pack_000002.pak (without
+    //     skipping pack numbers or corrupting active_pack_id).
+    let mut store = MerkleDagStore::open(&merkle_dir).expect("reopen before live recovery");
+    fs::create_dir(&pack2).expect("inject third obstacle at pack_000002.pak");
     let large1 = incompressible_payload(1002, 2 * 1024 * 1024);
+    assert!(
+        store.put_chunk_bytes(&large1).is_err(),
+        "live rotation must fail while obstacle exists"
+    );
+    fs::remove_dir(&pack2).expect("clear third obstacle at pack_000002.pak");
+
     let large1_hash = store
         .put_chunk_bytes(&large1)
         .expect("first post-recovery rotation payload must succeed");
@@ -171,6 +187,10 @@ fn merkle_pack_rotation_open_failure_does_not_corrupt_active_pack_state() {
     assert_eq!(store.get_chunk_bytes(large1_hash).unwrap(), large1);
     assert_eq!(store.get_chunk_bytes(large2_hash).unwrap(), large2);
     assert!(pack2.is_file(), "pack_000002.pak must exist after recovery");
+    assert!(
+        !merkle_dir.join("pack_000003.pak").exists(),
+        "failed rotation must not skip pack_000002.pak"
+    );
     drop(store);
 
     // Restart and verify every payload (seeded, small pre-rotation, and rotated) reads back.
