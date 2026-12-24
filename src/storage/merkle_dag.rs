@@ -67,10 +67,51 @@ const MAX_COMPACTED_TURN_HASHES: usize = 131_072;
 const MAX_COMPACTION_METADATA_ENTRIES: usize = 256;
 const MAX_COMPACTION_STRING_LEN: usize = 65_536;
 const MAX_COMPACTION_ID_LEN: usize = 512;
-const MAX_COMPACTION_INDEX_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_COMPACTION_INDEX_MIN_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_COMPACTION_INDEX_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Size the default compaction edge index memory budget from host / cgroup RAM (`RAM / 32`,
+/// clamped to `[256 MiB, 2 GiB]`, falling back to `256 MiB` if system memory cannot be read).
+pub fn default_compaction_index_max_bytes() -> usize {
+    let host_mem: Option<u64> = fs::read_to_string("/proc/meminfo").ok().and_then(|txt| {
+        txt.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            kb.checked_mul(1024)
+        })
+    });
+    let cgroup_mem: Option<u64> = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        });
+    let effective_mem = match (host_mem, cgroup_mem) {
+        (Some(h), Some(c)) if c > 0 && c < h => Some(c),
+        (Some(h), _) => Some(h),
+        (None, Some(c)) if c > 0 && c < (1u64 << 50) => Some(c),
+        _ => None,
+    };
+    let Some(mem) = effective_mem else {
+        return DEFAULT_COMPACTION_INDEX_MIN_BYTES;
+    };
+    let share = (mem / 32).min(usize::MAX as u64) as usize;
+    share.clamp(
+        DEFAULT_COMPACTION_INDEX_MIN_BYTES,
+        DEFAULT_COMPACTION_INDEX_MAX_BYTES,
+    )
+}
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum RAM allowed for in-memory pending remote Merkle upload copies (`64 MiB`).
+/// Above this ceiling, RAM copies are dropped because the exact bytes are already durable on
+/// local disk and will be streamed in bounded windows from the persisted watermark.
+pub const MAX_PENDING_REMOTE_RAM_BYTES: usize = 64 * 1024 * 1024;
+const REMOTE_PUBLISHED_WATERMARK_FILE: &str = "remote_published_watermark.meta";
+const REMOTE_DAG_WINDOW_BYTES: u64 = ((MAX_REMOTE_TPAK_BYTES as u64) / 109) * 109;
 const REMOTE_TPAK_MAGIC: &[u8; 4] = b"TPAK";
 const REMOTE_TPAK_VERSION: u32 = 1;
 const REMOTE_TIDX_MAGIC: &[u8; 4] = b"MTIX";
@@ -2011,14 +2052,19 @@ impl CompactionEdge {
 
     /// Deserialize a `CompactionEdge` from `JsonValue` (computing `edge_id` when omitted).
     pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let id_cap = if crate::cluster::apply_level::legacy_compaction_id_cap_active() {
+            MAX_COMPACTION_STRING_LEN
+        } else {
+            MAX_COMPACTION_ID_LEN
+        };
         let trace_id = v
             .get("trace_id")
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge trace_id".into()))?
             .to_string();
-        if trace_id.len() > MAX_COMPACTION_ID_LEN {
+        if trace_id.len() > id_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "CompactionEdge trace_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                "CompactionEdge trace_id length {} exceeds cap {id_cap}",
                 trace_id.len()
             )));
         }
@@ -2027,9 +2073,9 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::InvalidArgument("missing compaction edge tenant_id".into()))?
             .to_string();
-        if tenant_id.len() > MAX_COMPACTION_ID_LEN {
+        if tenant_id.len() > id_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "CompactionEdge tenant_id length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                "CompactionEdge tenant_id length {} exceeds cap {id_cap}",
                 tenant_id.len()
             )));
         }
@@ -2087,9 +2133,9 @@ impl CompactionEdge {
             .and_then(|x| x.as_str())
             .unwrap_or("sliding_summary")
             .to_string();
-        if strategy.len() > MAX_COMPACTION_ID_LEN {
+        if strategy.len() > id_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "CompactionEdge strategy length {} exceeds cap {MAX_COMPACTION_ID_LEN}",
+                "CompactionEdge strategy length {} exceeds cap {id_cap}",
                 strategy.len()
             )));
         }
@@ -2347,10 +2393,13 @@ struct CompactionEdgeIndex {
     summary_depth: HashMap<Arc<str>, HashMap<[u8; 32], usize>>,
     approx_mem_bytes: usize,
     max_mem_bytes: usize,
+    per_tenant_max_mem_bytes: usize,
+    tenant_mem_bytes: HashMap<Arc<str>, usize>,
 }
 
 impl Default for CompactionEdgeIndex {
     fn default() -> Self {
+        let total = default_compaction_index_max_bytes();
         Self {
             edges_by_id: HashMap::new(),
             by_trace: HashMap::new(),
@@ -2361,17 +2410,32 @@ impl Default for CompactionEdgeIndex {
             by_trace_referenced: HashMap::new(),
             summary_depth: HashMap::new(),
             approx_mem_bytes: 0,
-            max_mem_bytes: MAX_COMPACTION_INDEX_BYTES,
+            max_mem_bytes: total,
+            per_tenant_max_mem_bytes: (total / 4).max(1),
+            tenant_mem_bytes: HashMap::new(),
         }
     }
 }
 
 impl CompactionEdgeIndex {
+    #[inline]
+    fn effective_per_tenant_cap(&self) -> usize {
+        self.per_tenant_max_mem_bytes.min(self.max_mem_bytes).max(1)
+    }
+
     fn intern_trace_id(&self, trace_id: &str) -> Arc<str> {
         if let Some((existing, _)) = self.trace_owner_tenant.get_key_value(trace_id) {
             Arc::clone(existing)
         } else {
             Arc::<str>::from(trace_id)
+        }
+    }
+
+    fn intern_tenant_id(&self, tenant_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.tenant_mem_bytes.get_key_value(tenant_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(tenant_id)
         }
     }
 
@@ -2400,29 +2464,91 @@ impl CompactionEdgeIndex {
 
     pub(crate) fn recompute_approx_mem_bytes(&mut self) {
         let mut total = 0usize;
+        let mut by_tenant: HashMap<Arc<str>, usize> = HashMap::new();
         for (trace, owner) in &self.trace_owner_tenant {
-            total = total
-                .saturating_add(trace.len())
+            let sz = trace
+                .len()
                 .saturating_add(owner.len())
                 .saturating_add(512);
+            total = total.saturating_add(sz);
+            let entry = by_tenant.entry(Arc::clone(owner)).or_insert(0);
+            *entry = entry.saturating_add(sz);
         }
         for edge in self.edges_by_id.values() {
-            total = total.saturating_add(Self::estimate_edge_mem_bytes(edge, false));
+            let sz = Self::estimate_edge_mem_bytes(edge, false);
+            total = total.saturating_add(sz);
+            if let Some(owner) = self.trace_owner_tenant.get(edge.trace_id.as_str()) {
+                let entry = by_tenant.entry(Arc::clone(owner)).or_insert(0);
+                *entry = entry.saturating_add(sz);
+            } else {
+                let entry = by_tenant
+                    .entry(Arc::<str>::from(edge.tenant_id.as_str()))
+                    .or_insert(0);
+                *entry = entry.saturating_add(sz);
+            }
         }
         self.approx_mem_bytes = total;
+        self.tenant_mem_bytes = by_tenant;
+    }
+
+    fn check_mem_budget(&self, tenant_id: &str, delta_mem: usize) -> Result<()> {
+        if delta_mem == 0 {
+            return Ok(());
+        }
+        let tenant_used = self.tenant_mem_bytes.get(tenant_id).copied().unwrap_or(0);
+        let tenant_cap = self.effective_per_tenant_cap();
+        if tenant_used.saturating_add(delta_mem) > tenant_cap {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}' ({tenant_used} + {delta_mem} > {tenant_cap} bytes)"
+            )));
+        }
+        if self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes {
+            return Err(DbError::PayloadTooLarge(format!(
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn pre_check_edge_and_head(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        if edge.trace_id.len() > MAX_COMPACTION_ID_LEN
+            || edge.tenant_id.len() > MAX_COMPACTION_ID_LEN
+            || edge.strategy.len() > MAX_COMPACTION_ID_LEN
+        {
+            return Err(DbError::PayloadTooLarge(format!(
+                "CompactionEdge identifier field exceeds cap ({MAX_COMPACTION_ID_LEN} bytes)"
+            )));
+        }
+        let mut canon = edge.clone();
+        canon.edge_id = canon.compute_canonical_id();
+        if self.edges_by_id.contains_key(&canon.edge_id) {
+            return Ok(());
+        }
+        let is_new_trace = !self.trace_owner_tenant.contains_key(edge.trace_id.as_str());
+        let delta_mem = Self::estimate_edge_mem_bytes(edge, is_new_trace);
+        let _ = trace_head;
+        self.check_mem_budget(&edge.tenant_id, delta_mem)
     }
 
     fn validate_and_insert_edge(
         &mut self,
         edge: CompactionEdge,
     ) -> Result<(CompactionEdge, bool)> {
-        self.validate_and_insert_edge_with_limits(edge, true)
+        let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
+        let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        self.validate_and_insert_edge_with_limits(edge, enforce_id_cap_512, enforce_mem_budget)
     }
 
     fn validate_and_insert_edge_with_limits(
         &mut self,
         mut edge: CompactionEdge,
-        enforce_new_write_caps: bool,
+        enforce_id_cap_512: bool,
+        enforce_mem_budget: bool,
     ) -> Result<(CompactionEdge, bool)> {
         if edge.tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2434,7 +2560,7 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a CompactionEdge".into(),
             ));
         }
-        let id_cap = if enforce_new_write_caps {
+        let id_cap = if enforce_id_cap_512 {
             MAX_COMPACTION_ID_LEN
         } else {
             MAX_COMPACTION_STRING_LEN
@@ -2513,13 +2639,8 @@ impl CompactionEdgeIndex {
         }
 
         let delta_mem = Self::estimate_edge_mem_bytes(&edge, is_new_trace);
-        if enforce_new_write_caps
-            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
-        {
-            return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
-                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
-            )));
+        if enforce_mem_budget {
+            self.check_mem_budget(&edge.tenant_id, delta_mem)?;
         }
 
         // Self-referential cycle & duplicate-turn checks.
@@ -2793,13 +2914,24 @@ impl CompactionEdgeIndex {
                 .then_with(|| ea.timestamp_ns.cmp(&eb.timestamp_ns))
                 .then_with(|| ea.edge_id.cmp(&eb.edge_id))
         });
+        let tenant_key = self.intern_tenant_id(&edge.tenant_id);
         self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+        let t_used = self.tenant_mem_bytes.entry(tenant_key).or_insert(0);
+        *t_used = t_used.saturating_add(delta_mem);
 
         Ok((edge, true))
     }
 
     fn set_trace_head(&mut self, trace_id: &str, tenant_id: &str, head: [u8; 32]) -> Result<()> {
-        self.set_trace_head_with_limits(trace_id, tenant_id, head, true)
+        let enforce_id_cap_512 = !crate::cluster::apply_level::legacy_compaction_id_cap_active();
+        let enforce_mem_budget = !crate::cluster::apply_level::is_in_replicated_apply_scope();
+        self.set_trace_head_with_limits(
+            trace_id,
+            tenant_id,
+            head,
+            enforce_id_cap_512,
+            enforce_mem_budget,
+        )
     }
 
     fn set_trace_head_with_limits(
@@ -2807,7 +2939,8 @@ impl CompactionEdgeIndex {
         trace_id: &str,
         tenant_id: &str,
         head: [u8; 32],
-        enforce_new_write_caps: bool,
+        enforce_id_cap_512: bool,
+        enforce_mem_budget: bool,
     ) -> Result<()> {
         if tenant_id.trim().is_empty() {
             return Err(DbError::PermissionDenied(
@@ -2819,7 +2952,7 @@ impl CompactionEdgeIndex {
                 "trace_id must not be empty when recording a trace head".into(),
             ));
         }
-        let id_cap = if enforce_new_write_caps {
+        let id_cap = if enforce_id_cap_512 {
             MAX_COMPACTION_ID_LEN
         } else {
             MAX_COMPACTION_STRING_LEN
@@ -2847,20 +2980,20 @@ impl CompactionEdgeIndex {
         } else {
             0
         };
-        if enforce_new_write_caps
-            && self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes
-        {
-            return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
-                self.approx_mem_bytes, delta_mem, self.max_mem_bytes
-            )));
+        if enforce_mem_budget && delta_mem > 0 {
+            self.check_mem_budget(tenant_id, delta_mem)?;
         }
         let trace_key = self.intern_trace_id(trace_id);
+        let tenant_key = self.intern_tenant_id(tenant_id);
         self.trace_owner_tenant
             .entry(Arc::clone(&trace_key))
-            .or_insert_with(|| Arc::<str>::from(tenant_id));
+            .or_insert_with(|| Arc::clone(&tenant_key));
         self.trace_heads.insert(trace_key, head);
-        self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+        if delta_mem > 0 {
+            self.approx_mem_bytes = self.approx_mem_bytes.saturating_add(delta_mem);
+            let t_used = self.tenant_mem_bytes.entry(tenant_key).or_insert(0);
+            *t_used = t_used.saturating_add(delta_mem);
+        }
         Ok(())
     }
 
@@ -3044,7 +3177,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log frame AAD edge_id mismatch".into(),
                     ));
                 }
-                let _ = index.validate_and_insert_edge_with_limits(edge, false)?;
+                let _ = index.validate_and_insert_edge_with_limits(edge, false, false)?;
             }
             COMPACTION_KIND_TRACE_HEAD => {
                 let (trace_id, tenant_id, head) = decode_trace_head_binary(raw_slice)?;
@@ -3054,7 +3187,7 @@ fn parse_compaction_edges_log_bytes(
                         "compaction_edges.log trace_head frame AAD mismatch".into(),
                     ));
                 }
-                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false)?;
+                index.set_trace_head_with_limits(&trace_id, &tenant_id, head, false, false)?;
             }
             other => {
                 return Err(DbError::Corruption(format!(
@@ -6197,6 +6330,11 @@ pub struct PendingRemoteMerkleBatch {
     solid_blocks: Vec<PendingRemoteSolidBlock>,
     chunks: Vec<(Hash256, Vec<u8>)>,
     dags: Vec<(Hash256, [u8; 109])>,
+    local_dir: PathBuf,
+    local_pack_reads: Vec<(u32, u64, u64)>,
+    local_dag_read: Option<(u64, u64)>,
+    restore_payloads_to_ram_on_error: bool,
+    has_more_local_windows: bool,
     uploaded_packs: Vec<DecodedRemotePack>,
     pub_pack_id: u32,
     pub_pack_offset: u64,
@@ -6275,13 +6413,171 @@ fn discover_max_remote_pack_id(
     Ok((max_id, existing_tidx_keys))
 }
 
+/// Compute the sibling path for the remote published watermark file outside `chunks/` so
+/// `chunks/` stays strictly restricted to known pack/log/marker files (`LocalRepack`, `VACUUM`,
+/// GDPR purge, and rollback compatibility). For `<data_dir>/chunks` this resolves to
+/// `<data_dir>/remote_published_watermark.meta`; for standalone non-`chunks` test directories
+/// such as `<base>/writer` and `<base>/reader` it scopes the sibling filename by directory name
+/// so adjacent stores under the same parent never share a watermark file.
+fn remote_published_watermark_path(dir: &Path) -> PathBuf {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("chunks");
+    let file_name = if dir_name == "chunks" {
+        REMOTE_PUBLISHED_WATERMARK_FILE.to_string()
+    } else {
+        format!(".{dir_name}.{REMOTE_PUBLISHED_WATERMARK_FILE}")
+    };
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+fn write_remote_published_watermark(
+    dir: &Path,
+    prefix: &str,
+    pack_id: u32,
+    pack_offset: u64,
+    dag_offset: u64,
+    last_remote_pack_id: u32,
+) -> Result<()> {
+    let body = format!(
+        "version=1\nprefix={prefix}\npack_id={pack_id}\npack_offset={pack_offset}\ndag_offset={dag_offset}\nlast_remote_pack_id={last_remote_pack_id}\n"
+    );
+    let final_path = remote_published_watermark_path(dir);
+    let final_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(REMOTE_PUBLISHED_WATERMARK_FILE);
+    let tmp_path = final_path.with_file_name(format!("{final_name}.tmp.{}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::storage::kernel_io::sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn read_remote_published_watermark(dir: &Path, expected_prefix: &str) -> Option<(u32, u64, u64, u32)> {
+    let path = remote_published_watermark_path(dir);
+    let text = fs::read_to_string(path).ok()?;
+    let mut version = None;
+    let mut prefix = None;
+    let mut pack_id = None;
+    let mut pack_offset = None;
+    let mut dag_offset = None;
+    let mut last_remote_pack_id = Some(0u32);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("version=") {
+            version = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("prefix=") {
+            prefix = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("pack_id=") {
+            pack_id = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("pack_offset=") {
+            pack_offset = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("dag_offset=") {
+            dag_offset = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("last_remote_pack_id=") {
+            last_remote_pack_id = v.trim().parse::<u32>().ok();
+        }
+    }
+    if version != Some(1) || prefix.as_deref() != Some(expected_prefix) {
+        return None;
+    }
+    Some((pack_id?, pack_offset?, dag_offset?, last_remote_pack_id?))
+}
+
+pub(crate) fn remove_remote_published_watermark(dir: &Path) {
+    let path = remote_published_watermark_path(dir);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = crate::storage::kernel_io::sync_dir(parent);
+        }
+    }
+    // Also remove any legacy in-dir watermark file if present from a prior dev build.
+    let legacy = dir.join(REMOTE_PUBLISHED_WATERMARK_FILE);
+    if legacy != path && legacy.exists() {
+        let _ = fs::remove_file(&legacy);
+        let _ = crate::storage::kernel_io::sync_dir(dir);
+    }
+}
+
 impl PendingRemoteMerkleBatch {
+    /// Whether additional bounded local pack or DAG windows remain unpublished beyond this batch.
+    pub fn has_more_local_windows(&self) -> bool {
+        self.has_more_local_windows
+    }
+
     /// Pack pending solid blocks, standalone chunks & DAG nodes into 64 MiB `.tpak` + compact
     /// `MTIX` v1/v2 `.tidx` packfiles and upload to `ObjectStore` 8-way in parallel completely OFF
-    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!).
+    /// any database lock (retains full 4 MiB solid Zstd compression in GCS/S3!). Any local pack
+    /// or DAG slices planned in `take_pending_remote_batch` are read here off-lock in bounded
+    /// ranges so callers never stall on disk I/O while holding the database write lock.
     pub fn upload(
         mut self,
     ) -> std::result::Result<UploadedRemoteMerkleBatch, Box<(DbError, PendingRemoteMerkleBatch)>> {
+        if self.solid_blocks.is_empty()
+            && self.chunks.is_empty()
+            && self.dags.is_empty()
+            && self.local_pack_reads.is_empty()
+            && self.local_dag_read.is_none()
+        {
+            return Ok(UploadedRemoteMerkleBatch {
+                packs_uploaded: 0,
+                puts_issued: 0,
+                next_pack_id: self.first_pack_id,
+                pack_id_initialized: self.pack_id_initialized,
+                pub_pack_id: self.pub_pack_id,
+                pub_pack_offset: self.pub_pack_offset,
+                pub_dag_offset: self.pub_dag_offset,
+                loaded_packs: Vec::new(),
+            });
+        }
+
+        // Perform bounded local pack & DAG file reads completely off the engine write lock.
+        let planned_pack_reads = std::mem::take(&mut self.local_pack_reads);
+        for &(pid, start_off, end_off) in &planned_pack_reads {
+            if let Err(e) = read_raw_records_from_pack_range(
+                &self.local_dir,
+                pid,
+                start_off,
+                end_off,
+                &mut self.solid_blocks,
+                &mut self.chunks,
+            ) {
+                self.local_pack_reads = planned_pack_reads;
+                return Err(Box::new((e, self)));
+            }
+        }
+        let planned_dag_read = self.local_dag_read.take();
+        if let Some((start_off, end_off)) = planned_dag_read {
+            let dag_path = self.local_dir.join("dag_nodes.log");
+            if dag_path.exists()
+                && let Err(e) =
+                    read_raw_dags_from_log_range(&dag_path, start_off, end_off, &mut self.dags)
+            {
+                self.local_dag_read = Some((start_off, end_off));
+                return Err(Box::new((e, self)));
+            }
+        }
+
         if self.solid_blocks.is_empty() && self.chunks.is_empty() && self.dags.is_empty() {
             return Ok(UploadedRemoteMerkleBatch {
                 packs_uploaded: 0,
@@ -6399,6 +6695,7 @@ impl PendingRemoteMerkleBatch {
         };
 
         let mut packs: Vec<BuiltPack> = Vec::new();
+        let keep_raw = self.restore_payloads_to_ram_on_error;
         let mut cur_pack_id = self.first_pack_id.max(1);
         let mut cur_tpak = start_pack_buf(cur_pack_id);
         let mut cur_chunk_locs: Vec<(Hash256, RemoteChunkLoc)> = Vec::new();
@@ -6457,7 +6754,9 @@ impl PendingRemoteMerkleBatch {
                     ));
                 }
             }
-            cur_raw_solid_blocks.push(sb);
+            if keep_raw {
+                cur_raw_solid_blocks.push(sb);
+            }
         }
 
         for (h, buf) in standalone_chunks {
@@ -6497,7 +6796,9 @@ impl PendingRemoteMerkleBatch {
                     comp_len,
                 },
             ));
-            cur_raw_chunks.push((h, buf));
+            if keep_raw {
+                cur_raw_chunks.push((h, buf));
+            }
         }
 
         for (h, rec) in unique_dags {
@@ -6530,7 +6831,9 @@ impl PendingRemoteMerkleBatch {
                     offset,
                 },
             ));
-            cur_raw_dags.push((h, rec));
+            if keep_raw {
+                cur_raw_dags.push((h, rec));
+            }
         }
 
         if !cur_chunk_locs.is_empty() || !cur_dag_locs.is_empty() {
@@ -6562,18 +6865,26 @@ impl PendingRemoteMerkleBatch {
 
         let put_if_none_match_with_retry = |key: &str, data: &[u8]| -> Result<bool> {
             let mut last_err = None;
-            for attempt in 0..3 {
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                }
                 match self.store.put_if_none_match(key, data) {
                     Ok(true) => return Ok(true),
                     Ok(false) => {
                         // If a prior attempt in this retry loop returned an ambiguous transport
                         // error, the object may have committed before the HTTP 200 was lost.
-                        // Verify byte-for-byte before treating 412 as an external writer conflict.
-                        if attempt > 0
-                            && let Ok(existing) = self.store.get(key)
-                            && existing == data
-                        {
-                            return Ok(true);
+                        // Verify byte-for-byte; a failed read-back is retried rather than
+                        // misclassified as another writer's conflict.
+                        if attempt > 0 {
+                            match self.store.get(key) {
+                                Ok(existing) if existing == data => return Ok(true),
+                                Ok(_) => return Ok(false),
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                            }
                         }
                         return Ok(false);
                     }
@@ -6592,12 +6903,25 @@ impl PendingRemoteMerkleBatch {
                 let tpak_key = remote_pack_key(&self.prefix, pack.pack_id);
                 let tidx_key = remote_pack_tidx_key(&self.prefix, pack.pack_id);
                 puts_issued_total.fetch_add(1, Ordering::Relaxed);
-                let tpak_created = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
-                if tpak_created {
+                let created_tpak = put_if_none_match_with_retry(&tpak_key, &pack.tpak_bytes)?;
+                if created_tpak {
                     puts_issued_total.fetch_add(1, Ordering::Relaxed);
-                    let tidx_created = put_if_none_match_with_retry(&tidx_key, &pack.tidx_bytes)?;
-                    if tidx_created {
-                        return Ok(());
+                    match put_if_none_match_with_retry(&tidx_key, &pack.tidx_bytes) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {
+                            // `Ok(false)` means `tidx_key` already exists in object storage; NEVER
+                            // delete `tpak_key` here because a live `.tidx` may reference it.
+                        }
+                        Err(e) => {
+                            // Clean up our uncommitted `.tpak` ONLY when `tidx_key` is confirmed
+                            // absent (`Ok(false)`). If `exists(&tidx_key)` returns `Ok(true)` or
+                            // `Err(_)` (ambiguous), keep `tpak_key` intact so a committed `.tidx`
+                            // is never orphaned.
+                            if matches!(self.store.exists(&tidx_key), Ok(false)) {
+                                let _ = self.store.delete(&tpak_key);
+                            }
+                            return Err(e);
+                        }
                     }
                 }
                 // Existing object at this pack ID: refresh the remote high-water mark and move
@@ -6775,7 +7099,44 @@ pub struct MerkleDagStore {
     pending_remote_solid_blocks: Vec<PendingRemoteSolidBlock>,
     pending_remote_chunks: Vec<(Hash256, Vec<u8>)>,
     pending_remote_dags: Vec<(Hash256, [u8; 109])>,
+    /// Earliest local `(pack_id, offset)` held in `pending_remote_solid_blocks`/`pending_remote_chunks`.
+    pending_ram_start_pack: Option<(u32, u64)>,
+    /// Earliest local `dag_nodes.log` offset held in `pending_remote_dags`.
+    pending_ram_start_dag: Option<u64>,
+    /// Approximate RAM currently held by pending remote upload copies.
+    pending_remote_ram_bytes: usize,
+    /// Upper bound on `pending_remote_ram_bytes` before spilling to disk-backed windowed publish.
+    max_pending_remote_ram_bytes: usize,
+    /// When `true`, RAM upload copies were dropped above `max_pending_remote_ram_bytes`; pending
+    /// data remains durable on local disk and will publish in bounded windows from the watermark.
+    pending_remote_ram_spilled: bool,
     pub stats: MerkleDagStats,
+}
+
+/// Fixed local Merkle store end-position captured at the start of a flush so bounded
+/// remote-upload windowing terminates once every byte accepted before flush start has been
+/// published, even while concurrent ingest continues appending new local packs or DAG records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemotePublishEndBound {
+    pub pack_id: u32,
+    pub pack_offset: u64,
+    pub dag_offset: u64,
+}
+
+impl MerkleDagStore {
+    /// Snapshot the current local pack and DAG log end positions so a flush's remote upload loop
+    /// can advance strictly up to this fixed bound without chasing concurrent ingest.
+    pub fn snapshot_remote_publish_end_bound(&mut self) -> Result<RemotePublishEndBound> {
+        if !self.pending_dag_buf.is_empty() {
+            self.flush_local_batch(false)?;
+        }
+        let dag_offset = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(RemotePublishEndBound {
+            pack_id: self.active_pack_id,
+            pack_offset: self.active_pack_len,
+            dag_offset,
+        })
+    }
 }
 
 impl MerkleDagStore {
@@ -7040,6 +7401,11 @@ impl MerkleDagStore {
             pending_remote_solid_blocks: Vec::new(),
             pending_remote_chunks: Vec::new(),
             pending_remote_dags: Vec::new(),
+            pending_ram_start_pack: None,
+            pending_ram_start_dag: None,
+            pending_remote_ram_bytes: 0,
+            max_pending_remote_ram_bytes: MAX_PENDING_REMOTE_RAM_BYTES,
+            pending_remote_ram_spilled: false,
             stats,
         })
     }
@@ -7296,6 +7662,52 @@ impl MerkleDagStore {
         }
     }
 
+    /// Configure total and per-tenant memory budgets for the in-memory compaction edge index.
+    pub fn set_compaction_index_budget(
+        &mut self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) {
+        if let Ok(mut idx) = self.compaction_edges.write() {
+            idx.max_mem_bytes = max_bytes.max(1024);
+            idx.per_tenant_max_mem_bytes = per_tenant_max_bytes
+                .unwrap_or_else(|| (idx.max_mem_bytes / 4).max(1024))
+                .min(idx.max_mem_bytes)
+                .max(1024);
+        }
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, effective_per_tenant_cap)` for metrics & status.
+    pub fn compaction_index_mem_stats(&self) -> (usize, usize, usize) {
+        self.compaction_edges
+            .read()
+            .map(|idx| {
+                (
+                    idx.approx_mem_bytes,
+                    idx.max_mem_bytes,
+                    idx.effective_per_tenant_cap(),
+                )
+            })
+            .unwrap_or((
+                0,
+                default_compaction_index_max_bytes(),
+                default_compaction_index_max_bytes() / 4,
+            ))
+    }
+
+    /// Read-only leader pre-proposal validation of compaction identifier caps and memory budgets.
+    pub fn pre_check_compaction_record(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let idx = self
+            .compaction_edges
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        idx.pre_check_edge_and_head(edge, trace_head)
+    }
+
     /// Persist a first-class [`CompactionEdge`] (`EDGE_COMPACTION_SUMMARY`) into the
     /// crash-safe, CRC32C-framed (and KMS AEAD-encrypted when a master key is active)
     /// `compaction_edges.log` and update the thread-safe in-memory compaction index.
@@ -7518,16 +7930,36 @@ impl MerkleDagStore {
         // Discover highest existing remote pack ID so restarts never overwrite sealed remote packs,
         // and capture existing `.tidx` keys to overlap background pre-warming with pod boot!
         let mut existing_tidx_keys: Vec<(u32, String)> = Vec::new();
+        let mut discovered_max_id: Option<u32> = None;
         match discover_max_remote_pack_id(store.as_ref(), &eff_prefix) {
             Ok((max_id, tidx_keys)) => {
                 self.next_remote_pack_id = self.next_remote_pack_id.max(max_id.saturating_add(1));
                 self.remote_pack_id_initialized = true;
                 existing_tidx_keys = tidx_keys;
+                discovered_max_id = Some(max_id);
             }
             Err(e) => {
                 eprintln!(
                     "[trajectdb] remote merkle pack list failed during attach (uploads deferred until list succeeds): {e}"
                 );
+            }
+        }
+        // Restore persisted remote published watermark for this prefix when valid against local
+        // pack/DAG file bounds (and when the remote prefix was not confirmed empty after prior
+        // uploads), so quiet restarts avoid re-scanning and re-uploading already-published packs.
+        if let Some((wm_pack_id, wm_pack_off, wm_dag_off, wm_last_remote_id)) =
+            read_remote_published_watermark(&self.dir, &eff_prefix)
+        {
+            let remote_confirmed_empty =
+                discovered_max_id == Some(0) && wm_last_remote_id > 0;
+            let pack_bounds_ok = wm_pack_id < self.active_pack_id
+                || (wm_pack_id == self.active_pack_id && wm_pack_off <= self.active_pack_len);
+            let actual_dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+            let dag_bounds_ok = wm_dag_off <= actual_dag_len;
+            if !remote_confirmed_empty && pack_bounds_ok && dag_bounds_ok {
+                self.remote_published_pack_id = wm_pack_id;
+                self.remote_published_pack_offset = wm_pack_off;
+                self.remote_published_dag_offset = wm_dag_off;
             }
         }
         self.remote_store = Some((store, eff_prefix));
@@ -7885,6 +8317,14 @@ impl MerkleDagStore {
         self.refresh_index_stats(ram_chunks, ram_nodes);
         self.pending_remote_solid_blocks.clear();
         self.pending_remote_chunks.clear();
+        self.pending_remote_dags.clear();
+        self.pending_ram_start_pack = None;
+        self.pending_ram_start_dag = None;
+        self.pending_remote_ram_bytes = 0;
+        self.pending_remote_ram_spilled = false;
+        self.remote_published_pack_id = 0;
+        self.remote_published_pack_offset = 0;
+        remove_remote_published_watermark(&self.dir);
         self.key_ring = Some(ring);
         self.require_encryption = true;
 
@@ -8623,60 +9063,283 @@ impl MerkleDagStore {
         self.flush_local_batch(true)
     }
 
-    /// Collect all unpublished remote solid blocks, chunks & DAG nodes into a
+    /// Approximate RAM currently held by pending remote Merkle upload buffers.
+    pub fn pending_remote_ram_bytes(&self) -> usize {
+        self.pending_remote_ram_bytes
+    }
+
+    /// Remove any persisted remote published watermark file so the next open or attach
+    /// republishes from local disk in bounded windows (e.g. after tape chunk restore).
+    pub fn reset_persisted_remote_watermark(dir: &Path) {
+        remove_remote_published_watermark(dir);
+    }
+
+    fn spill_pending_remote_ram_to_disk(&mut self) {
+        self.pending_remote_solid_blocks.clear();
+        self.pending_remote_solid_blocks.shrink_to(0);
+        self.pending_remote_chunks.clear();
+        self.pending_remote_chunks.shrink_to(0);
+        self.pending_remote_dags.clear();
+        self.pending_remote_dags.shrink_to(0);
+        self.pending_ram_start_pack = None;
+        self.pending_ram_start_dag = None;
+        self.pending_remote_ram_bytes = 0;
+        self.pending_remote_ram_spilled = true;
+    }
+
+    fn buffer_pending_remote_solid(
+        &mut self,
+        pack_id: u32,
+        record_offset: u64,
+        block: PendingRemoteSolidBlock,
+    ) {
+        if self.remote_store.is_none() || self.pending_remote_ram_spilled {
+            return;
+        }
+        let add = block.record_bytes.len().saturating_add(64);
+        if self.pending_remote_ram_bytes.saturating_add(add) > self.max_pending_remote_ram_bytes {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        if self.pending_ram_start_pack.is_none() {
+            self.pending_ram_start_pack = Some((pack_id, record_offset));
+        }
+        self.pending_remote_ram_bytes = self.pending_remote_ram_bytes.saturating_add(add);
+        self.pending_remote_solid_blocks.push(block);
+    }
+
+    fn buffer_pending_remote_chunk(
+        &mut self,
+        pack_id: u32,
+        record_offset: u64,
+        hash: Hash256,
+        buf: Vec<u8>,
+    ) {
+        if self.remote_store.is_none() || self.pending_remote_ram_spilled {
+            return;
+        }
+        let add = buf.len().saturating_add(64);
+        if self.pending_remote_ram_bytes.saturating_add(add) > self.max_pending_remote_ram_bytes {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        if self.pending_ram_start_pack.is_none() {
+            self.pending_ram_start_pack = Some((pack_id, record_offset));
+        }
+        self.pending_remote_ram_bytes = self.pending_remote_ram_bytes.saturating_add(add);
+        self.pending_remote_chunks.push((hash, buf));
+    }
+
+    fn buffer_pending_remote_dag(
+        &mut self,
+        dag_record_offset: u64,
+        node_hash: Hash256,
+        rec: [u8; 109],
+    ) {
+        if self.remote_store.is_none() || self.pending_remote_ram_spilled {
+            return;
+        }
+        let add = 160usize;
+        if self.pending_remote_ram_bytes.saturating_add(add) > self.max_pending_remote_ram_bytes {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        if self.pending_ram_start_dag.is_none() {
+            self.pending_ram_start_dag = Some(dag_record_offset);
+        }
+        self.pending_remote_ram_bytes = self.pending_remote_ram_bytes.saturating_add(add);
+        self.pending_remote_dags.push((node_hash, rec));
+    }
+
+    /// Collect unpublished remote solid blocks, chunks & DAG nodes into a bounded
     /// `PendingRemoteMerkleBatch` under a brief lock so the caller can release the DB lock BEFORE
-    /// uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
+    /// reading local packs from disk and uploading `.tpak` + `.tidx` packfiles to `ObjectStore`!
     pub fn take_pending_remote_batch(&mut self) -> Result<Option<PendingRemoteMerkleBatch>> {
+        self.take_pending_remote_batch_bounded(None)
+    }
+
+    /// Same as [`Self::take_pending_remote_batch`], bounded at an optional `end_bound` captured
+    /// when a flush started so continuous concurrent ingest cannot make one flush loop forever.
+    pub fn take_pending_remote_batch_bounded(
+        &mut self,
+        end_bound: Option<RemotePublishEndBound>,
+    ) -> Result<Option<PendingRemoteMerkleBatch>> {
         let Some((store, prefix)) = self.remote_store.clone() else {
             return Ok(None);
         };
+        if !self.pending_dag_buf.is_empty() {
+            self.flush_local_batch(false)?;
+        }
         let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut solid_blocks = std::mem::take(&mut self.pending_remote_solid_blocks);
-        let mut chunks = std::mem::take(&mut self.pending_remote_chunks);
-        let mut dags = std::mem::take(&mut self.pending_remote_dags);
+        let tip_pack_pos = (self.active_pack_id, self.active_pack_len);
+        let target_pack_pos = end_bound.map_or(tip_pack_pos, |b| {
+            (b.pack_id, b.pack_offset).min(tip_pack_pos)
+        });
+        let target_dag_len = end_bound.map_or(dag_len, |b| b.dag_offset.min(dag_len));
 
-        // Also support the case where local chunks/DAGs were written BEFORE `attach_remote_store`
-        // was called: scan only local bytes beyond the last published watermark (ZERO decompression!).
-        if solid_blocks.is_empty()
-            && chunks.is_empty()
-            && (self.active_pack_id > self.remote_published_pack_id
-                || (self.active_pack_id == self.remote_published_pack_id
-                    && self.active_pack_len > self.remote_published_pack_offset))
+        // If concurrent ingest has already appended past `end_bound`, preserve the newer
+        // post-bound RAM buffers for the next flush and plan strictly up to `end_bound` from disk.
+        let preserve_post_bound_ram_pack = tip_pack_pos > target_pack_pos;
+        let preserve_post_bound_ram_dag = dag_len > target_dag_len;
+
+        let (ram_start_pack, mut solid_blocks, mut chunks) = if preserve_post_bound_ram_pack {
+            (None, Vec::new(), Vec::new())
+        } else {
+            let start = self.pending_ram_start_pack.take();
+            let sb = std::mem::take(&mut self.pending_remote_solid_blocks);
+            let ch = std::mem::take(&mut self.pending_remote_chunks);
+            (start, sb, ch)
+        };
+        let (ram_start_dag, mut dags) = if preserve_post_bound_ram_dag {
+            (None, Vec::new())
+        } else {
+            let start = self.pending_ram_start_dag.take();
+            let dg = std::mem::take(&mut self.pending_remote_dags);
+            (start, dg)
+        };
+        if !preserve_post_bound_ram_pack && !preserve_post_bound_ram_dag {
+            self.pending_remote_ram_bytes = 0;
+        }
+
+        let wm_pack_pos = if self.remote_published_pack_id == 0 {
+            (1u32, 0u64)
+        } else {
+            (
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+            )
+        };
+
+        // Close any disk gap between the persisted watermark and the earliest RAM-buffered record
+        // (for example, a blob accepted before a crash or tape restore followed by a new span
+        // before the first flush) or after spilling above the RAM cap: drop RAM copies and plan
+        // bounded disk reads from the watermark so no accepted byte is ever skipped past the
+        // watermark.
+        let need_disk_pack_window = if target_pack_pos <= wm_pack_pos {
+            false
+        } else if preserve_post_bound_ram_pack
+            || self.pending_remote_ram_spilled
+            || (solid_blocks.is_empty() && chunks.is_empty())
         {
-            let mut pack_ids = list_pack_ids(&self.dir)?;
+            true
+        } else {
+            ram_start_pack.is_none_or(|start| start > wm_pack_pos)
+        };
+        let need_disk_dag_window = if target_dag_len <= self.remote_published_dag_offset {
+            false
+        } else if preserve_post_bound_ram_dag
+            || self.pending_remote_ram_spilled
+            || dags.is_empty()
+        {
+            true
+        } else {
+            ram_start_dag.is_none_or(|start| start > self.remote_published_dag_offset)
+        };
+
+        let mut local_pack_reads: Vec<(u32, u64, u64)> = Vec::new();
+        let mut local_dag_read: Option<(u64, u64)> = None;
+        let (mut pub_pack_id, mut pub_pack_offset) = if target_pack_pos <= wm_pack_pos {
+            wm_pack_pos
+        } else {
+            target_pack_pos
+        };
+        let mut pub_dag_offset = target_dag_len.max(self.remote_published_dag_offset);
+        let mut more_pack_windows = false;
+        let mut more_dag_windows = false;
+
+        if need_disk_pack_window {
+            solid_blocks.clear();
+            chunks.clear();
+            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
+                .into_iter()
+                .filter(|&pid| pid >= wm_pack_pos.0 && pid <= target_pack_pos.0)
+                .collect();
             pack_ids.sort_unstable();
-            for pid in pack_ids {
-                if pid < self.remote_published_pack_id {
-                    continue;
-                }
-                let start_off = if pid == self.remote_published_pack_id {
-                    self.remote_published_pack_offset
+            let mut window_len = 0usize;
+            let mut planned_bytes = 0u64;
+            for &pid in pack_ids.iter().take(REMOTE_PUBLISH_PACK_WINDOW) {
+                let start_off = if pid == wm_pack_pos.0 {
+                    wm_pack_pos.1
                 } else {
                     0
                 };
-                read_raw_records_from_pack(
-                    &self.dir,
-                    pid,
-                    start_off,
-                    &mut solid_blocks,
-                    &mut chunks,
-                )?;
+                let end_off = if pid == target_pack_pos.0 {
+                    target_pack_pos.1
+                } else if pid == self.active_pack_id {
+                    self.active_pack_len
+                } else {
+                    let p = pack_path(&self.dir, pid);
+                    fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                };
+                let delta = end_off.saturating_sub(start_off);
+                if window_len > 0
+                    && planned_bytes.saturating_add(delta) > MAX_REMOTE_TPAK_BYTES as u64
+                {
+                    break;
+                }
+                if end_off > start_off {
+                    local_pack_reads.push((pid, start_off, end_off));
+                    planned_bytes = planned_bytes.saturating_add(delta);
+                }
+                window_len += 1;
+            }
+            more_pack_windows = pack_ids.len() > window_len;
+            let window = &pack_ids[..window_len];
+            if let Some(&last_pid) = window.last() {
+                if !more_pack_windows || last_pid >= target_pack_pos.0 {
+                    pub_pack_id = target_pack_pos.0;
+                    pub_pack_offset = target_pack_pos.1;
+                } else {
+                    pub_pack_id = last_pid.saturating_add(1);
+                    pub_pack_offset = 0;
+                }
             }
         }
-        if dags.is_empty() && dag_len > self.remote_published_dag_offset {
+        if need_disk_dag_window {
+            dags.clear();
             let dag_path = self.dir.join("dag_nodes.log");
             if dag_path.exists() {
-                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
+                let max_end = self
+                    .remote_published_dag_offset
+                    .saturating_add(REMOTE_DAG_WINDOW_BYTES);
+                let end_off = target_dag_len.min(max_end);
+                more_dag_windows = target_dag_len > end_off;
+                if end_off > self.remote_published_dag_offset {
+                    local_dag_read = Some((self.remote_published_dag_offset, end_off));
+                    pub_dag_offset = end_off;
+                }
             }
         }
 
-        if solid_blocks.is_empty() && chunks.is_empty() && dags.is_empty() {
+        if solid_blocks.is_empty()
+            && chunks.is_empty()
+            && dags.is_empty()
+            && local_pack_reads.is_empty()
+            && local_dag_read.is_none()
+        {
             return Ok(None);
         }
 
-        let est_packs = estimate_remote_pack_count(&solid_blocks, &chunks, dags.len());
+        let local_pack_bytes: usize = local_pack_reads
+            .iter()
+            .map(|(_, s, e)| e.saturating_sub(*s) as usize)
+            .sum();
+        let local_dag_bytes: usize = local_dag_read
+            .map_or(0, |(s, e)| e.saturating_sub(s) as usize);
+        let total_bytes: usize = solid_blocks
+            .iter()
+            .map(|b| b.record_bytes.len())
+            .sum::<usize>()
+            .saturating_add(chunks.iter().map(|(_, b)| b.len()).sum::<usize>())
+            .saturating_add(dags.len().saturating_mul(109))
+            .saturating_add(local_pack_bytes)
+            .saturating_add(local_dag_bytes);
+        let est_packs = estimate_remote_pack_count(&solid_blocks, &chunks, dags.len())
+            .max((total_bytes / MAX_REMOTE_TPAK_BYTES).saturating_add(1) as u32);
         let first_pack_id = self.next_remote_pack_id.max(1);
         self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
+        let restore_payloads_to_ram_on_error =
+            !need_disk_pack_window && !need_disk_dag_window;
 
         Ok(Some(PendingRemoteMerkleBatch {
             store,
@@ -8687,10 +9350,15 @@ impl MerkleDagStore {
             solid_blocks,
             chunks,
             dags,
+            local_dir: self.dir.clone(),
+            local_pack_reads,
+            local_dag_read,
+            restore_payloads_to_ram_on_error,
+            has_more_local_windows: more_pack_windows || more_dag_windows,
             uploaded_packs: Vec::new(),
-            pub_pack_id: self.active_pack_id,
-            pub_pack_offset: self.active_pack_len,
-            pub_dag_offset: dag_len,
+            pub_pack_id,
+            pub_pack_offset,
+            pub_dag_offset,
         }))
     }
 
@@ -8700,25 +9368,56 @@ impl MerkleDagStore {
             self.remote_pack_id_initialized = true;
         }
         self.next_remote_pack_id = self.next_remote_pack_id.max(uploaded.next_pack_id);
+        let mut watermark_changed = false;
         if uploaded.pub_pack_id > self.remote_published_pack_id
             || (uploaded.pub_pack_id == self.remote_published_pack_id
                 && uploaded.pub_pack_offset > self.remote_published_pack_offset)
         {
             self.remote_published_pack_id = uploaded.pub_pack_id;
             self.remote_published_pack_offset = uploaded.pub_pack_offset;
+            watermark_changed = true;
         }
-        self.remote_published_dag_offset = self
-            .remote_published_dag_offset
-            .max(uploaded.pub_dag_offset);
+        if uploaded.pub_dag_offset > self.remote_published_dag_offset {
+            self.remote_published_dag_offset = uploaded.pub_dag_offset;
+            watermark_changed = true;
+        }
+        if self.pending_remote_ram_spilled {
+            let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
+            let packs_caught_up = self.remote_published_pack_id > self.active_pack_id
+                || (self.remote_published_pack_id == self.active_pack_id
+                    && self.remote_published_pack_offset >= self.active_pack_len);
+            if packs_caught_up && self.remote_published_dag_offset >= dag_len {
+                self.pending_remote_ram_spilled = false;
+            }
+        }
         if let Ok(mut dir) = self.remote_packs.write() {
             for (pid, chunk_locs, dag_locs, solid_locs) in uploaded.loaded_packs {
                 dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
+            }
+        }
+        if watermark_changed
+            && let Some((_, ref prefix)) = self.remote_store
+        {
+            let last_remote_id = self.next_remote_pack_id.saturating_sub(1);
+            if let Err(e) = write_remote_published_watermark(
+                &self.dir,
+                prefix,
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+                self.remote_published_dag_offset,
+                last_remote_id,
+            ) {
+                eprintln!(
+                    "[trajectdb] failed to persist remote merkle watermark: {e}"
+                );
             }
         }
     }
 
     /// Restore any un-uploaded solid blocks/chunks/DAGs if an off-lock remote upload failed so the
     /// next flush retries cleanly without reusing pack IDs that were already allocated or uploaded.
+    /// Always records pack-ID initialization, advances `next_remote_pack_id`, and indexes any
+    /// packs that succeeded before returning early on disk-backed or RAM-capped spill paths.
     pub fn restore_failed_remote_batch(&mut self, mut failed: PendingRemoteMerkleBatch) {
         if failed.pack_id_initialized {
             self.remote_pack_id_initialized = true;
@@ -8734,6 +9433,51 @@ impl MerkleDagStore {
                 dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
             }
         }
+        if !failed.restore_payloads_to_ram_on_error || self.pending_remote_ram_spilled {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        let restore_bytes: usize = failed
+            .solid_blocks
+            .iter()
+            .map(|b| b.record_bytes.len().saturating_add(64))
+            .sum::<usize>()
+            .saturating_add(
+                failed
+                    .chunks
+                    .iter()
+                    .map(|(_, b)| b.len().saturating_add(64))
+                    .sum::<usize>(),
+            )
+            .saturating_add(failed.dags.len().saturating_mul(160));
+        if self.pending_remote_ram_bytes.saturating_add(restore_bytes)
+            > self.max_pending_remote_ram_bytes
+        {
+            self.spill_pending_remote_ram_to_disk();
+            return;
+        }
+        let wm_pack_pos = if self.remote_published_pack_id == 0 {
+            (1u32, 0u64)
+        } else {
+            (
+                self.remote_published_pack_id,
+                self.remote_published_pack_offset,
+            )
+        };
+        if (!failed.solid_blocks.is_empty() || !failed.chunks.is_empty())
+            && self
+                .pending_ram_start_pack
+                .is_none_or(|cur| wm_pack_pos < cur)
+        {
+            self.pending_ram_start_pack = Some(wm_pack_pos);
+        }
+        if !failed.dags.is_empty()
+            && self
+                .pending_ram_start_dag
+                .is_none_or(|cur| self.remote_published_dag_offset < cur)
+        {
+            self.pending_ram_start_dag = Some(self.remote_published_dag_offset);
+        }
         failed
             .solid_blocks
             .append(&mut self.pending_remote_solid_blocks);
@@ -8742,6 +9486,9 @@ impl MerkleDagStore {
         self.pending_remote_chunks = failed.chunks;
         failed.dags.append(&mut self.pending_remote_dags);
         self.pending_remote_dags = failed.dags;
+        self.pending_remote_ram_bytes = self
+            .pending_remote_ram_bytes
+            .saturating_add(restore_bytes);
     }
 
     /// Publish all pending chunks & DAG nodes to the attached remote `ObjectStore` as batched 64 MiB
@@ -8749,141 +9496,21 @@ impl MerkleDagStore {
     /// across multi-GiB shards!). Returns the number of remote packfiles uploaded.
     pub fn publish_remote_packs(&mut self) -> Result<usize> {
         self.sync_local_only()?;
-        let Some((store, prefix)) = self.remote_store.clone() else {
+        if self.remote_store.is_none() {
             return Ok(0);
-        };
+        }
 
         let mut total_uploaded = 0usize;
-
-        // Fast path 1: upload any already-buffered live pending records first.
-        if !self.pending_remote_solid_blocks.is_empty()
-            || !self.pending_remote_chunks.is_empty()
-            || !self.pending_remote_dags.is_empty()
-        {
-            if let Some(batch) = self.take_pending_remote_batch()? {
-                match batch.upload() {
-                    Ok(uploaded) => {
-                        total_uploaded += uploaded.packs_uploaded;
-                        self.record_uploaded_remote_batch(uploaded);
-                    }
-                    Err(boxed) => {
-                        let (e, remaining) = *boxed;
-                        self.restore_failed_remote_batch(remaining);
-                        return Err(e);
-                    }
+        while let Some(batch) = self.take_pending_remote_batch()? {
+            match batch.upload() {
+                Ok(uploaded) => {
+                    total_uploaded += uploaded.packs_uploaded;
+                    self.record_uploaded_remote_batch(uploaded);
                 }
-            }
-            return Ok(total_uploaded);
-        }
-
-        // Fast path 2 (bulk-convert --publish-only / post-attach backfill): stream local `.pak`
-        // files in bounded windows (`REMOTE_PUBLISH_PACK_WINDOW` = 8 packs ≈ 512 MiB peak RAM)
-        // with ZERO Zstd decompression/recompression and 8-way parallel GCS/S3 PUTs!
-        if self.active_pack_id > self.remote_published_pack_id
-            || (self.active_pack_id == self.remote_published_pack_id
-                && self.active_pack_len > self.remote_published_pack_offset)
-        {
-            let mut pack_ids: Vec<u32> = list_pack_ids(&self.dir)?
-                .into_iter()
-                .filter(|&pid| pid >= self.remote_published_pack_id)
-                .collect();
-            pack_ids.sort_unstable();
-
-            for window in pack_ids.chunks(REMOTE_PUBLISH_PACK_WINDOW) {
-                let mut solid_blocks = Vec::new();
-                let mut chunks = Vec::new();
-                for &pid in window {
-                    let start_off = if pid == self.remote_published_pack_id {
-                        self.remote_published_pack_offset
-                    } else {
-                        0
-                    };
-                    read_raw_records_from_pack(
-                        &self.dir,
-                        pid,
-                        start_off,
-                        &mut solid_blocks,
-                        &mut chunks,
-                    )?;
-                }
-                let last_pid = *window.last().unwrap();
-                let (next_pub_pid, next_pub_off) = if last_pid >= self.active_pack_id {
-                    (self.active_pack_id, self.active_pack_len)
-                } else {
-                    (last_pid.saturating_add(1), 0)
-                };
-                if solid_blocks.is_empty() && chunks.is_empty() {
-                    self.remote_published_pack_id = next_pub_pid;
-                    self.remote_published_pack_offset = next_pub_off;
-                    continue;
-                }
-                let est_packs = estimate_remote_pack_count(&solid_blocks, &chunks, 0);
-                let first_pack_id = self.next_remote_pack_id.max(1);
-                self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
-                let batch = PendingRemoteMerkleBatch {
-                    store: Arc::clone(&store),
-                    prefix: prefix.clone(),
-                    first_pack_id,
-                    next_pack_id_after_attempt: self.next_remote_pack_id,
-                    pack_id_initialized: self.remote_pack_id_initialized,
-                    solid_blocks,
-                    chunks,
-                    dags: Vec::new(),
-                    uploaded_packs: Vec::new(),
-                    pub_pack_id: next_pub_pid,
-                    pub_pack_offset: next_pub_off,
-                    pub_dag_offset: self.remote_published_dag_offset,
-                };
-                match batch.upload() {
-                    Ok(uploaded) => {
-                        total_uploaded += uploaded.packs_uploaded;
-                        self.record_uploaded_remote_batch(uploaded);
-                    }
-                    Err(boxed) => {
-                        let (e, remaining) = *boxed;
-                        self.restore_failed_remote_batch(remaining);
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        // Finally stream unpublished `dag_nodes.log` records (109 B each).
-        let dag_len = self.dag_log.metadata().map(|m| m.len()).unwrap_or(0);
-        if dag_len > self.remote_published_dag_offset {
-            let dag_path = self.dir.join("dag_nodes.log");
-            if dag_path.exists() {
-                let mut dags = Vec::new();
-                read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
-                if !dags.is_empty() {
-                    let est_packs = estimate_remote_pack_count(&[], &[], dags.len());
-                    let first_pack_id = self.next_remote_pack_id.max(1);
-                    self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
-                    let batch = PendingRemoteMerkleBatch {
-                        store,
-                        prefix,
-                        first_pack_id,
-                        next_pack_id_after_attempt: self.next_remote_pack_id,
-                        pack_id_initialized: self.remote_pack_id_initialized,
-                        solid_blocks: Vec::new(),
-                        chunks: Vec::new(),
-                        dags,
-                        uploaded_packs: Vec::new(),
-                        pub_pack_id: self.remote_published_pack_id,
-                        pub_pack_offset: self.remote_published_pack_offset,
-                        pub_dag_offset: dag_len,
-                    };
-                    match batch.upload() {
-                        Ok(uploaded) => {
-                            total_uploaded += uploaded.packs_uploaded;
-                            self.record_uploaded_remote_batch(uploaded);
-                        }
-                        Err(boxed) => {
-                            let (e, remaining) = *boxed;
-                            self.restore_failed_remote_batch(remaining);
-                            return Err(e);
-                        }
-                    }
+                Err(boxed) => {
+                    let (e, remaining) = *boxed;
+                    self.restore_failed_remote_batch(remaining);
+                    return Err(e);
                 }
             }
         }
@@ -9139,12 +9766,16 @@ impl MerkleDagStore {
                 u32::from_le_bytes(pre.record_bytes[32..36].try_into().unwrap());
             let block_comp_len =
                 u32::from_le_bytes(pre.record_bytes[36..40].try_into().unwrap());
-            self.pending_remote_solid_blocks.push(PendingRemoteSolidBlock {
-                record_bytes: pre.record_bytes.clone(),
-                block_raw_len,
-                block_comp_len,
-                toc_entries: pre.toc_entries.clone(),
-            });
+            self.buffer_pending_remote_solid(
+                self.active_pack_id,
+                block_offset,
+                PendingRemoteSolidBlock {
+                    record_bytes: pre.record_bytes.clone(),
+                    block_raw_len,
+                    block_comp_len,
+                    toc_entries: pre.toc_entries.clone(),
+                },
+            );
         }
         let solid_pack_id = self.active_pack_id | SOLID_PACK_BIT;
         let real_pack_id = self.active_pack_id;
@@ -9227,7 +9858,7 @@ impl MerkleDagStore {
         self.active_pack_len += entry_len;
         self.pack_dirty = true;
         if self.remote_store.is_some() {
-            self.pending_remote_chunks.push((hash, buf));
+            self.buffer_pending_remote_chunk(self.active_pack_id, offset, hash, buf);
         }
 
         let (ram_chunks, ram_nodes) = {
@@ -9271,9 +9902,15 @@ impl MerkleDagStore {
         rec[101..105].copy_from_slice(&node.approx_tokens.to_le_bytes());
         let crc = crc32c(&rec[0..105]);
         rec[105..109].copy_from_slice(&crc.to_le_bytes());
+        let dag_record_offset = self
+            .dag_log
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0)
+            .saturating_add(self.pending_dag_buf.len() as u64);
         self.pending_dag_buf.extend_from_slice(&rec);
         if self.remote_store.is_some() {
-            self.pending_remote_dags.push((node.node_hash, rec));
+            self.buffer_pending_remote_dag(dag_record_offset, node.node_hash, rec);
         }
         self.queue_erased_journal_unmark(&node.node_hash);
         self.stats.total_physical_bytes += 109;
@@ -10517,27 +11154,32 @@ fn refresh_remote_pack_dir_inner(
     })
 }
 
-/// Zero-recompression reader for local `pack_NNNNNN.pak` files: solid Zstd blocks are passed
-/// straight through intact (parsing ONLY their tiny TOC without decompressing!) while standalone
-/// records are passed through byte-for-byte.
-fn read_raw_records_from_pack(
+/// Zero-recompression bounded-range reader for local `pack_NNNNNN.pak` files: reads ONLY
+/// `[start_offset..end_offset]` so concurrent appends past `end_offset` are never read and
+/// memory remains bounded to the planned window.
+fn read_raw_records_from_pack_range(
     dir: &Path,
     pack_id: u32,
     start_offset: u64,
+    end_offset: u64,
     out_solids: &mut Vec<PendingRemoteSolidBlock>,
     out_chunks: &mut Vec<(Hash256, Vec<u8>)>,
 ) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
     let path = pack_path(dir, pack_id);
     if !path.exists() {
         return Ok(());
     }
     let mut f = File::open(&path)?;
     let file_len = f.metadata()?.len();
-    if start_offset >= file_len {
+    let clamped_end = end_offset.min(file_len);
+    if start_offset >= clamped_end {
         return Ok(());
     }
     f.seek(SeekFrom::Start(start_offset))?;
-    read_raw_pack_records(f, out_solids, out_chunks)
+    read_raw_pack_records(f.take(clamped_end - start_offset), out_solids, out_chunks)
 }
 
 fn read_raw_pack_records(
@@ -10611,14 +11253,27 @@ fn read_raw_dags_from_log(
     start_offset: u64,
     out: &mut Vec<(Hash256, [u8; 109])>,
 ) -> Result<()> {
+    read_raw_dags_from_log_range(path, start_offset, u64::MAX, out)
+}
+
+fn read_raw_dags_from_log_range(
+    path: &Path,
+    start_offset: u64,
+    end_offset: u64,
+    out: &mut Vec<(Hash256, [u8; 109])>,
+) -> Result<()> {
+    if end_offset <= start_offset {
+        return Ok(());
+    }
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
-    if start_offset >= file_len {
+    let clamped_end = end_offset.min(file_len);
+    if start_offset >= clamped_end {
         return Ok(());
     }
     f.seek(SeekFrom::Start(start_offset))?;
     let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
+    f.take(clamped_end - start_offset).read_to_end(&mut data)?;
     let mut pos = 0usize;
     while pos + 109 <= data.len() {
         let rec_slice = &data[pos..pos + 109];
@@ -13608,6 +14263,9 @@ mod tests {
 
         let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
         writer.attach_remote_store(Arc::clone(&obj_store), prefix);
+        // Keep all three ~32 MiB blobs in RAM so this test exercises the RAM-buffered multi-pack
+        // partial-upload recovery path without spilling to disk-backed windowing.
+        writer.max_pending_remote_ram_bytes = 256 * 1024 * 1024;
 
         let blob_len = 32 * 1024 * 1024 + 4096;
         let make_blob = |tag: u8| -> Vec<u8> {
@@ -13685,6 +14343,220 @@ mod tests {
         assert_eq!(reader.read_blob(h3).unwrap()[8], 0x33);
 
         drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_partial_failed_disk_window_remote_merkle_upload_does_not_reuse_uploaded_pack_id() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_partial_disk_win_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let _ = fs::remove_dir_all(&base);
+
+        let fault_store = Arc::new(PartialFailPutObjectStore::new());
+        let obj_store: Arc<dyn ObjectStore> = fault_store.clone();
+        let prefix = "partial_disk_win/s0";
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), prefix);
+        // Force spill to disk-backed windowing so `restore_payloads_to_ram_on_error == false`.
+        writer.max_pending_remote_ram_bytes = 8 * 1024;
+
+        // `b1` (`64 MiB - 4 KiB`) fills local pack 1 just under 64 MiB; `b2` (`1 MiB`) rolls into
+        // local pack 2 so window 1 covers ONLY local pack 1 (`has_more_local_windows == true`).
+        // Appending 60 DAG nodes (`6,540 B > 4 KiB`) causes window 1's disk-backed `upload()`
+        // (`local_pack_reads = [pack 1]` + `local_dag_read`) to split across two remote `.tpak`
+        // packs (`pack 1` and `pack 2`).
+        let b1_len = 64 * 1024 * 1024 - 4096;
+        let b2_len = 1024 * 1024;
+        let make_blob = |len: usize, tag: u8| -> Vec<u8> {
+            let mut v = vec![tag; len];
+            v[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            v[len - 1] = tag.wrapping_add(29);
+            v
+        };
+        let b1 = make_blob(b1_len, 0x41);
+        let b2 = make_blob(b2_len, 0x42);
+        let h1 = writer.intern_blob(&b1).unwrap();
+        let h2 = writer.intern_blob(&b2).unwrap();
+        let msgs: Vec<ChatMessage> = (0..60)
+            .map(|i| ChatMessage::new("user", format!("disk-window-dag-msg-{i}")))
+            .collect();
+        let (dag_head_opt, _) = writer.intern_messages(&msgs).unwrap();
+        let dag_head = dag_head_opt.expect("dag head expected");
+        writer.sync_local_only().unwrap();
+        assert!(
+            writer.pending_remote_ram_spilled,
+            "precondition: writer must have spilled pending remote uploads to disk"
+        );
+        assert!(
+            writer.active_pack_id >= 2,
+            "precondition: second blob must roll into local pack 2"
+        );
+
+        *fault_store.fail_put_once_suffix.lock().unwrap() = Some("pack_00000001.tpak".into());
+        fault_store.fail_put_remaining.store(3, Ordering::SeqCst);
+
+        let batch1 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("disk-backed first window expected");
+        assert!(
+            !batch1.restore_payloads_to_ram_on_error && !batch1.local_pack_reads.is_empty(),
+            "precondition: first window must be disk-backed"
+        );
+        assert!(
+            batch1.has_more_local_windows(),
+            "precondition: local pack 2 must remain in a subsequent window"
+        );
+        let wm_before = (
+            writer.remote_published_pack_id,
+            writer.remote_published_pack_offset,
+            writer.remote_published_dag_offset,
+        );
+        match batch1.upload() {
+            Ok(_) => panic!("first disk-backed window must fail on injected pack 1 .tpak error"),
+            Err(boxed) => {
+                let (_err, remaining) = *boxed;
+                writer.restore_failed_remote_batch(remaining);
+            }
+        }
+        assert_eq!(
+            (
+                writer.remote_published_pack_id,
+                writer.remote_published_pack_offset,
+                writer.remote_published_dag_offset,
+            ),
+            wm_before,
+            "failed partial disk-backed upload must not advance published watermark position"
+        );
+
+        let uploaded_in_pass1: HashSet<String> = fault_store
+            .inner
+            .list(&format!("{prefix}/merkle/packs/"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(
+            uploaded_in_pass1.contains(&remote_pack_key(prefix, 2)),
+            "precondition: pack 2 must have uploaded during partial first disk window; got {uploaded_in_pass1:?}"
+        );
+        assert!(
+            writer.remote_pack_id_initialized,
+            "restore_failed_remote_batch must record pack_id_initialized even on disk-backed early return"
+        );
+        assert!(
+            writer.next_remote_pack_id > 2,
+            "restore_failed_remote_batch must advance next_remote_pack_id past pack 2; got {}",
+            writer.next_remote_pack_id
+        );
+        fault_store.put_keys.lock().unwrap().clear();
+
+        // Retry window 1: must allocate pack IDs strictly > 2, never touch pack 2, and advance
+        // the watermark ONLY through window 1 (leaving local pack 2 pending for window 2).
+        let batch2 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("disk-backed retry of window 1 expected");
+        assert!(
+            batch2.first_pack_id > 2,
+            "disk-backed retry must not reuse uploaded pack ID <= 2; got first_pack_id={}",
+            batch2.first_pack_id
+        );
+        let uploaded2 = batch2.upload().map_err(|b| b.0).unwrap();
+        writer.record_uploaded_remote_batch(uploaded2);
+        let retry_puts = fault_store.put_keys.lock().unwrap().clone();
+        for key in &retry_puts {
+            assert!(
+                !uploaded_in_pass1.contains(key),
+                "disk-backed retry must never target already-uploaded key {key}; retry_puts={retry_puts:?}"
+            );
+        }
+        assert!(
+            writer.has_pending_remote_writes(),
+            "watermark after window 1 must stop at window 1 end, leaving local pack 2 pending"
+        );
+
+        // Drain remaining window(s) (local pack 2 containing b2 + message chunks).
+        while let Some(batch) = writer.take_pending_remote_batch().unwrap() {
+            let uploaded = batch.upload().map_err(|b| b.0).unwrap();
+            writer.record_uploaded_remote_batch(uploaded);
+        }
+        assert!(
+            !writer.has_pending_remote_writes(),
+            "all local windows must be published after draining remaining windows"
+        );
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), prefix);
+        assert_eq!(reader.read_blob(h1).expect("blob 1 readable").len(), b1_len);
+        assert_eq!(reader.read_blob(h2).expect("blob 2 readable").len(), b2_len);
+        assert_eq!(reader.read_blob(h1).unwrap()[8], 0x41);
+        assert_eq!(reader.read_blob(h2).unwrap()[8], 0x42);
+        assert_eq!(
+            reader
+                .reconstruct_messages(dag_head)
+                .expect("DAG messages readable from remote packs")
+                .len(),
+            60
+        );
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pending_remote_ram_cap_spills_to_disk_and_publishes_all_blobs() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_ram_cap_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let prefix = "shard_ram_cap/s0";
+
+        let mut writer = MerkleDagStore::open(&dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&store), prefix);
+        // Set a small RAM cap so we deterministically cross the threshold and spill to disk.
+        writer.max_pending_remote_ram_bytes = 8 * 1024;
+
+        let mut blobs = Vec::new();
+        for i in 0..16u32 {
+            let mut data = vec![0u8; 4096];
+            for (j, b) in data.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131) as usize).wrapping_add(j.wrapping_mul(17))) as u8;
+            }
+            let h = writer.intern_blob(&data).unwrap();
+            blobs.push((h, data));
+            assert!(
+                writer.pending_remote_ram_bytes() <= 8 * 1024,
+                "pending remote RAM buffer must never exceed max_pending_remote_ram_bytes"
+            );
+        }
+        assert!(
+            writer.pending_remote_ram_spilled,
+            "exceeding RAM cap must spill pending upload copies to local disk"
+        );
+        assert_eq!(writer.pending_remote_ram_bytes(), 0);
+        assert!(writer.has_pending_remote_writes());
+
+        // Publish must stream all spilled blobs from local packs to the remote store.
+        assert!(writer.publish_remote_packs().unwrap() >= 1);
+        assert!(!writer.has_pending_remote_writes());
+        assert!(!writer.pending_remote_ram_spilled);
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&store), prefix);
+        for (h, expected) in &blobs {
+            assert_eq!(reader.read_blob(*h).unwrap(), *expected);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }
