@@ -278,6 +278,12 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
+    /// Optional total memory budget in bytes for the in-memory compaction edge index.
+    /// Defaults to a fraction of node/cgroup RAM (clamped to `[256 MiB, 2 GiB]`).
+    pub compaction_index_max_bytes: Option<usize>,
+    /// Optional per-tenant share in bytes of the compaction edge index memory budget
+    /// (defaults to 25% of `compaction_index_max_bytes`).
+    pub compaction_index_per_tenant_max_bytes: Option<usize>,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -430,6 +436,8 @@ impl DbConfig {
             cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
+            compaction_index_max_bytes: None,
+            compaction_index_per_tenant_max_bytes: None,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -5732,6 +5740,12 @@ impl TrajectDb {
         } else {
             merkle
         };
+        if let Some(max_b) = config.compaction_index_max_bytes {
+            merkle.set_compaction_index_budget(max_b, config.compaction_index_per_tenant_max_bytes);
+        } else if let Some(per_t) = config.compaction_index_per_tenant_max_bytes {
+            let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+            merkle.set_compaction_index_budget(def_total, Some(per_t));
+        }
         let mut columnar = ColumnarStore::open_with_lazy_catalog_mode(
             &segs_dir,
             key_ring.clone(),
@@ -8255,9 +8269,10 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time rollup WAL replay honours the database's recorded Multi-Raft apply level for
+        // equal-version live replacement and global MV retraction via `LegacyEqverViewReplayGuard`,
+        // while the `has_mvs_at_open` MV replay block below enters `ApplyLevelScope::enter` at the
+        // shard's saved `replay_apply_level`.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
         let replay_ingest_flags = IngestPrepFlags {
@@ -8267,6 +8282,8 @@ impl TrajectDb {
             async_secondary_indexing: config.async_secondary_indexing,
         };
         if has_mvs_at_open && !read_only {
+            let _mv_replay_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
             // Replay collects inserts before it sees later erasures. Never feed
             // those rows back into the MV when the final snapshot is authoritative.
@@ -9436,6 +9453,8 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _mv_rebuild_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9525,6 +9544,14 @@ impl TrajectDb {
             if max_seq <= min_seq && !has_unbridged_updates {
                 continue;
             }
+            let table_replay_level = load_custom_table_replay_apply_level(
+                &opened.storage_root,
+                &opened.custom_tables,
+                &table_name,
+                replay_apply_level,
+            );
+            let _mv_reconcile_level_scope =
+                table_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let table_schema = opened.custom_tables.describe_table(&table_name).ok();
             let needed_cols = opened
                 .mv_catalog
@@ -21709,6 +21736,10 @@ impl TrajectDb {
         // stale append handles pointing at replaced pack files cannot accept later writes and the
         // next restart rescans all packs cleanly (`TRA-19`).
         if any_chunk_written {
+            // Chunk files on disk changed: reset any persisted remote published watermark so
+            // restored and previously unpublished local bytes are streamed cleanly to object
+            // storage without ever being skipped.
+            MerkleDagStore::reset_persisted_remote_watermark(&chunks_dir);
             let merkle_idx_dir = chunks_dir.join("merkle_idx");
             let merkle_idx_bak = chunks_dir.join(format!("merkle_idx.restore_bak.{}", std::process::id()));
             let had_old_idx = if merkle_idx_dir.exists() {
@@ -21743,6 +21774,15 @@ impl TrajectDb {
             };
             if let Some(cache_b) = db.config.solid_block_cache_bytes {
                 reopened_merkle = reopened_merkle.with_solid_block_cache_bytes(cache_b);
+            }
+            if let Some(max_b) = db.config.compaction_index_max_bytes {
+                reopened_merkle.set_compaction_index_budget(
+                    max_b,
+                    db.config.compaction_index_per_tenant_max_bytes,
+                );
+            } else if let Some(per_t) = db.config.compaction_index_per_tenant_max_bytes {
+                let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+                reopened_merkle.set_compaction_index_budget(def_total, Some(per_t));
             }
             if db.config.object_store_primary
                 && let Some(cs) = db.cold_store.clone()
@@ -35972,6 +36012,7 @@ impl TrajectDb {
             key_ring: Option<KeyRing>,
             target_lsn: u64,
             lsm_flushed: bool,
+            merkle_end_bound: Option<crate::storage::merkle_dag::RemotePublishEndBound>,
             merkle_batch: Option<crate::storage::merkle_dag::PendingRemoteMerkleBatch>,
             columnar_plan: crate::storage::columnar_seg::OffLockColumnarPublishPlan,
             local_sst_uploads: Vec<(u64, u8, String, PathBuf)>,
@@ -36007,7 +36048,17 @@ impl TrajectDb {
                 let prefix = db.config.object_store_prefix.clone();
                 let writer_id = db.config.node_id.clone();
                 let key_ring = db.config.resolved_key_ring();
-                let merkle_batch = match db.merkle.take_pending_remote_batch() {
+                let merkle_end_bound = match db.merkle.snapshot_remote_publish_end_bound() {
+                    Ok(bound) => Some(bound),
+                    Err(e) => {
+                        db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                let merkle_batch = match db
+                    .merkle
+                    .take_pending_remote_batch_bounded(merkle_end_bound)
+                {
                     Ok(b) => b,
                     Err(e) => {
                         db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -36043,6 +36094,7 @@ impl TrajectDb {
                     key_ring,
                     target_lsn,
                     lsm_flushed,
+                    merkle_end_bound,
                     merkle_batch,
                     columnar_plan,
                     local_sst_uploads,
@@ -36095,10 +36147,34 @@ impl TrajectDb {
 
         // Phase 2 (**ZERO `self.inner` LOCK HELD!**):
         // 2a. Upload batched 64 MiB Merkle `.tpak` + `.tidx` packfiles FIRST so remote readers
-        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk!
-        let uploaded_merkle = if let Some(mb) = ctx.merkle_batch {
+        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk! Bounded local backfill
+        //     windows are read and uploaded off-lock one window at a time, persisting the
+        //     published watermark after each window without holding the engine write lock.
+        let mut next_merkle_batch = ctx.merkle_batch;
+        while let Some(mb) = next_merkle_batch.take() {
+            let more_windows = mb.has_more_local_windows();
             match mb.upload() {
-                Ok(u) => Some(u),
+                Ok(u) => {
+                    let mut db = self
+                        .inner
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.merkle.record_uploaded_remote_batch(u);
+                    if more_windows {
+                        match db
+                            .merkle
+                            .take_pending_remote_batch_bounded(ctx.merkle_end_bound)
+                        {
+                            Ok(next_b) => next_merkle_batch = next_b,
+                            Err(e) => {
+                                ctx.columnar_plan.cleanup_materialized();
+                                db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                                db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
                 Err(boxed) => {
                     let (e, failed_batch) = *boxed;
                     ctx.columnar_plan.cleanup_materialized();
@@ -36110,9 +36186,7 @@ impl TrajectDb {
                     return Err(e);
                 }
             }
-        } else {
-            None
-        };
+        }
 
         // 2b. Upload local Eval LSM `.tsst` files completely off-lock!
         let uploaded_ssts = match upload_eval_ssts_offlock(
@@ -36123,10 +36197,7 @@ impl TrajectDb {
             Ok(v) => v,
             Err(e) => {
                 ctx.columnar_plan.cleanup_materialized();
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -36156,10 +36227,7 @@ impl TrajectDb {
         let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -36249,10 +36317,7 @@ impl TrajectDb {
                 }
             }
             if !committed_ct {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -36348,9 +36413,6 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(um) = uploaded_merkle {
-            db.merkle.record_uploaded_remote_batch(um);
-        }
         if let Err(e) = db.columnar.commit_offlock_publish(uploaded_columnar) {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
@@ -37385,6 +37447,8 @@ impl TrajectDb {
             || stateless_ingestor.is_some_and(|i| i.manifest_faulted());
         let manifest_faults = stateless_ingestor.map_or(0, |i| i.manifest_faults_total());
         let legacy_plaintext_keys = legacy_plaintext_attestation_key_paths(&self.storage_root).len();
+        let (compaction_idx_bytes, compaction_idx_limit, compaction_idx_tenant_limit) =
+            db.merkle.compaction_index_mem_stats();
         let mut out = format!(
             "# HELP trajectdb_spans_total Total stored AI agent spans\n\
              # TYPE trajectdb_spans_total gauge\n\
@@ -37401,6 +37465,13 @@ impl TrajectDb {
              trajectdb_columnar_disk_bytes {}\n\
              # TYPE trajectdb_merkle_dedup_ratio gauge\n\
              trajectdb_merkle_dedup_ratio {:.4}\n\
+             # HELP trajectdb_compaction_index_bytes Approximate RAM used by the compaction edge index\n\
+             # TYPE trajectdb_compaction_index_bytes gauge\n\
+             trajectdb_compaction_index_bytes {compaction_idx_bytes}\n\
+             # TYPE trajectdb_compaction_index_limit_bytes gauge\n\
+             trajectdb_compaction_index_limit_bytes {compaction_idx_limit}\n\
+             # TYPE trajectdb_compaction_index_per_tenant_limit_bytes gauge\n\
+             trajectdb_compaction_index_per_tenant_limit_bytes {compaction_idx_tenant_limit}\n\
              # TYPE trajectdb_eval_scores_total gauge\n\
              trajectdb_eval_scores_total {}\n\
              # TYPE trajectdb_memories_total gauge\n\
@@ -42701,6 +42772,38 @@ fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
         }
     }
     level
+}
+
+/// Determine the Multi-Raft apply level to use when catching up materialized views for custom
+/// table `table_name` on open. When `table_name` records owning shard IDs, reads those shards'
+/// persisted `multi_raft/shard_<id>/apply_level.state` files (falling back to
+/// `raft_apply_level.state` / `fallback_level`) and takes their minimum so a shard at level 2
+/// never catches up views under level 3 rules.
+fn load_custom_table_replay_apply_level(
+    storage_root: &Path,
+    custom_tables: &CustomTableStore,
+    table_name: &str,
+    fallback_level: Option<u32>,
+) -> Option<u32> {
+    let owning_shards = custom_tables.owning_shard_ids(table_name);
+    if owning_shards.is_empty() {
+        return fallback_level;
+    }
+    let mr_dir = storage_root.join("multi_raft");
+    let mut level: Option<u32> = None;
+    for sid in owning_shards {
+        let shard_dir = mr_dir.join(format!("shard_{sid}"));
+        if shard_dir.is_dir() {
+            let state_path = shard_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            let shard_level =
+                match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                    Ok(Some(l)) => l,
+                    Ok(None) | Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+                };
+            level = Some(level.map_or(shard_level, |cur| cur.min(shard_level)));
+        }
+    }
+    level.or(fallback_level)
 }
 
 /// Drop replayed live spans that are logically identical to a pre-watermark stored span (from
@@ -54840,6 +54943,44 @@ impl TrajectDb {
 
     // ── 1. Native AI Context Compaction Rehydration & Forensics ────────────────────────────────
 
+    /// Configure total and per-tenant memory budgets for the compaction edge index.
+    pub fn set_compaction_index_budget(
+        &self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle
+            .set_compaction_index_budget(max_bytes, per_tenant_max_bytes);
+        Ok(())
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, per_tenant_limit_bytes)` for the compaction index.
+    pub fn compaction_index_mem_stats(&self) -> Result<(usize, usize, usize)> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.merkle.compaction_index_mem_stats())
+    }
+
+    /// Leader pre-proposal validation for compaction edge recording (checks 512-byte identifier
+    /// limits and the leader's global and per-tenant index budgets without mutating state).
+    pub fn pre_check_compaction_edge_proposal(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle.pre_check_compaction_record(edge, trace_head)
+    }
+
     /// Durably record a first-class [`CompactionEdge`] in `MerkleDagStore` (`compaction_edges.log`),
     /// enforcing fail-closed tenant ownership, DAG-node authorization, acyclicity, and chain depth
     /// bounds, returning its canonical BLAKE3 `edge_id`.
@@ -58332,6 +58473,41 @@ impl TrajectDb {
         skip_zero_variance: bool,
         cursor_token: Option<&str>,
     ) -> Result<(Vec<GrpoMicroBatch>, Option<String>)> {
+        let (batches, next_cursor, _has_more) = self.stream_grpo_batches_paged(
+            tenant_id,
+            rank,
+            world_size,
+            batch_size,
+            epoch,
+            seed,
+            min_group_size,
+            min_policy_version,
+            skip_zero_variance,
+            cursor_token,
+            None,
+            None,
+        )?;
+        Ok((batches, next_cursor))
+    }
+
+    /// Stream one bounded page of tenant-isolated GRPO micro-batches for `(rank, world_size, epoch, seed)`
+    /// capped by `max_batches` and/or `max_wire_bytes`, returning `(batches, next_cursor, has_more)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_grpo_batches_paged(
+        &self,
+        tenant_id: &str,
+        rank: usize,
+        world_size: usize,
+        batch_size: usize,
+        epoch: u64,
+        seed: u64,
+        min_group_size: usize,
+        min_policy_version: u64,
+        skip_zero_variance: bool,
+        cursor_token: Option<&str>,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, Option<String>, bool)> {
         let tenant = validate_store_label("tenant_id", tenant_id)?;
         let rank_u32 = u32::try_from(rank)
             .map_err(|_| DbError::InvalidArgument(format!("rank {rank} exceeds u32::MAX")))?;
@@ -58349,7 +58525,7 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats) = {
+        let (batches, _stats, has_more) = {
             let stores = self
                 .training_stores
                 .read()
@@ -58388,9 +58564,17 @@ impl TrajectDb {
                         seed
                     )));
                 }
-                sampler.resume_rank_batches(&cfg, &decoded)?
+                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
             } else {
-                sampler.sample_rank_batches(&cfg, rank_u32, world_u32, epoch, seed)?
+                sampler.sample_rank_batches_paged(
+                    &cfg,
+                    rank_u32,
+                    world_u32,
+                    epoch,
+                    seed,
+                    max_batches,
+                    max_wire_bytes,
+                )?
             }
         };
 
@@ -58403,7 +58587,7 @@ impl TrajectDb {
                 .total_grpo_batches_streamed
                 .saturating_add(batches.len() as u64);
         }
-        Ok((batches, next_cursor))
+        Ok((batches, next_cursor, has_more))
     }
 
     /// Return live PER SumTree and GRPO distributed stream sampler telemetry scoped to `tenant_id`.
