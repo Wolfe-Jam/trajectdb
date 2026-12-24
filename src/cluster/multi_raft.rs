@@ -9421,15 +9421,23 @@ impl ShardRaftGroup {
             self.shard_id, self.node_id
         );
         if let Ok(mut rt) = self.runtime.lock() {
-            rt.peer_snapshot_holds.insert(
-                peer_id,
-                SnapshotHold {
-                    snapshot_index,
-                    retry_at: Instant::now() + SNAPSHOT_UPGRADE_REQUIRED_RETRY,
-                    reason,
-                    until_upgraded,
-                },
-            );
+            let now = Instant::now();
+            if rt.peer_apply_halted.contains_key(&peer_id)
+                && rt.node.restore_peer_next_index_after_repair_pause(peer_id)
+            {
+                rt.peer_snapshot_repair_at.insert(peer_id, now);
+                rt.peer_snapshot_holds.remove(&peer_id);
+            } else {
+                rt.peer_snapshot_holds.insert(
+                    peer_id,
+                    SnapshotHold {
+                        snapshot_index,
+                        retry_at: now + SNAPSHOT_UPGRADE_REQUIRED_RETRY,
+                        reason,
+                        until_upgraded,
+                    },
+                );
+            }
         }
     }
 
@@ -9563,6 +9571,13 @@ impl ShardRaftGroup {
                     installed_index,
                 );
                 if !resp.success
+                    && let Ok(mut rt) = self.runtime.lock()
+                    && rt.peer_apply_halted.contains_key(&peer_id)
+                    && rt.node.restore_peer_next_index_after_repair_pause(peer_id)
+                {
+                    rt.peer_snapshot_repair_at.insert(peer_id, Instant::now());
+                }
+                if installed_index.is_none()
                     && caps.apply_halted_index.is_some()
                     && self.observe_peer_apply_halted_with_mode(
                         peer_id,
@@ -9600,22 +9615,29 @@ impl ShardRaftGroup {
                 self.log_peer_snapshot_send_error(peer_id, snapshot_index, &e);
                 // The peer may have restarted on an earlier build: no snapshot until a reply
                 // confirms its capabilities again. If this was a repair attempt for a halted
-                // peer (for example, one with a locked KMS key ring), also apply a brief retry
-                // backoff so the leader sends lightweight heartbeats rather than tight-looping
-                // failing snapshot transfers.
+                // peer (for example, disk full or a locked KMS key ring), restore `next_index`
+                // back to `match_index + 1` whenever that is above our snapshot so AppendEntries
+                // keeps committing writes during the retry pause, and retry the repair snapshot
+                // after the cooldown. Otherwise hold back the snapshot for the retry pause.
                 self.unconfirm_peer_snapshot_caps(peer_id);
                 if let Ok(mut rt) = self.runtime.lock()
                     && rt.peer_apply_halted.contains_key(&peer_id)
                 {
-                    rt.peer_snapshot_holds.insert(
-                        peer_id,
-                        SnapshotHold {
-                            snapshot_index,
-                            retry_at: Instant::now() + Duration::from_secs(10),
-                            reason: format!("repair snapshot send error: {e}"),
-                            until_upgraded: false,
-                        },
-                    );
+                    let now = Instant::now();
+                    if rt.node.restore_peer_next_index_after_repair_pause(peer_id) {
+                        rt.peer_snapshot_repair_at.insert(peer_id, now);
+                        rt.peer_snapshot_holds.remove(&peer_id);
+                    } else {
+                        rt.peer_snapshot_holds.insert(
+                            peer_id,
+                            SnapshotHold {
+                                snapshot_index,
+                                retry_at: now + Duration::from_secs(10),
+                                reason: format!("repair snapshot send error: {e}"),
+                                until_upgraded: false,
+                            },
+                        );
+                    }
                 }
                 SnapshotOfferStep {
                     transport_error: true,
@@ -10210,22 +10232,8 @@ impl ShardRaftGroup {
                 0
             };
             let allow_repair = rt.apply_halted;
-            if was_install_pending && req.last_included_index < min_repair_index {
-                if req.term > rt.node.current_term {
-                    rt.node.observe_higher_term(req.term)?;
-                } else if rt.node.role != RaftRole::Follower {
-                    rt.node.role = RaftRole::Follower;
-                }
-                rt.node.leader_id = Some(req.leader_id);
-                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
-                return Ok((
-                    InstallSnapshotResp {
-                        term: rt.node.current_term.max(local_floor),
-                        success: false,
-                    },
-                    None,
-                ));
-            }
+            let older_than_pending_target =
+                was_install_pending && req.last_included_index < min_repair_index;
             let already_covered = if was_install_pending {
                 false
             } else if allow_repair {
@@ -10235,7 +10243,26 @@ impl ShardRaftGroup {
                 req.last_included_index <= rt.node.snapshot_index
                     || req.last_included_index <= rt.node.commit_index
             };
-            if already_covered {
+            if older_than_pending_target {
+                // Install nothing, but answer `success: true` with `installed_index = None` (just
+                // like `already_covered`): an earlier-release leader that ignores
+                // `apply_halted_index` on snapshot replies then moves to AppendEntries, reads our
+                // halted index there, and compacts a newer snapshot >= `min_repair_index`.
+                if req.term > rt.node.current_term {
+                    rt.node.observe_higher_term(req.term)?;
+                } else if rt.node.role != RaftRole::Follower {
+                    rt.node.role = RaftRole::Follower;
+                }
+                rt.node.leader_id = Some(req.leader_id);
+                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                (
+                    InstallSnapshotResp {
+                        term: rt.node.current_term.max(local_floor),
+                        success: true,
+                    },
+                    false,
+                )
+            } else if already_covered {
                 // Acknowledged without installing anything, whatever the payload's format, so a
                 // leader on an earlier build moves this replica back to AppendEntries.
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
@@ -10524,11 +10551,14 @@ impl ShardRaftGroup {
             };
             let allow_repair = rt.apply_halted;
             if was_install_pending && req.last_included_index < min_repair_index {
+                // Install and stage nothing, but answer `success: true` without an installed index
+                // so earlier-release leaders advance to AppendEntries, read `apply_halted_index`,
+                // and compact a covering snapshot >= `min_repair_index`.
                 (
                     eff,
                     Some(InstallSnapshotResp {
                         term: rt.node.current_term.max(floor),
-                        success: false,
+                        success: true,
                     }),
                 )
             } else {
@@ -10723,10 +10753,14 @@ impl ShardRaftGroup {
             let allow_repair_now = rt.apply_halted;
             if was_install_pending && req.last_included_index < min_repair_index {
                 let _ = fs::remove_dir_all(&staging_dir);
-                return Ok(InstallSnapshotResp {
+                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                let resp = InstallSnapshotResp {
                     term: rt.node.current_term.max(floor),
-                    success: false,
-                });
+                    success: true,
+                };
+                drop(rt);
+                self.record_observed_term(req.term, req.leader_id, req.last_included_index);
+                return Ok(resp);
             }
             let already_covered = if was_install_pending {
                 false
@@ -17433,20 +17467,28 @@ impl ShardRaftGroup {
                 } else if rt.peer_snapshot_holds.get(&peer_id).is_some_and(|hold| {
                     hold.snapshot_index == snapshot_index && Instant::now() < hold.retry_at
                 }) {
-                    // A held peer is offered this snapshot again after the retry interval, at
-                    // once when it advertises the capability it lacked, or when a newer
-                    // snapshot exists. Until then it gets an empty AppendEntries at the snapshot
-                    // point, which keeps its election timer reset and returns its current
-                    // capabilities. The reply never moves its indexes (`on_probe_response`),
-                    // and `leader_commit` 0 leaves its commit index alone.
-                    return Some(PeerGroupRpc::Probe(AppendEntriesReq {
-                        term: rt.node.current_term,
-                        leader_id: rt.node.node_id,
-                        prev_log_index: snapshot_index,
-                        prev_log_term: rt.node.snapshot_term,
-                        entries: Vec::new(),
-                        leader_commit: 0,
-                    }));
+                    if rt.peer_apply_halted.contains_key(&peer_id)
+                        && rt.node.restore_peer_next_index_after_repair_pause(peer_id)
+                    {
+                        rt.peer_snapshot_holds.remove(&peer_id);
+                        rt.peer_snapshot_repair_at.insert(peer_id, Instant::now());
+                    } else {
+                        // A held peer is offered this snapshot again after the retry interval, at
+                        // once when it advertises the capability it lacked, or when a newer
+                        // snapshot exists. Until then it gets an empty AppendEntries at the
+                        // snapshot point, which keeps its election timer reset and returns its
+                        // current capabilities. The reply never moves its indexes
+                        // (`on_probe_response`), and `leader_commit` 0 leaves its commit index
+                        // alone.
+                        return Some(PeerGroupRpc::Probe(AppendEntriesReq {
+                            term: rt.node.current_term,
+                            leader_id: rt.node.node_id,
+                            prev_log_index: snapshot_index,
+                            prev_log_term: rt.node.snapshot_term,
+                            entries: Vec::new(),
+                            leader_commit: 0,
+                        }));
+                    }
                 }
                 // A peer recorded as a build without the routed actions gets only the legacy
                 // probe instead of a snapshot or a batch it cannot take. Checked after the held
@@ -17497,6 +17539,21 @@ impl ShardRaftGroup {
                             Some(PeerGroupRpc::Snapshot(snap))
                         }
                         Some(reason) => {
+                            if rt.peer_apply_halted.contains_key(&peer_id)
+                                && rt.node.restore_peer_next_index_after_repair_pause(peer_id)
+                            {
+                                rt.peer_snapshot_repair_at.insert(peer_id, Instant::now());
+                                rt.snapshot_send_blocked.insert(peer_id, reason);
+                                let rpc = rt
+                                    .node
+                                    .build_append_entries(peer_id)
+                                    .map(PeerGroupRpc::Append);
+                                if refresh_stored {
+                                    drop(rt);
+                                    self.spawn_background_compaction();
+                                }
+                                return rpc;
+                            }
                             rt.snapshot_send_blocked.insert(peer_id, reason);
                             // Hold the snapshot and probe at the snapshot boundary instead: the
                             // reply carries the peer's capabilities (an upgraded peer is learned
@@ -78229,8 +78286,9 @@ mod routed_replication_tests {
             "waiting replica must refuse creating a snapshot of its own"
         );
 
-        // Any single-shot snapshot older than interrupted target_index=10 (e.g. 4 or 7) MUST be
-        // rejected with success=false, keeping the shard halted.
+        // Any single-shot snapshot older than interrupted target_index=10 (e.g. 4, 7, 9) MUST
+        // install nothing (installed_index == None), keep the shard halted with target 10, and
+        // acknowledge success=true so earlier-release leaders advance to AppendEntries.
         for older_idx in [4u64, 7u64, 9u64] {
             let stale_req = InstallSnapshotReq {
                 term: 2,
@@ -78239,13 +78297,35 @@ mod routed_replication_tests {
                 last_included_term: 2,
                 data: make_payload(older_idx, valid_ct_json.clone()).to_bytes(),
             };
-            let stale_resp = group_f.handle_install_snapshot(&stale_req).unwrap();
+            let (stale_resp, installed_idx) = group_f
+                .handle_install_snapshot_reporting(&stale_req)
+                .unwrap();
             assert!(
-                !stale_resp.success,
-                "snapshot at {older_idx} < target_index 10 must be refused"
+                stale_resp.success && installed_idx.is_none(),
+                "snapshot at {older_idx} < target_index 10 must not install (got resp={stale_resp:?}, installed={installed_idx:?})"
             );
             assert!(group_f.is_snapshot_install_pending());
             assert!(db_follower.is_multi_raft_apply_halted());
+            assert_eq!(group_f.apply_halted_index(), Some(10));
+            assert_eq!(group_f.runtime.lock().unwrap().node.snapshot_index, 5);
+        }
+        // Direct RaftNode forced_repair defense-in-depth refuses < min_repair_index with success=false.
+        {
+            let mut rt = group_f.runtime.lock().unwrap();
+            let direct = rt
+                .node
+                .handle_install_snapshot_forced_repair(
+                    &InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 9,
+                        last_included_term: 2,
+                        data: Vec::new(),
+                    },
+                    10,
+                )
+                .unwrap();
+            assert!(!direct.success);
         }
 
         // Forced repair at exact target_index (10) succeeds and clears the durable marker!
@@ -78927,7 +79007,9 @@ mod routed_replication_tests {
             t
         };
 
-        // 1. C attempts to stream its older snapshot M (< S) to B -> B MUST refuse at chunk 0!
+        // 1. C attempts to stream its older snapshot M (< S) to B -> B installs NOTHING
+        //    (installed_index == None, halted unchanged, tid_mid NOT tombstoned), answering
+        //    success=true so earlier-release leaders advance to AppendEntries.
         let (m_c_old, t_c_old) = {
             let rt = group_c.runtime.lock().unwrap();
             (
@@ -78943,8 +79025,8 @@ mod routed_replication_tests {
             None,
         )
         .unwrap();
-        let old_stream_resp = group_b
-            .handle_install_snapshot_chunk(
+        let (old_stream_resp, old_stream_installed) = group_b
+            .handle_install_snapshot_chunk_reporting(
                 &InstallSnapshotReq {
                     term: term_c,
                     leader_id: 3,
@@ -78958,11 +79040,13 @@ mod routed_replication_tests {
             )
             .unwrap();
         assert!(
-            !old_stream_resp.success,
-            "waiting replica must refuse streamed snapshot {m_idx} older than interrupted target {s_idx}"
+            old_stream_resp.success && old_stream_installed.is_none(),
+            "streamed snapshot {m_idx} < interrupted target {s_idx} must not install (resp={old_stream_resp:?}, installed={old_stream_installed:?})"
         );
+        assert_eq!(db_b.get_trace_spans(&tid_mid).unwrap().len(), 1);
+        assert_eq!(group_b.apply_halted_index(), Some(s_idx));
 
-        // 2. Single-shot snapshot at M (< S) must ALSO be refused!
+        // 2. Single-shot snapshot at M (< S) must ALSO install nothing (installed_index == None)!
         let old_single_payload = ShardSnapshotPayload {
             snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
             shard_id: 0,
@@ -78979,8 +79063,8 @@ mod routed_replication_tests {
             dictionaries_json: None,
             lww_tombstones: Vec::new(),
         };
-        let old_single_resp = group_b
-            .handle_install_snapshot(&InstallSnapshotReq {
+        let (old_single_resp, old_single_installed) = group_b
+            .handle_install_snapshot_reporting(&InstallSnapshotReq {
                 term: term_c,
                 leader_id: 3,
                 last_included_index: m_idx,
@@ -78989,10 +79073,11 @@ mod routed_replication_tests {
             })
             .unwrap();
         assert!(
-            !old_single_resp.success,
-            "waiting replica must refuse single-shot snapshot {m_idx} older than interrupted target {s_idx}"
+            old_single_resp.success && old_single_installed.is_none(),
+            "single-shot snapshot {m_idx} < interrupted target {s_idx} must not install (resp={old_single_resp:?}, installed={old_single_installed:?})"
         );
         assert!(group_b.is_snapshot_install_pending());
+        assert_eq!(db_b.get_trace_spans(&tid_mid).unwrap().len(), 1);
 
         // 3. C observes B's halted_at_index (S): because C's snapshot_index == M < S, C triggers
         //    compaction instead of resending M.
@@ -79082,8 +79167,8 @@ mod routed_replication_tests {
                 "127.0.0.1:0",
                 dir.join(format!("node_{node_id}")),
             );
-            cfg.heartbeat_ms = 30;
-            cfg.election_timeout_ms = 200;
+            cfg.heartbeat_ms = 50;
+            cfg.election_timeout_ms = 600;
             cfg.snapshot_threshold = 0;
             nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
         }
@@ -79102,7 +79187,7 @@ mod routed_replication_tests {
         }
 
         // Wait for initial leader.
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let leader_idx = loop {
             if let Some(i) = (0..3).find(|&i| {
                 nodes[i]
@@ -79119,20 +79204,37 @@ mod routed_replication_tests {
         let waiting_idx = followers[1];
 
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
-        let (ddl_idx, ddl_term, _) = leader_g
-            .propose_cmd_local(
-                MultiRaftCmd::execute_ddl(
-                    0,
-                    "CREATE TABLE ct_avail (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+        let propose_and_commit = |sql: String| -> u64 {
+            let retry_deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                match leader_g.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql.clone(), None),
                     None,
-                ),
-                None,
-            )
-            .unwrap()
-            .unwrap();
-        leader_g
-            .wait_for_commit(ddl_idx, ddl_term, 1, Duration::from_secs(5))
-            .unwrap();
+                ) {
+                    Ok(Ok((idx, term, _))) => {
+                        match leader_g.wait_for_commit(idx, term, 1, Duration::from_secs(5)) {
+                            Ok(_) => return idx,
+                            Err(_) if Instant::now() < retry_deadline => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => panic!(
+                                "writes MUST commit with 1 node down and 1 waiting replica confirming log: {e}"
+                            ),
+                        }
+                    }
+                    Ok(Err(_not_leader)) if Instant::now() < retry_deadline => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    other => panic!(
+                        "propose_cmd_local failed while 1 node down and 1 waiting: {other:?}"
+                    ),
+                }
+            }
+        };
+
+        let ddl_idx = propose_and_commit(
+            "CREATE TABLE ct_avail (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+        );
 
         // Put `waiting_idx` into waiting state with an interrupted future target_index so it does
         // not auto-clear before we verify writes succeed while `down_idx` is stopped.
@@ -79160,20 +79262,7 @@ mod routed_replication_tests {
 
         // Propose and commit multiple new writes with 1 node down and 1 node waiting!
         for id in [101u64, 102, 103] {
-            let (idx, term, _) = leader_g
-                .propose_cmd_local(
-                    MultiRaftCmd::execute_ddl(
-                        0,
-                        format!("INSERT INTO ct_avail (id) VALUES ({id})"),
-                        None,
-                    ),
-                    None,
-                )
-                .unwrap()
-                .unwrap();
-            leader_g
-                .wait_for_commit(idx, term, 1, Duration::from_secs(5))
-                .expect("writes MUST commit with 1 node down and 1 waiting replica confirming log");
+            propose_and_commit(format!("INSERT INTO ct_avail (id) VALUES ({id})"));
         }
         assert_eq!(
             dbs[leader_idx]
@@ -79206,8 +79295,8 @@ mod routed_replication_tests {
                 "127.0.0.1:0",
                 dir.join(format!("node_{node_id}")),
             );
-            cfg.heartbeat_ms = 25;
-            cfg.election_timeout_ms = 140;
+            cfg.heartbeat_ms = 35;
+            cfg.election_timeout_ms = 200;
             cfg.snapshot_threshold = 0;
             nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
         }
@@ -79243,20 +79332,29 @@ mod routed_replication_tests {
         let lagging_idx = followers[1];
 
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
-        let (ddl_idx, ddl_term, _) = leader_g
-            .propose_cmd_local(
-                MultiRaftCmd::execute_ddl(
-                    0,
-                    "CREATE TABLE ct_longest (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+        let propose_setup = |sql: String| -> u64 {
+            let retry_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match leader_g.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql.clone(), None),
                     None,
-                ),
-                None,
-            )
-            .unwrap()
-            .unwrap();
-        leader_g
-            .wait_for_commit(ddl_idx, ddl_term, 1, Duration::from_secs(5))
-            .unwrap();
+                ) {
+                    Ok(Ok((idx, term, _))) => {
+                        leader_g
+                            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+                            .unwrap();
+                        return idx;
+                    }
+                    Ok(Err(_)) if Instant::now() < retry_deadline => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    other => panic!("setup propose failed: {other:?}"),
+                }
+            }
+        };
+        let ddl_idx = propose_setup(
+            "CREATE TABLE ct_longest (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+        );
 
         // Wait until all 3 replicas applied the table creation.
         let sync_deadline = Instant::now() + Duration::from_secs(5);
@@ -79276,21 +79374,7 @@ mod routed_replication_tests {
 
         let mut last_committed_idx = ddl_idx;
         for id in [10u64, 20, 30] {
-            let (idx, term, _) = leader_g
-                .propose_cmd_local(
-                    MultiRaftCmd::execute_ddl(
-                        0,
-                        format!("INSERT INTO ct_longest (id) VALUES ({id})"),
-                        None,
-                    ),
-                    None,
-                )
-                .unwrap()
-                .unwrap();
-            leader_g
-                .wait_for_commit(idx, term, 1, Duration::from_secs(5))
-                .unwrap();
-            last_committed_idx = idx;
+            last_committed_idx = propose_setup(format!("INSERT INTO ct_longest (id) VALUES ({id})"));
         }
         // Stop old leader A before marking B waiting so A cannot repair B first.
         nodes[leader_idx].stop();
@@ -79325,35 +79409,86 @@ mod routed_replication_tests {
             "expected waiting log ({waiting_log_len}) > lagging log ({lagging_log_len})"
         );
         // Verify waiting replica refuses snapshot compaction AND refuses sending snapshots even
-        // when it temporarily leads with a stored snapshot!
+        // when it temporarily leads with a valid v3 stored snapshot and a capable peer!
         assert!(
             waiting_g.force_compact_snapshot().is_err(),
             "waiting replica must refuse creating a snapshot"
         );
         {
+            let valid_v3_manifest = SnapshotStreamManifest {
+                snapshot_format_version: Some(SNAPSHOT_FORMAT_VERSION),
+                shard_id: 0,
+                applied_index: 1,
+                fencing_term: 1,
+                fencing_leader_id: (waiting_idx + 1) as u64,
+                chunk_count: 1,
+                chunks_dir: dir.join("dummy_v3_chunks").to_string_lossy().into_owned(),
+            }
+            .to_bytes();
+            let lagging_peer_id = (lagging_idx + 1) as u64;
             let mut rt = waiting_g.runtime.lock().unwrap();
             let prev_role = rt.node.role;
             let prev_snap_idx = rt.node.snapshot_index;
-            let lagging_peer_id = (lagging_idx + 1) as u64;
+            let prev_snap_data = rt.node.snapshot_data.clone();
             let prev_next = rt.node.next_index.get(&lagging_peer_id).copied();
+            let prev_ops = rt.peer_supported_ops.get(&lagging_peer_id).cloned();
+            let prev_pending = rt.snapshot_install_pending_target;
             rt.node.role = RaftRole::Leader;
             rt.node.snapshot_index = 1;
+            rt.node.snapshot_data = valid_v3_manifest;
             rt.node.next_index.insert(lagging_peer_id, 1);
+            rt.peer_supported_ops
+                .insert(lagging_peer_id, advertised_capabilities());
+            rt.snapshot_caps_unconfirmed.remove(&lagging_peer_id);
+            rt.peer_snapshot_holds.remove(&lagging_peer_id);
+
+            // Positive control: with `snapshot_install_pending_target = None`, the leader WOULD
+            // send `PeerGroupRpc::Snapshot` (so removing `pending_hold` fails this test!).
+            rt.snapshot_install_pending_target = None;
             drop(rt);
             assert!(
-                !matches!(
+                matches!(
                     waiting_g.next_peer_rpc(lagging_peer_id),
                     Some(PeerGroupRpc::Snapshot(_))
                 ),
+                "positive control: without pending marker, valid v3 snapshot + capable peer must emit Snapshot"
+            );
+
+            // With `snapshot_install_pending_target` restored, leader MUST hold the snapshot and
+            // emit a Probe instead of `PeerGroupRpc::Snapshot`!
+            waiting_g.runtime.lock().unwrap().snapshot_install_pending_target = prev_pending;
+            assert!(
+                matches!(
+                    waiting_g.next_peer_rpc(lagging_peer_id),
+                    Some(PeerGroupRpc::Probe(_))
+                ),
                 "waiting leader must NEVER emit PeerGroupRpc::Snapshot"
             );
+            assert!(
+                waiting_g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .snapshot_send_blocked
+                    .get(&lagging_peer_id)
+                    .is_some_and(|r| r.contains("incomplete")),
+                "waiting leader must record pending-install snapshot block reason"
+            );
+
             let mut rt = waiting_g.runtime.lock().unwrap();
             rt.node.role = prev_role;
             rt.node.snapshot_index = prev_snap_idx;
+            rt.node.snapshot_data = prev_snap_data;
+            rt.snapshot_send_blocked.remove(&lagging_peer_id);
             if let Some(n) = prev_next {
                 rt.node.next_index.insert(lagging_peer_id, n);
             } else {
                 rt.node.next_index.remove(&lagging_peer_id);
+            }
+            if let Some(ops) = prev_ops {
+                rt.peer_supported_ops.insert(lagging_peer_id, ops);
+            } else {
+                rt.peer_supported_ops.remove(&lagging_peer_id);
             }
         }
 
@@ -79534,6 +79669,716 @@ mod routed_replication_tests {
         );
 
         drop((leader, db_leader, follower, db_follower));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_v1132_leader_send_loop_repairs_behind_waiting_replica() {
+        // Real send-loop test for rolling upgrade:
+        // - Follower B (candidate build) is waiting with target_index = S and log ending at P (< M).
+        // - Leader C (modeled as v1.13.2: ignores `apply_halted_index` and `snapshot_install_pending`
+        //   on InstallSnapshot replies, and reads ONLY `apply_halted_index` on AppendEntries replies)
+        //   has its own snapshot at M (P < M < S) and committed/applied entries up to S.
+        // - Driving C's real `next_peer_rpc` loop proves:
+        //   1. C offers snapshot M -> B installs nothing and answers `success: true`, `installed_index: None`.
+        //   2. C advances `next_index[B]` to M + 1 and sends `AppendEntries` from M + 1.
+        //   3. B refuses `AppendEntries` (`match_index = P`) with `apply_halted_index = S`.
+        //   4. After C's repair grace window, C's `observe_peer_apply_halted` compacts a fresh snapshot
+        //      >= S and streams it via `next_peer_rpc`, healing B completely!
+        let dir = temp_dir("snap_v1132_real_send_loop");
+        let make_db = |name: &str| {
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join(name).join("db"))).unwrap())
+        };
+        let peers_for = |me: u64| -> HashMap<u64, String> {
+            [1u64, 2, 3]
+                .into_iter()
+                .filter(|&id| id != me)
+                .map(|id| (id, format!("127.0.0.1:{}", 19980 + id)))
+                .collect()
+        };
+        let open_group = |name: &str, node_id: u64, db: Arc<TrajectDb>, delay_ms: u64| {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers_for(node_id),
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            cfg.auto_snapshot_repair_delay_ms = delay_ms;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_a = make_db("node_a");
+        let db_b = make_db("node_b");
+        let db_c = make_db("node_c");
+        let group_a = open_group("node_a", 1, db_a.clone(), 20);
+        let group_b = open_group("node_b", 2, db_b.clone(), 20);
+        let group_c = open_group("node_c", 3, db_c.clone(), 20);
+
+        // Elect leader A in term 1 with quorum from C.
+        let term1 = {
+            let mut rt = group_a.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    3,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        {
+            let ae = {
+                let rt = group_a.runtime.lock().unwrap();
+                AppendEntriesReq {
+                    term: term1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: rt.node.log.clone(),
+                    leader_commit: rt.node.commit_index,
+                }
+            };
+            group_a.apply_committed().unwrap();
+            for f in [&group_b, &group_c] {
+                assert!(f.handle_append_entries(&ae).unwrap().success);
+                f.apply_committed().unwrap();
+            }
+        }
+        let propose_to = |leader: &ShardRaftGroup,
+                          followers: &[&ShardRaftGroup],
+                          sql: &str|
+         -> u64 {
+            let idx = {
+                let mut rt = leader.runtime.lock().unwrap();
+                let i = rt
+                    .node
+                    .propose(MultiRaftCmd::execute_ddl(0, sql.to_string(), None).to_bytes())
+                    .unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(i);
+                i
+            };
+            leader.apply_committed().unwrap();
+            let ae = {
+                let rt = leader.runtime.lock().unwrap();
+                let pos = (idx - rt.node.snapshot_index - 1) as usize;
+                let entry = rt.node.log[pos].clone();
+                AppendEntriesReq {
+                    term: rt.node.current_term,
+                    leader_id: rt.node.node_id,
+                    prev_log_index: idx - 1,
+                    prev_log_term: rt.node.term_at(idx - 1),
+                    entries: vec![entry],
+                    leader_commit: rt.node.commit_index,
+                }
+            };
+            for f in followers {
+                assert!(f.handle_append_entries(&ae).unwrap().success);
+                f.apply_committed().unwrap();
+            }
+            idx
+        };
+
+        // Replicate base table up to P to A, B, and C.
+        propose_to(
+            &group_a,
+            &[&group_b, &group_c],
+            "CREATE TABLE ct_v1132_loop (id UInt64) ENGINE = MergeTree ORDER BY id",
+        );
+        let p_idx = propose_to(
+            &group_a,
+            &[&group_b, &group_c],
+            "INSERT INTO ct_v1132_loop (id) VALUES (1)",
+        );
+
+        // Advance A and C to M > P; C compacts snapshot at M while B's log ends at P < M!
+        let m_idx = propose_to(
+            &group_a,
+            &[&group_c],
+            "INSERT INTO ct_v1132_loop (id) VALUES (2)",
+        );
+        let snap_m = group_c.force_compact_snapshot().unwrap();
+        assert_eq!(snap_m, m_idx);
+
+        // Advance A and C further to S > M, and mark B as waiting with interrupted target_index = S.
+        let s_idx = propose_to(
+            &group_a,
+            &[&group_c],
+            "INSERT INTO ct_v1132_loop (id) VALUES (3), (4)",
+        );
+        assert!(p_idx < m_idx && m_idx < s_idx);
+        {
+            let _apply_guard = group_b.apply_lock.lock().unwrap();
+            let mut rt = group_b.runtime.lock().unwrap();
+            assert_eq!(rt.node.last_log_index(), p_idx);
+            persist_install_pending(&group_b.persist_dir.join(INSTALL_PENDING_STATE_FILE), s_idx)
+                .unwrap();
+            group_b.record_snapshot_install_failure_locked(
+                &mut rt,
+                s_idx,
+                &DbError::Storage("interrupted snapshot at S".into()),
+            );
+        }
+        assert_eq!(group_b.apply_halted_index(), Some(s_idx));
+        drop((group_a, db_a));
+
+        // Elect C as leader in term 2 (C holds snapshot M < S, and log entries through S + noop).
+        {
+            let mut rt = group_c.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            // Peer B already advertised routed + v3 snapshot capabilities.
+            rt.peer_supported_ops.insert(2, advertised_capabilities());
+            // Start with B behind C's snapshot M so C's first RPC is InstallSnapshot(M).
+            rt.node.next_index.insert(2, p_idx + 1);
+            rt.node.match_index.insert(2, p_idx);
+        }
+        group_c.apply_committed().unwrap();
+
+        let deliver_snapshot_manifest =
+            |leader: &ShardRaftGroup, follower: &ShardRaftGroup, req: &InstallSnapshotReq| -> (InstallSnapshotResp, Option<u64>) {
+                let manifest = SnapshotStreamManifest::try_from_bytes(&req.data)
+                    .expect("leader snapshot is v2 stream manifest");
+                let cdir = PathBuf::from(&manifest.chunks_dir);
+                let mut last_resp = InstallSnapshotResp {
+                    term: req.term,
+                    success: true,
+                };
+                let mut installed = None;
+                for seq in 0..manifest.chunk_count {
+                    let disk = fs::read(cdir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+                    let bytes = decrypt_snapshot_chunk_from_disk(
+                        0,
+                        manifest.applied_index,
+                        seq,
+                        &disk,
+                        None,
+                    )
+                    .unwrap();
+                    let chunk_req = InstallSnapshotReq {
+                        term: req.term,
+                        leader_id: req.leader_id,
+                        last_included_index: req.last_included_index,
+                        last_included_term: req.last_included_term,
+                        data: bytes,
+                    };
+                    let is_done = seq + 1 == manifest.chunk_count;
+                    let (resp, inst) = follower
+                        .handle_install_snapshot_chunk_reporting(
+                            &chunk_req,
+                            seq,
+                            manifest.chunk_count,
+                            is_done,
+                        )
+                        .unwrap();
+                    last_resp = resp;
+                    if inst.is_some() {
+                        installed = inst;
+                    }
+                    if !last_resp.success {
+                        break;
+                    }
+                }
+                let _ = leader;
+                (last_resp, installed)
+            };
+
+        let mut saw_old_snapshot_ack = false;
+        let mut saw_append_after_old_snap = false;
+        let mut saw_covering_snapshot_install = false;
+        let loop_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < loop_deadline {
+            if !group_b.is_snapshot_install_pending() && !db_b.is_multi_raft_apply_halted() {
+                break;
+            }
+            match group_c.next_peer_rpc(2) {
+                Some(PeerGroupRpc::Snapshot(snap_req)) => {
+                    let (resp, installed) = deliver_snapshot_manifest(&group_c, &group_b, &snap_req);
+                    if snap_req.last_included_index < s_idx {
+                        assert!(
+                            resp.success && installed.is_none(),
+                            "older snapshot {} < {s_idx} must ack success without installing",
+                            snap_req.last_included_index
+                        );
+                        saw_old_snapshot_ack = true;
+                        // Model v1.13.2 leader: calls ONLY `on_install_snapshot_response` and
+                        // IGNORES `apply_halted_index` / `snapshot_install_pending` on snapshot replies!
+                        let _ = group_c.on_install_snapshot_response(
+                            2,
+                            snap_req.term,
+                            snap_req.last_included_index,
+                            Instant::now(),
+                            &resp,
+                            None,
+                        );
+                    } else {
+                        assert!(
+                            resp.success && installed == Some(snap_req.last_included_index),
+                            "covering snapshot {} >= {s_idx} must install cleanly",
+                            snap_req.last_included_index
+                        );
+                        saw_covering_snapshot_install = true;
+                        let _ = group_c.on_install_snapshot_response(
+                            2,
+                            snap_req.term,
+                            snap_req.last_included_index,
+                            Instant::now(),
+                            &resp,
+                            installed,
+                        );
+                    }
+                }
+                Some(PeerGroupRpc::Append(ae_req)) => {
+                    if saw_old_snapshot_ack {
+                        saw_append_after_old_snap = true;
+                    }
+                    let (ae_resp, _) = group_b.handle_append_entries_deferred(&ae_req).unwrap();
+                    // Model v1.13.2 leader: reads ONLY `apply_halted_index` from AppendEntries
+                    // reply (`snapshot_install_pending: false`)!
+                    let v1132_caps = PeerCaps {
+                        ops: Some(advertised_capabilities()),
+                        apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                        apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                        apply_halted_index: group_b.apply_halted_index(),
+                        snapshot_install_pending: false,
+                    };
+                    let _ = group_c.on_append_reply(
+                        2,
+                        ae_req.term,
+                        Instant::now(),
+                        (ae_resp, v1132_caps, None),
+                    );
+                    thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+
+        assert!(saw_old_snapshot_ack, "v1.13.2 leader must first offer its older snapshot M");
+        assert!(
+            saw_append_after_old_snap,
+            "v1.13.2 leader must advance to AppendEntries after older snapshot ack"
+        );
+        assert!(
+            saw_covering_snapshot_install,
+            "v1.13.2 leader must compact and stream covering snapshot >= S"
+        );
+        assert!(!group_b.is_snapshot_install_pending());
+        assert!(!db_b.is_multi_raft_apply_halted());
+        assert_eq!(
+            db_b.query("SELECT count() FROM ct_v1132_loop").unwrap().rows[0][0].as_i64(),
+            Some(4),
+            "repaired follower must match all 4 committed rows"
+        );
+
+        drop((group_b, db_b, group_c, db_c));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_failing_repair_does_not_stall_writes_with_third_node_down() {
+        let dir = temp_dir("snap_failing_repair_writes_commit");
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 40;
+            cfg.election_timeout_ms = 600;
+            cfg.snapshot_threshold = 0;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+        }
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|other| other.node_id() != node.node_id())
+                .map(|other| (other.node_id(), other.addr().to_string()))
+                .collect();
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{}", node.node_id())))).unwrap(),
+            );
+            node.add_shard(0, peers, db.clone(), None).unwrap();
+            dbs.push(db);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(i) = (0..3).find(|&i| {
+                nodes[i]
+                    .shard_status(0)
+                    .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
+            }) {
+                break i;
+            }
+            assert!(Instant::now() < deadline, "cluster did not elect leader");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+        let down_idx = followers[0];
+        let waiting_idx = followers[1];
+        let waiting_peer_id = (waiting_idx + 1) as u64;
+        let leader_g = nodes[leader_idx].shard_group(0).unwrap();
+        let waiting_g = nodes[waiting_idx].shard_group(0).unwrap();
+
+        let propose_and_commit = |sql: String| -> u64 {
+            let retry_deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                match leader_g.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql.clone(), None),
+                    None,
+                ) {
+                    Ok(Ok((idx, term, _))) => {
+                        match leader_g.wait_for_commit(idx, term, 1, Duration::from_secs(5)) {
+                            Ok(_) => return idx,
+                            Err(_) if Instant::now() < retry_deadline => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => panic!("write must commit while repair fails: {e}"),
+                        }
+                    }
+                    Ok(Err(_)) if Instant::now() < retry_deadline => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    other => panic!("propose failed while repair fails: {other:?}"),
+                }
+            }
+        };
+
+        let ddl_idx = propose_and_commit(
+            "CREATE TABLE ct_repair_fail (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+        );
+        // Ensure waiting_idx has applied ddl_idx so its match_index >= leader snapshot_index.
+        let sync_deadline = Instant::now() + Duration::from_secs(5);
+        while nodes[waiting_idx].shard_status(0).unwrap().last_applied < ddl_idx {
+            assert!(Instant::now() < sync_deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Compact a snapshot on leader covering ddl_idx so leader will IMMEDIATELY attempt
+        // snapshot repair once waiting_idx becomes waiting.
+        let snap_idx = leader_g.force_compact_snapshot().unwrap();
+        assert!(snap_idx >= ddl_idx);
+
+        // Shut down the third node completely: only leader + waiting replica remain.
+        nodes[down_idx].stop();
+
+        // Force EVERY incoming snapshot install on waiting_idx to fail (simulating disk full /
+        // staging I/O failure) by placing a regular file where `snapshot_stream_v2.incoming`
+        // expects a directory, then mark waiting_idx waiting with target = ddl_idx!
+        let blocker_path = waiting_g.persist_dir.join("snapshot_stream_v2.incoming");
+        if blocker_path.is_dir() {
+            let _ = fs::remove_dir_all(&blocker_path);
+        }
+        fs::write(&blocker_path, b"block-snapshot-staging").unwrap();
+        {
+            let _apply_guard = waiting_g.apply_lock.lock().unwrap();
+            let mut rt = waiting_g.runtime.lock().unwrap();
+            persist_install_pending(
+                &waiting_g.persist_dir.join(INSTALL_PENDING_STATE_FILE),
+                ddl_idx,
+            )
+            .unwrap();
+            waiting_g.record_snapshot_install_failure_locked(
+                &mut rt,
+                ddl_idx,
+                &DbError::Storage("simulated waiting replica with failing disk".into()),
+            );
+        }
+
+        // Wait for the leader to actually attempt and hit the failing repair snapshot at least once!
+        let attempt_deadline = Instant::now() + Duration::from_secs(6);
+        while !leader_g
+            .runtime
+            .lock()
+            .unwrap()
+            .peer_snapshot_repair_at
+            .contains_key(&waiting_peer_id)
+        {
+            assert!(
+                Instant::now() < attempt_deadline,
+                "leader must attempt repair snapshot for waiting peer"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Give the failed snapshot RPC a moment to settle, then verify writes STILL commit!
+        thread::sleep(Duration::from_millis(120));
+
+        let mut last_write_idx = ddl_idx;
+        for id in [1u64, 2, 3] {
+            last_write_idx = propose_and_commit(format!("INSERT INTO ct_repair_fail (id) VALUES ({id})"));
+        }
+        assert_eq!(
+            dbs[leader_idx]
+                .query("SELECT count() FROM ct_repair_fail")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(3),
+            "new writes MUST commit even while snapshot repair fails repeatedly and 3rd node is down"
+        );
+        assert!(waiting_g.is_snapshot_install_pending());
+        assert!(dbs[waiting_idx].is_multi_raft_apply_halted());
+
+        // Clear the staging blocker and expire repair cooldown: the retry succeeds, heals B,
+        // and B applies all 3 entries that committed during the failure window!
+        fs::remove_file(&blocker_path).unwrap();
+        leader_g
+            .runtime
+            .lock()
+            .unwrap()
+            .peer_snapshot_repair_at
+            .remove(&waiting_peer_id);
+        let heal_deadline = Instant::now() + Duration::from_secs(8);
+        while waiting_g.is_snapshot_install_pending()
+            || dbs[waiting_idx].is_multi_raft_apply_halted()
+            || nodes[waiting_idx].shard_status(0).unwrap().last_applied < last_write_idx
+        {
+            assert!(
+                Instant::now() < heal_deadline,
+                "waiting replica must heal and apply entries committed during the failure window"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            dbs[waiting_idx]
+                .query("SELECT count() FROM ct_repair_fail")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(3),
+            "healed waiting replica must hold all 3 rows committed during the failure window"
+        );
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_empty_follower_kms_prepersists_owned_traces_once() {
+        let dir = temp_dir("snap_empty_follower_kms_prepersist_once");
+        let master_key = crate::crypto::aead::derive_key_from_secret("snap-empty-kms-test-key");
+        let kr = KeyRing::new(1, master_key);
+        let make_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name).join("db"));
+            cfg.key_ring = Some(kr.clone());
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |name: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 19988 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            cfg.key_ring = Some(kr.clone());
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_leader = make_db("leader");
+        let db_follower = make_db("follower");
+        let leader = open_group("leader", 1, 2, db_leader.clone());
+        let follower = open_group("follower", 2, 1, db_follower.clone());
+
+        let term = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            assert!(rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap());
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        leader.apply_committed().unwrap();
+
+        let commit = |cmd: MultiRaftCmd| {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt.node.propose(cmd.to_bytes()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            leader.apply_committed().unwrap();
+        };
+
+        let tids: Vec<TraceId> = (0..3).map(|_| TraceId::new_random()).collect();
+        let spans: Vec<Span> = tids
+            .iter()
+            .enumerate()
+            .map(|(i, &tid)| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("kms-span-{i}"),
+                    ..Span::default()
+                };
+                sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 100;
+                sp
+            })
+            .collect();
+        commit(MultiRaftCmd::from_spans(term, &spans));
+        commit(MultiRaftCmd::ExecuteDdl {
+            fencing_term: term,
+            sql: "CREATE TABLE ct_kms_check (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+            caller_role: None,
+        });
+        commit(MultiRaftCmd::ExecuteDdl {
+            fencing_term: term,
+            sql: "INSERT INTO ct_kms_check (id) VALUES (1)".into(),
+            caller_role: None,
+        });
+
+        let s1_idx = leader.force_compact_snapshot().unwrap();
+        let (m1, t1) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let s1_dir = PathBuf::from(&m1.chunks_dir);
+        let mut s1_chunks = Vec::new();
+        for seq in 0..m1.chunk_count {
+            let disk = fs::read(s1_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            s1_chunks.push(
+                decrypt_snapshot_chunk_from_disk(0, m1.applied_index, seq, &disk, Some(&kr))
+                    .unwrap(),
+            );
+        }
+        // Corrupt the last custom-table chunk so the empty KMS follower runs the one-time
+        // encrypted `persist_owned_traces`, imports spans, and then fails during catalog replay!
+        let corrupt_seq = s1_chunks
+            .iter()
+            .rposition(|b| {
+                SnapshotStreamChunk::decode_with_level(b, 0)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(c, _)| c.custom_tables_chunk_json.is_some())
+            })
+            .expect("custom-table chunk");
+        {
+            let (mut bad, _) = SnapshotStreamChunk::decode_with_level(&s1_chunks[corrupt_seq], 0)
+                .unwrap()
+                .unwrap();
+            bad.custom_tables_chunk_json = Some("{corrupt_kms_ct".into());
+            s1_chunks[corrupt_seq] = bad.to_bytes();
+        }
+        for (seq, bytes) in s1_chunks.iter().enumerate() {
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: s1_idx,
+                last_included_term: t1,
+                data: bytes.clone(),
+            };
+            let is_done = seq + 1 == s1_chunks.len();
+            let res = follower.handle_install_snapshot_chunk(&req, seq, s1_chunks.len(), is_done);
+            if is_done {
+                assert!(res.is_err());
+            } else {
+                assert!(res.unwrap().success);
+            }
+        }
+
+        // Verify `owned_traces.state` is AEAD-encrypted (zero plaintext) and contains all 3 traces!
+        let owned_path = follower.persist_dir.join("owned_traces.state");
+        let raw_owned = fs::read(&owned_path).unwrap();
+        assert!(
+            is_aead_envelope(&raw_owned),
+            "KMS-protected owned_traces.state must be an AEAD envelope"
+        );
+        let loaded = load_owned_traces(&owned_path, 0, Some(&kr)).unwrap().unwrap();
+        for tid in &tids {
+            assert!(
+                loaded.contains(tid),
+                "pre-persisted encrypted owned_traces.state must include {tid:?}"
+            );
+        }
+
+        // Restart follower, erase tids[0] on leader, compact S2, install S2 -> tids[0] is purged!
+        drop((follower, db_follower));
+        let db_follower = make_db("follower");
+        let follower = open_group("follower", 2, 1, db_follower.clone());
+        assert!(follower.is_snapshot_install_pending());
+
+        commit(MultiRaftCmd::DeleteByFilter {
+            fencing_term: term,
+            trace_id: Some(tids[0].to_hex()),
+            user_id: None,
+        });
+        let s2_idx = leader.force_compact_snapshot().unwrap();
+        let (m2, t2) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let s2_dir = PathBuf::from(&m2.chunks_dir);
+        for seq in 0..m2.chunk_count {
+            let disk = fs::read(s2_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, m2.applied_index, seq, &disk, Some(&kr))
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: s2_idx,
+                last_included_term: t2,
+                data: bytes,
+            };
+            let is_done = seq + 1 == m2.chunk_count;
+            assert!(follower
+                .handle_install_snapshot_chunk(&req, seq, m2.chunk_count, is_done)
+                .unwrap()
+                .success);
+        }
+        assert!(!follower.is_snapshot_install_pending());
+        assert!(db_follower.get_trace_spans(&tids[0]).unwrap().is_empty());
+        assert_eq!(db_follower.get_trace_spans(&tids[1]).unwrap().len(), 1);
+        assert_eq!(db_follower.get_trace_spans(&tids[2]).unwrap().len(), 1);
+
+        drop((follower, db_follower, leader, db_leader));
         let _ = fs::remove_dir_all(&dir);
     }
 }

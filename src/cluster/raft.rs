@@ -792,6 +792,25 @@ impl RaftNode {
         true
     }
 
+    /// Restore `next_index[peer_id]` back to `match_index[peer_id] + 1` when a forced snapshot
+    /// repair fails or pauses and the peer's confirmed log is still above our `snapshot_index`,
+    /// so `AppendEntries` log replication keeps committing writes during the repair pause.
+    pub fn restore_peer_next_index_after_repair_pause(&mut self, peer_id: u64) -> bool {
+        if self.role != RaftRole::Leader || !self.peers.contains(&peer_id) {
+            return false;
+        }
+        let matched = self.match_index.get(&peer_id).copied().unwrap_or(0);
+        let resume_next = matched.saturating_add(1);
+        if resume_next > self.snapshot_index {
+            let cur_next = self.next_index.get(&peer_id).copied().unwrap_or(1);
+            if cur_next <= self.snapshot_index {
+                self.next_index.insert(peer_id, resume_next);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Compact committed log prefix `<= up_to_index` into a crash-atomic state-machine snapshot.
     /// Strict persist-BEFORE-mutate: if writing snapshot or compacted log fails, in-memory state stays untouched!
     pub fn compact_log(&mut self, up_to_index: u64, snapshot_bytes: Vec<u8>) -> Result<()> {
