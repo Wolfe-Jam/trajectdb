@@ -9083,22 +9083,36 @@ impl MerkleDagStore {
         if self.active_pack_len + entry_len > 64 * 1024 * 1024 && self.active_pack_len > 0 {
             self.active_pack.sync_data()?;
             self.pack_dirty = false;
+            let prev_pack_id = self.active_pack_id;
             if !self
                 .corrupted_frames
                 .iter()
-                .any(|cf| cf.pack_id == self.active_pack_id)
+                .any(|cf| cf.pack_id == prev_pack_id)
             {
-                write_pack_idx_from_packfile(&self.dir, self.active_pack_id)?;
+                write_pack_idx_from_packfile(&self.dir, prev_pack_id)?;
+            } else {
+                let _ = fs::remove_file(pack_idx_path(&self.dir, prev_pack_id));
             }
-            self.active_pack_id += 1;
-            let p = pack_path(&self.dir, self.active_pack_id);
-            self.active_pack = OpenOptions::new()
+            let next_pack_id = prev_pack_id
+                .checked_add(1)
+                .ok_or_else(|| DbError::Storage("merkle pack id overflow".into()))?;
+            let p = pack_path(&self.dir, next_pack_id);
+            let existed = p.exists();
+            let new_pack = OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(p)?;
-            crate::storage::kernel_io::sync_dir(&self.dir)?;
+                .open(&p)?;
+            if let Err(e) = crate::storage::kernel_io::sync_dir(&self.dir) {
+                drop(new_pack);
+                if !existed {
+                    let _ = fs::remove_file(&p);
+                }
+                return Err(e.into());
+            }
+            self.active_pack_id = next_pack_id;
+            self.active_pack = new_pack;
             self.active_pack_len = 0;
         }
         Ok(())
