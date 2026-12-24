@@ -6910,6 +6910,14 @@ impl ShardRaftRuntime {
         recent_peers + 1 >= self.node.quorum()
     }
 
+    fn catalog_reads_are_current(&self, election_timeout_ms: u64) -> bool {
+        self.node.role == RaftRole::Leader
+            && self.leader_noop_index != u64::MAX
+            && self.persisted_applied_index >= self.leader_noop_index
+            && self.persisted_applied_index >= self.last_catalog_change_index
+            && self.has_catalog_read_lease(election_timeout_ms)
+    }
+
     /// Raft §4.2.3 follower leader-contact check: returns `true` when this follower recently
     /// heard from its current leader (`< 0.75 * election_timeout_ms`), preventing disruptive
     /// votes from lagging/rejoining nodes while allowing immediate election on real leader death.
@@ -7146,6 +7154,12 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
         | MultiRaftCmd::AdoptApplyLevel { .. }
         | MultiRaftCmd::RoutedReplicationBarrier => CatalogEffect::None,
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static ENTRY_CATALOG_CHECK_FULL_DECODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -9125,15 +9139,16 @@ impl ShardRaftGroup {
 
     /// If this replica is the shard leader, `preserve_downgrade` is off, the shard's effective
     /// apply level is below this replica's highest supported level, and every voting peer has
-    /// reported support for that level in the current term (with the leader's current-term no-op
-    /// applied and no unconfirmed peer RPC failure), append a replicated
-    /// [`MultiRaftCmd::AdoptApplyLevel`] entry (preceded by a routed-replication barrier if this
-    /// term has not written one yet). Returns `Ok(true)` when an adoption entry was appended.
+    /// reported support for a higher level (up to this replica's highest supported level) in the
+    /// current term (with the leader's current-term no-op applied and no unconfirmed peer RPC
+    /// failure), append a replicated [`MultiRaftCmd::AdoptApplyLevel`] entry for the highest
+    /// mutually supported level (preceded by a routed-replication barrier if this term has not
+    /// written one yet). Returns `Ok(true)` when an adoption entry was appended.
     pub fn maybe_propose_apply_level_adoption(&self) -> Result<bool> {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_supported = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9143,12 +9158,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_supported <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_supported)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))
@@ -11499,11 +11517,40 @@ impl ShardRaftGroup {
         }
     }
 
-    /// Return `true` when `raw_command` decodes to an entry whose [`catalog_effect`] is
-    /// [`CatalogEffect::Changes`], or cannot be decoded cleanly. Ending an apply pass immediately
-    /// after such an entry persists `applied_index.state` before any subsequent entry runs so a
-    /// crash can never replay an earlier DDL against catalog state created by a later DDL.
+    /// Return `true` when `raw_command` may change the catalog ([`CatalogEffect::Changes`]) or
+    /// cannot be decoded cleanly. Inspects the top-level `"op"` via [`log_command_head`] first so
+    /// non-DDL commands (such as span/score/custom-row ingest batches) never decode their payloads
+    /// twice; only `ExecuteDdl`, `ApplyLocalHttpWrite`, unknown ops, or unparseable heads invoke
+    /// [`MultiRaftCmd::decode_log_entry`].
+    ///
+    /// Ending an apply pass immediately after such an entry persists `applied_index.state` before
+    /// any subsequent log entry runs so a crash does not replay an earlier entry against catalog
+    /// state created by a later entry (statements inside a single multi-statement migration entry
+    /// can still re-run together on replay).
     fn entry_may_change_catalog(&self, raw_command: &[u8]) -> bool {
+        if let Some(head) = log_command_head(raw_command) {
+            match head.op {
+                "ingest_span_batch"
+                | "ingest_score_batch"
+                | INGEST_SCORE_BATCH_EXT_OP
+                | "insert_custom_rows"
+                | "delete_by_filter"
+                | "epoch_fence"
+                | "noop"
+                | "activate_feature"
+                | ADOPT_APPLY_LEVEL_OP
+                | ROUTED_REPLICATION_BARRIER_OP => return false,
+                "execute_ddl"
+                | EXECUTE_DDL_AT_OP
+                | EXECUTE_DDL_EXT_SCORES_OP
+                | "apply_local_http_write"
+                | APPLY_LOCAL_HTTP_WRITE_AT_OP
+                | APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP => {}
+                _ => {}
+            }
+        }
+        #[cfg(test)]
+        ENTRY_CATALOG_CHECK_FULL_DECODES.with(|c| c.set(c.get() + 1));
         let _supported_levels = self.supported_apply_level_scope();
         match MultiRaftCmd::decode_log_entry(raw_command) {
             Ok((cmd, _)) => catalog_effect(&cmd) == CatalogEffect::Changes,
@@ -13625,15 +13672,17 @@ impl ShardRaftGroup {
                 current_term: rt.node.current_term,
             }));
         }
-        if rt.persisted_applied_index < rt.last_catalog_change_index {
-            return Err(if rt.apply_halted {
-                self.leader_apply_halted_refusal(&rt)
-            } else {
-                DbError::ResourceExhausted(format!(
-                    "shard {}: the leader has not yet applied an earlier schema change                      (log index {}); retry the write",
-                    self.shard_id, rt.last_catalog_change_index
-                ))
-            });
+        if rt.apply_halted {
+            return Err(self.leader_apply_halted_refusal(&rt));
+        }
+        if !rt.catalog_reads_are_current(self.election_timeout_ms) {
+            return Err(DbError::ResourceExhausted(format!(
+                "shard {}: leader catalog state is not current (applied={}, noop={}, catalog_change={}); retry the write",
+                self.shard_id,
+                rt.persisted_applied_index,
+                rt.leader_noop_index,
+                rt.last_catalog_change_index,
+            )));
         }
         let (http_status, http_body_b64) = match http_response {
             Some((status, body)) => (
@@ -13797,13 +13846,9 @@ impl ShardRaftGroup {
     /// seen can be committed). Callers sample this after the pre-check read the catalog.
     /// Otherwise the router retries.
     fn leader_catalog_reads_are_current(&self) -> bool {
-        self.runtime.lock().is_ok_and(|rt| {
-            rt.node.role == RaftRole::Leader
-                && rt.leader_noop_index != u64::MAX
-                && rt.persisted_applied_index >= rt.leader_noop_index
-                && rt.persisted_applied_index >= rt.last_catalog_change_index
-                && rt.has_catalog_read_lease(self.election_timeout_ms)
-        })
+        self.runtime
+            .lock()
+            .is_ok_and(|rt| rt.catalog_reads_are_current(self.election_timeout_ms))
     }
 
     /// Pre-check object ownership (`DROP`/`ALTER`/`TRUNCATE`/`RENAME`) and missing target
@@ -13928,6 +13973,9 @@ impl ShardRaftGroup {
                             } if old_name != new_name
                                 && schema.columns.iter().any(|c| c.name == *old_name) =>
                             {
+                                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                    self.effective_apply_level(),
+                                );
                                 let deps = self
                                     .db
                                     .mv_catalog()
@@ -14640,9 +14688,13 @@ impl ShardRaftGroup {
                 )));
             }
         }
-        // Fast-check leadership BEFORE authenticating `ApplyLocalHttpWrite` so followers return
-        // `NotLeader` immediately; the mixed-version op gate runs immediately after auth below.
-        if matches!(cmd, MultiRaftCmd::ApplyLocalHttpWrite { .. }) {
+        // Fast-check leadership BEFORE pre-checking `ApplyLocalHttpWrite` or `ExecuteDdl` so a
+        // lagging follower returns `NotLeader` immediately instead of answering from a stale
+        // catalog; the mixed-version op gate runs immediately after auth below.
+        if matches!(
+            cmd,
+            MultiRaftCmd::ApplyLocalHttpWrite { .. } | MultiRaftCmd::ExecuteDdl { .. }
+        ) {
             let rt = self
                 .runtime
                 .lock()
@@ -15290,6 +15342,13 @@ impl ShardRaftGroup {
                         _ => DbError::InvalidArgument(msg),
                     })?;
                     pre_check_apply_level = Some(edge_level);
+                }
+                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/compaction/record" {
+                    crate::server::routes::pre_check_replicated_compaction_record(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    )?;
                 }
                 if method.eq_ignore_ascii_case("POST")
                     && path.trim_end_matches('/') == "/api/v1/robotics/mcap"
@@ -16569,6 +16628,7 @@ impl ShardRaftGroup {
             if !already_applied {
                 let require_no_row_policies = apply_level
                     < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+                let mut forward_count: usize = 0;
                 let mut sql_pieces: Vec<String> = Vec::new();
                 if path == "/api/v1/admin/migrations/record" {
                     if let Some(arr) = body_json.get("statements").and_then(|v| v.as_array()) {
@@ -16586,6 +16646,7 @@ impl ShardRaftGroup {
                             sql,
                         )?);
                     }
+                    forward_count = sql_pieces.len();
                     if let Some(down_arr) = body_json.get("down").and_then(|v| v.as_array()) {
                         for item in down_arr {
                             if let Some(s) = item.as_str() {
@@ -16621,6 +16682,14 @@ impl ShardRaftGroup {
                     },
                     crate::query::lexer::SqlDialect::Standard,
                 )?;
+                if path == "/api/v1/admin/migrations/record" && forward_count > 0 {
+                    crate::query::executor::pre_check_migration_custom_table_collisions(
+                        &self.db,
+                        &parsed_stmts[..forward_count],
+                        resolved_role,
+                        apply_level,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -20018,6 +20087,10 @@ pub struct MultiRaftClusterNode {
     test_drop_next_propose_reply: Arc<AtomicBool>,
     #[cfg(test)]
     test_kill_after_next_propose_reply_drop: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_inject_accept_errors: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_accept_errors_seen: Arc<std::sync::atomic::AtomicUsize>,
     stopping: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     spawned_peers: Mutex<HashSet<(u64, String)>>,
@@ -20109,6 +20182,10 @@ impl MultiRaftClusterNode {
             test_drop_next_propose_reply: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_kill_after_next_propose_reply_drop: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_inject_accept_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_accept_errors_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             stopping,
             shutdown,
             spawned_peers: Mutex::new(HashSet::new()),
@@ -20186,19 +20263,84 @@ impl MultiRaftClusterNode {
             }));
         }
 
-        // 2. Non-blocking accept loop
+        // 2. Non-blocking accept loop (resilient to transient listener accept errors)
         let sd_accept = shared.shutdown.clone();
+        let node_id_accept = shared.node_id;
+        #[cfg(test)]
+        let inject_accept_errors = shared.test_inject_accept_errors.clone();
+        #[cfg(test)]
+        let accept_errors_seen = shared.test_accept_errors_seen.clone();
         joins.push(thread::spawn(move || {
+            const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(20);
+            let mut last_err_log: Option<Instant> = None;
+            let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
-                match listener.accept() {
+                #[cfg(test)]
+                let inject_err = {
+                    let mut injected = false;
+                    loop {
+                        let cur = inject_accept_errors.load(Ordering::SeqCst);
+                        if cur == 0 {
+                            break;
+                        }
+                        if inject_accept_errors
+                            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            injected = true;
+                            break;
+                        }
+                    }
+                    injected
+                };
+                #[cfg(test)]
+                let accept_res = if inject_err {
+                    Err(std::io::Error::other("injected transient accept error"))
+                } else {
+                    listener.accept()
+                };
+                #[cfg(not(test))]
+                let accept_res = listener.accept();
+                match accept_res {
                     Ok((stream, _)) => {
+                        if sd_accept.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = consensus_tx.try_send(stream);
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if sd_accept.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        #[cfg(test)]
+                        accept_errors_seen.fetch_add(1, Ordering::SeqCst);
+                        let now = Instant::now();
+                        if last_err_log
+                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_ERR_LOG_INTERVAL)
+                        {
+                            if suppressed_err_logs > 0 {
+                                eprintln!(
+                                    "[trajectdb-multi-raft] node {node_id_accept} listener accept error (backing off 20ms; {suppressed_err_logs} suppressed): {e}"
+                                );
+                                suppressed_err_logs = 0;
+                            } else {
+                                eprintln!(
+                                    "[trajectdb-multi-raft] node {node_id_accept} listener accept error (backing off 20ms): {e}"
+                                );
+                            }
+                            last_err_log = Some(now);
+                        } else {
+                            suppressed_err_logs = suppressed_err_logs.saturating_add(1);
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                    }
                 }
             }
             drop(consensus_tx);
@@ -20254,6 +20396,16 @@ impl MultiRaftClusterNode {
 
     pub fn addr(&self) -> &str {
         &self.addr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_accept_errors(&self, count: usize) {
+        self.test_inject_accept_errors.store(count, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept_errors_seen(&self) -> usize {
+        self.test_accept_errors_seen.load(Ordering::SeqCst)
     }
 
     pub fn node_id(&self) -> u64 {
@@ -56591,6 +56743,370 @@ mod tests {
     /// answers OK directly without appending a log entry, plain `CREATE TABLE` returns an error
     /// without appending, and relational rows stay visible without shadowing.
     #[test]
+    fn schema_change_search_skips_full_decode_for_1000_waiting_span_entries() {
+        let (dir, db, group) =
+            elected_leader_with_admin_key("mr_1000_spans_zero_decode", "span-zero-decode-tok");
+        let term = group.runtime.lock().unwrap().node.current_term;
+
+        // Append 1,000 committed IngestSpanBatch entries waiting to be applied.
+        let mut raw_entries: Vec<Vec<u8>> = Vec::with_capacity(1000);
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let base_idx = rt.node.last_log_index();
+            for i in 0..1000u64 {
+                let mut sp = Span::default();
+                sp.trace_id = TraceId::new_random();
+                sp.span_id = SpanId::new_random();
+                sp.name = format!("span_{i}");
+                sp.start_ns = 1_700_000_000_000_000_000 + i;
+                sp.end_ns = sp.start_ns + 1_000;
+                let cmd = MultiRaftCmd::from_spans(term, std::slice::from_ref(&sp));
+                let raw = cmd.to_bytes();
+                raw_entries.push(raw.clone());
+                rt.node.log.push(RaftLogEntry {
+                    index: base_idx + 1 + i,
+                    term,
+                    command: raw,
+                });
+            }
+            rt.node.commit_index = base_idx + 1000;
+        }
+
+        // 1. Direct scan (simulating repeated backlog scans while apply is halted) decodes 0 entries.
+        ENTRY_CATALOG_CHECK_FULL_DECODES.with(|c| c.set(0));
+        for raw in &raw_entries {
+            assert!(
+                !group.entry_may_change_catalog(raw),
+                "IngestSpanBatch must not be classified as a catalog change"
+            );
+        }
+        assert_eq!(
+            ENTRY_CATALOG_CHECK_FULL_DECODES.with(std::cell::Cell::get),
+            0,
+            "schema-change search must decode 0 of 1,000 waiting span entries"
+        );
+
+        // 2. Full apply_committed over all 1,000 waiting span entries also performs 0 extra decodes
+        //    during the schema-change search.
+        ENTRY_CATALOG_CHECK_FULL_DECODES.with(|c| c.set(0));
+        let applied = group.apply_committed().unwrap();
+        assert_eq!(applied, 1000, "all 1,000 waiting span entries must apply");
+        assert_eq!(
+            ENTRY_CATALOG_CHECK_FULL_DECODES.with(std::cell::Cell::get),
+            0,
+            "apply_committed schema-change search must decode 0 of 1,000 waiting span entries"
+        );
+
+        // 3. Sanity: ExecuteDdl still decodes and identifies CatalogEffect::Changes.
+        let ddl_raw = MultiRaftCmd::execute_ddl(
+            term,
+            "CREATE TABLE t_after_spans (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+            None,
+        )
+        .to_bytes();
+        ENTRY_CATALOG_CHECK_FULL_DECODES.with(|c| c.set(0));
+        assert!(group.entry_may_change_catalog(&ddl_raw));
+        assert_eq!(
+            ENTRY_CATALOG_CHECK_FULL_DECODES.with(std::cell::Cell::get),
+            1,
+            "ExecuteDdl must still decode to inspect catalog_effect"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorded_migration_leader_precheck_refuses_default_table_or_view_collision_below_level_3() {
+        let token = "mig-collision-admin-tok";
+        let (dir, db, leader) =
+            elected_leader_with_admin_key("leader_mig_collision_l2", token);
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'keep')")
+            .unwrap();
+        db.query("CREATE TABLE orders_ren (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders_ren VALUES (2, 'ren')")
+            .unwrap();
+        db.query("CREATE TABLE orders_done (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders_done VALUES (3, 'done')")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_mig_keep ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let last_log = || leader.runtime.lock().unwrap().node.last_log_index();
+        let commit_and_apply = |index: u64| {
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(index);
+            }
+            leader.apply_committed().unwrap();
+        };
+
+        // Force shard apply level 2 (e.g. rolling upgrade / preserve downgrade).
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 2;
+            rt.last_catalog_change_index = rt.persisted_applied_index;
+        }
+        let log_before = last_log();
+
+        // 1. Colliding CREATE TABLE IF NOT EXISTS in a recorded migration (statements array)
+        //    must be refused on the leader without appending any log entry.
+        let body_rel = r#"{"version":"001_rel","name":"rel","statements":["CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id"]}"#;
+        let err = leader
+            .propose_cmd_local_within(
+                admin_http_post(token, "/api/v1/admin/migrations/record", body_rel),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("already exists"),
+            "expected clear collision error for relational table, got: {err}"
+        );
+        assert_eq!(last_log(), log_before, "refused migration must not log");
+
+        // 2. Colliding CREATE TABLE IF NOT EXISTS against an incremental MV (sql script)
+        //    must also be refused without logging.
+        let body_mv = r#"{"version":"002_mv","name":"mv","sql":"CREATE TABLE IF NOT EXISTS mv_mig_keep (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model;"}"#;
+        let err_mv = leader
+            .propose_cmd_local_within(
+                admin_http_post(token, "/api/v1/admin/migrations/record", body_mv),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err_mv.to_string().contains("already exists"),
+            "expected clear collision error for view, got: {err_mv}"
+        );
+        assert_eq!(last_log(), log_before, "refused view migration must not log");
+
+        // 3. Earlier DROP TABLE in the same migration clears the collision -> allowed.
+        let body_drop = r#"{"version":"003_drop","name":"drop","statements":["DROP TABLE orders","CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id"]}"#;
+        let res_drop = leader
+            .propose_cmd_local_within(
+                admin_http_post(token, "/api/v1/admin/migrations/record", body_drop),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap();
+        let LocalProposeResult::Appended { index: idx_drop, .. } = res_drop else {
+            panic!("migration dropping table before recreating must append, got: {res_drop:?}");
+        };
+        commit_and_apply(idx_drop);
+
+        // 4. Earlier RENAME TABLE in the same migration clears the collision -> allowed.
+        let body_ren = r#"{"version":"004_ren","name":"ren","statements":["RENAME TABLE orders_ren TO orders_ren_bak","CREATE TABLE IF NOT EXISTS orders_ren (id Int64, v String) ENGINE = MergeTree ORDER BY id"]}"#;
+        let res_ren = leader
+            .propose_cmd_local_within(
+                admin_http_post(token, "/api/v1/admin/migrations/record", body_ren),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap();
+        let LocalProposeResult::Appended { index: idx_ren, .. } = res_ren else {
+            panic!("migration renaming table before creating must append, got: {res_ren:?}");
+        };
+        commit_and_apply(idx_ren);
+
+        // 5. Already-applied version is allowed (idempotent retry) even when the table exists.
+        db.migrations()
+            .record_applied(crate::storage::migrations::MigrationRecord {
+                version: "005_already".into(),
+                name: "already".into(),
+                checksum: "deadbeef".into(),
+                applied_at_ns: 1,
+                execution_ms: 1,
+                statements_count: 1,
+                status: "applied".into(),
+            })
+            .unwrap();
+        let body_already = r#"{"version":"005_already","name":"already","statements":["CREATE TABLE IF NOT EXISTS orders_done (id Int64, v String) ENGINE = MergeTree ORDER BY id"]}"#;
+        let res_already = leader
+            .propose_cmd_local_within(
+                admin_http_post(token, "/api/v1/admin/migrations/record", body_already),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap();
+        let LocalProposeResult::Appended { index: idx_already, .. } = res_already else {
+            panic!("already-applied migration retry must append, got: {res_already:?}");
+        };
+        commit_and_apply(idx_already);
+
+        // 6. At apply level 3, the migration is allowed to enter the log and apply preserves
+        //    the existing relational table's rows.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+            rt.last_catalog_change_index = rt.persisted_applied_index;
+        }
+        let body_l3 = r#"{"version":"006_l3","name":"l3","statements":["CREATE TABLE IF NOT EXISTS orders_done (id Int64, v String) ENGINE = MergeTree ORDER BY id"]}"#;
+        let res_l3 = leader
+            .propose_cmd_local_within(
+                admin_http_post(token, "/api/v1/admin/migrations/record", body_l3),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap();
+        let LocalProposeResult::Appended { index: idx_l3, .. } = res_l3 else {
+            panic!("level-3 migration must append, got: {res_l3:?}");
+        };
+        commit_and_apply(idx_l3);
+        let kept = db.query("SELECT id, v FROM orders_done").unwrap();
+        assert_eq!(kept.rows.len(), 1);
+        assert_eq!(kept.rows[0][1], JsonValue::String("done".into()));
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_ddl_checks_leadership_first_and_noop_receipt_requires_current_catalog_reads() {
+        let token = "leader-lease-check-tok";
+        let (dir, db, group) =
+            elected_leader_with_admin_key("leader_lease_and_follower_ddl", token);
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'keep')")
+            .unwrap();
+
+        // 1. Demote node to Follower with stale catalog containing `orders`.
+        //    ExecuteDdl must check leadership FIRST and return NotLeader (never "already exists").
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Follower;
+            rt.node.leader_id = Some(2);
+            rt.active_apply_level = 2;
+        }
+        for sql in [
+            "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+        ] {
+            let res = group
+                .propose_cmd_local_within(
+                    MultiRaftCmd::execute_ddl(0, sql.into(), None),
+                    None,
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                    &mut false,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                matches!(res, LocalProposeResult::NotLeader(ref nl) if nl.leader_id == Some(2)),
+                "follower ExecuteDdl `{sql}` must return NotLeader, got: {res:?}"
+            );
+        }
+
+        // 2. Restore Leader role at level 2, but simulate missing catalog read lease
+        //    (3-node cluster with zero recent peer acks). existing_relation_noop_receipt must
+        //    NOT answer OK; it must return a retryable ResourceExhausted error.
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.leader_id = Some(1);
+            rt.node.peers = vec![2, 3];
+            rt.peer_last_ack.clear();
+            rt.active_apply_level = 2;
+            rt.last_catalog_change_index = rt.persisted_applied_index;
+        }
+        assert!(
+            !group.leader_catalog_reads_are_current(),
+            "sanity: catalog read lease must be expired with empty peer_last_ack"
+        );
+        let err = group
+            .propose_cmd_local_within(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id".into(),
+                    None,
+                ),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "stale catalog read lease must return retryable ResourceExhausted, got: {err:?}"
+        );
+
+        // 3. Once a quorum peer ack refreshes the catalog read lease, the exact same
+        //    IF NOT EXISTS returns OK Replayed without appending to the log.
+        let log_before = group.runtime.lock().unwrap().node.last_log_index();
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.peer_last_ack.insert(2, Instant::now());
+        }
+        assert!(group.leader_catalog_reads_are_current());
+        let ok = group
+            .propose_cmd_local_within(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id".into(),
+                    None,
+                ),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            )
+            .unwrap();
+        assert!(
+            matches!(ok, LocalProposeResult::Replayed(_)),
+            "fresh catalog read lease must answer OK Replayed, got: {ok:?}"
+        );
+        assert_eq!(
+            group.runtime.lock().unwrap().node.last_log_index(),
+            log_before,
+            "no-op receipt must not append to Raft log"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn leader_enforces_create_table_collision_at_levels_1_and_2_without_logging_noop() {
         let token = "l12-create-collision-admin-tok";
         let (dir, db, leader) = elected_leader_with_admin_key("leader_create_collision_l12", token);
@@ -56610,6 +57126,10 @@ mod tests {
                 let mut rt = leader.runtime.lock().unwrap();
                 rt.active_apply_level = lvl;
                 rt.last_catalog_change_index = rt.persisted_applied_index;
+                let peers = rt.node.peers.clone();
+                for p in peers {
+                    rt.peer_last_ack.insert(p, Instant::now());
+                }
             }
             let log_before = last_log();
 
@@ -78322,4 +78842,178 @@ mod routed_replication_tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_multi_raft_listener_recovers_from_accept_error_on_leader_and_follower_and_stops_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mr_accept_recovery_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg =
+                MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+            cfg.heartbeat_ms = 30;
+            cfg.election_timeout_ms = 220;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn multi-raft node"));
+        }
+
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let mut peers = HashMap::new();
+            for other in &nodes {
+                if other.node_id() != node.node_id() {
+                    peers.insert(other.node_id(), other.addr().to_string());
+                }
+            }
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{}", node.node_id()))))
+                    .expect("open db"),
+            );
+            node.add_shard(0, peers, Arc::clone(&db), None)
+                .expect("add shard 0");
+            dbs.push(db);
+        }
+
+        // Wait for shard 0 leader election.
+        let elect_deadline = Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(idx) = nodes.iter().position(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|st| st.role == RaftRole::Leader)
+            }) {
+                break idx;
+            }
+            assert!(Instant::now() < elect_deadline, "shard 0 failed to elect a leader");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let leader_id = nodes[leader_idx].node_id();
+        let follower_idx = (leader_idx + 1) % nodes.len();
+
+        let mut replicas_by_shard = HashMap::new();
+        replicas_by_shard.insert(
+            0u32,
+            nodes
+                .iter()
+                .map(|n| ShardReplicaEndpoint {
+                    node_id: n.node_id(),
+                    shard_id: 0,
+                    raft_addr: n.addr().to_string(),
+                    http_addr: format!("http://{}", n.addr()),
+                })
+                .collect(),
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas_by_shard, None, "localhost");
+
+        // 1. Baseline write over TCP succeeds before fault injection.
+        let tid0 = TraceId::new_random();
+        let out0 = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid0,
+                    span_id: SpanId::new_random(),
+                    name: "before_accept_err".into(),
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("baseline write must commit");
+        assert_eq!(out0.leader_id, leader_id);
+
+        // 2. Inject a transient accept() error on the leader and verify it recovers without restart.
+        nodes[leader_idx].inject_accept_errors(1);
+        let err_deadline = Instant::now() + Duration::from_secs(3);
+        while nodes[leader_idx].accept_errors_seen() < 1 {
+            assert!(
+                Instant::now() < err_deadline,
+                "leader accept loop did not observe injected error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Next write over a fresh TCP connection to the SAME leader must commit cleanly.
+        let tid1 = TraceId::new_random();
+        let out1 = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid1,
+                    span_id: SpanId::new_random(),
+                    name: "after_leader_accept_err".into(),
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("write after leader accept() error must commit without restarting leader");
+        assert_eq!(out1.leader_id, leader_id);
+
+        let apply_deadline = Instant::now() + Duration::from_secs(5);
+        while dbs
+            .iter()
+            .any(|db| db.get_trace_spans(&tid1).unwrap().is_empty())
+        {
+            assert!(
+                Instant::now() < apply_deadline,
+                "write after leader accept() error did not replicate to all replicas"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 3. Inject a transient accept() error on a follower and verify it keeps accepting
+        //    replicated entries from the leader.
+        nodes[follower_idx].inject_accept_errors(1);
+        let ferr_deadline = Instant::now() + Duration::from_secs(3);
+        while nodes[follower_idx].accept_errors_seen() < 1 {
+            assert!(
+                Instant::now() < ferr_deadline,
+                "follower accept loop did not observe injected error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let tid2 = TraceId::new_random();
+        let out2 = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid2,
+                    span_id: SpanId::new_random(),
+                    name: "after_follower_accept_err".into(),
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("write after follower accept() error must commit");
+        assert_eq!(out2.leader_id, leader_id);
+
+        let fapply_deadline = Instant::now() + Duration::from_secs(5);
+        while dbs[follower_idx].get_trace_spans(&tid2).unwrap().is_empty() {
+            assert!(
+                Instant::now() < fapply_deadline,
+                "follower did not receive replicated write after its transient accept() error"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors.
+        nodes[leader_idx].inject_accept_errors(100);
+        let stop_start = Instant::now();
+        for n in &nodes {
+            n.stop();
+        }
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(4),
+            "MultiRaftClusterNode::stop() took too long under accept errors: {:?}",
+            stop_start.elapsed()
+        );
+
+        drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

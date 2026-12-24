@@ -575,6 +575,10 @@ pub struct ShuffleExchange {
     /// Broadcast-replicated dimension table names (lowercase bare names) that exist identically
     /// on every shard and MUST be scanned from 1 healthy shard ONLY during cross-shard JOINs!
     pub broadcast_dimension_tables: HashSet<String>,
+    /// Resolved `default`-database external lake table names (lowercase bare names) that exist
+    /// identically on every shard and are scanned from 1 healthy shard ONLY when the source
+    /// resolves to the `default` database.
+    pub external_lake_tables: HashSet<String>,
 }
 
 impl ShuffleExchange {
@@ -593,6 +597,7 @@ impl ShuffleExchange {
             spill_key_ring: None,
             join_partitions: DEFAULT_SHUFFLE_JOIN_PARTITIONS,
             broadcast_dimension_tables: HashSet::new(),
+            external_lake_tables: HashSet::new(),
         }
     }
 
@@ -620,24 +625,54 @@ impl ShuffleExchange {
         self
     }
 
+    /// Configure resolved `default`-database registered external lake tables scanned from 1
+    /// healthy shard only during cross-shard JOINs when the source resolves to `default`.
+    pub fn with_external_lake_tables(mut self, tables: HashSet<String>) -> Self {
+        self.external_lake_tables = tables
+            .into_iter()
+            .map(|t| {
+                t.trim_matches(|c| c == '`' || c == '"')
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        self
+    }
+
     #[inline]
-    fn is_broadcast_dimension_table(&self, table_name: &str) -> bool {
+    fn active_database(&self) -> &str {
+        self.fwd_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
+            .map_or("default", |(_, v)| v.as_str())
+    }
+
+    #[inline]
+    fn is_broadcast_dimension_table_in_db(&self, table_name: &str, default_db: &str) -> bool {
         let trimmed = table_name.trim().trim_matches(|c| c == '`' || c == '"');
         let low_full = trimmed.to_ascii_lowercase();
-        if low_full.starts_with("experiment:")
-            || low_full.starts_with("external_parquet:")
-            || low_full.starts_with("external_iceberg:")
+        if low_full.starts_with("external_parquet:") || low_full.starts_with("external_iceberg:") {
+            return true;
+        }
+        if low_full.starts_with("experiment:") {
+            return false;
+        }
+        let (db, bare_raw) = crate::query::namespace::split_name(trimmed, default_db);
+        let is_default_db = db
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"')
+            .eq_ignore_ascii_case("default");
+        let bare = bare_raw
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"')
+            .to_ascii_lowercase();
+        if is_default_db
+            && matches!(bare.as_str(), "experiments" | "generations" | "dataset_runs")
         {
             return true;
         }
-        let bare = trimmed
-            .rsplit('.')
-            .next()
-            .unwrap_or(trimmed)
-            .trim_matches(|c| c == '`' || c == '"')
-            .trim()
-            .to_ascii_lowercase();
-        if matches!(bare.as_str(), "experiments" | "generations") {
+        if is_default_db && self.external_lake_tables.contains(&bare) {
             return true;
         }
         self.broadcast_dimension_tables.contains(&bare)
@@ -822,7 +857,7 @@ impl ShuffleExchange {
         for ShuffleSource { key: tbl, database, bare } in physical_tables {
             let is_default = database.eq_ignore_ascii_case("default");
             let fetched = if is_default && (tbl == "users" || tbl == "conversations")
-                && !self.is_broadcast_dimension_table(&tbl)
+                && !self.is_broadcast_dimension_table_in_db(&tbl, "default")
             {
                 self.fetch_and_merge_entity_rows_with(&tbl, &needed_attrs, fetcher)?
             } else {
@@ -839,8 +874,8 @@ impl ShuffleExchange {
                                 c.push("span_id".into());
                             }
                         }
-                        "traces"
-                            if !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) =>
+                        t if (t == "traces" || t.starts_with("experiment:"))
+                            && !c.iter().any(|x| x.eq_ignore_ascii_case("trace_id")) =>
                         {
                             c.push("trace_id".into());
                         }
@@ -861,10 +896,20 @@ impl ShuffleExchange {
                 // The merge map uses canonical keys, but shards need the original
                 // physical target to bind a non-default source before scanning.
                 if is_default {
-                    self.fetch_table_from_shards_with(&tbl, req_cols.as_deref(), fetcher)?
+                    self.fetch_table_from_shards_with_db(
+                        &tbl,
+                        "default",
+                        req_cols.as_deref(),
+                        fetcher,
+                    )?
                 } else {
                     let target = format!("{database}.{}", bare.unwrap_or(&tbl));
-                    self.fetch_table_from_shards_with(&target, req_cols.as_deref(), fetcher)?
+                    self.fetch_table_from_shards_with_db(
+                        &target,
+                        database,
+                        req_cols.as_deref(),
+                        fetcher,
+                    )?
                 }
             };
             tables.insert(tbl, fetched);
@@ -883,12 +928,13 @@ impl ShuffleExchange {
         table_name: &str,
         requested_cols: Option<&[String]>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
-        self.fetch_table_from_shards_with(table_name, requested_cols, None)
+        self.fetch_table_from_shards_with_db(table_name, self.active_database(), requested_cols, None)
     }
 
-    fn fetch_table_from_shards_with(
+    fn fetch_table_from_shards_with_db(
         &self,
         table_name: &str,
+        default_db: &str,
         requested_cols: Option<&[String]>,
         fetcher: Option<ShuffleShardFetcher<'_>>,
     ) -> std::result::Result<ShuffleTableData, (u16, String)> {
@@ -907,7 +953,7 @@ impl ShuffleExchange {
             .to_canonical_string()
             .into_bytes();
 
-        let shard_blobs = if self.is_broadcast_dimension_table(table_name) {
+        let shard_blobs = if self.is_broadcast_dimension_table_in_db(table_name, default_db) {
             self.fetch_one_healthy_shard_ipc_with(&body, fetcher)?
         } else {
             self.fetch_all_shards_ipc_with(&body, fetcher)?
@@ -957,10 +1003,12 @@ impl ShuffleExchange {
                             _ => true,
                         }
                     }
-                    "traces" => match map.get("trace_id").and_then(|v| v.as_str()) {
-                        Some(t) if !t.is_empty() => seen_trace.insert(t.to_string()),
-                        _ => true,
-                    },
+                    t if t == "traces" || t.starts_with("experiment:") => {
+                        match map.get("trace_id").and_then(|v| v.as_str()) {
+                            Some(tid) if !tid.is_empty() => seen_trace.insert(tid.to_string()),
+                            _ => true,
+                        }
+                    }
                     "scores" => match map.get("score_id").and_then(|v| v.as_str()) {
                         Some(id) if !id.is_empty() => seen_score.insert(id.to_string()),
                         _ => true,
@@ -5194,12 +5242,42 @@ impl ShuffleShardServer {
         let auth_arc = Arc::new(auth_token);
 
         let handle = thread::spawn(move || {
+            const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(20);
+            let mut last_err_log: Option<Instant> = None;
+            let mut suppressed_err_logs: u64 = 0;
             for stream_res in listener.incoming() {
                 if shutdown_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut stream) = stream_res else {
-                    continue;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if last_err_log
+                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_ERR_LOG_INTERVAL)
+                        {
+                            if suppressed_err_logs > 0 {
+                                eprintln!(
+                                    "[trajectdb-shuffle] listener accept error (backing off 20ms; {suppressed_err_logs} suppressed): {e}"
+                                );
+                                suppressed_err_logs = 0;
+                            } else {
+                                eprintln!(
+                                    "[trajectdb-shuffle] listener accept error (backing off 20ms): {e}"
+                                );
+                            }
+                            last_err_log = Some(now);
+                        } else {
+                            suppressed_err_logs = suppressed_err_logs.saturating_add(1);
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                        continue;
+                    }
                 };
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= max_conns {
@@ -7213,6 +7291,40 @@ mod tests {
                 will_spill: true,
             }
         );
+    }
+
+    #[test]
+    fn test_shuffle_broadcast_classification_respects_experiment_named_and_database() {
+        let mut ex = ShuffleExchange::new(vec![vec!["http://127.0.0.1:1".into()]])
+            .with_external_lake_tables(HashSet::from(["events".into()]));
+
+        // experiment('<id>') is trace-sharded, never single-shard broadcast.
+        assert!(!ex.is_broadcast_dimension_table_in_db("experiment:exp-1", "default"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("experiment:exp-1", "app"));
+
+        // Inline lake table functions remain single-shard broadcast.
+        assert!(ex.is_broadcast_dimension_table_in_db("external_parquet:file:///tmp/a.parquet", "default"));
+        assert!(ex.is_broadcast_dimension_table_in_db("external_iceberg:file:///tmp/ice", "app"));
+
+        // Built-in experiments / generations / dataset_runs are broadcast ONLY in `default`.
+        assert!(ex.is_broadcast_dimension_table_in_db("experiments", "default"));
+        assert!(ex.is_broadcast_dimension_table_in_db("generations", "default"));
+        assert!(ex.is_broadcast_dimension_table_in_db("dataset_runs", "default"));
+        assert!(ex.is_broadcast_dimension_table_in_db("default.generations", "app"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("app.generations", "default"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("app.dataset_runs", "default"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("generations", "app"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("dataset_runs", "app"));
+
+        // Resolved external lake tables are broadcast ONLY in `default`.
+        assert!(ex.is_broadcast_dimension_table_in_db("events", "default"));
+        assert!(ex.is_broadcast_dimension_table_in_db("default.events", "analytics"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("analytics.events", "default"));
+        assert!(!ex.is_broadcast_dimension_table_in_db("events", "analytics"));
+
+        // Configured broadcast_dimension_tables still match.
+        ex = ex.with_broadcast_dimension_tables(HashSet::from(["dim_models".into()]));
+        assert!(ex.is_broadcast_dimension_table_in_db("dim_models", "default"));
     }
 
     #[test]

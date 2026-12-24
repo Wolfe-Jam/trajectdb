@@ -578,6 +578,10 @@ pub struct NetworkedRaftNode {
     peer_wake_cv: Arc<Condvar>,
     peer_wake_lock: Arc<Mutex<u64>>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_inject_accept_errors: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_accept_errors_seen: Arc<std::sync::atomic::AtomicUsize>,
     election_timeout_ms: u64,
     snapshot_threshold: usize,
     joins: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -634,6 +638,10 @@ impl NetworkedRaftNode {
             peer_wake_cv: Arc::new(Condvar::new()),
             peer_wake_lock: Arc::new(Mutex::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_inject_accept_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_accept_errors_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             election_timeout_ms: cfg.election_timeout_ms,
             snapshot_threshold: cfg.snapshot_threshold,
             joins: Mutex::new(Vec::new()),
@@ -677,17 +685,82 @@ impl NetworkedRaftNode {
         }
 
         let sd_accept = shared.shutdown.clone();
+        let node_id_accept = shared.node_id;
+        #[cfg(test)]
+        let inject_accept_errors = shared.test_inject_accept_errors.clone();
+        #[cfg(test)]
+        let accept_errors_seen = shared.test_accept_errors_seen.clone();
         joins.push(thread::spawn(move || {
+            const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(20);
+            let mut last_err_log: Option<Instant> = None;
+            let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
-                match listener.accept() {
+                #[cfg(test)]
+                let inject_err = {
+                    let mut injected = false;
+                    loop {
+                        let cur = inject_accept_errors.load(Ordering::SeqCst);
+                        if cur == 0 {
+                            break;
+                        }
+                        if inject_accept_errors
+                            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            injected = true;
+                            break;
+                        }
+                    }
+                    injected
+                };
+                #[cfg(test)]
+                let accept_res = if inject_err {
+                    Err(std::io::Error::other("injected transient accept error"))
+                } else {
+                    listener.accept()
+                };
+                #[cfg(not(test))]
+                let accept_res = listener.accept();
+                match accept_res {
                     Ok((stream, _)) => {
+                        if sd_accept.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = tx.try_send(stream);
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if sd_accept.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        #[cfg(test)]
+                        accept_errors_seen.fetch_add(1, Ordering::SeqCst);
+                        let now = Instant::now();
+                        if last_err_log
+                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_ERR_LOG_INTERVAL)
+                        {
+                            if suppressed_err_logs > 0 {
+                                eprintln!(
+                                    "[trajectdb-raft-net] node {node_id_accept} listener accept error (backing off 20ms; {suppressed_err_logs} suppressed): {e}"
+                                );
+                                suppressed_err_logs = 0;
+                            } else {
+                                eprintln!(
+                                    "[trajectdb-raft-net] node {node_id_accept} listener accept error (backing off 20ms): {e}"
+                                );
+                            }
+                            last_err_log = Some(now);
+                        } else {
+                            suppressed_err_logs = suppressed_err_logs.saturating_add(1);
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                    }
                 }
             }
             drop(tx);
@@ -900,6 +973,16 @@ impl NetworkedRaftNode {
 
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_accept_errors(&self, count: usize) {
+        self.test_inject_accept_errors.store(count, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept_errors_seen(&self) -> usize {
+        self.test_accept_errors_seen.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> Result<RaftStateSnapshot> {
@@ -1718,5 +1801,141 @@ mod tests {
         assert_eq!(resp.term, honest);
         assert_eq!(node.status().unwrap().current_term, honest);
         node.stop();
+    }
+
+    #[test]
+    fn raft_net_listener_recovers_from_accept_error_on_leader_and_follower_and_stops_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_raft_net_accept_recovery_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let free_addr = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let addrs = [free_addr(), free_addr(), free_addr()];
+        let mut nodes = Vec::new();
+        for i in 0..3usize {
+            let nid = (i + 1) as u64;
+            let mut peers = HashMap::new();
+            for (j, a) in addrs.iter().enumerate() {
+                if j != i {
+                    peers.insert((j + 1) as u64, a.clone());
+                }
+            }
+            let mut cfg = RaftNetConfig::new(nid, &addrs[i], peers);
+            cfg.heartbeat_ms = 25;
+            cfg.election_timeout_ms = 140;
+            cfg.persist_dir = Some(dir.join(format!("cp_{nid}")));
+            nodes.push(NetworkedRaftNode::spawn(cfg).expect("spawn raft_net node"));
+        }
+
+        // Wait for leader election and fresh quorum across all 3 nodes.
+        let elect_deadline = Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(idx) = nodes
+                .iter()
+                .position(|n| n.status().is_ok_and(|st| st.role == RaftRole::Leader))
+                && nodes.iter().all(|n| n.has_fresh_quorum())
+            {
+                break idx;
+            }
+            assert!(
+                Instant::now() < elect_deadline,
+                "control-plane raft cluster did not reach quorum"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        let leader_id = nodes[leader_idx].node_id;
+        let follower_idx = (leader_idx + 1) % nodes.len();
+
+        // 1. Inject a transient accept() error on the leader and verify a forwarded TCP write
+        //    from a follower commits without restarting the leader.
+        nodes[leader_idx].inject_accept_errors(1);
+        let err_deadline = Instant::now() + Duration::from_secs(3);
+        while nodes[leader_idx].accept_errors_seen() < 1 {
+            assert!(
+                Instant::now() < err_deadline,
+                "raft_net leader accept loop did not observe injected error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let cmd1 = ClusterCatalogCommand::RegisterShard {
+            shard_id: 7,
+            endpoints: vec!["http://127.0.0.1:9007".into()],
+        };
+        let idx1 = nodes[follower_idx]
+            .propose_and_wait(&cmd1, Duration::from_secs(5))
+            .expect("forwarded write over TCP after leader accept() error must commit");
+        assert!(idx1 > 0);
+        assert_eq!(nodes[leader_idx].status().unwrap().role, RaftRole::Leader);
+        assert_eq!(nodes[leader_idx].node_id, leader_id);
+
+        let apply1_deadline = Instant::now() + Duration::from_secs(5);
+        while nodes
+            .iter()
+            .any(|n| !n.catalog().unwrap().shards.contains_key(&7))
+        {
+            assert!(
+                Instant::now() < apply1_deadline,
+                "shard 7 did not replicate to all raft_net nodes"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 2. Inject a transient accept() error on a follower and verify it keeps receiving
+        //    subsequent replicated writes.
+        nodes[follower_idx].inject_accept_errors(1);
+        let ferr_deadline = Instant::now() + Duration::from_secs(3);
+        while nodes[follower_idx].accept_errors_seen() < 1 {
+            assert!(
+                Instant::now() < ferr_deadline,
+                "raft_net follower accept loop did not observe injected error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let cmd2 = ClusterCatalogCommand::RegisterShard {
+            shard_id: 8,
+            endpoints: vec!["http://127.0.0.1:9008".into()],
+        };
+        nodes[leader_idx]
+            .propose_and_wait(&cmd2, Duration::from_secs(5))
+            .expect("write after follower accept() error must commit");
+
+        let apply2_deadline = Instant::now() + Duration::from_secs(5);
+        while !nodes[follower_idx]
+            .catalog()
+            .unwrap()
+            .shards
+            .contains_key(&8)
+        {
+            assert!(
+                Instant::now() < apply2_deadline,
+                "raft_net follower did not apply shard 8 after its transient accept() error"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 3. Graceful shutdown exits promptly without spinning through queued accept errors.
+        for n in &nodes {
+            n.inject_accept_errors(100);
+        }
+        let stop_start = Instant::now();
+        for n in &nodes {
+            n.stop();
+        }
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(3),
+            "NetworkedRaftNode::stop() took too long under accept errors: {:?}",
+            stop_start.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
