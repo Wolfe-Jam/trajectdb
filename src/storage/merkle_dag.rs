@@ -6192,13 +6192,49 @@ pub struct PendingRemoteMerkleBatch {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     first_pack_id: u32,
+    next_pack_id_after_attempt: u32,
     pack_id_initialized: bool,
     solid_blocks: Vec<PendingRemoteSolidBlock>,
     chunks: Vec<(Hash256, Vec<u8>)>,
     dags: Vec<(Hash256, [u8; 109])>,
+    uploaded_packs: Vec<DecodedRemotePack>,
     pub_pack_id: u32,
     pub_pack_offset: u64,
     pub_dag_offset: u64,
+}
+
+fn estimate_remote_pack_count(
+    solid_blocks: &[PendingRemoteSolidBlock],
+    chunks: &[(Hash256, Vec<u8>)],
+    dag_count: usize,
+) -> u32 {
+    let mut packs = 0u32;
+    let mut cur_len = 12usize;
+    let mut push_item = |item_len: usize| {
+        if cur_len > 12 && cur_len.saturating_add(item_len).saturating_add(4) > MAX_REMOTE_TPAK_BYTES
+        {
+            packs = packs.saturating_add(1);
+            cur_len = 12;
+        }
+        cur_len = cur_len.saturating_add(item_len);
+    };
+    for sb in solid_blocks {
+        if sb.record_bytes.len() >= 48 && !sb.toc_entries.is_empty() {
+            push_item(sb.record_bytes.len());
+        }
+    }
+    for (_, buf) in chunks {
+        if buf.len() >= 44 {
+            push_item(buf.len());
+        }
+    }
+    for _ in 0..dag_count {
+        push_item(109);
+    }
+    if cur_len > 12 {
+        packs = packs.saturating_add(1);
+    }
+    packs.max(1)
 }
 
 type DecodedRemotePack = (
@@ -6645,13 +6681,25 @@ impl PendingRemoteMerkleBatch {
             let mut rem_solids = Vec::new();
             let mut rem_chunks = Vec::new();
             let mut rem_dags = Vec::new();
+            let mut next_free_id = next_available_id.load(Ordering::Acquire).max(cur_pack_id);
             for (i, pack) in packs.into_iter().enumerate() {
-                if !uploaded_flags[i].load(Ordering::Acquire) {
+                next_free_id = next_free_id.max(pack.pack_id.saturating_add(1));
+                if uploaded_flags[i].load(Ordering::Acquire) {
+                    self.uploaded_packs.push((
+                        pack.pack_id,
+                        pack.chunk_locs,
+                        pack.dag_locs,
+                        pack.solid_locs,
+                    ));
+                } else {
                     rem_solids.extend(pack.raw_solid_blocks);
                     rem_chunks.extend(pack.raw_chunks);
                     rem_dags.extend(pack.raw_dags);
                 }
             }
+            self.first_pack_id = self.first_pack_id.max(next_free_id);
+            self.next_pack_id_after_attempt =
+                self.next_pack_id_after_attempt.max(next_free_id);
             self.solid_blocks = rem_solids;
             self.chunks = rem_chunks;
             self.dags = rem_dags;
@@ -8626,13 +8674,7 @@ impl MerkleDagStore {
             return Ok(None);
         }
 
-        let total_bytes: usize = solid_blocks
-            .iter()
-            .map(|b| b.record_bytes.len())
-            .sum::<usize>()
-            + chunks.iter().map(|(_, b)| b.len()).sum::<usize>()
-            + dags.len().saturating_mul(109);
-        let est_packs = (total_bytes / MAX_REMOTE_TPAK_BYTES).saturating_add(1) as u32;
+        let est_packs = estimate_remote_pack_count(&solid_blocks, &chunks, dags.len());
         let first_pack_id = self.next_remote_pack_id.max(1);
         self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
 
@@ -8640,10 +8682,12 @@ impl MerkleDagStore {
             store,
             prefix,
             first_pack_id,
+            next_pack_id_after_attempt: self.next_remote_pack_id,
             pack_id_initialized: self.remote_pack_id_initialized,
             solid_blocks,
             chunks,
             dags,
+            uploaded_packs: Vec::new(),
             pub_pack_id: self.active_pack_id,
             pub_pack_offset: self.active_pack_len,
             pub_dag_offset: dag_len,
@@ -8674,8 +8718,22 @@ impl MerkleDagStore {
     }
 
     /// Restore any un-uploaded solid blocks/chunks/DAGs if an off-lock remote upload failed so the
-    /// next flush retries cleanly.
+    /// next flush retries cleanly without reusing pack IDs that were already allocated or uploaded.
     pub fn restore_failed_remote_batch(&mut self, mut failed: PendingRemoteMerkleBatch) {
+        if failed.pack_id_initialized {
+            self.remote_pack_id_initialized = true;
+        }
+        self.next_remote_pack_id = self
+            .next_remote_pack_id
+            .max(failed.next_pack_id_after_attempt)
+            .max(failed.first_pack_id);
+        if !failed.uploaded_packs.is_empty()
+            && let Ok(mut dir) = self.remote_packs.write()
+        {
+            for (pid, chunk_locs, dag_locs, solid_locs) in failed.uploaded_packs {
+                dir.insert_pack(pid, chunk_locs, dag_locs, solid_locs);
+            }
+        }
         failed
             .solid_blocks
             .append(&mut self.pending_remote_solid_blocks);
@@ -8759,15 +8817,19 @@ impl MerkleDagStore {
                     self.remote_published_pack_offset = next_pub_off;
                     continue;
                 }
+                let est_packs = estimate_remote_pack_count(&solid_blocks, &chunks, 0);
                 let first_pack_id = self.next_remote_pack_id.max(1);
+                self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
                 let batch = PendingRemoteMerkleBatch {
                     store: Arc::clone(&store),
                     prefix: prefix.clone(),
                     first_pack_id,
+                    next_pack_id_after_attempt: self.next_remote_pack_id,
                     pack_id_initialized: self.remote_pack_id_initialized,
                     solid_blocks,
                     chunks,
                     dags: Vec::new(),
+                    uploaded_packs: Vec::new(),
                     pub_pack_id: next_pub_pid,
                     pub_pack_offset: next_pub_off,
                     pub_dag_offset: self.remote_published_dag_offset,
@@ -8794,15 +8856,19 @@ impl MerkleDagStore {
                 let mut dags = Vec::new();
                 read_raw_dags_from_log(&dag_path, self.remote_published_dag_offset, &mut dags)?;
                 if !dags.is_empty() {
+                    let est_packs = estimate_remote_pack_count(&[], &[], dags.len());
                     let first_pack_id = self.next_remote_pack_id.max(1);
+                    self.next_remote_pack_id = first_pack_id.saturating_add(est_packs);
                     let batch = PendingRemoteMerkleBatch {
                         store,
                         prefix,
                         first_pack_id,
+                        next_pack_id_after_attempt: self.next_remote_pack_id,
                         pack_id_initialized: self.remote_pack_id_initialized,
                         solid_blocks: Vec::new(),
                         chunks: Vec::new(),
                         dags,
+                        uploaded_packs: Vec::new(),
                         pub_pack_id: self.remote_published_pack_id,
                         pub_pack_offset: self.remote_published_pack_offset,
                         pub_dag_offset: dag_len,
@@ -13427,5 +13493,184 @@ mod tests {
         assert_eq!(reopened.read_handle().read_blob(hash).unwrap(), payload);
         drop(reopened);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct PartialFailPutObjectStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        fail_put_once_suffix: Mutex<Option<String>>,
+        fail_put_remaining: AtomicUsize,
+        put_keys: Mutex<Vec<String>>,
+    }
+
+    impl PartialFailPutObjectStore {
+        fn new() -> Self {
+            Self {
+                inner: crate::storage::object_store::InMemoryObjectStore::new(),
+                fail_put_once_suffix: Mutex::new(None),
+                fail_put_remaining: AtomicUsize::new(0),
+                put_keys: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ObjectStore for PartialFailPutObjectStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            let should_fail = {
+                let g = self.fail_put_once_suffix.lock().unwrap();
+                g.as_deref().is_some_and(|suf| key.ends_with(suf))
+            };
+            if should_fail
+                && self
+                    .fail_put_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Err(DbError::Storage(format!(
+                    "injected PUT failure for {key}"
+                )));
+            }
+            self.put_keys.lock().unwrap().push(key.to_string());
+            self.inner.put(key, data)
+        }
+
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            let should_fail = {
+                let g = self.fail_put_once_suffix.lock().unwrap();
+                g.as_deref().is_some_and(|suf| key.ends_with(suf))
+            };
+            if should_fail
+                && self
+                    .fail_put_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        v.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                return Err(DbError::Storage(format!(
+                    "injected conditional PUT failure for {key}"
+                )));
+            }
+            self.put_keys.lock().unwrap().push(key.to_string());
+            self.inner.put_if_none_match(key, data)
+        }
+
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_partial_failed_remote_merkle_upload_does_not_reuse_uploaded_pack_id() {
+        let base = std::env::temp_dir().join(format!(
+            "tdb_merkle_partial_upload_id_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let writer_dir = base.join("writer");
+        let reader_dir = base.join("reader");
+        let _ = fs::remove_dir_all(&base);
+
+        let fault_store = Arc::new(PartialFailPutObjectStore::new());
+        let obj_store: Arc<dyn ObjectStore> = fault_store.clone();
+        let prefix = "partial_upload/s0";
+
+        let mut writer = MerkleDagStore::open(&writer_dir).unwrap();
+        writer.attach_remote_store(Arc::clone(&obj_store), prefix);
+
+        let blob_len = 32 * 1024 * 1024 + 4096;
+        let make_blob = |tag: u8| -> Vec<u8> {
+            let mut v = vec![tag; blob_len];
+            v[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            v[blob_len - 1] = tag.wrapping_add(17);
+            v
+        };
+        let b1 = make_blob(0x11);
+        let b2 = make_blob(0x22);
+        let b3 = make_blob(0x33);
+        let h1 = writer.intern_blob(&b1).unwrap();
+        let h2 = writer.intern_blob(&b2).unwrap();
+        let h3 = writer.intern_blob(&b3).unwrap();
+        writer.sync_local_only().unwrap();
+
+        *fault_store.fail_put_once_suffix.lock().unwrap() = Some("pack_00000001.tpak".into());
+        fault_store.fail_put_remaining.store(3, Ordering::SeqCst);
+
+        let batch1 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("pending remote batch expected");
+        match batch1.upload() {
+            Ok(_) => panic!("first upload must fail on injected pack 1 .tpak error"),
+            Err(boxed) => {
+                let (_err, remaining) = *boxed;
+                writer.restore_failed_remote_batch(remaining);
+            }
+        }
+
+        let uploaded_in_pass1: HashSet<String> = fault_store
+            .inner
+            .list(&format!("{prefix}/merkle/packs/"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(
+            uploaded_in_pass1.contains(&remote_pack_key(prefix, 3)),
+            "precondition: pack 3 must have uploaded during partial first attempt; got {uploaded_in_pass1:?}"
+        );
+        fault_store.put_keys.lock().unwrap().clear();
+
+        let batch2 = writer
+            .take_pending_remote_batch()
+            .unwrap()
+            .expect("remaining pending records must be retried");
+        assert!(
+            batch2.first_pack_id > 3,
+            "retry batch must not reuse pack ID <= 3 that already uploaded; got first_pack_id={}",
+            batch2.first_pack_id
+        );
+        let uploaded2 = batch2.upload().map_err(|b| b.0).unwrap();
+        writer.record_uploaded_remote_batch(uploaded2);
+        let retry_puts = fault_store.put_keys.lock().unwrap().clone();
+        for key in &retry_puts {
+            assert!(
+                !uploaded_in_pass1.contains(key),
+                "retry must never target already-uploaded key {key}; retry_puts={retry_puts:?}"
+            );
+        }
+        drop(writer);
+
+        let mut reader = MerkleDagStore::open(&reader_dir).unwrap();
+        reader.attach_remote_store(Arc::clone(&obj_store), prefix);
+        assert_eq!(reader.read_blob(h1).expect("blob 1 must exist remotely").len(), blob_len);
+        assert_eq!(reader.read_blob(h2).expect("blob 2 must exist remotely").len(), blob_len);
+        assert_eq!(
+            reader
+                .read_blob(h3)
+                .expect("blob 3 uploaded in pack 3 must not be overwritten by retry")
+                .len(),
+            blob_len
+        );
+        assert_eq!(reader.read_blob(h3).unwrap()[8], 0x33);
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&base);
     }
 }
