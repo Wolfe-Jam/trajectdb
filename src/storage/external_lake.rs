@@ -45,7 +45,8 @@ use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
     Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeListArray, LargeStringArray,
-    ListArray, RecordBatch, StringArray, StringViewArray, StructArray, Time32MillisecondArray,
+    ListArray, MapArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    Time32MillisecondArray,
     Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
@@ -60,7 +61,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
-use crate::codec::base64::base64_encode;
+use crate::codec::base64::{base64_decode_bounded, base64_encode};
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
 use crate::crypto::crc32c::crc32c;
@@ -75,7 +76,7 @@ use crate::storage::iceberg::{
 };
 use crate::storage::iceberg_catalog::{
     decode_avro_ocf, read_file_bounded_nofollow, resolve_snapshot_from_metadata,
-    validate_iceberg_ident, IcebergReadTarget, IcebergResolvedSnapshot,
+    target_iceberg_schema_id, validate_iceberg_ident, IcebergReadTarget, IcebergResolvedSnapshot,
 };
 use crate::storage::object_store::ObjectStore;
 
@@ -785,9 +786,12 @@ fn validate_raw_uri_chars(s: &str, label: &str) -> Result<()> {
             "{label} cannot contain backslashes"
         )));
     }
-    // Block percent-encoded traversal / null-byte smuggling (%2e, %2f, %5c, %00).
+    // Paths and object keys are used literally (never percent-decoded before filesystem or
+    // object-store access), and `..` segments are rejected separately; keep rejecting `%00`
+    // and `%2e` while permitting literal `%2f`/`%5c` sequences emitted by Iceberg/Hive writers
+    // for partition values containing slashes or backslashes.
     let lower = trimmed.to_ascii_lowercase();
-    for bad in ["%00", "%2e", "%2f", "%5c"] {
+    for bad in ["%00", "%2e"] {
         if lower.contains(bad) {
             return Err(DbError::InvalidArgument(format!(
                 "{label} contains forbidden percent-encoded sequence '{bad}'"
@@ -1365,7 +1369,7 @@ impl ExternalPredicate {
             | Self::In(c, _)
             | Self::IsNull(c)
             | Self::IsNotNull(c) => {
-                if !out.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+                if !out.iter().any(|existing| existing == c) {
                     out.push(c.clone());
                 }
             }
@@ -1497,11 +1501,43 @@ fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
     }
 }
 
+fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    if b < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    // `2^64` is exactly `18_446_744_073_709_551_616.0` in IEEE 754 f64.
+    if b >= 18_446_744_073_709_551_616.0 {
+        return Some(Ordering::Less);
+    }
+    let trunc = b.trunc() as u64;
+    Some(a.cmp(&trunc).then_with(|| {
+        if b.fract() > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        }
+    }))
+}
+
 /// Exact total-order comparison for comparable `JsonValue` scalars (returning `None` for Null,
 /// NaN, or mismatched scalar families).
 fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
     match (a, b) {
         (JsonValue::Int(x), JsonValue::Int(y)) => Some(x.cmp(y)),
+        (JsonValue::UInt(x), JsonValue::UInt(y)) => Some(x.cmp(y)),
+        (JsonValue::UInt(x), JsonValue::Int(y)) => Some(if *y < 0 {
+            Ordering::Greater
+        } else {
+            x.cmp(&(*y as u64))
+        }),
+        (JsonValue::Int(x), JsonValue::UInt(y)) => Some(if *x < 0 {
+            Ordering::Less
+        } else {
+            (*x as u64).cmp(y)
+        }),
         (JsonValue::Float(x), JsonValue::Float(y)) => {
             if x.is_nan() || y.is_nan() {
                 None
@@ -1511,6 +1547,8 @@ fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
         }
         (JsonValue::Int(x), JsonValue::Float(y)) => cmp_i64_f64(*x, *y),
         (JsonValue::Float(x), JsonValue::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
+        (JsonValue::UInt(x), JsonValue::Float(y)) => cmp_u64_f64(*x, *y),
+        (JsonValue::Float(x), JsonValue::UInt(y)) => cmp_u64_f64(*y, *x).map(Ordering::reverse),
         (JsonValue::String(x), JsonValue::String(y)) => Some(x.cmp(y)),
         (JsonValue::Bool(x), JsonValue::Bool(y)) => Some(x.cmp(y)),
         _ => None,
@@ -1537,6 +1575,25 @@ fn coerce_hive_string_for_literal<'a>(
         JsonValue::String(_) => Some(Cow::Borrowed(val)),
         JsonValue::Int(_) => {
             if let Ok(i) = trimmed.parse::<i64>() {
+                Some(Cow::Owned(JsonValue::Int(i)))
+            } else if let Ok(u) = trimmed.parse::<u64>() {
+                Some(Cow::Owned(JsonValue::UInt(u)))
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                Some(Cow::Owned(JsonValue::Float(f)))
+            } else {
+                None
+            }
+        }
+        JsonValue::UInt(_) => {
+            if let Ok(u) = trimmed.parse::<u64>() {
+                Some(Cow::Owned(if u <= i64::MAX as u64 {
+                    JsonValue::Int(u as i64)
+                } else {
+                    JsonValue::UInt(u)
+                }))
+            } else if let Ok(i) = trimmed.parse::<i64>() {
                 Some(Cow::Owned(JsonValue::Int(i)))
             } else if let Ok(f) = trimmed.parse::<f64>()
                 && f.is_finite()
@@ -1886,8 +1943,42 @@ fn glob_match_segment(pat: &str, txt: &str) -> bool {
     pi == p.len()
 }
 
+/// Percent-decode a single Hive partition key or value component (matching Hive/Spark
+/// `unescapePathName`). Leaves literal `+` untouched and preserves invalid `%` escapes or
+/// non-UTF-8 byte sequences verbatim. The decoded value is used strictly as a column value,
+/// never as a filesystem path or object-store key.
+fn percent_decode_hive_component(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 /// Extract Hive-style `key=value` partition columns from directory segments of a path
-/// (excluding the leaf filename).
+/// (excluding the leaf filename), percent-decoding keys and values after splitting on `/` and `=`.
 pub fn extract_hive_partitions(rel_path: &str) -> BTreeMap<String, JsonValue> {
     let mut out = BTreeMap::new();
     let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -1898,13 +1989,19 @@ pub fn extract_hive_partitions(rel_path: &str) -> BTreeMap<String, JsonValue> {
         if seg.starts_with('.') || seg.starts_with('_') {
             continue;
         }
-        if let Some((k, v)) = seg.split_once('=')
-            && is_valid_hive_partition_key(k)
-        {
-            if v == "__HIVE_DEFAULT_PARTITION__" {
-                out.insert(k.to_string(), JsonValue::Null);
-            } else {
-                out.insert(k.to_string(), JsonValue::String(v.to_string()));
+        if let Some((raw_k, raw_v)) = seg.split_once('=') {
+            let k = percent_decode_hive_component(raw_k);
+            if is_valid_hive_partition_key(&k) {
+                if raw_v == "__HIVE_DEFAULT_PARTITION__" {
+                    out.insert(k, JsonValue::Null);
+                } else {
+                    let v = percent_decode_hive_component(raw_v);
+                    if v == "__HIVE_DEFAULT_PARTITION__" {
+                        out.insert(k, JsonValue::Null);
+                    } else {
+                        out.insert(k, JsonValue::String(v));
+                    }
+                }
             }
         }
     }
@@ -3141,9 +3238,86 @@ pub fn arrow_cell_to_json(
             }
             Ok(JsonValue::Object(m))
         }
+        DataType::Map(_, _) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| DbError::Codec("Arrow MapArray downcast failed".into()))?;
+            let entries = a.value(row_idx);
+            if entries.num_columns() < 2 {
+                return Err(DbError::Codec(
+                    "Arrow MapArray entries struct missing key/value columns".into(),
+                ));
+            }
+            let keys = entries.column(0);
+            let vals = entries.column(1);
+            let mut m = BTreeMap::new();
+            if entries.is_empty() {
+                charge(cell_bytes_acc, 1)?;
+            }
+            for i in 0..entries.len() {
+                if entries.is_null(i) {
+                    charge(cell_bytes_acc, 1)?;
+                    continue;
+                }
+                let key_val = arrow_cell_to_json(
+                    keys.as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                )?;
+                let key_str = match key_val {
+                    JsonValue::String(s) => s,
+                    JsonValue::Int(n) => n.to_string(),
+                    JsonValue::UInt(n) => n.to_string(),
+                    JsonValue::Float(f) => f.to_string(),
+                    JsonValue::Bool(b) => b.to_string(),
+                    JsonValue::Null => "null".to_string(),
+                    other => other.to_canonical_string(),
+                };
+                let val = arrow_cell_to_json(
+                    vals.as_ref(),
+                    i,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                )?;
+                m.insert(key_str, val);
+            }
+            Ok(JsonValue::Object(m))
+        }
         other => Err(DbError::Codec(format!(
             "unsupported Arrow column data type '{other}'"
         ))),
+    }
+}
+
+/// Column-name lookup for projected Arrow `RecordBatch` columns: resolves exact case first,
+/// falling back to the first ASCII case-insensitive match when no exact name matches.
+struct BatchColLookup {
+    exact: HashMap<String, usize>,
+    lower: HashMap<String, usize>,
+}
+
+impl BatchColLookup {
+    fn new(capacity: usize) -> Self {
+        Self {
+            exact: HashMap::with_capacity(capacity),
+            lower: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn insert(&mut self, name: &str, batch_ci: usize) {
+        self.exact.entry(name.to_string()).or_insert(batch_ci);
+        self.lower
+            .entry(name.to_ascii_lowercase())
+            .or_insert(batch_ci);
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        self.exact
+            .get(name)
+            .copied()
+            .or_else(|| self.lower.get(&name.to_ascii_lowercase()).copied())
     }
 }
 
@@ -3154,7 +3328,7 @@ pub fn arrow_cell_to_json(
 fn eval_predicate_on_record_batch(
     pred: &ExternalPredicate,
     batch: &RecordBatch,
-    batch_col_lookup: &HashMap<String, usize>,
+    batch_col_lookup: &BatchColLookup,
     partitions: &BTreeMap<String, JsonValue>,
     allow_hive_coercion: bool,
     cell_bytes_acc: &mut usize,
@@ -3176,7 +3350,7 @@ fn eval_predicate_on_record_batch(
 fn eval_predicate_on_record_batch_3vl(
     pred: &ExternalPredicate,
     batch: &RecordBatch,
-    batch_col_lookup: &HashMap<String, usize>,
+    batch_col_lookup: &BatchColLookup,
     partitions: &BTreeMap<String, JsonValue>,
     allow_hive_coercion: bool,
     cell_bytes_acc: &mut usize,
@@ -3263,8 +3437,7 @@ fn eval_predicate_on_record_batch_3vl(
                 | ExternalPredicate::IsNotNull(c) => c,
                 _ => return Ok(vec![Some(true); n]),
             };
-            let lower = col_name.to_ascii_lowercase();
-            let Some(&col_idx) = batch_col_lookup.get(&lower) else {
+            let Some(col_idx) = batch_col_lookup.get(col_name) else {
                 let (constant, is_part) = match partitions.get(col_name).or_else(|| {
                     partitions
                         .iter()
@@ -3608,6 +3781,23 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
         return eval_str_slice_pred_3vl(leaf, n, |i| {
             (!a.is_null(i)).then(|| a.value(i))
         });
+    }
+    if let Some(a) = array.as_any().downcast_ref::<UInt64Array>() {
+        return Ok((0..n)
+            .map(|i| {
+                if a.is_null(i) {
+                    None
+                } else {
+                    let v = a.value(i);
+                    let jv = if v <= i64::MAX as u64 {
+                        JsonValue::Int(v as i64)
+                    } else {
+                        JsonValue::UInt(v)
+                    };
+                    eval_predicate_on_known_value_3vl(leaf, &jv, false)
+                }
+            })
+            .collect());
     }
     if let Some(a) = array.as_any().downcast_ref::<BooleanArray>() {
         return Ok((0..n)
@@ -4637,12 +4827,97 @@ enum CanonicalScalarKey {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     FloatBits(u64),
     FloatNaN,
     FloatPosInf,
     FloatNegInf,
     Str(String),
     Json(String),
+}
+
+/// Exact canonical numeric key (`(-1)^neg * digits * 10^exp10`) for cross-type equijoins
+/// across `Int`, `UInt` above `i64::MAX`, finite `Float`, Parquet `Decimal128` display text,
+/// and Hive numeric partition strings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExactNumericJoinKey {
+    neg: bool,
+    digits: String,
+    exp10: i32,
+}
+
+impl ExactNumericJoinKey {
+    fn parse_str(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let (mantissa, exp_base) = match rest.split_once(['e', 'E']) {
+            Some((m, e)) => {
+                let parsed_e = e.parse::<i32>().ok()?;
+                (m, parsed_e)
+            }
+            None => (rest, 0i32),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => {
+                if f.contains('.') {
+                    return None;
+                }
+                (i, f)
+            }
+            None => (mantissa, ""),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return None;
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let frac_len = i32::try_from(frac_part.len()).ok()?;
+        let mut exp10 = exp_base.checked_sub(frac_len)?;
+        let mut combined = String::with_capacity(int_part.len() + frac_part.len());
+        combined.push_str(int_part);
+        combined.push_str(frac_part);
+        let trimmed_lead = combined.trim_start_matches('0');
+        if trimmed_lead.is_empty() {
+            return Some(Self {
+                neg: false,
+                digits: "0".to_string(),
+                exp10: 0,
+            });
+        }
+        let trimmed = trimmed_lead.trim_end_matches('0');
+        let trailing_zeros = i32::try_from(trimmed_lead.len() - trimmed.len()).ok()?;
+        exp10 = exp10.checked_add(trailing_zeros)?;
+        Some(Self {
+            neg,
+            digits: trimmed.to_string(),
+            exp10,
+        })
+    }
+
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        match v {
+            JsonValue::Int(i) => Self::parse_str(&i.to_string()),
+            JsonValue::UInt(u) => Self::parse_str(&u.to_string()),
+            JsonValue::Float(f) if f.is_finite() => Self::parse_str(&f.to_string()),
+            JsonValue::String(s) => Self::parse_str(s),
+            _ => None,
+        }
+    }
 }
 
 impl CanonicalScalarKey {
@@ -4678,6 +4953,13 @@ impl CanonicalScalarKey {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
             JsonValue::Int(i) => Self::Int(*i),
+            JsonValue::UInt(u) => {
+                if *u <= i64::MAX as u64 {
+                    Self::Int(*u as i64)
+                } else {
+                    Self::UInt(*u)
+                }
+            }
             JsonValue::Float(f) => Self::from_f64(*f),
             JsonValue::String(s) => Self::Str(s.clone()),
             other => Self::Json(other.to_canonical_string()),
@@ -4707,6 +4989,19 @@ impl CanonicalScalarKey {
             return Ok(Self::Null);
         }
         match array.data_type() {
+            DataType::UInt64 => {
+                let a = array
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| DbError::Codec("Arrow UInt64Array downcast failed".into()))?;
+                charge(cell_bytes_acc, 8)?;
+                let v = a.value(row_idx);
+                if v <= i64::MAX as u64 {
+                    Ok(Self::Int(v as i64))
+                } else {
+                    Ok(Self::UInt(v))
+                }
+            }
             DataType::Float16 => {
                 let a = array
                     .as_any()
@@ -4884,12 +5179,23 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 let resolved = logical_names
                     .iter()
                     .filter_map(|o| o.as_deref())
-                    .find(|n| n.eq_ignore_ascii_case(wanted))
+                    .find(|n| *n == wanted.as_str())
+                    .or_else(|| {
+                        logical_names
+                            .iter()
+                            .filter_map(|o| o.as_deref())
+                            .find(|n| n.eq_ignore_ascii_case(wanted))
+                    })
                     .map(str::to_string)
                     .or_else(|| {
                         partitions
                             .keys()
-                            .find(|k| k.eq_ignore_ascii_case(wanted))
+                            .find(|k| k.as_str() == wanted.as_str())
+                            .or_else(|| {
+                                partitions
+                                    .keys()
+                                    .find(|k| k.eq_ignore_ascii_case(wanted))
+                            })
                             .cloned()
                     });
                 match resolved {
@@ -5044,12 +5350,11 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         .with_projection(mask)
         .with_row_groups(surviving_rgs.clone());
 
-    // Map logical column lowercase name -> batch column index (in the projected RecordBatch).
-    let mut batch_col_lookup: HashMap<String, usize> =
-        HashMap::with_capacity(needed_root_indices.len());
+    // Map logical column name -> batch column index (exact case first, ASCII case fallback).
+    let mut batch_col_lookup = BatchColLookup::new(needed_root_indices.len());
     for (batch_ci, &root_idx) in needed_root_indices.iter().enumerate() {
         if let Some(ref lname) = logical_names[root_idx] {
-            batch_col_lookup.insert(lname.to_ascii_lowercase(), batch_ci);
+            batch_col_lookup.insert(lname, batch_ci);
         }
     }
 
@@ -5061,8 +5366,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
     let out_plans: Vec<OutColPlan> = output_columns
         .iter()
         .map(|col| {
-            let lower = col.to_ascii_lowercase();
-            if let Some(&bci) = batch_col_lookup.get(&lower) {
+            if let Some(bci) = batch_col_lookup.get(col) {
                 OutColPlan::BatchCol(bci)
             } else if let Some(pv) = partitions.get(col).or_else(|| {
                 partitions
@@ -5077,44 +5381,48 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         })
         .collect();
 
-    // Pre-plan equality delete column lookups.
-    struct EqDeleteEvalPlan<'a> {
+    // Pre-plan equality delete column lookups, grouped by distinct key-column signature so each
+    // surviving row extracts each key tuple at most once even across dozens of delete files.
+    struct EqDeleteKeyGroup<'a> {
         col_indices: Vec<Option<usize>>,
-        fallbacks: Vec<JsonValue>,
-        del_set: &'a HashSet<Vec<CanonicalScalarKey>>,
+        fallbacks: Vec<CanonicalScalarKey>,
+        del_sets: Vec<&'a HashSet<Vec<CanonicalScalarKey>>>,
     }
-    let eq_plans: Vec<EqDeleteEvalPlan<'_>> = applicable_eq_deletes
-        .iter()
-        .map(|ed| {
-            let mut col_indices = Vec::with_capacity(ed.key_columns.len());
-            let mut fallback_vals = Vec::with_capacity(ed.key_columns.len());
-            for kc in &ed.key_columns {
-                let lower = kc.to_ascii_lowercase();
-                if let Some(&bci) = batch_col_lookup.get(&lower) {
-                    col_indices.push(Some(bci));
-                    fallback_vals.push(JsonValue::Null);
-                } else {
-                    col_indices.push(None);
-                    let pv = partitions
-                        .get(kc)
-                        .or_else(|| {
-                            partitions
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(kc))
-                                .map(|(_, v)| v)
-                        })
-                        .cloned()
-                        .unwrap_or(JsonValue::Null);
-                    fallback_vals.push(pv);
-                }
+    let mut eq_groups: Vec<EqDeleteKeyGroup<'_>> = Vec::new();
+    for ed in applicable_eq_deletes {
+        let mut col_indices = Vec::with_capacity(ed.key_columns.len());
+        let mut fallback_keys = Vec::with_capacity(ed.key_columns.len());
+        for kc in &ed.key_columns {
+            if let Some(bci) = batch_col_lookup.get(kc) {
+                col_indices.push(Some(bci));
+                fallback_keys.push(CanonicalScalarKey::Null);
+            } else {
+                col_indices.push(None);
+                let pv = partitions
+                    .get(kc)
+                    .or_else(|| {
+                        partitions
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(kc))
+                            .map(|(_, v)| v)
+                    })
+                    .unwrap_or(&JsonValue::Null);
+                fallback_keys.push(CanonicalScalarKey::from_json(pv));
             }
-            EqDeleteEvalPlan {
+        }
+        if let Some(group) = eq_groups
+            .iter_mut()
+            .find(|g| g.col_indices == col_indices && g.fallbacks == fallback_keys)
+        {
+            group.del_sets.push(&ed.deleted_keys);
+        } else {
+            eq_groups.push(EqDeleteKeyGroup {
                 col_indices,
-                fallbacks: fallback_vals,
-                del_set: &ed.deleted_keys,
-            }
-        })
-        .collect();
+                fallbacks: fallback_keys,
+                del_sets: vec![&ed.deleted_keys],
+            });
+        }
+    }
 
     // RT4-P1-9: Check projected column-chunk `uncompressed_size()` against `policy.max_cell_bytes`
     // BEFORE building the batch reader (blocks Parquet zip-bombs prior to decompression!), and
@@ -5298,23 +5606,27 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 continue;
             }
 
-            if !eq_plans.is_empty() {
+            if !eq_groups.is_empty() {
+                // Lookup keys live only in `eq_key_scratch` for this row; the batch's Arrow memory
+                // was already charged to `cell_bytes_acc` above, so bound each temporary lookup
+                // key per row instead of accumulating across all rows and delete files.
                 let mut eq_deleted = false;
-                for plan in &eq_plans {
+                for group in &eq_groups {
                     eq_key_scratch.clear();
-                    for (ci, bci_opt) in plan.col_indices.iter().enumerate() {
+                    let mut eq_row_bytes = 0usize;
+                    for (ci, bci_opt) in group.col_indices.iter().enumerate() {
                         let key = match bci_opt {
                             Some(bci) => CanonicalScalarKey::from_arrow_cell(
                                 batch.column(*bci).as_ref(),
                                 r,
-                                cell_bytes_acc,
+                                &mut eq_row_bytes,
                                 policy.max_cell_bytes,
                             )?,
-                            None => CanonicalScalarKey::from_json(&plan.fallbacks[ci]),
+                            None => group.fallbacks[ci].clone(),
                         };
                         eq_key_scratch.push(key);
                     }
-                    if plan.del_set.contains(&eq_key_scratch) {
+                    if group.del_sets.iter().any(|s| s.contains(&eq_key_scratch)) {
                         eq_deleted = true;
                         break;
                     }
@@ -5457,11 +5769,11 @@ impl ExternalIcebergScanner {
         }
 
         // Reuse v1.10.0 snapshot/branch/tag/timestamp resolution!
-        let resolved_snap =
-            resolve_snapshot_from_metadata(&metadata, &time_travel.to_iceberg_read_target())?;
+        let read_target = time_travel.to_iceberg_read_target();
+        let resolved_snap = resolve_snapshot_from_metadata(&metadata, &read_target)?;
         let schema_fields = extract_iceberg_schema_fields(
             &metadata,
-            resolved_snap.as_ref().map(|s| s.schema_id),
+            target_iceberg_schema_id(&read_target, resolved_snap.as_ref()),
         );
         let schema_columns: Vec<String> = schema_fields.iter().map(|(_, n)| n.clone()).collect();
         let field_id_to_name: HashMap<i32, String> = schema_fields.into_iter().collect();
@@ -5504,7 +5816,7 @@ impl ExternalIcebergScanner {
         let ml_ocf = decode_avro_ocf(&ml_bytes, avro_cap)?;
 
         let mut data_manifests: Vec<(String, i64, i32)> = Vec::new();
-        let mut delete_manifests: Vec<(String, i64, i32)> = Vec::new();
+        let mut delete_manifests: Vec<(String, i64, i32, bool)> = Vec::new();
         let max_manifests = self.policy.max_files_per_scan.max(1).saturating_mul(4);
 
         for rec in &ml_ocf.records {
@@ -5513,11 +5825,12 @@ impl ExternalIcebergScanner {
                 .get("sequence_number")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let manifest_spec_id = rec
+            let raw_manifest_spec_id = rec
                 .get("partition_spec_id")
                 .and_then(|v| v.as_i64())
-                .map(|x| x as i32)
-                .unwrap_or(default_spec_id);
+                .map(|x| x as i32);
+            let manifest_spec_explicit = raw_manifest_spec_id.is_some();
+            let manifest_spec_id = raw_manifest_spec_id.unwrap_or(default_spec_id);
             if let Some(mpath) = rec
                 .get("manifest_path")
                 .and_then(|v| v.as_str())
@@ -5531,7 +5844,12 @@ impl ExternalIcebergScanner {
                 if content == ICEBERG_MANIFEST_CONTENT_DATA {
                     data_manifests.push((mpath.to_string(), manifest_seq, manifest_spec_id));
                 } else if content == ICEBERG_MANIFEST_CONTENT_DELETES {
-                    delete_manifests.push((mpath.to_string(), manifest_seq, manifest_spec_id));
+                    delete_manifests.push((
+                        mpath.to_string(),
+                        manifest_seq,
+                        manifest_spec_id,
+                        manifest_spec_explicit,
+                    ));
                 }
             }
         }
@@ -5650,7 +5968,9 @@ impl ExternalIcebergScanner {
             });
         }
 
-        // 3. Load active Position Delete (`content = 1`) and Equality Delete (`content = 2`) files!
+        // 3. Load active Position Delete (`content = 1`) and Equality Delete (`content = 2`) files
+        //    that can apply to at least one surviving data file (sequence number, partition tuple,
+        //    and single-file path bounds), caching normalized position-delete paths per distinct string!
         struct LoadedPosDeletes {
             delete_seq: i64,
             positions_by_file: HashMap<String, HashSet<i64>>,
@@ -5663,12 +5983,19 @@ impl ExternalIcebergScanner {
             delete_set: ActiveEqualityDeleteSet,
         }
 
+        let active_norm_paths: Vec<String> = active_data_files
+            .iter()
+            .map(|df| domain.canonical_delete_match_key(&df.file_path))
+            .collect();
+        let active_norm_set: HashSet<&str> = active_norm_paths.iter().map(String::as_str).collect();
+        let mut norm_path_cache: HashMap<String, String> = HashMap::new();
+
         let mut pos_deletes: Vec<LoadedPosDeletes> = Vec::new();
         let mut eq_deletes: Vec<LoadedEqDeletes> = Vec::new();
         let mut cell_bytes_acc = 0usize;
         let max_delete_files = self.policy.max_files_per_scan.max(1).saturating_mul(4);
 
-        for (dm_uri, manifest_seq, manifest_spec_id) in &delete_manifests {
+        for (dm_uri, manifest_seq, manifest_spec_id, manifest_spec_explicit) in &delete_manifests {
             let mf_bytes = domain.read_artifact_bytes(dm_uri, &self.policy, &bytes_counter)?;
             let mf_ocf = decode_avro_ocf(&mf_bytes, avro_cap)?;
             for entry in &mf_ocf.records {
@@ -5685,6 +6012,71 @@ impl ExternalIcebergScanner {
                 {
                     continue;
                 }
+                let delete_seq = entry
+                    .get("sequence_number")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(*manifest_seq);
+                let explicit_entry_spec_id = del_file
+                    .get("spec_id")
+                    .or_else(|| entry.get("partition_spec_id"))
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32);
+                let del_spec_id = explicit_entry_spec_id.unwrap_or(*manifest_spec_id);
+                let del_spec_from_fallback =
+                    explicit_entry_spec_id.is_none() && !*manifest_spec_explicit;
+                let del_partition_tuple = extract_canonical_partition_tuple(del_file);
+                let is_unpartitioned = partition_specs
+                    .get(&del_spec_id)
+                    .map(|s| s.is_unpartitioned)
+                    .unwrap_or_else(|| del_partition_tuple.is_empty());
+
+                // Skip delete files that cannot apply to any surviving data file before I/O or decoding.
+                if content == ICEBERG_CONTENT_EQUALITY_DELETES {
+                    let applies_any = active_data_files.iter().any(|df| {
+                        df.data_sequence_number < delete_seq
+                            && (is_unpartitioned
+                                || (df.partition_spec_id == del_spec_id
+                                    && df.partition_tuple == del_partition_tuple))
+                    });
+                    if !applies_any {
+                        continue;
+                    }
+                } else {
+                    let del_partition_unscoped = is_unpartitioned
+                        || del_partition_tuple.is_empty()
+                        || del_partition_tuple
+                            .iter()
+                            .all(|(_, v)| matches!(v, CanonicalScalarKey::Null));
+                    let any_active_diff_spec = active_data_files
+                        .iter()
+                        .any(|df| df.partition_spec_id != del_spec_id);
+                    let can_partition_prune_pos_delete =
+                        !del_partition_unscoped && !del_spec_from_fallback && !any_active_diff_spec;
+
+                    let applies_any = active_data_files.iter().any(|df| {
+                        df.data_sequence_number <= delete_seq
+                            && (!can_partition_prune_pos_delete
+                                || (df.partition_spec_id == del_spec_id
+                                    && df.partition_tuple == del_partition_tuple))
+                    });
+                    if !applies_any {
+                        continue;
+                    }
+                    if let Some(target_candidates) =
+                        extract_single_pos_delete_target_paths(del_file)
+                    {
+                        let matches_active = target_candidates.into_iter().any(|cand| {
+                            let norm = norm_path_cache
+                                .entry(cand)
+                                .or_insert_with_key(|k| domain.canonical_delete_match_key(k));
+                            active_norm_set.contains(norm.as_str())
+                        });
+                        if !matches_active {
+                            continue;
+                        }
+                    }
+                }
+
                 if pos_deletes.len().saturating_add(eq_deletes.len()) >= max_delete_files {
                     return Err(DbError::PayloadTooLarge(format!(
                         "Iceberg snapshot exceeds {max_delete_files} delete file cap"
@@ -5706,22 +6098,12 @@ impl ExternalIcebergScanner {
                     .ok_or_else(|| {
                         DbError::Corruption("Iceberg delete entry missing file_path".into())
                     })?;
-                let delete_seq = entry
-                    .get("sequence_number")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(*manifest_seq);
                 let del_size = del_file
                     .get("file_size_in_bytes")
                     .and_then(|v| v.as_i64())
                     .filter(|&n| n > 0)
                     .map(|n| n as u64)
                     .unwrap_or(0);
-                let del_spec_id = del_file
-                    .get("spec_id")
-                    .or_else(|| entry.get("partition_spec_id"))
-                    .and_then(|v| v.as_i64())
-                    .map(|x| x as i32)
-                    .unwrap_or(*manifest_spec_id);
 
                 if content == ICEBERG_CONTENT_POSITION_DELETES {
                     let mut pos_id_map = HashMap::with_capacity(2);
@@ -5765,8 +6147,25 @@ impl ExternalIcebergScanner {
                         let Some(pos) = row.get(pos_idx).and_then(|v| v.as_i64()) else {
                             continue;
                         };
-                        let norm = domain.canonical_delete_match_key(fp);
-                        by_file.entry(norm).or_default().insert(pos);
+                        let norm = if let Some(cached) = norm_path_cache.get(fp) {
+                            cached.as_str()
+                        } else {
+                            let computed = domain.canonical_delete_match_key(fp);
+                            norm_path_cache
+                                .entry(fp.to_string())
+                                .or_insert(computed)
+                                .as_str()
+                        };
+                        if !active_norm_set.contains(norm) {
+                            continue;
+                        }
+                        if let Some(set) = by_file.get_mut(norm) {
+                            set.insert(pos);
+                        } else {
+                            let mut set = HashSet::new();
+                            set.insert(pos);
+                            by_file.insert(norm.to_string(), set);
+                        }
                     }
                     stats.delete_files_applied += 1;
                     pos_deletes.push(LoadedPosDeletes {
@@ -5821,7 +6220,8 @@ impl ExternalIcebergScanner {
                     for kc in &key_columns {
                         let idx = del_cols
                             .iter()
-                            .position(|c| c.eq_ignore_ascii_case(kc))
+                            .position(|c| c == kc)
+                            .or_else(|| del_cols.iter().position(|c| c.eq_ignore_ascii_case(kc)))
                             .ok_or_else(|| {
                                 DbError::Corruption(format!(
                                     "Iceberg equality delete file '{del_path}' missing required equality_ids column '{kc}'"
@@ -5839,12 +6239,6 @@ impl ExternalIcebergScanner {
                         }
                         deleted_keys.insert(tuple);
                     }
-
-                    let del_partition_tuple = extract_canonical_partition_tuple(del_file);
-                    let is_unpartitioned = partition_specs
-                        .get(&del_spec_id)
-                        .map(|s| s.is_unpartitioned)
-                        .unwrap_or_else(|| del_partition_tuple.is_empty());
 
                     stats.delete_files_applied += 1;
                     eq_deletes.push(LoadedEqDeletes {
@@ -5869,7 +6263,12 @@ impl ExternalIcebergScanner {
                 .map(|wanted| {
                     schema_columns
                         .iter()
-                        .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                        .find(|sc| *sc == wanted)
+                        .or_else(|| {
+                            schema_columns
+                                .iter()
+                                .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                        })
                         .cloned()
                         .unwrap_or_else(|| wanted.clone())
                 })
@@ -5879,18 +6278,18 @@ impl ExternalIcebergScanner {
         };
         let mut all_rows: Vec<Vec<JsonValue>> = Vec::new();
 
-        for df in &active_data_files {
+        for (df_idx, df) in active_data_files.iter().enumerate() {
             if let Some(lim) = options.limit
                 && all_rows.len() >= lim
             {
                 break;
             }
-            let norm_path = domain.canonical_delete_match_key(&df.file_path);
+            let norm_path = &active_norm_paths[df_idx];
 
             let applicable_pos: Vec<&HashSet<i64>> = pos_deletes
                 .iter()
                 .filter(|pd| df.data_sequence_number <= pd.delete_seq)
-                .filter_map(|pd| pd.positions_by_file.get(&norm_path))
+                .filter_map(|pd| pd.positions_by_file.get(norm_path))
                 .collect();
 
             // Strict `<` ordering AND partition tuple scoping per Apache Iceberg v2 spec (RT4-P0-11)!
@@ -6602,14 +7001,6 @@ fn read_iceberg_delete_parquet(
     Ok((cols, rows))
 }
 
-fn parse_metadata_version_num(fname: &str) -> Option<i64> {
-    fname
-        .strip_prefix('v')?
-        .strip_suffix(".metadata.json")?
-        .parse::<i64>()
-        .ok()
-}
-
 fn resolve_local_iceberg_meta_path(
     target: &Path,
     allowed_root: &Path,
@@ -6651,26 +7042,19 @@ fn resolve_local_iceberg_meta_path(
         return Ok((target.to_path_buf(), safe));
     }
 
-    let mut best_num: Option<(i64, PathBuf)> = None;
-    let mut best_lex: Option<(String, PathBuf)> = None;
+    let mut candidates: HashMap<String, PathBuf> = HashMap::new();
     for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
         let entry = entry.map_err(DbError::Io)?;
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if !fname.ends_with(".metadata.json") {
+        if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
             continue;
         }
         let (cand, _) = validate_local_target_under_root(&entry.path(), allowed_root)?;
-        if let Some(num) = parse_metadata_version_num(&fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, cand));
-            }
-        } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
-            best_lex = Some((fname, cand));
-        }
+        candidates.insert(fname, cand);
     }
-    if let Some(p) = best_num
-        .map(|(_, p)| p)
-        .or_else(|| best_lex.map(|(_, p)| p))
+    if let Some(best_name) =
+        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+        && let Some(p) = candidates.remove(&best_name)
     {
         return Ok((target.to_path_buf(), p));
     }
@@ -6745,8 +7129,7 @@ fn resolve_remote_iceberg_meta_key(
         )));
     }
     let bucket_strip = format!("{bucket}/");
-    let mut best_num: Option<(i64, String)> = None;
-    let mut best_lex: Option<String> = None;
+    let mut candidates: HashMap<String, String> = HashMap::new();
 
     for sk in keys {
         if !sk.ends_with(".metadata.json") {
@@ -6765,19 +7148,16 @@ fn resolve_remote_iceberg_meta_key(
         let Some(fname) = logical.strip_prefix(&meta_dir_prefix) else {
             continue;
         };
-        if fname.is_empty() || fname.contains('/') {
+        if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
             continue;
         }
-        if let Some(num) = parse_metadata_version_num(fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, logical));
-            }
-        } else if best_lex.as_ref().is_none_or(|b| logical > *b) {
-            best_lex = Some(logical);
-        }
+        candidates.insert(fname.to_string(), logical);
     }
 
-    if let Some(meta_logical) = best_num.map(|(_, k)| k).or(best_lex) {
+    if let Some(best_name) =
+        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+        && let Some(meta_logical) = candidates.remove(&best_name)
+    {
         return Ok((trimmed, meta_logical));
     }
     Err(DbError::NotFound(format!(
@@ -6799,6 +7179,60 @@ fn extract_canonical_partition_tuple(df: &JsonValue) -> Vec<(String, CanonicalSc
     obj.iter()
         .map(|(k, v)| (k.clone(), CanonicalScalarKey::from_json(v)))
         .collect()
+}
+
+/// If a position-delete manifest entry targets a single data file — either via Iceberg v2's
+/// `referenced_data_file` Avro `"string"` field or via identical `lower_bounds` and
+/// `upper_bounds` for `file_path` (`2147483546`, which `decode_avro_datum` decodes from Avro
+/// `"bytes"` as base64) — return candidate target paths so deletes targeting only pruned data
+/// files can be skipped before opening the delete Parquet file without skipping active deletes.
+pub(crate) fn extract_single_pos_delete_target_paths(del_file: &JsonValue) -> Option<Vec<String>> {
+    if let Some(ref_path) = del_file
+        .get("referenced_data_file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(vec![ref_path.to_string()]);
+    }
+    fn bound_str(bounds: &JsonValue, field_id: i64) -> Option<&str> {
+        if let Some(arr) = bounds.as_array() {
+            for entry in arr {
+                if entry.get("key").and_then(|v| v.as_i64()) == Some(field_id) {
+                    return entry.get("value").and_then(|v| v.as_str());
+                }
+            }
+        } else if let Some(obj) = bounds.as_object() {
+            return obj.get(&field_id.to_string()).and_then(|v| v.as_str());
+        }
+        None
+    }
+    let lo = bound_str(
+        del_file.get("lower_bounds")?,
+        i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID),
+    )?;
+    let hi = bound_str(
+        del_file.get("upper_bounds")?,
+        i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID),
+    )?;
+    if lo.is_empty() || lo != hi {
+        return None;
+    }
+    let mut candidates = Vec::with_capacity(2);
+    match base64_decode_bounded(lo, 64 * 1024) {
+        Ok(raw_bytes) => {
+            if let Ok(decoded) = String::from_utf8(raw_bytes)
+                && !decoded.is_empty()
+            {
+                candidates.push(decoded);
+            }
+        }
+        Err(DbError::PayloadTooLarge(_)) => return None,
+        Err(_) => {}
+    }
+    if !candidates.iter().any(|c| c == lo) {
+        candidates.push(lo.to_string());
+    }
+    Some(candidates)
 }
 
 /// RT4-P0-14 & RT4-P0-11: Parse Iceberg `partition-specs` from `metadata.json` so partition
@@ -6875,13 +7309,14 @@ fn extract_iceberg_schema_fields(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0)
         });
-    let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) else {
-        return Vec::new();
+    let chosen = if let Some(schemas) = metadata.get("schemas").and_then(|v| v.as_array()) {
+        schemas
+            .iter()
+            .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
+            .or_else(|| schemas.first())
+    } else {
+        metadata.get("schema")
     };
-    let chosen = schemas
-        .iter()
-        .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
-        .or_else(|| schemas.first());
     let Some(schema_obj) = chosen else {
         return Vec::new();
     };
@@ -7863,10 +8298,7 @@ impl FederatedLakeExecutor {
         if let Some(ref req_proj) = spec.external_projection {
             keep_ext_output_cols = Some(req_proj.clone());
             let mut merged = req_proj.clone();
-            if !merged
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&spec.external_join_column))
-            {
+            if !merged.iter().any(|c| c == &spec.external_join_column) {
                 merged.push(spec.external_join_column.clone());
             }
             scan_proj = Some(merged);
@@ -7929,7 +8361,13 @@ impl FederatedLakeExecutor {
                     ext_res
                         .columns
                         .iter()
-                        .position(|c| c.eq_ignore_ascii_case(w))
+                        .position(|c| c == w)
+                        .or_else(|| {
+                            ext_res
+                                .columns
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(w))
+                        })
                 })
                 .collect(),
             None => (0..ext_res.columns.len()).collect(),
@@ -7948,8 +8386,13 @@ impl FederatedLakeExecutor {
         }
 
         // Build hash index over external scan rows (ignoring NULL join keys per SQL equijoin semantics).
+        // Index exact canonical keys alongside exact numeric and boolean domains so numeric/boolean
+        // hot keys match Hive partition strings, UInt64 values above i64::MAX, and Decimal128 text
+        // without conflating distinct string keys (e.g. "0042" vs "42").
         let mut ext_hash: HashMap<CanonicalScalarKey, Vec<usize>> =
             HashMap::with_capacity(ext_res.rows.len());
+        let mut ext_numeric_hash: HashMap<ExactNumericJoinKey, Vec<usize>> = HashMap::new();
+        let mut ext_bool_hash: HashMap<bool, Vec<usize>> = HashMap::new();
         if let Some(eki) = ext_key_idx {
             for (ri, erow) in ext_res.rows.iter().enumerate() {
                 if let Some(kv) = erow.get(eki)
@@ -7959,6 +8402,23 @@ impl FederatedLakeExecutor {
                         .entry(CanonicalScalarKey::from_json(kv))
                         .or_default()
                         .push(ri);
+                    if let Some(nk) = ExactNumericJoinKey::from_json(kv) {
+                        ext_numeric_hash.entry(nk).or_default().push(ri);
+                    }
+                    match kv {
+                        JsonValue::Bool(b) => {
+                            ext_bool_hash.entry(*b).or_default().push(ri);
+                        }
+                        JsonValue::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.eq_ignore_ascii_case("true") {
+                                ext_bool_hash.entry(true).or_default().push(ri);
+                            } else if trimmed.eq_ignore_ascii_case("false") {
+                                ext_bool_hash.entry(false).or_default().push(ri);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -7970,10 +8430,17 @@ impl FederatedLakeExecutor {
 
         for hrow in hot_rows {
             let hkey = &hrow[hot_key_idx];
-            let matches_opt = if matches!(hkey, JsonValue::Null) {
-                None
-            } else {
-                ext_hash.get(&CanonicalScalarKey::from_json(hkey))
+            let matches_opt = match hkey {
+                JsonValue::Null => None,
+                JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
+                    if let Some(nk) = ExactNumericJoinKey::from_json(hkey) {
+                        ext_numeric_hash.get(&nk)
+                    } else {
+                        ext_hash.get(&CanonicalScalarKey::from_json(hkey))
+                    }
+                }
+                JsonValue::Bool(b) => ext_bool_hash.get(b),
+                _ => ext_hash.get(&CanonicalScalarKey::from_json(hkey)),
             };
 
             if let Some(matched_indices) = matches_opt {
@@ -8053,6 +8520,16 @@ fn build_semi_join_predicate(
                     distinct_vals.push(v.clone());
                     if distinct_vals.len() > DEFAULT_MAX_SEMI_JOIN_KEYS {
                         // Too many distinct keys for an IN(...) pushdown list -> fall back to user_pred.
+                        return user_pred.cloned();
+                    }
+                }
+            }
+            JsonValue::UInt(u) if *u <= i64::MAX as u64 => {
+                let as_int = JsonValue::Int(*u as i64);
+                let ck = CanonicalScalarKey::from_json(&as_int);
+                if seen.insert(ck) {
+                    distinct_vals.push(as_int);
+                    if distinct_vals.len() > DEFAULT_MAX_SEMI_JOIN_KEYS {
                         return user_pred.cloned();
                     }
                 }
@@ -8328,5 +8805,24 @@ mod tests {
         // Large i64 where casting to f64 loses precision!
         let big = (1i64 << 53) + 1;
         assert_eq!(cmp_i64_f64(big, (1i64 << 53) as f64), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn test_extract_single_pos_delete_target_paths_oversized_base64_fails_safe() {
+        let huge_path = "a".repeat(70 * 1024);
+        let huge_b64 = base64_encode(huge_path.as_bytes());
+        let mut bounds = BTreeMap::new();
+        bounds.insert(
+            ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID.to_string(),
+            JsonValue::String(huge_b64),
+        );
+        let mut del_file = BTreeMap::new();
+        del_file.insert("lower_bounds".into(), JsonValue::Object(bounds.clone()));
+        del_file.insert("upper_bounds".into(), JsonValue::Object(bounds));
+        assert_eq!(
+            extract_single_pos_delete_target_paths(&JsonValue::Object(del_file)),
+            None,
+            "oversized base64 bound must fail safe (None) rather than skipping delete file"
+        );
     }
 }

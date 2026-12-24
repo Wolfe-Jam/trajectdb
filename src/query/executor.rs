@@ -56631,14 +56631,32 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     (JsonValue::Array(items), _) => {
                         if let Some(i) = idx_v.as_i64()
                             && i >= 1
+                            && let Ok(pos) = usize::try_from(i)
                         {
-                            items.get((i - 1) as usize).cloned().unwrap_or(default_v)
+                            items.get(pos - 1).cloned().unwrap_or(default_v)
                         } else {
                             default_v
                         }
                     }
                     (JsonValue::Object(map), JsonValue::String(k)) => {
                         map.get(k).cloned().unwrap_or(default_v)
+                    }
+                    (JsonValue::Object(map), _) => {
+                        if crate::cluster::apply_level::legacy_tuple_element_object_active() {
+                            default_v
+                        } else {
+                            let idx_pos = match &idx_v {
+                                JsonValue::Int(i) if *i >= 1 => usize::try_from(*i).ok(),
+                                JsonValue::UInt(u) if *u >= 1 => usize::try_from(*u).ok(),
+                                _ => None,
+                            };
+                            if let Some(pos) = idx_pos {
+                                let key = format!("_{pos}");
+                                map.get(&key).cloned().unwrap_or(default_v)
+                            } else {
+                                default_v
+                            }
+                        }
                     }
                     _ => default_v,
                 }
@@ -127026,8 +127044,7 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
             continue;
         }
         let stripped = strip_external_col_alias(&c, stmt.from_alias.as_deref())?;
-        let low = stripped.to_ascii_lowercase();
-        if seen.insert(low) {
+        if seen.insert(stripped.clone()) {
             out.push(stripped);
         }
     }
@@ -136223,7 +136240,11 @@ mod tests {
         {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_worker_flags(true, true);
-            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+                assert_worker_flags(false, true);
+            }
+            let _lvl_max = ApplyLevelScope::enter(crate::cluster::apply_level::APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
