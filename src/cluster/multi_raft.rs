@@ -2910,6 +2910,9 @@ struct PeerCaps {
     apply_level_max: u32,
     /// When the peer's local state-machine applier is halted, the Raft log index it halted at.
     apply_halted_index: Option<u64>,
+    /// True when the peer has an incomplete prior snapshot install and requires a full snapshot
+    /// reinstall before resuming log apply.
+    snapshot_install_pending: bool,
 }
 
 fn parse_peer_caps_from_json(v: &JsonValue) -> PeerCaps {
@@ -2921,6 +2924,10 @@ fn parse_peer_caps_from_json(v: &JsonValue) -> PeerCaps {
             .get("apply_halted_index")
             .and_then(|x| x.as_u64())
             .filter(|&idx| idx > 0),
+        snapshot_install_pending: v
+            .get("snapshot_install_pending")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
     }
 }
 
@@ -6455,6 +6462,9 @@ struct ShardRaftRuntime {
     last_apply_error: Option<String>,
     /// True while this shard group is halted on an unrecoverable/diverged state-machine apply error.
     apply_halted: bool,
+    /// True while a snapshot install has begun mutating local DB state and has not yet durably
+    /// finished persisting `applied_index.state` and clearing `install_pending.state`.
+    snapshot_install_pending: bool,
     /// Raft log index at which apply is currently halted (deduplicates retry-loop counter/log spam).
     halted_at_index: Option<u64>,
     /// Timestamp of the last emitted halt log message for `halted_at_index`.
@@ -8371,10 +8381,14 @@ impl ShardRaftGroup {
             .wrapping_add(now_unix_nanos() & 0xFFFF);
         // Entries already in the log may have been applied by an earlier process before its
         // applied watermark was persisted, so applying them again is not hashed.
+        let raft_snapshot_index = raft_node.snapshot_index;
         let apply_results_floor = raft_node
             .last_log_index()
-            .max(raft_node.snapshot_index)
+            .max(raft_snapshot_index)
             .max(persisted_applied);
+        let pending_install_target =
+            load_install_pending(&persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
+        let install_pending = pending_install_target.is_some();
         let mut rt = ShardRaftRuntime {
             node: raft_node,
             persisted_applied_index: persisted_applied,
@@ -8386,11 +8400,17 @@ impl ShardRaftGroup {
             applied_idemp_replays: BTreeMap::new(),
             locally_proposed_entries: BTreeMap::new(),
             apply_error_count: 0,
-            last_apply_error: None,
-            apply_halted: false,
-            halted_at_index: None,
+            last_apply_error: pending_install_target.map(|target| {
+                format!(
+                    "incomplete snapshot install (target_index={target}); awaiting full snapshot reinstall"
+                )
+            }),
+            apply_halted: install_pending,
+            snapshot_install_pending: install_pending,
+            halted_at_index: install_pending
+                .then_some(persisted_applied.max(raft_snapshot_index).max(1)),
             halted_last_log: None,
-            apply_halted_since: None,
+            apply_halted_since: install_pending.then_some(now),
             halted_handoff_at: None,
             halted_leaderless_since: None,
             halted_fallback_election: false,
@@ -8448,6 +8468,10 @@ impl ShardRaftGroup {
         set_db_shard_active_apply_level(&cfg.db, cfg.shard_id, Some(active_apply_level));
         // Never auto-refresh dictionaries outside Raft on a Multi-Raft replica.
         cfg.db.dictionaries().set_multi_raft_member(true);
+        if install_pending {
+            set_db_shard_apply_halted(&cfg.db, cfg.shard_id, true);
+            set_db_shard_halt_reason(&cfg.db, cfg.shard_id, Some("snapshot_install_pending"));
+        }
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,
@@ -8822,10 +8846,48 @@ impl ShardRaftGroup {
         }
     }
 
-    /// Track a follower's reported halted apply index and, after the grace window, automatically
-    /// compact and stream a repair snapshot from this healthy leader to repair the follower.
+    /// Return `true` when this shard has an incomplete prior snapshot install marker and must
+    /// install a full snapshot before applying further log entries or serving readiness.
+    pub fn is_snapshot_install_pending(&self) -> bool {
+        self.runtime
+            .lock()
+            .map(|rt| rt.snapshot_install_pending)
+            .unwrap_or(false)
+    }
+
+    fn record_snapshot_install_failure_locked(
+        &self,
+        rt: &mut ShardRaftRuntime,
+        target_index: u64,
+        err: &DbError,
+    ) {
+        let now = Instant::now();
+        rt.snapshot_install_pending = true;
+        rt.apply_halted = true;
+        rt.halted_at_index =
+            Some(rt.persisted_applied_index.max(rt.node.snapshot_index).max(1));
+        if rt.apply_halted_since.is_none() {
+            rt.apply_halted_since = Some(now);
+        }
+        rt.halted_fallback_election = false;
+        rt.cancel_pre_vote();
+        rt.last_apply_error = Some(format!(
+            "snapshot install incomplete (target_index={target_index}): {err}"
+        ));
+        set_db_shard_apply_halted(&self.db, self.shard_id, true);
+        set_db_shard_halt_reason(&self.db, self.shard_id, Some("snapshot_install_pending"));
+    }
+
+    /// Track a follower's reported halted apply index and, after the grace window (or immediately
+    /// when the follower has a pending interrupted snapshot install), automatically compact and
+    /// stream a repair snapshot from this healthy leader to repair the follower.
     /// Returns `true` when `peer_id` was reset for immediate snapshot streaming.
-    fn observe_peer_apply_halted(&self, peer_id: u64, halted_idx: Option<u64>) -> bool {
+    fn observe_peer_apply_halted_with_mode(
+        &self,
+        peer_id: u64,
+        halted_idx: Option<u64>,
+        immediate_repair: bool,
+    ) -> bool {
         const AUTO_SNAPSHOT_REPAIR_COOLDOWN: Duration = Duration::from_secs(10);
         let Some(h_idx) = halted_idx else {
             if let Ok(mut rt) = self.runtime.lock() {
@@ -8856,7 +8918,7 @@ impl ShardRaftGroup {
                 }
             };
             let grace = Duration::from_millis(self.auto_snapshot_repair_delay_ms);
-            if now.duration_since(first_seen) < grace {
+            if !immediate_repair && now.duration_since(first_seen) < grace {
                 return false;
             }
             if rt.persisted_applied_index < h_idx {
@@ -9454,14 +9516,14 @@ impl ShardRaftGroup {
                 // may also have lost version-3 snapshots, so its recorded capabilities stop
                 // admitting a snapshot until a reply lists them again.
                 if caps.ops.is_some() {
-                    self.record_peer_supported_ops(peer_id, caps);
+                    self.record_peer_supported_ops(peer_id, caps.clone());
                 } else {
                     self.forget_peer_snapshot_parts(peer_id);
                     self.unconfirm_peer_snapshot_caps(peer_id);
                 }
                 // Only a reply that reports installing the snapshot sent clears the peer from
                 // the apply results check's list.
-                let (continue_burst, commit_advanced) = self.on_install_snapshot_response(
+                let (mut continue_burst, commit_advanced) = self.on_install_snapshot_response(
                     peer_id,
                     req_term,
                     snapshot_index,
@@ -9469,6 +9531,16 @@ impl ShardRaftGroup {
                     &resp,
                     installed_index,
                 );
+                if !resp.success
+                    && caps.apply_halted_index.is_some()
+                    && self.observe_peer_apply_halted_with_mode(
+                        peer_id,
+                        caps.apply_halted_index,
+                        caps.snapshot_install_pending,
+                    )
+                {
+                    continue_burst = true;
+                }
                 SnapshotOfferStep {
                     reached_peer: true,
                     continue_burst,
@@ -9753,22 +9825,39 @@ impl ShardRaftGroup {
                 rt.node
                     .check_peer_term(fence_term, "AppendEntries.entry.epoch_fence.new_term")?;
             }
-            let resp = rt.node.handle_append_entries(req)?;
-            let valid_leader = req.term >= rt.node.current_term;
-            if valid_leader {
-                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+            if rt.snapshot_install_pending {
+                // Keep term/leader tracking accurate, but refuse log appends and reply with
+                // `match_index = 0` so the leader falls back to sending a full snapshot instead
+                // of continuing log replication over half-replaced local state.
+                let resp = rt.node.handle_append_entries_reject_for_snapshot(req)?;
+                if req.term >= rt.node.current_term {
+                    rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                }
+                (
+                    resp,
+                    false,
+                    rt.node.current_term,
+                    req.leader_id,
+                    rt.node.commit_index,
+                )
+            } else {
+                let resp = rt.node.handle_append_entries(req)?;
+                let valid_leader = req.term >= rt.node.current_term;
+                if valid_leader {
+                    rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                }
+                if resp.success && req.term == rt.node.current_term {
+                    rt.record_leader_commit(req.term, req.leader_commit, received_ns);
+                }
+                let has_pending = rt.node.commit_index > rt.persisted_applied_index;
+                (
+                    resp,
+                    valid_leader && has_pending,
+                    rt.node.current_term,
+                    req.leader_id,
+                    rt.node.commit_index,
+                )
             }
-            if resp.success && req.term == rt.node.current_term {
-                rt.record_leader_commit(req.term, req.leader_commit, received_ns);
-            }
-            let has_pending = rt.node.commit_index > rt.persisted_applied_index;
-            (
-                resp,
-                valid_leader && has_pending,
-                rt.node.current_term,
-                req.leader_id,
-                rt.node.commit_index,
-            )
         };
         if resp.success && obs_term > 0 {
             self.record_observed_term(obs_term, obs_leader, obs_commit);
@@ -10076,7 +10165,7 @@ impl ShardRaftGroup {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
         let record_applied = self.db.prepare_raft_apply(self.shard_id)?;
-        let (resp, did_install, next_owned_opt, installed_apply_level) = {
+        let (resp, did_install) = {
             let mut rt = self
                 .runtime
                 .lock()
@@ -10096,8 +10185,30 @@ impl ShardRaftGroup {
                     None,
                 ));
             }
+            let was_install_pending = rt.snapshot_install_pending;
             let allow_repair = rt.apply_halted;
-            let already_covered = if allow_repair {
+            if was_install_pending
+                && (req.last_included_index < rt.node.snapshot_index
+                    || req.last_included_index < rt.persisted_applied_index)
+            {
+                if req.term > rt.node.current_term {
+                    rt.node.observe_higher_term(req.term)?;
+                } else if rt.node.role != RaftRole::Follower {
+                    rt.node.role = RaftRole::Follower;
+                }
+                rt.node.leader_id = Some(req.leader_id);
+                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                return Ok((
+                    InstallSnapshotResp {
+                        term: rt.node.current_term.max(local_floor),
+                        success: false,
+                    },
+                    None,
+                ));
+            }
+            let already_covered = if was_install_pending {
+                false
+            } else if allow_repair {
                 req.last_included_index <= rt.node.snapshot_index
                     || req.last_included_index <= rt.persisted_applied_index
             } else {
@@ -10109,7 +10220,7 @@ impl ShardRaftGroup {
                 // leader on an earlier build moves this replica back to AppendEntries.
                 let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
                 rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
-                (resp, false, None, None)
+                (resp, false)
             } else {
                 // A payload without the version marker, or with an older one, may omit keyed
                 // deletes. Refuse it before the database or the Raft snapshot state changes. The
@@ -10137,6 +10248,11 @@ impl ShardRaftGroup {
                         None,
                     ));
                 }
+                if parsed.custom_tables_json.is_some() {
+                    self.db
+                        .custom_tables()
+                        .ensure_snapshot_install_allowed("Multi-Raft snapshot install")?;
+                }
                 // Crash-monotonicity: persist any raised `apply_level.state` BEFORE writing
                 // snapshot state into the DB or committing Raft snapshot metadata so disk state
                 // can never hold higher-level snapshot state with a lower recorded apply level.
@@ -10146,122 +10262,169 @@ impl ShardRaftGroup {
                         .fetch_max(snap_apply_level, Ordering::AcqRel);
                     persist_apply_level(&self.persist_dir, snap_apply_level)?;
                 }
-                // 3. Reconcile ONLY this shard's owned traces and keyed entries in local TrajectDb
-                // atomically under both locks BEFORE committing Raft snapshot metadata (if DB
-                // install fails, Raft state remains untouched; other shard groups sharing `self.db`
-                // are NEVER touched!).
-                let mut prev_tomb_traces = rt.owned_traces.clone();
-                prev_tomb_traces.extend(rt.tombstone_traces.iter().copied());
-                let install_ownership =
-                    self.install_snapshot_into_db_at_level_with_internal_floats(
-                        &parsed,
-                        &rt.owned_traces,
-                        &prev_tomb_traces,
-                        rt.active_apply_level.max(snap_apply_level),
-                        snap_apply_level,
-                        snap_use_internal_floats,
-                    )?;
-                let shared_store = self.db.is_shared_raft_store()?;
-                let next_owned_keys = if install_ownership.has_explicit_keyed_ownership
-                    || !shared_store
-                    || !install_ownership.had_keyed_payload
-                {
-                    install_ownership.keyed_keys
-                } else {
-                    let mut merged = rt.owned_keys.clone();
-                    merged.extend(install_ownership.keyed_keys);
-                    merged
-                };
-                let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
-                if req.term >= rt.node.current_term {
-                    rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                // Mark the install pending on disk BEFORE the first DB mutation. If any step
+                // fails or the process crashes before `applied_index.state` is durable, this
+                // replica stays halted and refuses log apply until a full snapshot succeeds.
+                let pending_path = self.persist_dir.join(INSTALL_PENDING_STATE_FILE);
+                persist_install_pending(&pending_path, req.last_included_index)?;
+                rt.snapshot_install_pending = true;
+                set_db_shard_apply_halted(&self.db, self.shard_id, true);
+                set_db_shard_halt_reason(&self.db, self.shard_id, Some("snapshot_install_pending"));
+
+                let apply_result = (|| -> Result<_> {
+                    // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
+                    // scores so traces imported by an interrupted attempt are reconciled on the
+                    // next snapshot without ever touching unowned local traces.
+                    let mut pre_owned = rt.owned_traces.clone();
+                    for sp in &parsed.spans {
+                        pre_owned.insert(sp.trace_id);
+                    }
+                    for sc in &parsed.scores {
+                        pre_owned.insert(sc.trace_id);
+                    }
+                    if pre_owned.len() > rt.owned_traces.len() {
+                        persist_owned_traces(
+                            &self.persist_dir.join("owned_traces.state"),
+                            self.shard_id,
+                            &pre_owned,
+                            self.key_ring.as_ref(),
+                        )?;
+                        rt.owned_traces = pre_owned;
+                    }
+                    // 3. Reconcile ONLY this shard's owned traces and keyed entries in local TrajectDb
+                    // atomically under both locks BEFORE committing Raft snapshot metadata.
+                    let mut prev_tomb_traces = rt.owned_traces.clone();
+                    prev_tomb_traces.extend(rt.tombstone_traces.iter().copied());
+                    let install_ownership =
+                        self.install_snapshot_into_db_at_level_with_internal_floats(
+                            &parsed,
+                            &rt.owned_traces,
+                            &prev_tomb_traces,
+                            rt.active_apply_level.max(snap_apply_level),
+                            snap_apply_level,
+                            snap_use_internal_floats,
+                        )?;
+                    let shared_store = self.db.is_shared_raft_store()?;
+                    let next_owned_keys = if install_ownership.has_explicit_keyed_ownership
+                        || !shared_store
+                        || !install_ownership.had_keyed_payload
+                    {
+                        install_ownership.keyed_keys
+                    } else {
+                        let mut merged = rt.owned_keys.clone();
+                        merged.extend(install_ownership.keyed_keys);
+                        merged
+                    };
+                    let resp = if was_install_pending {
+                        rt.node.handle_install_snapshot_forced_repair(req)?
+                    } else {
+                        rt.node
+                            .handle_install_snapshot_with_repair(req, allow_repair)?
+                    };
+                    if req.term >= rt.node.current_term {
+                        rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                    }
+                    let ok = resp.success;
+                    if ok {
+                        let next_level = rt.active_apply_level.max(snap_apply_level);
+                        // Crash-safe ordering while holding `rt`: persist metadata, shard keys,
+                        // `owned_traces.state`, `tombstone_traces.state`, `owned_keys.state`, and
+                        // `applied_index.state`, then clear `install_pending.state` and unhalt
+                        // BEFORE releasing `rt` so no observer can see advanced snapshot/applied
+                        // indices while `is_multi_raft_apply_halted()` is still true.
+                        self.db.set_multi_raft_apply_level(next_level)?;
+                        self.db
+                            .replace_raft_shard_keys(self.shard_id, &next_owned_keys)?;
+                        persist_owned_traces(
+                            &self.persist_dir.join("owned_traces.state"),
+                            self.shard_id,
+                            &install_ownership.traces,
+                            self.key_ring.as_ref(),
+                        )?;
+                        persist_owned_traces(
+                            &self.persist_dir.join("tombstone_traces.state"),
+                            self.shard_id,
+                            &install_ownership.tombstone_traces,
+                            self.key_ring.as_ref(),
+                        )?;
+                        let owned_keys_path = self.persist_dir.join("owned_keys.state");
+                        if !next_owned_keys.is_empty() || owned_keys_path.exists() {
+                            persist_owned_keys(
+                                &owned_keys_path,
+                                self.shard_id,
+                                &next_owned_keys,
+                                self.key_ring.as_ref(),
+                            )?;
+                        }
+                        persist_applied_index(
+                            &self.persist_dir.join("applied_index.state"),
+                            req.last_included_index,
+                        )?;
+                        clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
+                        rt.active_apply_level = next_level;
+                        self.db.custom_tables().set_shard_compact_v2_level1_blocked(
+                            self.shard_id,
+                            self.preserve_downgrade || rt.active_apply_level < 2,
+                        );
+                        Self::sync_mv_canonical_non_finite_mode(
+                            &self.db,
+                            &rt.active_features,
+                            rt.active_apply_level,
+                        );
+                        set_db_shard_active_apply_level(
+                            &self.db,
+                            self.shard_id,
+                            Some(rt.active_apply_level),
+                        );
+                        self.db
+                            .custom_tables()
+                            .set_shard_apply_level(self.shard_id, rt.active_apply_level);
+                        rt.persisted_applied_index =
+                            rt.persisted_applied_index.max(req.last_included_index);
+                        rt.applied_terms
+                            .insert(req.last_included_index, req.last_included_term);
+                        rt.apply_results.restart_at(req.last_included_index);
+                        rt.owned_traces = install_ownership.traces;
+                        rt.tombstone_traces = install_ownership.tombstone_traces;
+                        rt.owned_keys = next_owned_keys;
+                        rt.snapshot_install_pending = false;
+                        rt.last_apply_error = None;
+                        rt.snapshot_install_blocked_reason = None;
+                        rt.snapshot_install_blocked_index = None;
+                        rt.apply_halted = false;
+                        rt.halted_at_index = None;
+                        rt.halted_last_log = None;
+                        rt.halted_leaderless_since = None;
+                        rt.halted_fallback_election = false;
+                        set_db_shard_apply_halted(&self.db, self.shard_id, false);
+                    } else {
+                        let rej = DbError::Storage(format!(
+                            "snapshot install rejected at index {} (term {})",
+                            req.last_included_index, req.term
+                        ));
+                        self.record_snapshot_install_failure_locked(
+                            &mut rt,
+                            req.last_included_index,
+                            &rej,
+                        );
+                    }
+                    Ok((resp, ok))
+                })();
+                match apply_result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.record_snapshot_install_failure_locked(
+                            &mut rt,
+                            req.last_included_index,
+                            &e,
+                        );
+                        return Err(e);
+                    }
                 }
-                let ok = resp.success;
-                let (persisted_traces, installed_apply_level) = if ok {
-                    rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
-                    self.db.custom_tables().set_shard_compact_v2_level1_blocked(
-                        self.shard_id,
-                        self.preserve_downgrade || rt.active_apply_level < 2,
-                    );
-                    Self::sync_mv_canonical_non_finite_mode(
-                        &self.db,
-                        &rt.active_features,
-                        rt.active_apply_level,
-                    );
-                    set_db_shard_active_apply_level(
-                        &self.db,
-                        self.shard_id,
-                        Some(rt.active_apply_level),
-                    );
-                    self.db
-                        .custom_tables()
-                        .set_shard_apply_level(self.shard_id, rt.active_apply_level);
-                    rt.persisted_applied_index =
-                        rt.persisted_applied_index.max(req.last_included_index);
-                    rt.applied_terms
-                        .insert(req.last_included_index, req.last_included_term);
-                    rt.apply_results.restart_at(req.last_included_index);
-                    rt.owned_traces = install_ownership.traces.clone();
-                    rt.tombstone_traces = install_ownership.tombstone_traces.clone();
-                    rt.owned_keys = next_owned_keys.clone();
-                    rt.last_apply_error = None;
-                    rt.snapshot_install_blocked_reason = None;
-                    rt.snapshot_install_blocked_index = None;
-                    rt.apply_halted = false;
-                    rt.halted_at_index = None;
-                    rt.halted_last_log = None;
-                    rt.halted_leaderless_since = None;
-                    rt.halted_fallback_election = false;
-                    (
-                        Some((
-                            install_ownership.traces,
-                            install_ownership.tombstone_traces,
-                            next_owned_keys,
-                        )),
-                        Some(rt.active_apply_level),
-                    )
-                } else {
-                    (None, None)
-                };
-                (resp, ok, persisted_traces, installed_apply_level)
             }
         };
 
         if did_install {
-            if let Some(level) = installed_apply_level {
-                self.db.set_multi_raft_apply_level(level)?;
-            }
-            set_db_shard_apply_halted(&self.db, self.shard_id, false);
-            // Crash-safe ordering: persist `owned_traces.state`, `tombstone_traces.state`, and
-            // `owned_keys.state` BEFORE `applied_index.state`!
-            if let Some((ref owned_traces, ref tomb_traces, ref owned_keys)) = next_owned_opt {
-                self.db.replace_raft_shard_keys(self.shard_id, owned_keys)?;
-                persist_owned_traces(
-                    &self.persist_dir.join("owned_traces.state"),
-                    self.shard_id,
-                    owned_traces,
-                    self.key_ring.as_ref(),
-                )?;
-                persist_owned_traces(
-                    &self.persist_dir.join("tombstone_traces.state"),
-                    self.shard_id,
-                    tomb_traces,
-                    self.key_ring.as_ref(),
-                )?;
-                let owned_keys_path = self.persist_dir.join("owned_keys.state");
-                if !owned_keys.is_empty() || owned_keys_path.exists() {
-                    persist_owned_keys(
-                        &owned_keys_path,
-                        self.shard_id,
-                        owned_keys,
-                        self.key_ring.as_ref(),
-                    )?;
-                }
-            }
-            persist_applied_index(
-                &self.persist_dir.join("applied_index.state"),
-                req.last_included_index,
-            )?;
             record_applied(req.last_included_index);
             // Only the window-checked RPC term reaches the fencing guard. The payload's own
             // `fencing_term` is the term its leader held when it built the snapshot, never above
@@ -10329,19 +10492,37 @@ impl ShardRaftGroup {
             }
             rt.node.leader_id = Some(req.leader_id);
             rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+            let was_install_pending = rt.snapshot_install_pending;
             let allow_repair = rt.apply_halted;
-            let old = if allow_repair {
-                req.last_included_index <= rt.node.snapshot_index
-                    || req.last_included_index <= rt.persisted_applied_index
+            if was_install_pending
+                && (req.last_included_index < rt.node.snapshot_index
+                    || req.last_included_index < rt.persisted_applied_index)
+            {
+                (
+                    eff,
+                    Some(InstallSnapshotResp {
+                        term: rt.node.current_term.max(floor),
+                        success: false,
+                    }),
+                )
             } else {
-                req.last_included_index <= rt.node.snapshot_index
-                    || req.last_included_index <= rt.node.commit_index
-            };
-            if old {
-                let resp = rt.node.handle_install_snapshot_with_repair(req, allow_repair)?;
-                (eff, Some(resp))
-            } else {
-                (eff, None)
+                let old = if was_install_pending {
+                    false
+                } else if allow_repair {
+                    req.last_included_index <= rt.node.snapshot_index
+                        || req.last_included_index <= rt.persisted_applied_index
+                } else {
+                    req.last_included_index <= rt.node.snapshot_index
+                        || req.last_included_index <= rt.node.commit_index
+                };
+                if old {
+                    let resp = rt
+                        .node
+                        .handle_install_snapshot_with_repair(req, allow_repair)?;
+                    (eff, Some(resp))
+                } else {
+                    (eff, None)
+                }
             }
         };
         if let Some(resp) = skip_resp_opt {
@@ -10493,7 +10674,7 @@ impl ShardRaftGroup {
 
         // Final chunk received: reconcile full AND partial-trace deletions strictly within this
         // shard's trace ownership (`owned_traces ∪ seen_traces`), promote staged chunks, and commit Raft state!
-        let (resp, did_install, next_owned_keys, features_to_persist, installed_apply_level) = {
+        let (resp, did_install) = {
             let mut rt = self
                 .runtime
                 .lock()
@@ -10507,6 +10688,40 @@ impl ShardRaftGroup {
                 });
             }
 
+            let was_install_pending = rt.snapshot_install_pending;
+            let allow_repair_now = rt.apply_halted;
+            if was_install_pending
+                && (req.last_included_index < rt.node.snapshot_index
+                    || req.last_included_index < rt.persisted_applied_index)
+            {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Ok(InstallSnapshotResp {
+                    term: rt.node.current_term.max(floor),
+                    success: false,
+                });
+            }
+            let already_covered = if was_install_pending {
+                false
+            } else if allow_repair_now {
+                req.last_included_index <= rt.node.snapshot_index
+                    || req.last_included_index <= rt.persisted_applied_index
+            } else {
+                req.last_included_index <= rt.node.snapshot_index
+                    || req.last_included_index <= rt.node.commit_index
+            };
+            if already_covered {
+                let _ = fs::remove_dir_all(&staging_dir);
+                let resp = rt
+                    .node
+                    .handle_install_snapshot_with_repair(req, allow_repair_now)?;
+                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
+                drop(rt);
+                if resp.success {
+                    self.record_observed_term(req.term, req.leader_id, req.last_included_index);
+                }
+                return Ok(resp);
+            }
+
             // Crash-monotonicity: persist any raised `apply_level.state` BEFORE writing
             // snapshot state into the DB or committing Raft snapshot metadata so disk state
             // can never hold higher-level snapshot state with a lower recorded apply level.
@@ -10518,451 +10733,535 @@ impl ShardRaftGroup {
                 persist_apply_level(&self.persist_dir, session.apply_level)?;
             }
 
-            // Every chunk is now staged and the term has been rechecked, so the payload is
-            // applied only from here on, from disk, one chunk at a time and in chunk order. A
-            // stream that stopped early or was restarted at chunk 0 left local reads untouched
-            // (`TRA-15`, `TRA-199`).
-            let (has_local_spans, has_local_keyed) = self.db.has_any_local_snapshot_rows()?;
-            let needs_reconcile = !rt.owned_traces.is_empty()
-                || !rt.tombstone_traces.is_empty()
-                || !rt.owned_keys.is_empty()
-                || has_local_spans
-                || has_local_keyed;
-            let bulk_span_replay =
-                session.staged_span_count > 4_096 || session.data_chunks.len() > 4;
+            // Write and fsync the install-pending marker BEFORE the first local DB mutation so any
+            // mid-replay error or process crash keeps this replica halted across restarts until a
+            // full snapshot install completes and persists `applied_index.state`.
+            let pending_path = self.persist_dir.join(INSTALL_PENDING_STATE_FILE);
+            persist_install_pending(&pending_path, req.last_included_index)?;
+            rt.snapshot_install_pending = true;
+            set_db_shard_apply_halted(&self.db, self.shard_id, true);
+            set_db_shard_halt_reason(&self.db, self.shard_id, Some("snapshot_install_pending"));
 
-            let mut seen_traces: HashSet<TraceId> = HashSet::new();
-            let mut imported_owned_keys: HashSet<String> = HashSet::new();
-            let mut saw_explicit_keyed_ownership = false;
+            let replay_result = (|| -> Result<_> {
+                // Every chunk is now staged and the term has been rechecked, so the payload is
+                // applied only from here on, from disk, one chunk at a time and in chunk order. A
+                // stream that stopped early or was restarted at chunk 0 left local reads untouched.
+                let shared_store = self.db.is_shared_raft_store()?;
+                let (has_local_spans, has_local_keyed) = self.db.has_any_local_snapshot_rows()?;
+                let needs_reconcile = was_install_pending
+                    || !rt.owned_traces.is_empty()
+                    || !rt.tombstone_traces.is_empty()
+                    || !rt.owned_keys.is_empty()
+                    || has_local_spans
+                    || has_local_keyed;
+                let bulk_span_replay =
+                    session.staged_span_count > 4_096 || session.data_chunks.len() > 4;
 
-            // Install built-in schema extensions (including `span_clear_epoch`) before importing
-            // data chunks so `import_stored_spans_for_snapshot` evaluates the exact same bounded
-            // write-epoch predicate as restart/WAL replay and secondary rebuild.
-            for &seq in &session.catalog_chunks {
-                let (part, _) =
-                    self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                if let Some(ref ext_json) = part.builtin_schema_extensions_json {
-                    self.db
-                        .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
-                }
-            }
+                let mut seen_traces: HashSet<TraceId> = HashSet::new();
+                let mut imported_owned_keys: HashSet<String> = HashSet::new();
+                let mut saw_explicit_keyed_ownership = false;
 
-            if needs_reconcile {
-                let local_span_traces = if has_local_spans {
-                    self.db.local_span_trace_ids()?
-                } else {
-                    HashSet::new()
-                };
-                let mut seen_eval_keys: HashSet<String> = HashSet::new();
-                // Keyed state goes first, as in a single-payload install: it adds the leader's live
-                // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
-                for (i, &seq) in session.keyed_chunks.iter().enumerate() {
+                // Install built-in schema extensions (including `span_clear_epoch`) before importing
+                // data chunks so `import_stored_spans_for_snapshot` evaluates the exact same bounded
+                // write-epoch predicate as restart/WAL replay and secondary rebuild.
+                for &seq in &session.catalog_chunks {
                     let (part, _) =
                         self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    if let Some(ref kt_json) = part.keyed_tables_json {
-                        let out = self.db.import_snapshot_keys_for_shard(
-                            self.shard_id,
-                            kt_json,
-                            Some(&mut seen_eval_keys),
-                        )?;
-                        imported_owned_keys.extend(out.owned_keys);
-                        saw_explicit_keyed_ownership |= out.has_explicit_ownership;
-                    }
-                    drop(part);
-                    if (i + 1).is_multiple_of(32) {
-                        maybe_trim_snapshot_allocator();
-                    }
-                }
-
-                // Only track per-span keys for traces that already exist locally, keeping
-                // reconciliation memory bounded to the existing local overlap.
-                let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
-                let mut seen_span_keys: HashSet<SpanLwwKey> = HashSet::new();
-                for (i, &seq) in session.data_chunks.iter().enumerate() {
-                    let (part, _) =
-                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    for sp in &part.spans {
-                        seen_traces.insert(sp.trace_id);
-                        if local_span_traces.contains(&sp.trace_id) {
-                            seen_span_traces.insert(sp.trace_id);
-                            seen_span_keys.insert(sp.lww_key());
-                        }
-                    }
-                    for sc in &part.scores {
-                        seen_traces.insert(sc.trace_id);
-                        if rt.owned_traces.contains(&sc.trace_id)
-                            || local_span_traces.contains(&sc.trace_id)
-                        {
-                            seen_eval_keys.insert(snapshot_score_key(sc));
-                        }
-                    }
-                    drop(part);
-                    if (i + 1).is_multiple_of(32) {
-                        maybe_trim_snapshot_allocator();
-                    }
-                }
-
-                let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
-                let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
-                let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
-                candidate_traces.extend(local_span_traces.iter().copied());
-                // While cold segments are detached a trace purge refuses, so a purge here would fail
-                // every install until the cold store is attached. Meanwhile only the keys a read
-                // returns count, as in earlier releases: a local row that reads hide (a tombstone, or
-                // a version it superseded) for a key the snapshot does not carry hides nothing the
-                // leader has, so it is kept.
-                let cold_detached = self.db.has_pending_cold_segments()?;
-
-                for tid in candidate_traces {
-                    if !seen_traces.contains(&tid) {
-                        if rt.owned_traces.contains(&tid) {
-                            stale_full_traces.insert(tid);
-                        }
-                        continue;
-                    }
-                    if !local_span_traces.contains(&tid) {
-                        continue;
-                    }
-                    // Otherwise every stored row counts, tombstones included: a local tombstone row
-                    // for a key the snapshot does not carry (one replayed from the WAL at open, for
-                    // example) must go too, or the replica keeps a row the leader does not have.
-                    let local_keys: Vec<SpanLwwKey> = if cold_detached {
+                    if let Some(ref ext_json) = part.builtin_schema_extensions_json {
                         self.db
-                            .get_trace_spans(&tid)?
-                            .iter()
-                            .map(Span::lww_key)
-                            .collect()
+                            .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
+                    }
+                }
+
+                if needs_reconcile {
+                    let local_span_traces = if has_local_spans {
+                        self.db.local_span_trace_ids()?
                     } else {
-                        self.db.trace_row_lww_keys(&tid)?
+                        HashSet::new()
                     };
-                    if !seen_span_traces.contains(&tid) {
-                        if !local_keys.is_empty() {
+                    let mut seen_eval_keys: HashSet<String> = HashSet::new();
+                    // Keyed state goes first, as in a single-payload install: it adds the leader's live
+                    // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
+                    for (i, &seq) in session.keyed_chunks.iter().enumerate() {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        if let Some(ref kt_json) = part.keyed_tables_json {
+                            let out = self.db.import_snapshot_keys_for_shard(
+                                self.shard_id,
+                                kt_json,
+                                Some(&mut seen_eval_keys),
+                            )?;
+                            imported_owned_keys.extend(out.owned_keys);
+                            saw_explicit_keyed_ownership |= out.has_explicit_ownership;
+                        }
+                        drop(part);
+                        if (i + 1).is_multiple_of(32) {
+                            maybe_trim_snapshot_allocator();
+                        }
+                    }
+
+                    // Only track per-span keys for traces that already exist locally, keeping
+                    // reconciliation memory bounded to the existing local overlap.
+                    let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
+                    let mut seen_span_keys: HashSet<SpanLwwKey> = HashSet::new();
+                    for (i, &seq) in session.data_chunks.iter().enumerate() {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        for sp in &part.spans {
+                            seen_traces.insert(sp.trace_id);
+                            if local_span_traces.contains(&sp.trace_id) {
+                                seen_span_traces.insert(sp.trace_id);
+                                seen_span_keys.insert(sp.lww_key());
+                            }
+                        }
+                        for sc in &part.scores {
+                            seen_traces.insert(sc.trace_id);
+                            if rt.owned_traces.contains(&sc.trace_id)
+                                || local_span_traces.contains(&sc.trace_id)
+                            {
+                                seen_eval_keys.insert(snapshot_score_key(sc));
+                            }
+                        }
+                        drop(part);
+                        if (i + 1).is_multiple_of(32) {
+                            maybe_trim_snapshot_allocator();
+                        }
+                    }
+
+                    let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
+                    let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
+                    let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
+                    candidate_traces.extend(local_span_traces.iter().copied());
+                    // While cold segments are detached a trace purge refuses, so a purge here would fail
+                    // every install until the cold store is attached. Meanwhile only the keys a read
+                    // returns count, as in earlier releases: a local row that reads hide (a tombstone, or
+                    // a version it superseded) for a key the snapshot does not carry hides nothing the
+                    // leader has, so it is kept.
+                    let cold_detached = self.db.has_pending_cold_segments()?;
+
+                    for tid in candidate_traces {
+                        if !seen_traces.contains(&tid) {
+                            if rt.owned_traces.contains(&tid) {
+                                stale_full_traces.insert(tid);
+                            }
+                            continue;
+                        }
+                        if !local_span_traces.contains(&tid) {
+                            continue;
+                        }
+                        // Otherwise every stored row counts, tombstones included: a local tombstone row
+                        // for a key the snapshot does not carry (one replayed from the WAL at open, for
+                        // example) must go too, or the replica keeps a row the leader does not have.
+                        let local_keys: Vec<SpanLwwKey> = if cold_detached {
+                            self.db
+                                .get_trace_spans(&tid)?
+                                .iter()
+                                .map(Span::lww_key)
+                                .collect()
+                        } else {
+                            self.db.trace_row_lww_keys(&tid)?
+                        };
+                        if !seen_span_traces.contains(&tid) {
+                            if !local_keys.is_empty() {
+                                partially_deleted_traces.insert(tid);
+                            }
+                        } else if local_keys
+                            .iter()
+                            .any(|key| !seen_span_keys.contains(key))
+                        {
                             partially_deleted_traces.insert(tid);
                         }
-                    } else if local_keys
-                        .iter()
-                        .any(|key| !seen_span_keys.contains(key))
+                    }
+
+                    // Snapshot reconciliation runs under the effective apply level
+                    // `max(rt.active_apply_level, session.apply_level)` so installing a level-1 snapshot
+                    // on a level-1 shard keeps legacy V3 format while installing a level-2 snapshot on a
+                    // lagging level-1 follower reconciles stale traces with level-2 trace-linked erasure.
                     {
-                        partially_deleted_traces.insert(tid);
+                        let _apply_level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                            rt.active_apply_level.max(session.apply_level),
+                        );
+                        for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
+                            self.db.purge_trace_for_shard_snapshot(
+                                self.shard_id,
+                                tid,
+                                &seen_eval_keys,
+                            )?;
+                        }
+                    }
+                    drop(local_span_traces);
+                    drop(seen_span_traces);
+                    drop(seen_span_keys);
+                    drop(seen_eval_keys);
+                    drop(stale_full_traces);
+                    drop(partially_deleted_traces);
+
+                    if session.apply_level
+                        >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES
+                    {
+                        let mut pre_tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
+                        pre_tomb_traces.extend(rt.tombstone_traces.iter().copied());
+                        pre_tomb_traces.extend(seen_traces.iter().copied());
+                        // Clear stale local level-1 fences for this shard's traces before importing
+                        // data chunks under level-1 scope so stale fences never reject live rows.
+                        self.db
+                            .clear_legacy_lww_tombstones_for_traces(&pre_tomb_traces)?;
+                    }
+
+                    // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
+                    // scores so traces imported by an interrupted attempt are reconciled on the
+                    // next snapshot without ever touching unowned local traces.
+                    if !seen_traces.is_empty() {
+                        let mut pre_owned = rt.owned_traces.clone();
+                        pre_owned.extend(seen_traces.iter().copied());
+                        if pre_owned.len() > rt.owned_traces.len() {
+                            persist_owned_traces(
+                                &self.persist_dir.join("owned_traces.state"),
+                                self.shard_id,
+                                &pre_owned,
+                                self.key_ring.as_ref(),
+                            )?;
+                            rt.owned_traces = pre_owned;
+                        }
+                    }
+
+                    // Spans and scores replay after the purge, so the surviving spans of a partially
+                    // deleted trace come back with the rest of the snapshot. Keep snapshot replay on
+                    // the cache-only trace-tenant lookup path (no node-local storage fallback).
+                    let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
+                    for (i, &seq) in session.data_chunks.iter().enumerate() {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        if !part.spans.is_empty() {
+                            // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so
+                            // pre-adoption level-1 tombstone rows in `part.spans` never seed the
+                            // durable store (durable tombstones arrive via dedicated tombstone chunks).
+                            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+                            );
+                            self.db
+                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                        }
+                        if !part.scores.is_empty() {
+                            self.db.put_scores(part.scores)?;
+                        }
+                        if bulk_span_replay {
+                            self.db.flush_snapshot_import_buffers(false)?;
+                        }
+                        if (i + 1).is_multiple_of(32) {
+                            maybe_trim_snapshot_allocator();
+                        }
+                    }
+                } else {
+                    // Empty/wiped follower: zero stale local rows exist, so replay keyed chunks and
+                    // data chunks directly in a single pass with zero per-span reconciliation sets.
+                    for (i, &seq) in session.keyed_chunks.iter().enumerate() {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        if let Some(ref kt_json) = part.keyed_tables_json {
+                            let out = self.db.import_snapshot_keys_for_shard(
+                                self.shard_id,
+                                kt_json,
+                                None,
+                            )?;
+                            imported_owned_keys.extend(out.owned_keys);
+                            saw_explicit_keyed_ownership |= out.has_explicit_ownership;
+                        }
+                        drop(part);
+                        if (i + 1).is_multiple_of(32) {
+                            maybe_trim_snapshot_allocator();
+                        }
+                    }
+                    let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
+                    let owned_path = self.persist_dir.join("owned_traces.state");
+                    let encrypt_owned = self.key_ring.as_ref().is_some_and(|k| k.has_master_key());
+                    for (i, &seq) in session.data_chunks.iter().enumerate() {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        let mut new_tids: Vec<TraceId> = Vec::new();
+                        for sp in &part.spans {
+                            if seen_traces.insert(sp.trace_id)
+                                && !rt.owned_traces.contains(&sp.trace_id)
+                            {
+                                new_tids.push(sp.trace_id);
+                            }
+                        }
+                        for sc in &part.scores {
+                            if seen_traces.insert(sc.trace_id)
+                                && !rt.owned_traces.contains(&sc.trace_id)
+                            {
+                                new_tids.push(sc.trace_id);
+                            }
+                        }
+                        if !new_tids.is_empty() {
+                            if encrypt_owned {
+                                let mut pre_owned = rt.owned_traces.clone();
+                                pre_owned.extend(new_tids.iter().copied());
+                                persist_owned_traces(
+                                    &owned_path,
+                                    self.shard_id,
+                                    &pre_owned,
+                                    self.key_ring.as_ref(),
+                                )?;
+                                rt.owned_traces = pre_owned;
+                            } else {
+                                let created = !owned_path.exists();
+                                append_owned_traces_delta(&owned_path, &new_tids, &[])?;
+                                if created {
+                                    crate::storage::kernel_io::sync_dir(&self.persist_dir)?;
+                                }
+                                rt.owned_traces.extend(new_tids);
+                            }
+                        }
+                        if !part.spans.is_empty() {
+                            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+                            );
+                            self.db
+                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                        }
+                        if !part.scores.is_empty() {
+                            self.db.put_scores(part.scores)?;
+                        }
+                        if bulk_span_replay {
+                            self.db.flush_snapshot_import_buffers(false)?;
+                        }
+                        if (i + 1).is_multiple_of(32) {
+                            maybe_trim_snapshot_allocator();
+                        }
                     }
                 }
 
-                // Snapshot reconciliation runs under the effective apply level
-                // `max(rt.active_apply_level, session.apply_level)` so installing a level-1 snapshot
-                // on a level-1 shard keeps legacy V3 format while installing a level-2 snapshot on a
-                // lagging level-1 follower reconciles stale traces with level-2 trace-linked erasure.
+                let next_owned_keys = if saw_explicit_keyed_ownership
+                    || !shared_store
+                    || session.keyed_chunks.is_empty()
                 {
-                    let _apply_level = crate::cluster::apply_level::ApplyLevelScope::enter(
-                        rt.active_apply_level.max(session.apply_level),
-                    );
-                    for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
-                        self.db.purge_trace_for_shard_snapshot(
-                            self.shard_id,
-                            tid,
-                            &seen_eval_keys,
-                        )?;
-                    }
-                }
-                drop(local_span_traces);
-                drop(seen_span_traces);
-                drop(seen_span_keys);
-                drop(seen_eval_keys);
-                drop(stale_full_traces);
-                drop(partially_deleted_traces);
+                    imported_owned_keys
+                } else {
+                    let mut merged = rt.owned_keys.clone();
+                    merged.extend(imported_owned_keys);
+                    merged
+                };
 
+                if bulk_span_replay {
+                    self.db.flush_snapshot_import_buffers(true)?;
+                    maybe_trim_snapshot_allocator();
+                }
+
+                // Reconcile and checkpoint durable LWW tombstones AFTER importing data chunks and
+                // BEFORE Raft persists snapshot metadata: the checkpointed floor LSN then covers all
+                // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
+                // removed, closing the crash window on a level-1 receiver upgrading via snapshot.
+                let mut next_tomb_traces = seen_traces.clone();
                 if session.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES
                 {
-                    let mut pre_tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
-                    pre_tomb_traces.extend(rt.tombstone_traces.iter().copied());
-                    pre_tomb_traces.extend(seen_traces.iter().copied());
-                    // Clear stale local level-1 fences for this shard's traces before importing
-                    // data chunks under level-1 scope so stale fences never reject live rows.
-                    self.db
-                        .clear_legacy_lww_tombstones_for_traces(&pre_tomb_traces)?;
+                    let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
+                    for (i, &seq) in session.tombstone_chunks.iter().enumerate() {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        for (k, v) in part.lww_tombstones {
+                            next_tomb_traces.insert(k.trace_id);
+                            snap_tombs
+                                .entry(k)
+                                .and_modify(|cur| *cur = (*cur).max(v))
+                                .or_insert(v);
+                        }
+                        if (i + 1).is_multiple_of(32) {
+                            maybe_trim_snapshot_allocator();
+                        }
+                    }
+                    let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
+                    tomb_traces.extend(rt.tombstone_traces.iter().copied());
+                    tomb_traces.extend(next_tomb_traces.iter().copied());
+                    self.db.replace_shard_lww_tombstones_from_snapshot(
+                        &tomb_traces,
+                        &snap_tombs,
+                        session.apply_level,
+                    )?;
+                } else {
+                    for &seq in &session.tombstone_chunks {
+                        let (part, _) =
+                            self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                        for (k, _) in part.lww_tombstones {
+                            next_tomb_traces.insert(k.trace_id);
+                        }
+                    }
                 }
 
-                // Spans and scores replay after the purge, so the surviving spans of a partially
-                // deleted trace come back with the rest of the snapshot. Keep snapshot replay on
-                // the cache-only trace-tenant lookup path (no node-local storage fallback).
-                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
-                for (i, &seq) in session.data_chunks.iter().enumerate() {
-                    let (part, _) =
+                // The catalog replays last, in chunk order. MV and dictionary parts
+                // are rebuilt one chunk at a time and installed together after the last of them.
+                let mut catalog_import = StreamCatalogImport::default();
+                for (i, &seq) in session.catalog_chunks.iter().enumerate() {
+                    let (part, part_apply_level) =
                         self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    if !part.spans.is_empty() {
-                        // Snapshot span import runs below `LEVEL_DURABLE_LWW_TOMBSTONES` so
-                        // pre-adoption level-1 tombstone rows in `part.spans` never seed the
-                        // durable store (durable tombstones arrive via dedicated tombstone chunks).
-                        let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                        );
-                        self.db
-                            .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
-                    }
-                    if !part.scores.is_empty() {
-                        self.db.put_scores(part.scores)?;
-                    }
-                    if bulk_span_replay {
-                        self.db.flush_snapshot_import_buffers(false)?;
-                    }
-                    if (i + 1).is_multiple_of(32) {
-                        maybe_trim_snapshot_allocator();
-                    }
-                }
-            } else {
-                // Empty/wiped follower: zero stale local rows exist, so replay keyed chunks and
-                // data chunks directly in a single pass with zero per-span reconciliation sets.
-                for (i, &seq) in session.keyed_chunks.iter().enumerate() {
-                    let (part, _) =
-                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    if let Some(ref kt_json) = part.keyed_tables_json {
-                        let out = self.db.import_snapshot_keys_for_shard(
-                            self.shard_id,
-                            kt_json,
-                            None,
-                        )?;
-                        imported_owned_keys.extend(out.owned_keys);
-                        saw_explicit_keyed_ownership |= out.has_explicit_ownership;
-                    }
+                    let effective_level = part_apply_level.max(session.apply_level);
+                    self.apply_stream_snapshot_catalog(
+                        &part,
+                        effective_level,
+                        &mut catalog_import,
+                        false,
+                    )?;
                     drop(part);
                     if (i + 1).is_multiple_of(32) {
                         maybe_trim_snapshot_allocator();
                     }
                 }
-                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
-                for (i, &seq) in session.data_chunks.iter().enumerate() {
-                    let (part, _) =
-                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    for sp in &part.spans {
-                        seen_traces.insert(sp.trace_id);
-                    }
-                    for sc in &part.scores {
-                        seen_traces.insert(sc.trace_id);
-                    }
-                    if !part.spans.is_empty() {
-                        let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
-                            crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
-                        );
-                        self.db
-                            .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
-                    }
-                    if !part.scores.is_empty() {
-                        self.db.put_scores(part.scores)?;
-                    }
-                    if bulk_span_replay {
-                        self.db.flush_snapshot_import_buffers(false)?;
-                    }
-                    if (i + 1).is_multiple_of(32) {
-                        maybe_trim_snapshot_allocator();
-                    }
-                }
-            }
-
-            let shared_store = self.db.is_shared_raft_store()?;
-            let next_owned_keys = if saw_explicit_keyed_ownership
-                || !shared_store
-                || session.keyed_chunks.is_empty()
-            {
-                imported_owned_keys
-            } else {
-                let mut merged = rt.owned_keys.clone();
-                merged.extend(imported_owned_keys);
-                merged
-            };
-
-            if bulk_span_replay {
-                self.db.flush_snapshot_import_buffers(true)?;
+                self.finish_stream_snapshot_catalog(catalog_import)?;
                 maybe_trim_snapshot_allocator();
-            }
 
-            // Reconcile and checkpoint durable LWW tombstones AFTER importing data chunks and
-            // BEFORE Raft persists snapshot metadata: the checkpointed floor LSN then covers all
-            // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
-            // removed, closing the crash window on a level-1 receiver upgrading via snapshot.
-            let mut next_tomb_traces = seen_traces.clone();
-            if session.apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
-                let mut snap_tombs: HashMap<SpanLwwKey, u64> = HashMap::new();
-                for (i, &seq) in session.tombstone_chunks.iter().enumerate() {
-                    let (part, _) =
-                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    for (k, v) in part.lww_tombstones {
-                        next_tomb_traces.insert(k.trace_id);
-                        snap_tombs
-                            .entry(k)
-                            .and_modify(|cur| *cur = (*cur).max(v))
-                            .or_insert(v);
-                    }
-                    if (i + 1).is_multiple_of(32) {
-                        maybe_trim_snapshot_allocator();
-                    }
-                }
-                let mut tomb_traces: HashSet<TraceId> = rt.owned_traces.clone();
-                tomb_traces.extend(rt.tombstone_traces.iter().copied());
-                tomb_traces.extend(next_tomb_traces.iter().copied());
-                self.db.replace_shard_lww_tombstones_from_snapshot(
-                    &tomb_traces,
-                    &snap_tombs,
-                    session.apply_level,
+                // Atomically promote staged `snapshot_stream_v2.incoming/` into an immutable versioned
+                // `snapshot_stream_v2/snap_<idx>_<nonce>/` dir so concurrent readers NEVER hit ENOENT!
+                let final_dir = promote_snapshot_stream_dir(
+                    &self.persist_dir,
+                    &staging_dir,
+                    snap_applied_idx,
                 )?;
-            } else {
-                for &seq in &session.tombstone_chunks {
-                    let (part, _) =
-                        self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                    for (k, _) in part.lww_tombstones {
-                        next_tomb_traces.insert(k.trace_id);
-                    }
-                }
-            }
 
-            // The catalog replays last, in chunk order (`TRA-199`). MV and dictionary parts
-            // are rebuilt one chunk at a time and installed together after the last of them.
-            let mut catalog_import = StreamCatalogImport::default();
-            for (i, &seq) in session.catalog_chunks.iter().enumerate() {
-                let (part, part_apply_level) =
-                    self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
-                let effective_level = part_apply_level.max(session.apply_level);
-                self.apply_stream_snapshot_catalog(
-                    &part,
-                    effective_level,
-                    &mut catalog_import,
-                    false,
-                )?;
-                drop(part);
-                if (i + 1).is_multiple_of(32) {
-                    maybe_trim_snapshot_allocator();
+                let manifest = SnapshotStreamManifest {
+                    // Preserve the highest chunk format version installed (e.g. 4 for shared-DB
+                    // scoped keyed snapshots, 3 for single-group/unfiltered snapshots).
+                    snapshot_format_version: Some(session.max_format_version),
+                    shard_id: self.shard_id,
+                    applied_index: snap_applied_idx,
+                    fencing_term: session.fencing_term,
+                    fencing_leader_id: session.fencing_leader_id,
+                    chunk_count: session.next_chunk_seq,
+                    chunks_dir: final_dir.to_string_lossy().into_owned(),
+                };
+                let compact_req = InstallSnapshotReq {
+                    term: req.term,
+                    leader_id: req.leader_id,
+                    last_included_index: req.last_included_index,
+                    last_included_term: req.last_included_term,
+                    data: manifest.to_bytes(),
+                };
+                let allow_repair = rt.apply_halted;
+                let resp = if was_install_pending {
+                    rt.node.handle_install_snapshot_forced_repair(&compact_req)?
+                } else {
+                    rt.node
+                        .handle_install_snapshot_with_repair(&compact_req, allow_repair)?
+                };
+                if req.term >= rt.node.current_term {
+                    rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
                 }
-            }
-            self.finish_stream_snapshot_catalog(catalog_import)?;
-            maybe_trim_snapshot_allocator();
-
-            // Atomically promote staged `snapshot_stream_v2.incoming/` into an immutable versioned
-            // `snapshot_stream_v2/snap_<idx>_<nonce>/` dir so concurrent readers NEVER hit ENOENT!
-            let final_dir =
-                promote_snapshot_stream_dir(&self.persist_dir, &staging_dir, snap_applied_idx)?;
-
-            let manifest = SnapshotStreamManifest {
-                // Preserve the highest chunk format version installed (e.g. 4 for shared-DB
-                // scoped keyed snapshots, 3 for single-group/unfiltered snapshots).
-                snapshot_format_version: Some(session.max_format_version),
-                shard_id: self.shard_id,
-                applied_index: snap_applied_idx,
-                fencing_term: session.fencing_term,
-                fencing_leader_id: session.fencing_leader_id,
-                chunk_count: session.next_chunk_seq,
-                chunks_dir: final_dir.to_string_lossy().into_owned(),
-            };
-            let compact_req = InstallSnapshotReq {
-                term: req.term,
-                leader_id: req.leader_id,
-                last_included_index: req.last_included_index,
-                last_included_term: req.last_included_term,
-                data: manifest.to_bytes(),
-            };
-            let allow_repair = rt.apply_halted;
-            let resp = rt
-                .node
-                .handle_install_snapshot_with_repair(&compact_req, allow_repair)?;
-            if req.term >= rt.node.current_term {
-                rt.record_leader_rpc(self.election_timeout_ms, self.shard_id);
-            }
-            let ok = resp.success;
-            let mut features_to_persist = None;
-            let mut installed_apply_level = None;
-            if ok {
-                // Persist `owned_traces.state` and `tombstone_traces.state` strictly before
-                // `applied_index.state`, then move both sets into `rt` without duplicating RAM.
-                persist_owned_traces(
-                    &self.persist_dir.join("owned_traces.state"),
-                    self.shard_id,
-                    &seen_traces,
-                    self.key_ring.as_ref(),
-                )?;
-                persist_owned_traces(
-                    &self.persist_dir.join("tombstone_traces.state"),
-                    self.shard_id,
-                    &next_tomb_traces,
-                    self.key_ring.as_ref(),
-                )?;
-                rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
-                self.db.custom_tables().set_shard_compact_v2_level1_blocked(
-                    self.shard_id,
-                    self.preserve_downgrade || rt.active_apply_level < 2,
-                );
-                installed_apply_level = Some(rt.active_apply_level);
-                set_db_shard_active_apply_level(
-                    &self.db,
-                    self.shard_id,
-                    Some(rt.active_apply_level),
-                );
-                self.db
-                    .custom_tables()
-                    .set_shard_apply_level(self.shard_id, rt.active_apply_level);
-                rt.persisted_applied_index =
-                    rt.persisted_applied_index.max(req.last_included_index);
-                rt.applied_terms
-                    .insert(req.last_included_index, req.last_included_term);
-                rt.apply_results.restart_at(req.last_included_index);
-                rt.owned_traces = seen_traces;
-                rt.tombstone_traces = next_tomb_traces;
-                rt.owned_keys = next_owned_keys.clone();
-                rt.last_apply_error = None;
-                rt.snapshot_install_blocked_reason = None;
-                rt.snapshot_install_blocked_index = None;
-                rt.apply_halted = false;
-                rt.halted_at_index = None;
-                rt.halted_last_log = None;
-                rt.halted_leaderless_since = None;
-                rt.halted_fallback_election = false;
-                // Features stay active once activated: add the snapshot's, never remove any.
-                let mut added = false;
-                for (feature, index) in carried_features {
-                    if let std::collections::btree_map::Entry::Vacant(slot) =
-                        rt.active_features.entry(feature)
-                    {
-                        slot.insert(index);
-                        added = true;
+                let ok = resp.success;
+                if ok {
+                    let next_level = rt.active_apply_level.max(session.apply_level);
+                    let mut next_features = rt.active_features.clone();
+                    let mut added_features = false;
+                    for (feature, index) in carried_features {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            next_features.entry(feature)
+                        {
+                            slot.insert(index);
+                            added_features = true;
+                        }
                     }
+                    // Crash-safe ordering while holding `rt`: persist traces, apply level,
+                    // shard keys, features, and `applied_index.state`, then clear
+                    // `install_pending.state` and unhalt BEFORE releasing `rt` so no observer
+                    // can see advanced snapshot/applied indices while `is_multi_raft_apply_halted()`
+                    // is still true.
+                    persist_owned_traces(
+                        &self.persist_dir.join("owned_traces.state"),
+                        self.shard_id,
+                        &seen_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    persist_owned_traces(
+                        &self.persist_dir.join("tombstone_traces.state"),
+                        self.shard_id,
+                        &next_tomb_traces,
+                        self.key_ring.as_ref(),
+                    )?;
+                    self.db.set_multi_raft_apply_level(next_level)?;
+                    self.db
+                        .replace_raft_shard_keys(self.shard_id, &next_owned_keys)?;
+                    let owned_keys_path = self.persist_dir.join("owned_keys.state");
+                    if !next_owned_keys.is_empty() || owned_keys_path.exists() {
+                        persist_owned_keys(
+                            &owned_keys_path,
+                            self.shard_id,
+                            &next_owned_keys,
+                            self.key_ring.as_ref(),
+                        )?;
+                    }
+                    if added_features {
+                        persist_active_features(
+                            &self.persist_dir.join("features.state"),
+                            &next_features,
+                        )?;
+                    }
+                    persist_applied_index(
+                        &self.persist_dir.join("applied_index.state"),
+                        req.last_included_index,
+                    )?;
+                    clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
+                    rt.active_apply_level = next_level;
+                    self.db.custom_tables().set_shard_compact_v2_level1_blocked(
+                        self.shard_id,
+                        self.preserve_downgrade || rt.active_apply_level < 2,
+                    );
+                    set_db_shard_active_apply_level(
+                        &self.db,
+                        self.shard_id,
+                        Some(rt.active_apply_level),
+                    );
+                    self.db
+                        .custom_tables()
+                        .set_shard_apply_level(self.shard_id, rt.active_apply_level);
+                    rt.persisted_applied_index =
+                        rt.persisted_applied_index.max(req.last_included_index);
+                    rt.applied_terms
+                        .insert(req.last_included_index, req.last_included_term);
+                    rt.apply_results.restart_at(req.last_included_index);
+                    rt.owned_traces = seen_traces;
+                    rt.tombstone_traces = next_tomb_traces;
+                    rt.owned_keys = next_owned_keys;
+                    rt.active_features = next_features;
+                    Self::sync_mv_canonical_non_finite_mode(
+                        &self.db,
+                        &rt.active_features,
+                        rt.active_apply_level,
+                    );
+                    rt.snapshot_install_pending = false;
+                    rt.last_apply_error = None;
+                    rt.snapshot_install_blocked_reason = None;
+                    rt.snapshot_install_blocked_index = None;
+                    rt.apply_halted = false;
+                    rt.halted_at_index = None;
+                    rt.halted_last_log = None;
+                    rt.halted_leaderless_since = None;
+                    rt.halted_fallback_election = false;
+                    set_db_shard_apply_halted(&self.db, self.shard_id, false);
+                } else {
+                    let rej = DbError::Storage(format!(
+                        "streamed snapshot install rejected at index {} (term {})",
+                        req.last_included_index, req.term
+                    ));
+                    self.record_snapshot_install_failure_locked(
+                        &mut rt,
+                        req.last_included_index,
+                        &rej,
+                    );
                 }
-                Self::sync_mv_canonical_non_finite_mode(
-                    &self.db,
-                    &rt.active_features,
-                    rt.active_apply_level,
-                );
-                if added {
-                    features_to_persist = Some(rt.active_features.clone());
+                Ok((resp, ok))
+            })();
+            match replay_result {
+                Ok(v) => v,
+                Err(e) => {
+                    self.record_snapshot_install_failure_locked(
+                        &mut rt,
+                        req.last_included_index,
+                        &e,
+                    );
+                    return Err(e);
                 }
             }
-            (
-                resp,
-                ok,
-                next_owned_keys,
-                features_to_persist,
-                installed_apply_level,
-            )
         };
 
         if did_install {
-            if let Some(level) = installed_apply_level {
-                self.db.set_multi_raft_apply_level(level)?;
-            }
-            set_db_shard_apply_halted(&self.db, self.shard_id, false);
-            self.db
-                .replace_raft_shard_keys(self.shard_id, &next_owned_keys)?;
-            let owned_keys_path = self.persist_dir.join("owned_keys.state");
-            if !next_owned_keys.is_empty() || owned_keys_path.exists() {
-                persist_owned_keys(
-                    &owned_keys_path,
-                    self.shard_id,
-                    &next_owned_keys,
-                    self.key_ring.as_ref(),
-                )?;
-            }
-            if let Some(ref features) = features_to_persist {
-                persist_active_features(&self.persist_dir.join("features.state"), features)?;
-            }
-            persist_applied_index(
-                &self.persist_dir.join("applied_index.state"),
-                req.last_included_index,
-            )?;
             record_applied(req.last_included_index);
             // As on the single-shot path: the chunk's `fencing_term` stays out of the fencing
             // guard, which records only the window-checked RPC term.
@@ -11462,6 +11761,13 @@ impl ShardRaftGroup {
                 .runtime
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if rt.snapshot_install_pending {
+                return Err(DbError::Storage(
+                    rt.last_apply_error.clone().unwrap_or_else(|| {
+                        "snapshot install incomplete; awaiting full snapshot reinstall".into()
+                    }),
+                ));
+            }
             let start = rt.persisted_applied_index.max(rt.node.snapshot_index);
             let target = rt.node.commit_index;
             let mut pending = Vec::new();
@@ -16878,7 +17184,7 @@ impl ShardRaftGroup {
             if rt.node.leader_id != Some(from_leader_id) || from_term != rt.node.current_term {
                 return Ok((false, rt.node.current_term, rt.node.role));
             }
-            if rt.node.role == RaftRole::Leader || rt.apply_halted {
+            if rt.node.role == RaftRole::Leader || rt.apply_halted || rt.snapshot_install_pending {
                 return Ok((false, rt.node.current_term, rt.node.role));
             }
             if rt
@@ -16946,7 +17252,14 @@ impl ShardRaftGroup {
                 }
                 RaftRole::Follower | RaftRole::Candidate => {
                     if now >= rt.election_deadline {
-                        if rt.apply_halted {
+                        if rt.snapshot_install_pending {
+                            // Never campaign or become leader while local state is half-replaced
+                            // by an interrupted snapshot install; wait for a healthy leader's
+                            // full snapshot repair.
+                            rt.halted_fallback_election = false;
+                            rt.cancel_pre_vote();
+                            rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
+                        } else if rt.apply_halted {
                             // Prefer healthy voters: defer campaigning until leaderless for 4x
                             // election timeout so any healthy voter wins first, while still
                             // allowing a halted majority to elect a leader if the leader is lost.
@@ -17212,7 +17525,9 @@ impl ShardRaftGroup {
                     return false;
                 }
                 (false, rt.node.current_term, false)
-            } else if rt.apply_halted && !rt.halted_fallback_election {
+            } else if rt.snapshot_install_pending
+                || (rt.apply_halted && !rt.halted_fallback_election)
+            {
                 // A replica whose apply is halted does not promote an ordinary pre-vote round.
                 rt.cancel_pre_vote();
                 (false, 0, false)
@@ -17264,7 +17579,11 @@ impl ShardRaftGroup {
                 .node
                 .handle_vote_response(peer_id, resp)
                 .unwrap_or(false);
-            if won && prev_role != RaftRole::Leader && rt.apply_halted && !rt.halted_fallback_election {
+            if won
+                && prev_role != RaftRole::Leader
+                && (rt.snapshot_install_pending
+                    || (rt.apply_halted && !rt.halted_fallback_election))
+            {
                 // Apply halted while this replica was an ordinary candidate: step down so a
                 // healthy replica leads instead.
                 rt.node.step_down_quorum_lost();
@@ -17308,10 +17627,12 @@ impl ShardRaftGroup {
     ) -> (bool, bool) {
         let (resp, caps, apply_results) = reply;
         let peer_halted_idx = caps.apply_halted_index;
+        let peer_install_pending = caps.snapshot_install_pending;
         self.record_peer_supported_ops(peer_id, caps);
         let (mut burst, commit_adv) = self.on_append_response(peer_id, req_term, sent_at, &resp);
         self.observe_peer_apply_results(peer_id, apply_results.as_ref());
-        if self.observe_peer_apply_halted(peer_id, peer_halted_idx) {
+        if self.observe_peer_apply_halted_with_mode(peer_id, peer_halted_idx, peer_install_pending)
+        {
             burst = true;
         }
         (burst, commit_adv)
@@ -19179,6 +19500,12 @@ impl MultiRaftTransport {
                                         "apply_halted_index".into(),
                                         JsonValue::Int(halted_idx as i64),
                                     );
+                                    if group.is_snapshot_install_pending() {
+                                        map.insert(
+                                            "snapshot_install_pending".into(),
+                                            JsonValue::Bool(true),
+                                        );
+                                    }
                                 }
                                 HttpResponse::json(200, json.to_canonical_string())
                             }
@@ -19215,6 +19542,20 @@ impl MultiRaftTransport {
                             // replaced local state. A leader on an earlier release ignores it.
                             if let Some(index) = installed_index {
                                 insert_snapshot_installed_index(&mut json, index);
+                            }
+                            if let Some(halted_idx) = group.apply_halted_index()
+                                && let JsonValue::Object(ref mut map) = json
+                            {
+                                map.insert(
+                                    "apply_halted_index".into(),
+                                    JsonValue::Int(halted_idx as i64),
+                                );
+                                if group.is_snapshot_install_pending() {
+                                    map.insert(
+                                        "snapshot_install_pending".into(),
+                                        JsonValue::Bool(true),
+                                    );
+                                }
                             }
                             HttpResponse::json(200, json.to_canonical_string())
                         }
@@ -26107,6 +26448,41 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, path)?;
     crate::storage::kernel_io::sync_dir(parent)?;
+    Ok(())
+}
+
+const INSTALL_PENDING_STATE_FILE: &str = "install_pending.state";
+
+fn persist_install_pending(path: &Path, target_index: u64) -> Result<()> {
+    let content = format!("target_index={target_index}\n");
+    atomic_write_file(path, content.as_bytes())
+}
+
+fn load_install_pending(path: &Path) -> Result<Option<u64>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("target_index=")
+            && let Ok(idx) = v.trim().parse::<u64>()
+        {
+            return Ok(Some(idx));
+        }
+    }
+    // Any existing marker file keeps the shard fail-closed even if its content was empty.
+    Ok(Some(0))
+}
+
+fn clear_install_pending(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(parent) = path.parent() {
+        crate::storage::kernel_io::sync_dir(parent)?;
+    }
     Ok(())
 }
 
@@ -37955,6 +38331,7 @@ mod tests {
                 apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
                 apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
                 apply_halted_index: None,
+                snapshot_install_pending: false,
             },
         );
         let resp = AppendEntriesResp {
@@ -37993,6 +38370,7 @@ mod tests {
                 apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
                 apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
                 apply_halted_index: None,
+                snapshot_install_pending: false,
             },
         );
         match leader.next_peer_rpc(3) {
@@ -58099,6 +58477,7 @@ mod tests {
             apply_level_min: min,
             apply_level_max: max,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         {
             let mut rt = leader.runtime.lock().unwrap();
@@ -59134,6 +59513,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader_init.record_peer_supported_ops(2, full_caps.clone());
         leader_init.record_peer_supported_ops(3, full_caps.clone());
@@ -59534,6 +59914,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps.clone());
@@ -59935,6 +60316,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader_init.record_peer_supported_ops(2, full_caps.clone());
         leader_init.record_peer_supported_ops(3, full_caps.clone());
@@ -60665,6 +61047,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader.record_peer_supported_ops(2, full_caps.clone());
         leader.record_peer_supported_ops(3, full_caps);
@@ -62147,6 +62530,7 @@ mod tests {
             apply_level_min: min,
             apply_level_max: max,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
 
         // 1. Before current-term no-op is applied, adoption is blocked even if all voters report 2.
@@ -62647,6 +63031,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader.record_peer_supported_ops(2, caps_l2.clone());
         leader.record_peer_supported_ops(3, caps_l2);
@@ -62710,6 +63095,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader.record_peer_supported_ops(2, caps_l2.clone());
         leader.record_peer_supported_ops(3, caps_l2);
@@ -63675,6 +64061,7 @@ mod tests {
             apply_level_min: APPLY_LEVEL_MIN,
             apply_level_max: APPLY_LEVEL_MAX,
             apply_halted_index: None,
+            snapshot_install_pending: false,
         };
         leader.record_peer_supported_ops(2, caps.clone());
         leader.record_peer_supported_ops(3, caps);
@@ -77001,5 +77388,971 @@ mod routed_replication_tests {
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_midway_failure_halts_replica_across_restart_and_repairs_via_snapshot() {
+        let dir = temp_dir("snap_midway_fail_halt_repair");
+        let make_db = |name: &str| {
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join(name).join("db"))).unwrap())
+        };
+        let peers_for = |me: u64| -> HashMap<u64, String> {
+            [1u64, 2, 3]
+                .into_iter()
+                .filter(|&id| id != me)
+                .map(|id| (id, format!("127.0.0.1:{}", 19950 + id)))
+                .collect()
+        };
+        let open_group = |name: &str, node_id: u64, db: Arc<TrajectDb>| {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers_for(node_id),
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_a = make_db("node_a");
+        let db_b = make_db("node_b");
+        let db_c = make_db("node_c");
+        let db_ok = make_db("node_ok");
+
+        let group_a = open_group("node_a", 1, db_a.clone());
+        let group_b = open_group("node_b", 2, db_b.clone());
+        let group_c = open_group("node_c", 3, db_c.clone());
+        let group_ok = open_group("node_ok", 2, db_ok.clone());
+
+        // Elect leader A (node 1) in term 1 with quorum from C (node 3).
+        let term = {
+            let mut rt = group_a.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            let won = rt
+                .node
+                .handle_vote_response(
+                    3,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap();
+            assert!(won);
+            rt.on_became_leader().unwrap();
+            t
+        };
+
+        let propose_and_replicate = |leader: &ShardRaftGroup,
+                                     followers: &[&ShardRaftGroup],
+                                     cmd: MultiRaftCmd|
+         -> u64 {
+            let idx = {
+                let mut rt = leader.runtime.lock().unwrap();
+                let i = rt.node.propose(cmd.to_bytes()).unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(i);
+                i
+            };
+            leader.apply_committed().unwrap();
+            let (entries, prev_idx, prev_term, commit_idx, leader_term, leader_id) = {
+                let rt = leader.runtime.lock().unwrap();
+                let pos = (idx - rt.node.snapshot_index - 1) as usize;
+                let entry = rt.node.log[pos].clone();
+                let p_idx = idx - 1;
+                let p_term = rt.node.term_at(p_idx);
+                (
+                    vec![entry],
+                    p_idx,
+                    p_term,
+                    rt.node.commit_index,
+                    rt.node.current_term,
+                    rt.node.node_id,
+                )
+            };
+            let ae = AppendEntriesReq {
+                term: leader_term,
+                leader_id,
+                prev_log_index: prev_idx,
+                prev_log_term: prev_term,
+                entries,
+                leader_commit: commit_idx,
+            };
+            for f in followers {
+                let resp = f.handle_append_entries(&ae).unwrap();
+                assert!(resp.success, "initial AppendEntries must succeed");
+                f.apply_committed().unwrap();
+            }
+            idx
+        };
+
+        // Replicate leader no-op first so all replicas start at index 1.
+        {
+            let (ae, commit_idx) = {
+                let mut rt = group_a.runtime.lock().unwrap();
+                rt.node.commit_index = rt.node.last_log_index();
+                let ae = AppendEntriesReq {
+                    term,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: rt.node.log.clone(),
+                    leader_commit: rt.node.commit_index,
+                };
+                (ae, rt.node.commit_index)
+            };
+            assert!(commit_idx >= 1);
+            group_a.apply_committed().unwrap();
+            for f in [&group_b, &group_c] {
+                assert!(f.handle_append_entries(&ae).unwrap().success);
+                f.apply_committed().unwrap();
+            }
+        }
+
+        // Create two custom tables and populate rows replicated to A, B, and C up to P.
+        for sql in [
+            "CREATE TABLE ct_snap_one (id UInt64, val String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE ct_snap_two (id UInt64, val String) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO ct_snap_one (id, val) VALUES (1, 'a1'), (2, 'a2'), (3, 'a3')",
+            "INSERT INTO ct_snap_two (id, val) VALUES (10, 'b1'), (20, 'b2'), (30, 'b3')",
+        ] {
+            propose_and_replicate(
+                &group_a,
+                &[&group_b, &group_c],
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: term,
+                    sql: sql.to_string(),
+                    caller_role: None,
+                },
+            );
+        }
+        assert_eq!(
+            db_b.query("SELECT count() FROM ct_snap_one").unwrap().rows[0][0].as_i64(),
+            Some(3)
+        );
+        assert_eq!(
+            db_b.query("SELECT count() FROM ct_snap_two").unwrap().rows[0][0].as_i64(),
+            Some(3)
+        );
+
+        // Hold B behind at P while A and C commit more entries up to S > P.
+        for sql in [
+            "INSERT INTO ct_snap_one (id, val) VALUES (4, 'a4'), (5, 'a5')",
+            "INSERT INTO ct_snap_two (id, val) VALUES (40, 'b4'), (50, 'b5')",
+        ] {
+            propose_and_replicate(
+                &group_a,
+                &[&group_c],
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: term,
+                    sql: sql.to_string(),
+                    caller_role: None,
+                },
+            );
+        }
+
+        // Leader A compacts at S while C keeps snapshot_index == 0 (<= L).
+        let snap_s = group_a.force_compact_snapshot().unwrap();
+        let (manifest_a, snap_term_a) = {
+            let rt = group_a.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir_a = PathBuf::from(&manifest_a.chunks_dir);
+        let mut raw_chunks: Vec<Vec<u8>> = Vec::with_capacity(manifest_a.chunk_count);
+        for seq in 0..manifest_a.chunk_count {
+            let disk = fs::read(chunks_dir_a.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest_a.applied_index, seq, &disk, None)
+                    .unwrap();
+            raw_chunks.push(bytes);
+        }
+
+        // Positive control: healthy follower installs all valid chunks cleanly and is NOT halted.
+        for (seq, bytes) in raw_chunks.iter().enumerate() {
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_s,
+                last_included_term: snap_term_a,
+                data: bytes.clone(),
+            };
+            let is_done = seq + 1 == raw_chunks.len();
+            let resp = group_ok
+                .handle_install_snapshot_chunk(&req, seq, raw_chunks.len(), is_done)
+                .unwrap();
+            assert!(resp.success);
+        }
+        assert!(!db_ok.is_multi_raft_apply_halted());
+        assert!(!group_ok.is_snapshot_install_pending());
+        assert!(!group_ok
+            .persist_dir
+            .join(INSTALL_PENDING_STATE_FILE)
+            .exists());
+        assert_eq!(
+            db_ok.query("SELECT count() FROM ct_snap_one").unwrap().rows[0][0].as_i64(),
+            Some(5)
+        );
+        assert_eq!(
+            db_ok.query("SELECT count() FROM ct_snap_two").unwrap().rows[0][0].as_i64(),
+            Some(5)
+        );
+
+        // Locate the custom-table chunks in A's snapshot so we inject a failure right AFTER
+        // the reset chunk + first table chunk, before the remaining table chunks finish.
+        let mut ct_chunk_seqs = Vec::new();
+        for (seq, bytes) in raw_chunks.iter().enumerate() {
+            if let Ok(Some((chunk, _))) = SnapshotStreamChunk::decode_with_level(bytes, 0)
+                && chunk.custom_tables_chunk_json.is_some()
+            {
+                ct_chunk_seqs.push(seq);
+            }
+        }
+        assert!(
+            ct_chunk_seqs.len() >= 3,
+            "expected reset chunk + >=2 table chunks, got {}",
+            ct_chunk_seqs.len()
+        );
+        // Corrupt the last custom-table chunk so replay runs reset + table 1 chunk, then fails.
+        let corrupt_seq = *ct_chunk_seqs.last().unwrap();
+        let mut failing_chunks = raw_chunks.clone();
+        {
+            let (mut bad_chunk, _) =
+                SnapshotStreamChunk::decode_with_level(&failing_chunks[corrupt_seq], 0)
+                    .unwrap()
+                    .unwrap();
+            bad_chunk.custom_tables_chunk_json = Some("{corrupted_ct_chunk".to_string());
+            failing_chunks[corrupt_seq] = bad_chunk.to_bytes();
+        }
+
+        // Stream the failing snapshot to B: all non-final chunks stage, final chunk fails midway!
+        let mut final_err = None;
+        for (seq, bytes) in failing_chunks.iter().enumerate() {
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: snap_s,
+                last_included_term: snap_term_a,
+                data: bytes.clone(),
+            };
+            let is_done = seq + 1 == failing_chunks.len();
+            let res = group_b.handle_install_snapshot_chunk(&req, seq, failing_chunks.len(), is_done);
+            if is_done {
+                final_err = Some(res);
+            } else {
+                assert!(res.unwrap().success);
+            }
+        }
+        assert!(
+            final_err.unwrap().is_err(),
+            "corrupted final custom-table chunk must fail snapshot replay"
+        );
+
+        // Immediately after the failed install, B MUST be halted (readyz 503) with durable marker.
+        assert!(
+            db_b.is_multi_raft_apply_halted(),
+            "replica must halt immediately after a failed snapshot install"
+        );
+        assert!(group_b.is_snapshot_install_pending());
+        assert!(group_b
+            .persist_dir
+            .join(INSTALL_PENDING_STATE_FILE)
+            .exists());
+        assert!(
+            apply_halted_readiness_message(&db_b).contains("snapshot_install_pending"),
+            "readiness message must surface snapshot_install_pending"
+        );
+
+        // Restart B (simulating crash/reboot after mid-install failure) and stop A.
+        drop(group_b);
+        drop(db_b);
+        drop(group_a);
+        drop(db_a);
+
+        let db_b = make_db("node_b");
+        let group_b = open_group("node_b", 2, db_b.clone());
+
+        assert!(
+            db_b.is_multi_raft_apply_halted(),
+            "restarted replica with pending snapshot install must remain halted (/readyz 503)"
+        );
+        assert!(group_b.is_snapshot_install_pending());
+        assert!(
+            group_b.apply_halted_index().is_some(),
+            "restarted replica must report apply_halted_index"
+        );
+
+        // Elect C (whose snapshot_index == 0 <= L) as leader in term 2.
+        let term_c = {
+            let mut rt = group_c.runtime.lock().unwrap();
+            assert_eq!(rt.node.snapshot_index, 0);
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            let won = rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap();
+            assert!(won);
+            rt.on_became_leader().unwrap();
+            t
+        };
+
+        // C attempts to replicate from log index L+1 onward to B via AppendEntries.
+        let (ae_from_c, c_last_idx) = {
+            let rt = group_c.runtime.lock().unwrap();
+            let b_last_log = group_b.runtime.lock().unwrap().node.last_log_index();
+            let start_pos = b_last_log as usize;
+            let entries = rt.node.log[start_pos..].to_vec();
+            assert!(!entries.is_empty());
+            let prev_idx = b_last_log;
+            let prev_term = rt.node.term_at(prev_idx);
+            (
+                AppendEntriesReq {
+                    term: term_c,
+                    leader_id: 3,
+                    prev_log_index: prev_idx,
+                    prev_log_term: prev_term,
+                    entries,
+                    leader_commit: rt.node.commit_index,
+                },
+                rt.node.last_log_index(),
+            )
+        };
+        let (ae_resp, should_apply) = group_b.handle_append_entries_deferred(&ae_from_c).unwrap();
+        assert!(
+            !ae_resp.success && ae_resp.match_index == 0,
+            "halted replica with incomplete snapshot install must reject AppendEntries with match_index=0 so leader sends a snapshot, got {:?}",
+            ae_resp
+        );
+        assert!(!should_apply, "must not schedule log apply over half-installed state");
+        assert!(
+            group_b.apply_committed().is_err(),
+            "apply_committed must refuse to advance over half-installed state"
+        );
+        let (tn_accepted, _, tn_role) = group_b.handle_timeout_now(term_c, 3).unwrap();
+        assert!(
+            !tn_accepted && tn_role == RaftRole::Follower,
+            "halted replica with pending snapshot install must refuse TimeoutNow leadership transfer"
+        );
+
+        // C compacts and sends a full snapshot to B to repair it cleanly.
+        {
+            let mut rt = group_c.runtime.lock().unwrap();
+            rt.node.commit_index = c_last_idx;
+        }
+        group_c.apply_committed().unwrap();
+        let snap_c = group_c.force_compact_snapshot().unwrap();
+        let (manifest_c, snap_term_c) = {
+            let rt = group_c.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir_c = PathBuf::from(&manifest_c.chunks_dir);
+        for seq in 0..manifest_c.chunk_count {
+            let disk = fs::read(chunks_dir_c.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest_c.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term: term_c,
+                leader_id: 3,
+                last_included_index: snap_c,
+                last_included_term: snap_term_c,
+                data: bytes,
+            };
+            let is_done = seq + 1 == manifest_c.chunk_count;
+            let resp = group_b
+                .handle_install_snapshot_chunk(&req, seq, manifest_c.chunk_count, is_done)
+                .unwrap();
+            assert!(resp.success, "repair snapshot chunk {seq} must succeed");
+        }
+
+        // After clean snapshot repair, B clears the durable marker and matches C's exact row counts.
+        assert!(
+            !db_b.is_multi_raft_apply_halted(),
+            "replica must clear halt once full snapshot install completes"
+        );
+        assert!(!group_b.is_snapshot_install_pending());
+        assert!(!group_b
+            .persist_dir
+            .join(INSTALL_PENDING_STATE_FILE)
+            .exists());
+        assert_eq!(
+            db_b.query("SELECT count() FROM ct_snap_one").unwrap().rows[0][0].as_i64(),
+            Some(5),
+            "ct_snap_one must have all 5 rows after snapshot repair"
+        );
+        assert_eq!(
+            db_b.query("SELECT count() FROM ct_snap_two").unwrap().rows[0][0].as_i64(),
+            Some(5),
+            "ct_snap_two must have all 5 rows after snapshot repair"
+        );
+
+        drop((group_b, db_b, group_c, db_c, group_ok, db_ok));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_single_shot_midway_failure_halts_across_restart_and_repairs() {
+        let dir = temp_dir("snap_single_shot_midway_fail_repair");
+        let make_db = |name: &str| {
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join(name).join("db"))).unwrap())
+        };
+        let open_group = |name: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 19955 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_leader = make_db("leader");
+        let db_follower = make_db("follower");
+        let db_ok = make_db("follower_ok");
+
+        // Prepare authoritative leader state (spans + custom table).
+        let tid_snap = TraceId::new_random();
+        let mut sp_snap = Span {
+            trace_id: tid_snap,
+            span_id: SpanId::new_random(),
+            name: "single-shot-span".into(),
+            ..Span::default()
+        };
+        sp_snap.start_ns = 1_700_000_000_000_000_000;
+        db_leader.ingest_spans(vec![sp_snap.clone()]).unwrap();
+        db_leader
+            .query("CREATE TABLE ct_single (id UInt64, val String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db_leader
+            .query("INSERT INTO ct_single (id, val) VALUES (1, 'one'), (2, 'two')")
+            .unwrap();
+        let valid_ct_json = String::from_utf8(
+            db_leader
+                .custom_tables()
+                .export_state_bytes_with_internal_floats(true)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let make_payload = |idx: u64, ct_json: String| ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: idx,
+            fencing_term: 2,
+            fencing_leader_id: 1,
+            spans: vec![sp_snap.clone()],
+            scores: Vec::new(),
+            custom_tables_json: Some(ct_json),
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+        };
+
+        // Positive control: valid single-shot snapshot installs cleanly and clears marker.
+        let group_ok = open_group("follower_ok", 2, 1, db_ok.clone());
+        let ok_req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: 2,
+            data: make_payload(10, valid_ct_json.clone()).to_bytes(),
+        };
+        assert!(group_ok.handle_install_snapshot(&ok_req).unwrap().success);
+        assert!(!db_ok.is_multi_raft_apply_halted());
+        assert!(!group_ok.is_snapshot_install_pending());
+        assert!(!group_ok
+            .persist_dir
+            .join(INSTALL_PENDING_STATE_FILE)
+            .exists());
+        assert_eq!(
+            db_ok.query("SELECT count() FROM ct_single").unwrap().rows[0][0].as_i64(),
+            Some(2)
+        );
+
+        // Follower installs a baseline valid snapshot at index 5 first, so persisted_applied == 5.
+        let group_f = open_group("follower", 2, 1, db_follower.clone());
+        let base_req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 5,
+            last_included_term: 2,
+            data: make_payload(5, valid_ct_json.clone()).to_bytes(),
+        };
+        assert!(group_f.handle_install_snapshot(&base_req).unwrap().success);
+        assert!(!db_follower.is_multi_raft_apply_halted());
+
+        // Single-shot install at index 10 fails midway in custom_tables_json AFTER mutating DB.
+        let bad_req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 10,
+            last_included_term: 2,
+            data: make_payload(10, "{corrupted_single_shot_ct".to_string()).to_bytes(),
+        };
+        assert!(
+            group_f.handle_install_snapshot(&bad_req).is_err(),
+            "corrupted custom_tables_json must fail single-shot snapshot install"
+        );
+        assert!(db_follower.is_multi_raft_apply_halted());
+        assert!(group_f.is_snapshot_install_pending());
+        assert!(group_f
+            .persist_dir
+            .join(INSTALL_PENDING_STATE_FILE)
+            .exists());
+
+        // Restart follower and verify durable marker keeps shard halted and blocks log apply / elections.
+        drop(group_f);
+        drop(db_follower);
+        let db_follower = make_db("follower");
+        let group_f = open_group("follower", 2, 1, db_follower.clone());
+
+        assert!(db_follower.is_multi_raft_apply_halted());
+        assert!(group_f.is_snapshot_install_pending());
+        assert_eq!(group_f.apply_halted_index(), Some(5));
+        assert!(group_f.apply_committed().is_err());
+
+        // Reject AppendEntries with match_index == 0 so leader falls back to snapshot repair.
+        let (ae_resp, should_apply) = group_f
+            .handle_append_entries_deferred(&AppendEntriesReq {
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 5,
+                prev_log_term: 2,
+                entries: Vec::new(),
+                leader_commit: 10,
+            })
+            .unwrap();
+        assert!(!ae_resp.success && ae_resp.match_index == 0);
+        assert!(!should_apply);
+
+        // Halted pending-install follower must not campaign even after election deadline passes.
+        {
+            let mut rt = group_f.runtime.lock().unwrap();
+            rt.election_deadline = Instant::now() - Duration::from_secs(10);
+        }
+        let (wake_peers, notify_commit) = group_f.tick_timer();
+        assert!(
+            !wake_peers && !notify_commit,
+            "replica with install_pending.state must never start campaigning"
+        );
+        {
+            let rt = group_f.runtime.lock().unwrap();
+            assert_eq!(rt.node.role, RaftRole::Follower);
+            assert!(!rt.pre_vote_active);
+        }
+
+        // Strictly older single-shot snapshot (< 5) must be rejected with success=false, staying halted.
+        let stale_req = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 4,
+            last_included_term: 2,
+            data: make_payload(4, valid_ct_json.clone()).to_bytes(),
+        };
+        let stale_resp = group_f.handle_install_snapshot(&stale_req).unwrap();
+        assert!(!stale_resp.success, "strictly older snapshot must not claim success");
+        assert!(group_f.is_snapshot_install_pending());
+        assert!(db_follower.is_multi_raft_apply_halted());
+
+        // Forced repair at exact same index (5 == snapshot_index == persisted_applied) succeeds!
+        let repair_same_idx = InstallSnapshotReq {
+            term: 2,
+            leader_id: 1,
+            last_included_index: 5,
+            last_included_term: 2,
+            data: make_payload(5, valid_ct_json).to_bytes(),
+        };
+        let repair_resp = group_f.handle_install_snapshot(&repair_same_idx).unwrap();
+        assert!(repair_resp.success, "same-index forced repair snapshot must succeed");
+        assert!(!db_follower.is_multi_raft_apply_halted());
+        assert!(!group_f.is_snapshot_install_pending());
+        assert!(!group_f
+            .persist_dir
+            .join(INSTALL_PENDING_STATE_FILE)
+            .exists());
+        assert_eq!(
+            db_follower.query("SELECT count() FROM ct_single").unwrap().rows[0][0].as_i64(),
+            Some(2)
+        );
+        assert_eq!(db_follower.get_trace_spans(&tid_snap).unwrap().len(), 1);
+
+        drop((group_f, db_follower, group_ok, db_ok, db_leader));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_failure_then_trace_purge_preserves_unowned_local_traces() {
+        let dir = temp_dir("snap_fail_purge_preserves_unowned");
+        let make_db = |name: &str| {
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join(name).join("db"))).unwrap())
+        };
+        let open_group = |name: &str, node_id: u64, peer_id: u64, db: Arc<TrajectDb>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 19960 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+
+        let db_a = make_db("leader");
+        let db_b = make_db("follower");
+        let group_a = open_group("leader", 1, 2, db_a.clone());
+        let group_b = open_group("follower", 2, 1, db_b.clone());
+
+        // Seed an unowned local trace on the single-shard follower (e.g. written via edge sync
+        // or branch merge outside `owned_traces`): snapshots must NEVER delete it!
+        let tid_unowned = TraceId::new_random();
+        let mut sp_unowned = Span {
+            trace_id: tid_unowned,
+            span_id: SpanId::new_random(),
+            name: "unowned-edge-sync-span".into(),
+            ..Span::default()
+        };
+        sp_unowned.start_ns = 1_700_000_000_000_000_050;
+        db_b.ingest_spans(vec![sp_unowned]).unwrap();
+        assert_eq!(db_b.get_trace_spans(&tid_unowned).unwrap().len(), 1);
+
+        let term = {
+            let mut rt = group_a.runtime.lock().unwrap();
+            rt.node.start_election().unwrap();
+            let t = rt.node.current_term;
+            let won = rt
+                .node
+                .handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: t,
+                        vote_granted: true,
+                    },
+                )
+                .unwrap();
+            assert!(won);
+            rt.on_became_leader().unwrap();
+            rt.node.commit_index = rt.node.last_log_index();
+            t
+        };
+        group_a.apply_committed().unwrap();
+
+        let commit_on_a = |cmd: MultiRaftCmd| {
+            let mut rt = group_a.runtime.lock().unwrap();
+            let idx = rt.node.propose(cmd.to_bytes()).unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(idx);
+            drop(rt);
+            group_a.apply_committed().unwrap();
+        };
+
+        let tid_keep = TraceId::new_random();
+        let tid_erased = TraceId::new_random();
+        let mut sp_keep = Span {
+            trace_id: tid_keep,
+            span_id: SpanId::new_random(),
+            name: "keep-span".into(),
+            ..Span::default()
+        };
+        sp_keep.start_ns = 1_700_000_000_000_000_000;
+        let mut sp_erased = Span {
+            trace_id: tid_erased,
+            span_id: SpanId::new_random(),
+            name: "erased-span".into(),
+            ..Span::default()
+        };
+        sp_erased.start_ns = 1_700_000_000_000_000_100;
+
+        commit_on_a(MultiRaftCmd::from_spans(term, &[sp_keep.clone(), sp_erased]));
+        commit_on_a(MultiRaftCmd::ExecuteDdl {
+            fencing_term: term,
+            sql: "CREATE TABLE ct_purge_check (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+            caller_role: None,
+        });
+        commit_on_a(MultiRaftCmd::ExecuteDdl {
+            fencing_term: term,
+            sql: "INSERT INTO ct_purge_check (id) VALUES (1)".into(),
+            caller_role: None,
+        });
+
+        // Compact snapshot S1 containing both tid_keep and tid_erased.
+        let s1_idx = group_a.force_compact_snapshot().unwrap();
+        let (m1, s1_term) = {
+            let rt = group_a.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let s1_dir = PathBuf::from(&m1.chunks_dir);
+        let mut s1_chunks = Vec::new();
+        for seq in 0..m1.chunk_count {
+            let disk = fs::read(s1_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            s1_chunks.push(
+                decrypt_snapshot_chunk_from_disk(0, m1.applied_index, seq, &disk, None).unwrap(),
+            );
+        }
+        // Corrupt the last custom-table chunk so S1 imports spans (including tid_erased) first,
+        // then fails during catalog replay before owned_traces is finalized.
+        let corrupt_seq = s1_chunks
+            .iter()
+            .rposition(|b| {
+                SnapshotStreamChunk::decode_with_level(b, 0)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(c, _)| c.custom_tables_chunk_json.is_some())
+            })
+            .expect("custom table chunk in S1");
+        {
+            let (mut bad, _) = SnapshotStreamChunk::decode_with_level(&s1_chunks[corrupt_seq], 0)
+                .unwrap()
+                .unwrap();
+            bad.custom_tables_chunk_json = Some("{corrupted".to_string());
+            s1_chunks[corrupt_seq] = bad.to_bytes();
+        }
+        for (seq, bytes) in s1_chunks.iter().enumerate() {
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: s1_idx,
+                last_included_term: s1_term,
+                data: bytes.clone(),
+            };
+            let is_done = seq + 1 == s1_chunks.len();
+            let res = group_b.handle_install_snapshot_chunk(&req, seq, s1_chunks.len(), is_done);
+            if is_done {
+                assert!(res.is_err());
+            } else {
+                assert!(res.unwrap().success);
+            }
+        }
+        // Confirm the failed attempt wrote tid_erased locally before failing, and restart B.
+        assert_eq!(db_b.get_trace_spans(&tid_erased).unwrap().len(), 1);
+        drop(group_b);
+        drop(db_b);
+        let db_b = make_db("follower");
+        let group_b = open_group("follower", 2, 1, db_b.clone());
+        assert!(group_b.is_snapshot_install_pending());
+
+        // Leader purges tid_erased and compacts to S2.
+        commit_on_a(MultiRaftCmd::DeleteByFilter {
+            fencing_term: term,
+            trace_id: Some(tid_erased.to_hex()),
+            user_id: None,
+        });
+        assert!(db_a.get_trace_spans(&tid_erased).unwrap().is_empty());
+        let s2_idx = group_a.force_compact_snapshot().unwrap();
+        assert!(s2_idx > s1_idx);
+        let (m2, s2_term) = {
+            let rt = group_a.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        let s2_dir = PathBuf::from(&m2.chunks_dir);
+        for seq in 0..m2.chunk_count {
+            let disk = fs::read(s2_dir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, m2.applied_index, seq, &disk, None).unwrap();
+            let req = InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: s2_idx,
+                last_included_term: s2_term,
+                data: bytes,
+            };
+            let is_done = seq + 1 == m2.chunk_count;
+            let resp = group_b
+                .handle_install_snapshot_chunk(&req, seq, m2.chunk_count, is_done)
+                .unwrap();
+            assert!(resp.success);
+        }
+
+        // Positive control: tid_keep is present.
+        assert_eq!(db_b.get_trace_spans(&tid_keep).unwrap().len(), 1);
+        // Erased trace from the failed attempt MUST be purged by S2 (via pre-persisted ownership).
+        assert!(
+            db_b.get_trace_spans(&tid_erased).unwrap().is_empty(),
+            "trace imported only by a failed snapshot install must not survive a later snapshot after purge"
+        );
+        // Unowned local trace (edge sync / branch merge) MUST stay intact across streamed install!
+        assert_eq!(
+            db_b.get_trace_spans(&tid_unowned).unwrap().len(),
+            1,
+            "streamed snapshot install must never purge unowned local traces"
+        );
+        assert!(!db_b.is_multi_raft_apply_halted());
+
+        // Single-shot snapshot install must ALSO preserve unowned local traces!
+        let s3_payload = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: s2_idx + 1,
+            fencing_term: term,
+            fencing_leader_id: 1,
+            spans: vec![sp_keep],
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+        };
+        let s3_resp = group_b
+            .handle_install_snapshot(&InstallSnapshotReq {
+                term,
+                leader_id: 1,
+                last_included_index: s2_idx + 1,
+                last_included_term: term,
+                data: s3_payload.to_bytes(),
+            })
+            .unwrap();
+        assert!(s3_resp.success);
+        assert_eq!(
+            db_b.get_trace_spans(&tid_unowned).unwrap().len(),
+            1,
+            "single-shot snapshot install must never purge unowned local traces"
+        );
+
+        drop((group_b, db_b, group_a, db_a));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_pending_halted_at_index_covers_snapshot_index_no_livelock() -> Result<()> {
+        let dir = temp_dir("snap_install_pending_no_livelock");
+
+        // 1. Follower has snapshot_index = 25 > persisted_applied_index = 10 and an interrupted
+        //    install_pending marker on disk -> halted_at_index must be >= 25 (both at open and
+        //    on runtime record_snapshot_install_failure_locked).
+        let follower_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db")))?);
+        let follower_raft = dir.join("follower_raft");
+        let mut f_peers = HashMap::new();
+        f_peers.insert(1u64, "127.0.0.1:19991".to_string());
+        {
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:19992",
+                f_peers.clone(),
+                follower_raft.clone(),
+                Arc::clone(&follower_db),
+            ))?;
+            {
+                let mut rt = follower.runtime.lock().unwrap();
+                rt.persisted_applied_index = 10;
+                let snap_resp = rt.node.handle_install_snapshot(&InstallSnapshotReq {
+                    term: 2,
+                    leader_id: 1,
+                    last_included_index: 25,
+                    last_included_term: 2,
+                    data: Vec::new(),
+                })?;
+                assert!(snap_resp.success);
+                persist_install_pending(
+                    &follower.persist_dir.join(INSTALL_PENDING_STATE_FILE),
+                    25,
+                )?;
+                follower.record_snapshot_install_failure_locked(
+                    &mut rt,
+                    25,
+                    &DbError::Storage("simulated partial install".into()),
+                );
+                assert_eq!(
+                    rt.halted_at_index,
+                    Some(25),
+                    "runtime failure must report halted_at_index >= snapshot_index"
+                );
+            }
+        }
+        // Reopen follower and verify persisted open-time halted_at_index is also >= 25!
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:19992",
+            f_peers,
+            follower_raft,
+            Arc::clone(&follower_db),
+        ))?;
+        assert!(follower.is_snapshot_install_pending());
+        assert_eq!(
+            follower.apply_halted_index(),
+            Some(25),
+            "reopened pending-install follower must report halted_at_index >= snapshot_index"
+        );
+
+        // 2. Leader has persisted_applied_index = 30 but snapshot_index = 15 (< 25).
+        //    Observing the follower's halted_at_index (25) must NOT reset peer 2 to send stale
+        //    snapshot 15 (which follower would reject in a livelock); instead it returns false
+        //    to trigger compaction up to >= 25!
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db")))?);
+        let mut l_peers = HashMap::new();
+        l_peers.insert(2u64, "127.0.0.1:19992".to_string());
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19991",
+            l_peers,
+            dir.join("leader_raft"),
+            Arc::clone(&leader_db),
+        ))?;
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 3;
+            rt.persisted_applied_index = 30;
+            rt.node.snapshot_index = 15;
+            rt.node.snapshot_term = 2;
+        }
+        // Prevent background compaction thread from mutating snapshot_index during this assertion.
+        leader.shutdown.store(true, Ordering::Release);
+        let reset_for_stale_snap =
+            leader.observe_peer_apply_halted_with_mode(2, follower.apply_halted_index(), true);
+        assert!(
+            !reset_for_stale_snap,
+            "leader with snapshot_index=15 must trigger compaction instead of looping rejected snapshot for follower halted_at_index=25"
+        );
+        // Once leader compacts to snapshot_index = 28 (>= 25), immediate repair resets peer 2 cleanly!
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.snapshot_index = 28;
+        }
+        let reset_after_compact =
+            leader.observe_peer_apply_halted_with_mode(2, follower.apply_halted_index(), true);
+        assert!(
+            reset_after_compact,
+            "leader with snapshot_index=28 >= 25 must initiate snapshot repair for peer 2"
+        );
+
+        drop((leader, leader_db, follower, follower_db));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -836,6 +836,26 @@ impl RaftNode {
         req: &InstallSnapshotReq,
         allow_committed_repair: bool,
     ) -> Result<InstallSnapshotResp> {
+        self.handle_install_snapshot_inner(req, allow_committed_repair, false)
+    }
+
+    /// Handle incoming `InstallSnapshot` RPC while recovering from an incomplete prior snapshot
+    /// install: accepts any leader snapshot at or above the local `snapshot_index` and
+    /// `last_applied` (including equality) and rejects strictly older snapshots without claiming
+    /// success.
+    pub fn handle_install_snapshot_forced_repair(
+        &mut self,
+        req: &InstallSnapshotReq,
+    ) -> Result<InstallSnapshotResp> {
+        self.handle_install_snapshot_inner(req, true, true)
+    }
+
+    fn handle_install_snapshot_inner(
+        &mut self,
+        req: &InstallSnapshotReq,
+        allow_committed_repair: bool,
+        allow_same_index_repair: bool,
+    ) -> Result<InstallSnapshotResp> {
         self.check_peer_term(req.term, "InstallSnapshot.term")?;
         validate_snapshot_term_order(req)?;
         if req.term < self.current_term {
@@ -849,18 +869,29 @@ impl RaftNode {
         }
         self.leader_id = Some(req.leader_id);
 
-        let already_covered = if allow_committed_repair {
-            req.last_included_index <= self.snapshot_index
-                || req.last_included_index <= self.last_applied
+        if allow_same_index_repair {
+            if req.last_included_index < self.snapshot_index
+                || req.last_included_index < self.last_applied
+            {
+                return Ok(InstallSnapshotResp {
+                    term: self.current_term,
+                    success: false,
+                });
+            }
         } else {
-            req.last_included_index <= self.snapshot_index
-                || req.last_included_index <= self.commit_index
-        };
-        if already_covered {
-            return Ok(InstallSnapshotResp {
-                term: self.current_term,
-                success: true,
-            });
+            let already_covered = if allow_committed_repair {
+                req.last_included_index <= self.snapshot_index
+                    || req.last_included_index <= self.last_applied
+            } else {
+                req.last_included_index <= self.snapshot_index
+                    || req.last_included_index <= self.commit_index
+            };
+            if already_covered {
+                return Ok(InstallSnapshotResp {
+                    term: self.current_term,
+                    success: true,
+                });
+            }
         }
 
         // Preserve log suffix ONLY if existing entry at last_included_index matches last_included_term
@@ -921,6 +952,33 @@ impl RaftNode {
             self.advance_commit_index();
         }
         Ok(())
+    }
+
+    /// Validate term/leader metadata on an incoming `AppendEntries` RPC, step down if needed, and
+    /// refuse appending entries with `match_index = 0` so the leader sends a full snapshot.
+    pub fn handle_append_entries_reject_for_snapshot(
+        &mut self,
+        req: &AppendEntriesReq,
+    ) -> Result<AppendEntriesResp> {
+        self.check_peer_term(req.term, "AppendEntries.term")?;
+        validate_raft_term(req.prev_log_term, "AppendEntries.prev_log_term")?;
+        validate_append_entry_terms(req)?;
+        if req.term < self.current_term {
+            return Ok(AppendEntriesResp {
+                term: self.current_term,
+                success: false,
+                match_index: 0,
+            });
+        }
+        if req.term > self.current_term || self.role != RaftRole::Follower {
+            self.step_down(req.term)?;
+        }
+        self.leader_id = Some(req.leader_id);
+        Ok(AppendEntriesResp {
+            term: self.current_term,
+            success: false,
+            match_index: 0,
+        })
     }
 
     /// Handle incoming AppendEntries (heartbeat or log replication) from Leader.
