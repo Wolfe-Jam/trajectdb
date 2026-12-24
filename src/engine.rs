@@ -6607,6 +6607,73 @@ impl TrajectDb {
         let mut indexes_dirty = need_index_rebuild;
         let mut replay_span_pos: HashMap<SpanLwwKey, usize> = HashMap::new();
         let mut replay_span_lsn: HashMap<(TraceId, SpanId), u64> = HashMap::new();
+        let mut replay_span_mergers: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> =
+            HashMap::new();
+        let mut replay_tombstone_barriers: HashMap<SpanLwwKey, (u64, u64)> = HashMap::new();
+        let mut replay_span_rank: u128 = 0;
+
+        fn open_replay_tombstone_barrier(
+            key: &SpanLwwKey,
+            use_durable_lww_at_open: bool,
+            lww_tombstones: &LwwTombstoneStore,
+            active_master_kr: Option<&KeyRing>,
+            flushed_tomb_events: &HashMap<SpanLwwKey, (u64, u64, bool)>,
+        ) -> Option<u64> {
+            let disk_tv = use_durable_lww_at_open
+                .then(|| lww_tombstones.get(key, active_master_kr).ok().flatten())
+                .flatten();
+            let flushed_tv = flushed_tomb_events
+                .get(key)
+                .and_then(|&(v, _, is_del)| is_del.then_some(v));
+            match (disk_tv, flushed_tv) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        }
+
+        fn sync_replay_mergers_into_memtable(
+            span_memtable: &mut [Arc<Span>],
+            replay_span_pos: &HashMap<SpanLwwKey, usize>,
+            replay_span_mergers: &HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger>,
+            use_durable_lww_at_open: bool,
+            lww_tombstones: &LwwTombstoneStore,
+            active_master_kr: Option<&KeyRing>,
+            flushed_tomb_events: &HashMap<SpanLwwKey, (u64, u64, bool)>,
+        ) {
+            for (key, merger) in replay_span_mergers {
+                if let Some(&idx) = replay_span_pos.get(key) {
+                    let mut m = merger.clone();
+                    if let Some(tv) = open_replay_tombstone_barrier(
+                        key,
+                        use_durable_lww_at_open,
+                        lww_tombstones,
+                        active_master_kr,
+                        flushed_tomb_events,
+                    ) && tv < m.best_ver()
+                    {
+                        m.push(tv, true, u128::MAX, Span::default());
+                    }
+                    let (_, _, _, merged) = m.finalize();
+                    span_memtable[idx] = Arc::new(merged);
+                }
+            }
+        }
+
+        fn rebuild_replay_span_pos_after_retain(
+            span_memtable: &[Arc<Span>],
+            replay_span_pos: &mut HashMap<SpanLwwKey, usize>,
+            replay_span_mergers: &mut HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger>,
+            replay_tombstone_barriers: &mut HashMap<SpanLwwKey, (u64, u64)>,
+        ) {
+            replay_span_pos.clear();
+            for (idx, s) in span_memtable.iter().enumerate() {
+                if !s.span_id.is_zero() {
+                    replay_span_pos.insert(s.lww_key(), idx);
+                }
+            }
+            replay_span_mergers.retain(|k, _| replay_span_pos.contains_key(k));
+            replay_tombstone_barriers.retain(|k, _| replay_span_pos.contains_key(k));
+        }
         // On-disk contract: `lww_unreconciled` present means read-time dedup is on, and it always
         // wins. `lww_reconciled` present without it means off. Neither present (a directory
         // written before these markers existed, or a new store) means derive the flag from the
@@ -6949,27 +7016,83 @@ impl TrajectDb {
                             memtable_max_lsn = memtable_max_lsn.max(entry.lsn);
                             memtable_approx_bytes = memtable_approx_bytes.saturating_add(entry.payload.len());
                             if !sp.span_id.is_zero() {
+                                replay_span_rank = replay_span_rank.saturating_add(1);
+                                let rank = replay_span_rank;
                                 let key = sp.lww_key();
+                                let new_ver = span_lww_version(&sp);
+                                let new_del = span_is_deleted(&sp);
+                                if new_del {
+                                    replay_tombstone_barriers
+                                        .entry(key.clone())
+                                        .and_modify(|(cur_ver, cur_lsn)| {
+                                            if new_ver > *cur_ver
+                                                || (new_ver == *cur_ver && entry.lsn > *cur_lsn)
+                                            {
+                                                *cur_ver = new_ver;
+                                                *cur_lsn = entry.lsn;
+                                            }
+                                        })
+                                        .or_insert((new_ver, entry.lsn));
+                                }
                                 if let Some(&existing_idx) = replay_span_pos.get(&key) {
-                                    let existing = &span_memtable[existing_idx];
-                                    let new_ver = span_lww_version(&sp);
-                                    let old_ver = span_lww_version(existing);
-                                    let new_del = span_is_deleted(&sp);
-                                    let old_del = span_is_deleted(existing);
-                                    // Open-time WAL memtable replay always resolves equal-version
-                                    // live duplicates in WAL order (later wins), matching both
-                                    // level-1 and level-2 apply semantics (plain append paths can
-                                    // write equal-version live duplicates to the WAL at level 1).
-                                    if crate::model::span::lww_winner_replaces(
-                                        old_ver,
-                                        old_del,
-                                        0,
-                                        new_ver,
-                                        new_del,
-                                        1,
-                                    ) {
-                                        replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
-                                        span_memtable[existing_idx] = Arc::new(sp);
+                                    if let Some(merger) = replay_span_mergers.get_mut(&key) {
+                                        let tid = sp.trace_id;
+                                        let sid = sp.span_id;
+                                        let won = merger.push(new_ver, new_del, rank, sp);
+                                        if won || merger.needs_older_backfill() {
+                                            replay_span_lsn
+                                                .entry((tid, sid))
+                                                .and_modify(|l| *l = (*l).max(entry.lsn))
+                                                .or_insert(entry.lsn);
+                                        }
+                                        if !merger.needs_older_backfill() {
+                                            let (_, _, _, final_sp) = replay_span_mergers
+                                                .remove(&key)
+                                                .expect("merger present for key")
+                                                .finalize();
+                                            span_memtable[existing_idx] = Arc::new(final_sp);
+                                        }
+                                    } else {
+                                        let existing = &span_memtable[existing_idx];
+                                        let old_ver = span_lww_version(existing);
+                                        let old_del = span_is_deleted(existing);
+                                        // Open-time WAL memtable replay always resolves equal-version
+                                        // live duplicates in WAL order (later wins), matching both
+                                        // level-1 and level-2 apply semantics (plain append paths can
+                                        // write equal-version live duplicates to the WAL at level 1).
+                                        let replaces = crate::model::span::lww_winner_replaces(
+                                            old_ver,
+                                            old_del,
+                                            0,
+                                            new_ver,
+                                            new_del,
+                                            1,
+                                        );
+                                        let winner_needs_backfill = if replaces {
+                                            !new_del && sp.has_incomplete_partial_mask()
+                                        } else {
+                                            !old_del && existing.has_incomplete_partial_mask()
+                                        };
+                                        if winner_needs_backfill {
+                                            let tid = sp.trace_id;
+                                            let sid = sp.span_id;
+                                            let mut merger = crate::model::span::SpanLwwMerger::new(
+                                                old_ver,
+                                                old_del,
+                                                0,
+                                                (**existing).clone(),
+                                            );
+                                            let _ = merger.push(new_ver, new_del, rank, sp);
+                                            replay_span_lsn
+                                                .entry((tid, sid))
+                                                .and_modify(|l| *l = (*l).max(entry.lsn))
+                                                .or_insert(entry.lsn);
+                                            replay_span_mergers.insert(key, merger);
+                                        } else if replaces {
+                                            replay_span_lsn
+                                                .insert((sp.trace_id, sp.span_id), entry.lsn);
+                                            span_memtable[existing_idx] = Arc::new(sp);
+                                        }
                                     }
                                 } else {
                                     let idx = span_memtable.len();
@@ -6993,14 +7116,16 @@ impl TrajectDb {
                             {
                                 let ver = span_lww_version(&sp);
                                 let is_del = span_is_deleted(&sp);
-                                flushed_tomb_events
-                                    .entry(sp.lww_key())
-                                    .and_modify(|e| {
-                                        if ver > e.0 || (ver == e.0 && is_del && !e.2) {
-                                            *e = (ver, entry.lsn, is_del);
-                                        }
-                                    })
-                                    .or_insert((ver, entry.lsn, is_del));
+                                if is_del || !sp.has_incomplete_partial_mask() {
+                                    flushed_tomb_events
+                                        .entry(sp.lww_key())
+                                        .and_modify(|e| {
+                                            if ver > e.0 || (ver == e.0 && is_del && !e.2) {
+                                                *e = (ver, entry.lsn, is_del);
+                                            }
+                                        })
+                                        .or_insert((ver, entry.lsn, is_del));
+                                }
                             }
                             if use_durable_lww_at_open
                                 && entry.lsn > idx_watermark_lsn
@@ -7148,6 +7273,17 @@ impl TrajectDb {
                             planned_media_keys: Some(&planned_media_keys),
                         },
                     );
+                    if entry.lsn > flushed_lsn && !replay_span_mergers.is_empty() {
+                        sync_replay_mergers_into_memtable(
+                            &mut span_memtable,
+                            &replay_span_pos,
+                            &replay_span_mergers,
+                            use_durable_lww_at_open,
+                            &lww_tombstones,
+                            active_master_kr,
+                            &flushed_tomb_events,
+                        );
+                    }
                     MerklePurgeTarget::User(uid).replay(
                         (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                         &mut eval_lsm,
@@ -7203,12 +7339,12 @@ impl TrajectDb {
                             }
                             true
                         });
-                        replay_span_pos.clear();
-                        for (idx, s) in span_memtable.iter().enumerate() {
-                            if !s.span_id.is_zero() {
-                                replay_span_pos.insert(s.lww_key(), idx);
-                            }
-                        }
+                        rebuild_replay_span_pos_after_retain(
+                            &span_memtable,
+                            &mut replay_span_pos,
+                            &mut replay_span_mergers,
+                            &mut replay_tombstone_barriers,
+                        );
                         gdpr_replayed = true;
                     } else if entry.lsn > idx_watermark_lsn {
                         gdpr_replayed = true;
@@ -7298,6 +7434,17 @@ impl TrajectDb {
                             Some(allowed) => PurgeKeyFilter::OnlyKeys(allowed),
                             None => PurgeKeyFilter::All,
                         };
+                        if entry.lsn > flushed_lsn && !replay_span_mergers.is_empty() {
+                            sync_replay_mergers_into_memtable(
+                                &mut span_memtable,
+                                &replay_span_pos,
+                                &replay_span_mergers,
+                                use_durable_lww_at_open,
+                                &lww_tombstones,
+                                active_master_kr,
+                                &flushed_tomb_events,
+                            );
+                        }
                         MerklePurgeTarget::Trace(tid).replay(
                             (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
                             &mut eval_lsm,
@@ -7328,12 +7475,12 @@ impl TrajectDb {
                                 .and_modify(|v| *v = (*v).max(entry.lsn))
                                 .or_insert(entry.lsn);
                             span_memtable.retain(|s| s.trace_id != tid);
-                            replay_span_pos.clear();
-                            for (idx, s) in span_memtable.iter().enumerate() {
-                                if !s.span_id.is_zero() {
-                                    replay_span_pos.insert(s.lww_key(), idx);
-                                }
-                            }
+                            rebuild_replay_span_pos_after_retain(
+                                &span_memtable,
+                                &mut replay_span_pos,
+                                &mut replay_span_mergers,
+                                &mut replay_tombstone_barriers,
+                            );
                             columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
                             gdpr_replayed = true;
                         } else if entry.lsn > idx_watermark_lsn {
@@ -7410,12 +7557,12 @@ impl TrajectDb {
                             .and_modify(|v| *v = (*v).max(entry.lsn))
                             .or_insert(entry.lsn);
                         span_memtable.retain(|s| s.trace_id != tid);
-                        replay_span_pos.clear();
-                        for (idx, s) in span_memtable.iter().enumerate() {
-                            if !s.span_id.is_zero() {
-                                replay_span_pos.insert(s.lww_key(), idx);
-                            }
-                        }
+                        rebuild_replay_span_pos_after_retain(
+                            &span_memtable,
+                            &mut replay_span_pos,
+                            &mut replay_span_mergers,
+                            &mut replay_tombstone_barriers,
+                        );
                         let mut one = HashSet::with_capacity(1);
                         one.insert(tid);
                         columnar.purge_traces_during_replay_at_lsn(&one, entry.lsn)?;
@@ -7458,15 +7605,26 @@ impl TrajectDb {
                         // TRA-80: check every legacy segment before this delete (including a
                         // retention expiry) trusts a zonemap or Bloom.
                         columnar.verify_pending_legacy_segments_before_replay()?;
+                        if !replay_span_mergers.is_empty() {
+                            sync_replay_mergers_into_memtable(
+                                &mut span_memtable,
+                                &replay_span_pos,
+                                &replay_span_mergers,
+                                use_durable_lww_at_open,
+                                &lww_tombstones,
+                                active_master_kr,
+                                &flushed_tomb_events,
+                            );
+                        }
                         let mut batch_deleted_ids: HashSet<[u8; 24]> = HashSet::new();
                         span_memtable
                             .retain(|sp| delete.retain(sp, &mut batch_deleted_ids));
-                        replay_span_pos.clear();
-                        for (idx, s) in span_memtable.iter().enumerate() {
-                            if !s.span_id.is_zero() {
-                                replay_span_pos.insert(s.lww_key(), idx);
-                            }
-                        }
+                        rebuild_replay_span_pos_after_retain(
+                            &span_memtable,
+                            &mut replay_span_pos,
+                            &mut replay_span_mergers,
+                            &mut replay_tombstone_barriers,
+                        );
                         delete.replay_segments(
                             &mut columnar,
                             &mut batch_deleted_ids,
@@ -7702,6 +7860,22 @@ impl TrajectDb {
                 WalRecordType::FlushMarker => {}
             }
         }
+        for (key, mut merger) in replay_span_mergers.drain() {
+            if let Some(&idx) = replay_span_pos.get(&key) {
+                if let Some(tv) = open_replay_tombstone_barrier(
+                    &key,
+                    use_durable_lww_at_open,
+                    &lww_tombstones,
+                    active_master_kr,
+                    &flushed_tomb_events,
+                ) && tv < merger.best_ver()
+                {
+                    merger.push(tv, true, u128::MAX, Span::default());
+                }
+                let (_, _, _, merged) = merger.finalize();
+                span_memtable[idx] = Arc::new(merged);
+            }
+        }
         if tape_purges_dirty {
             columnar.persist_tape_purges()?;
         }
@@ -7823,22 +7997,40 @@ impl TrajectDb {
                 }
             } else {
                 if !sp.span_id.is_zero() {
+                    let key = sp.lww_key();
+                    let ver = span_lww_version(&sp);
+                    let is_partial = sp.has_incomplete_partial_mask();
                     if use_durable_lww_at_open {
-                        let ver = span_lww_version(&sp);
-                        let lsn = replay_span_lsn
-                            .get(&(sp.trace_id, sp.span_id))
-                            .copied()
-                            .unwrap_or(0);
-                        if lsn > tomb_persisted_lsn {
-                            memtable_durable_events.push((sp.lww_key(), ver, lsn, false));
+                        if !is_partial {
+                            let lsn = replay_span_lsn
+                                .get(&(sp.trace_id, sp.span_id))
+                                .copied()
+                                .unwrap_or(0);
+                            if lsn > tomb_persisted_lsn {
+                                memtable_durable_events.push((key, ver, lsn, false));
+                            }
+                        } else if let Some(&(tomb_ver, tomb_lsn)) =
+                            replay_tombstone_barriers.get(&key)
+                            && tomb_ver < ver
+                            && tomb_lsn > tomb_persisted_lsn
+                        {
+                            // Keep any WAL-replayed delete barrier below a live partial winner so
+                            // read-time LWW merging never backfills fields from older segments.
+                            memtable_durable_events.push((key, tomb_ver, tomb_lsn, true));
                         }
-                    } else {
-                        let key = sp.lww_key();
+                    } else if !is_partial {
                         if let Some(&tomb_ver) = legacy_lww_tombstones.get(&key)
-                            && span_lww_version(&sp) > tomb_ver
+                            && ver > tomb_ver
                         {
                             legacy_lww_tombstones.remove(&key);
                         }
+                    } else if let Some(&(tomb_ver, _)) = replay_tombstone_barriers.get(&key)
+                        && tomb_ver < ver
+                    {
+                        legacy_lww_tombstones
+                            .entry(key)
+                            .and_modify(|cur| *cur = (*cur).max(tomb_ver))
+                            .or_insert(tomb_ver);
                     }
                 }
                 retained_memtable.push(sp);
@@ -29426,12 +29618,14 @@ impl TrajectDb {
                                 )?;
                             } else if !sp.span_id.is_zero() {
                                 let ver = span_lww_version(&sp);
-                                let _ = db.lww_tombstones.clear_superseded(
-                                    &sp.lww_key(),
-                                    ver,
-                                    lsn,
-                                    tomb_kr.as_ref(),
-                                )?;
+                                if !sp.has_incomplete_partial_mask() {
+                                    let _ = db.lww_tombstones.clear_superseded(
+                                        &sp.lww_key(),
+                                        ver,
+                                        lsn,
+                                        tomb_kr.as_ref(),
+                                    )?;
+                                }
                                 shadowed_by_tombstone = db
                                     .lww_tombstones
                                     .get(&sp.lww_key(), tomb_kr.as_ref())?
@@ -29444,7 +29638,9 @@ impl TrajectDb {
                                     .entry(sp.lww_key())
                                     .and_modify(|cur| *cur = (*cur).max(ver))
                                     .or_insert(ver);
-                            } else if !sp.span_id.is_zero() {
+                            } else if !sp.span_id.is_zero()
+                                && !sp.has_incomplete_partial_mask()
+                            {
                                 let key = sp.lww_key();
                                 if let Some(&tomb_ver) = db.legacy_lww_tombstones.get(&key)
                                     && span_lww_version(&sp) > tomb_ver

@@ -928,3 +928,467 @@ fn lww_tombstone_watermark_blocks_pre_delete_field_resurrection_on_partial_updat
     assert_eq!(root_sp.status, SpanStatus::Ok);
     assert_eq!(root_sp.output_text, "post_resurrect");
 }
+
+fn post_spans_http(db: &TrajectDb, body: &str) -> (u16, String) {
+    let resp = trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: body.as_bytes().to_vec(),
+        },
+    );
+    (
+        resp.status,
+        String::from_utf8_lossy(&resp.body).into_owned(),
+    )
+}
+
+#[test]
+fn partial_span_two_part_http_post_survives_wal_replay_without_flush_and_subsequent_flush() {
+    let dir = TempDirGuard::new("wal_replay_two_part_http");
+    let tid = "1234567890abcdef1234567890abcdef";
+    let sid_a = "1111222233334444";
+    let sid_b = "1111222233334445";
+
+    let query_a = format!(
+        "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, duration_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_a}'"
+    );
+    let query_b = format!(
+        "SELECT name, model, output_text, start_ns, end_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_b}'"
+    );
+
+    let live_rows_a;
+    let live_rows_b;
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+
+        // Span A: Part 1 sends name/model/session_id/input/start_ns; Part 2 sends output/end_ns/status.
+        let (st1, b1) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_a}","name":"agent_turn","model":"gpt-5","session_id":"sess-wal-01","input":"summarize quarterly results","start_ns":1700000001000000000,"attributes":{{"project_id":"tenant_a","tier":"gold","stage":"start"}}}}"#
+            ),
+        );
+        assert_eq!(st1, 201, "part 1 ingest failed: {b1}");
+
+        let (st2, b2) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_a}","output":"quarterly revenue grew 18%","end_ns":1700000005000000000,"status":"OK","attributes":{{"project_id":"tenant_a","stage":"complete"}}}}"#
+            ),
+        );
+        assert_eq!(st2, 201, "part 2 ingest failed: {b2}");
+
+        // Span B: Part 1 sets start_ns; Part 2 omits both start_ns and end_ns so arrival timestamp
+        // must never overwrite Part 1's start_ns on WAL replay.
+        let (st3, b3) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_b}","name":"follow_up","model":"gpt-5-mini","start_ns":1700000010000000000}}"#
+            ),
+        );
+        assert_eq!(st3, 201, "span b part 1 ingest failed: {b3}");
+
+        let (st4, b4) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_b}","output":"done_without_ts","status":"OK"}}"#
+            ),
+        );
+        assert_eq!(st4, 201, "span b part 2 ingest failed: {b4}");
+
+        live_rows_a = db.query(&query_a).unwrap().rows;
+        live_rows_b = db.query(&query_b).unwrap().rows;
+        assert_eq!(live_rows_a.len(), 1);
+        assert_eq!(live_rows_a[0][0].as_str(), Some("agent_turn"));
+        assert_eq!(live_rows_a[0][1].as_str(), Some("gpt-5"));
+        assert_eq!(live_rows_a[0][2].as_str(), Some("sess-wal-01"));
+        assert!(
+            live_rows_a[0][3]
+                .as_str()
+                .is_some_and(|s| s.contains("summarize quarterly results")),
+            "live input_text mismatch: {:?}",
+            live_rows_a[0][3]
+        );
+        assert_eq!(live_rows_a[0][4].as_str(), Some("quarterly revenue grew 18%"));
+        assert_eq!(live_rows_a[0][5].as_i64(), Some(1_700_000_001_000_000_000));
+        assert_eq!(live_rows_a[0][6].as_i64(), Some(1_700_000_005_000_000_000));
+        assert_eq!(live_rows_a[0][7].as_i64(), Some(4_000_000_000));
+        assert_eq!(live_rows_a[0][8].as_str(), Some("OK"));
+
+        assert_eq!(live_rows_b.len(), 1);
+        assert_eq!(live_rows_b[0][0].as_str(), Some("follow_up"));
+        assert_eq!(live_rows_b[0][1].as_str(), Some("gpt-5-mini"));
+        assert_eq!(live_rows_b[0][2].as_str(), Some("done_without_ts"));
+        assert_eq!(live_rows_b[0][3].as_i64(), Some(1_700_000_010_000_000_000));
+        assert_eq!(live_rows_b[0][4].as_i64(), Some(1_700_000_010_000_000_000));
+        assert_eq!(live_rows_b[0][5].as_str(), Some("OK"));
+        // Drop WITHOUT calling flush() to simulate crash/reopen directly from WAL.
+    }
+
+    // Reopen from WAL without flush: every merged field and attribute must match live reads,
+    // and a third partial update + flush + second reopen must preserve everything identically.
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let after_wal_a = reopened.query(&query_a).unwrap().rows;
+        let after_wal_b = reopened.query(&query_b).unwrap().rows;
+        assert_eq!(
+            after_wal_a, live_rows_a,
+            "WAL replay before flush must preserve Part 1 + Part 2 merged fields"
+        );
+        assert_eq!(
+            after_wal_b, live_rows_b,
+            "WAL replay before flush must keep Part 1 start_ns when Part 2 omits timestamps"
+        );
+
+        let hydrated = reopened.get_trace_spans_hydrated_by_str(tid).unwrap();
+        let sp_a = hydrated
+            .iter()
+            .find(|s| s.span_id.to_hex() == sid_a)
+            .expect("span a hydrated after reopen");
+        assert_eq!(
+            sp_a.attributes.get("tier").and_then(|v| v.as_str()),
+            Some("gold"),
+            "Part 1 attributes must survive WAL replay"
+        );
+        assert_eq!(
+            sp_a.attributes.get("stage").and_then(|v| v.as_str()),
+            Some("complete"),
+            "Part 2 attributes must win over Part 1"
+        );
+
+        // Apply a 3rd partial update after reopen to verify merged presence mask stays accurate.
+        let (st5, b5) = post_spans_http(
+            &reopened,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_a}","cost_usd":0.12,"attributes":{{"project_id":"tenant_a"}}}}"#
+            ),
+        );
+        assert_eq!(st5, 201, "part 3 ingest failed: {b5}");
+
+        reopened.flush().unwrap();
+    }
+
+    // Reopen after flush: verify all 3 parts survive flushed segment persistence.
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let rows_a = post_flush.query(&query_a).unwrap().rows;
+        let rows_b = post_flush.query(&query_b).unwrap().rows;
+        assert_eq!(rows_a, live_rows_a);
+        assert_eq!(rows_b, live_rows_b);
+
+        let cost_res = post_flush
+            .query(&format!(
+                "SELECT cost_usd FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_a}'"
+            ))
+            .unwrap();
+        assert_eq!(cost_res.rows.len(), 1);
+        let cost = cost_res.rows[0][0].as_f64().expect("cost_usd f64");
+        assert!((cost - 0.12).abs() < 1e-9, "unexpected cost_usd: {cost}");
+    }
+}
+
+#[test]
+fn partial_span_lower_version_full_row_and_out_of_order_versions_survive_wal_replay() {
+    let dir = TempDirGuard::new("wal_replay_lower_ver_full");
+    let tid = "2234567890abcdef1234567890abcdef";
+    let sid_full = "2111222233334444";
+    let sid_ooo = "2111222233334445";
+
+    let query_full = format!(
+        "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_full}'"
+    );
+    let query_ooo = format!(
+        "SELECT name, model, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_ooo}'"
+    );
+
+    let live_full;
+    let live_ooo;
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+
+        // Higher-version partial row arrives first, followed by a late full/wholesale row with a
+        // lower `_version` (no partial mask).
+        let high_partial = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_full}","output":"final_output","end_ns":1700000009000000000,"status":"OK","_version":2}}"#
+        ));
+        let mut low_full = Span {
+            trace_id: TraceId::parse_flexible(tid).unwrap(),
+            span_id: SpanId::parse_flexible(sid_full).unwrap(),
+            name: "full_span_name".into(),
+            model: "claude-4".into(),
+            session_id: "sess-full-01".into(),
+            conversation_id: "sess-full-01".into(),
+            start_ns: 1_700_000_002_000_000_000,
+            end_ns: 1_700_000_003_000_000_000,
+            status: SpanStatus::Error,
+            output_text: "draft_output".into(),
+            input_messages: vec![trajectdb::model::span::ChatMessage::new(
+                "user",
+                "late full prompt",
+            )],
+            ..Span::default()
+        };
+        low_full
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        low_full
+            .attributes
+            .insert("origin".into(), JsonValue::String("full_v1".into()));
+
+        db.ingest_spans(vec![high_partial]).unwrap();
+        db.ingest_spans(vec![low_full]).unwrap();
+
+        // Out-of-order 3-version partial sequence: v10 arrives first, then v5, then v8.
+        // Strictly descending version order must pick v8's `name` over v5's `name` while
+        // inheriting v5's `model` and keeping v10's `status`.
+        let v10 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_ooo}","status":"OK","_version":10}}"#
+        ));
+        let v5 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_ooo}","name":"older_v5","model":"model_v5","_version":5}}"#
+        ));
+        let v8 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_ooo}","name":"newer_v8","_version":8}}"#
+        ));
+        db.ingest_spans(vec![v10]).unwrap();
+        db.ingest_spans(vec![v5]).unwrap();
+        db.ingest_spans(vec![v8]).unwrap();
+
+        live_full = db.query(&query_full).unwrap().rows;
+        live_ooo = db.query(&query_ooo).unwrap().rows;
+
+        assert_eq!(live_full.len(), 1);
+        assert_eq!(live_full[0][0].as_str(), Some("full_span_name"));
+        assert_eq!(live_full[0][1].as_str(), Some("claude-4"));
+        assert_eq!(live_full[0][2].as_str(), Some("sess-full-01"));
+        assert!(
+            live_full[0][3]
+                .as_str()
+                .is_some_and(|s| s.contains("late full prompt")),
+            "live lower-version input_text mismatch: {:?}",
+            live_full[0][3]
+        );
+        assert_eq!(live_full[0][4].as_str(), Some("final_output"));
+        assert_eq!(live_full[0][5].as_i64(), Some(1_700_000_002_000_000_000));
+        assert_eq!(live_full[0][6].as_i64(), Some(1_700_000_009_000_000_000));
+        assert_eq!(live_full[0][7].as_str(), Some("OK"));
+
+        assert_eq!(live_ooo.len(), 1);
+        assert_eq!(live_ooo[0][0].as_str(), Some("newer_v8"));
+        assert_eq!(live_ooo[0][1].as_str(), Some("model_v5"));
+        assert_eq!(live_ooo[0][2].as_str(), Some("OK"));
+        // Drop WITHOUT calling flush().
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let after_full = reopened.query(&query_full).unwrap().rows;
+        let after_ooo = reopened.query(&query_ooo).unwrap().rows;
+        assert_eq!(
+            after_full, live_full,
+            "late lower-version full row fields must survive WAL replay before flush"
+        );
+        assert_eq!(
+            after_ooo, live_ooo,
+            "out-of-order partial versions in WAL must resolve in strictly descending version order"
+        );
+        let hydrated = reopened.get_trace_spans_hydrated_by_str(tid).unwrap();
+        let sp_full = hydrated
+            .iter()
+            .find(|s| s.span_id.to_hex() == sid_full)
+            .expect("full span hydrated after reopen");
+        assert_eq!(
+            sp_full.attributes.get("origin").and_then(|v| v.as_str()),
+            Some("full_v1")
+        );
+        reopened.flush().unwrap();
+    }
+
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert_eq!(post_flush.query(&query_full).unwrap().rows, live_full);
+        assert_eq!(post_flush.query(&query_ooo).unwrap().rows, live_ooo);
+    }
+}
+
+#[test]
+fn partial_span_wal_replay_honors_tombstones_and_delete_barriers() {
+    let dir = TempDirGuard::new("wal_replay_tombstone_barriers");
+    let tid = "3234567890abcdef1234567890abcdef";
+    let sid_del = "3111222233334444";
+    let sid_wal_barrier = "3111222233334445";
+    let sid_seg_barrier = "3111222233334446";
+    let sid_persisted_barrier = "3111222233334447";
+
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+
+        // Seed flushed segment row for the cross-segment delete-barrier case first.
+        let seg_v1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_seg_barrier}","name":"flushed_pre_delete","model":"old_model","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        let persisted_v1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_persisted_barrier}","name":"persisted_pre_delete","model":"old_persisted","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        db.ingest_spans(vec![seg_v1, persisted_v1.clone()]).unwrap();
+        db.flush().unwrap();
+
+        // Case D setup: persist a v2 tombstone via ingest_spans_lww + flush, then append an
+        // out-of-order v1 copy and partial v3 in WAL only (no flush before reopen).
+        let persisted_v2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_persisted_barrier}","is_deleted":true,"_version":2}}"#
+        ));
+        db.ingest_spans_lww(vec![persisted_v2]).unwrap();
+        db.flush().unwrap();
+        let persisted_v3 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_persisted_barrier}","status":"OK","output":"after_persisted_del","_version":3}}"#
+        ));
+        db.ingest_spans(vec![persisted_v1]).unwrap();
+        db.ingest_spans(vec![persisted_v3]).unwrap();
+
+        // Case A: Tombstone winning over an older partial row in WAL.
+        let del_v1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_del}","name":"ephemeral","model":"gpt-5","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        let del_v2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_del}","is_deleted":true,"_version":2}}"#
+        ));
+        db.ingest_spans(vec![del_v1]).unwrap();
+        db.ingest_spans(vec![del_v2]).unwrap();
+
+        // Case B: In-WAL tombstone barrier (v1 partial -> v2 delete -> v3 partial).
+        let bar_v1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_wal_barrier}","name":"pre_delete_wal","model":"old_wal","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        let bar_v2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_wal_barrier}","is_deleted":true,"_version":2}}"#
+        ));
+        let bar_v3 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_wal_barrier}","status":"OK","output":"fresh_post_delete","_version":3}}"#
+        ));
+        db.ingest_spans(vec![bar_v1]).unwrap();
+        db.ingest_spans(vec![bar_v2]).unwrap();
+        db.ingest_spans(vec![bar_v3]).unwrap();
+
+        // Case C: Flushed v1 in segment, v2 delete + v3 partial only in WAL before crash.
+        let seg_v2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_seg_barrier}","is_deleted":true,"_version":2}}"#
+        ));
+        let seg_v3 = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_seg_barrier}","status":"OK","output":"post_seg_delete","_version":3}}"#
+        ));
+        db.ingest_spans(vec![seg_v2]).unwrap();
+        db.ingest_spans(vec![seg_v3]).unwrap();
+
+        assert!(
+            db.query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_del}'"
+            ))
+            .unwrap()
+            .rows
+            .is_empty()
+        );
+        // Drop WITHOUT calling flush().
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+
+        // Case A: Deleted span remains deleted after WAL replay.
+        let del_rows = reopened
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_del}'"
+            ))
+            .unwrap()
+            .rows;
+        assert!(
+            del_rows.is_empty(),
+            "tombstone over older partial row must stay deleted on reopen"
+        );
+
+        // Case B: In-WAL tombstone barrier blocks v1 fields on reopen.
+        let bar_rows = reopened
+            .query(&format!(
+                "SELECT name, model, status, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_wal_barrier}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(bar_rows.len(), 1);
+        assert_eq!(bar_rows[0][0].as_str(), Some(""));
+        assert_eq!(bar_rows[0][1].as_str(), Some(""));
+        assert_eq!(bar_rows[0][2].as_str(), Some("OK"));
+        assert_eq!(bar_rows[0][3].as_str(), Some("fresh_post_delete"));
+
+        // Case C: WAL tombstone barrier survives reopen so partial v3 never backfills flushed v1.
+        let seg_rows = reopened
+            .query(&format!(
+                "SELECT name, model, status, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_seg_barrier}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(seg_rows.len(), 1);
+        assert_eq!(
+            seg_rows[0][0].as_str(),
+            Some(""),
+            "WAL delete barrier must block flushed pre-delete name on reopen"
+        );
+        assert_eq!(
+            seg_rows[0][1].as_str(),
+            Some(""),
+            "WAL delete barrier must block flushed pre-delete model on reopen"
+        );
+        assert_eq!(seg_rows[0][2].as_str(), Some("OK"));
+        assert_eq!(seg_rows[0][3].as_str(), Some("post_seg_delete"));
+
+        // Case D: Persisted v2 tombstone barrier blocks out-of-order v1 in WAL from merging into v3.
+        let persisted_rows = reopened
+            .query(&format!(
+                "SELECT name, model, status, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_persisted_barrier}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(persisted_rows.len(), 1);
+        assert_eq!(
+            persisted_rows[0][0].as_str(),
+            Some(""),
+            "persisted delete watermark must block out-of-order v1 name during WAL replay"
+        );
+        assert_eq!(
+            persisted_rows[0][1].as_str(),
+            Some(""),
+            "persisted delete watermark must block out-of-order v1 model during WAL replay"
+        );
+        assert_eq!(persisted_rows[0][2].as_str(), Some("OK"));
+        assert_eq!(persisted_rows[0][3].as_str(), Some("after_persisted_del"));
+
+        reopened.flush().unwrap();
+    }
+
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert!(
+            post_flush
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_del}'"
+                ))
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        let seg_rows = post_flush
+            .query(&format!(
+                "SELECT name, model, status, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_seg_barrier}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(seg_rows.len(), 1);
+        assert_eq!(seg_rows[0][0].as_str(), Some(""));
+        assert_eq!(seg_rows[0][1].as_str(), Some(""));
+        assert_eq!(seg_rows[0][2].as_str(), Some("OK"));
+        assert_eq!(seg_rows[0][3].as_str(), Some("post_seg_delete"));
+    }
+}
