@@ -15141,8 +15141,21 @@ impl ShardRaftGroup {
                         403 => DbError::PermissionDenied(msg),
                         _ => DbError::InvalidArgument(msg),
                     })?;
+                    crate::server::routes::pre_check_replicated_edge_sync_memory_sizes(
+                        &self.db,
+                        &auth_req.body,
+                        &verified,
+                        resolve_blobs,
+                    )?;
                     pre_check_apply_level = Some(edge_level);
                 }
+                crate::server::routes::pre_check_replicated_memory_write_sizes(
+                    &self.db,
+                    method,
+                    path,
+                    &auth_req.body,
+                    &verified,
+                )?;
                 if method.eq_ignore_ascii_case("POST") && path == "/api/v1/compaction/record" {
                     crate::server::routes::pre_check_replicated_compaction_record(
                         &self.db,
