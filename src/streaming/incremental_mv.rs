@@ -577,20 +577,10 @@ impl RollupViewDef {
                 self.group_by_fields.len()
             )));
         }
-        let mut seen_dims = HashSet::with_capacity(self.group_by_fields.len());
-        for field in &self.group_by_fields {
-            let trimmed = field.trim();
-            if trimmed.is_empty() {
-                return Err(DbError::InvalidArgument(
-                    "rollup view group_by_fields cannot contain an empty field name".into(),
-                ));
-            }
-            let compiled = DimField::compile(trimmed);
-            if !seen_dims.insert(compiled) {
-                return Err(DbError::InvalidArgument(format!(
-                    "rollup view group_by_fields contains duplicate field '{trimmed}'"
-                )));
-            }
+        if !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ) {
+            validate_rollup_group_by_fields(&self.group_by_fields)?;
         }
         if self.where_filters.len() > MAX_WHERE_FILTERS {
             return Err(DbError::InvalidArgument(format!(
@@ -645,7 +635,21 @@ impl RollupViewDef {
     }
 
     pub fn from_json(v: &JsonValue) -> Result<Self> {
-        let def = Self {
+        let def = Self::parse_json_unvalidated(v)?;
+        def.validate()?;
+        Ok(def)
+    }
+
+    /// Decode a persisted rollup view definition from a snapshot without rejecting views created
+    /// under pre-level-3 rules (such as repeated `GROUP BY` dimensions from `v1.13.2`).
+    fn from_json_stored(v: &JsonValue) -> Result<Self> {
+        let def = Self::parse_json_unvalidated(v)?;
+        def.validate_base()?;
+        Ok(def)
+    }
+
+    fn parse_json_unvalidated(v: &JsonValue) -> Result<Self> {
+        Ok(Self {
             name: v
                 .get("name")
                 .and_then(|x| x.as_str())
@@ -693,10 +697,66 @@ impl RollupViewDef {
                 .get("created_ns")
                 .and_then(|x| x.as_u64())
                 .unwrap_or_else(now_unix_nanos),
-        };
-        def.validate()?;
-        Ok(def)
+        })
     }
+
+    fn validate_base(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 128 {
+            return Err(DbError::InvalidArgument(
+                "rollup view name must be 1..=128 characters".into(),
+            ));
+        }
+        if self.time_bucket_ns == 0 {
+            return Err(DbError::InvalidArgument(
+                "rollup view time_bucket_ns must be > 0".into(),
+            ));
+        }
+        if self.group_by_fields.len() > MAX_GROUP_BY_FIELDS {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view group_by_fields count ({}) exceeds cap {MAX_GROUP_BY_FIELDS}",
+                self.group_by_fields.len()
+            )));
+        }
+        if self.where_filters.len() > MAX_WHERE_FILTERS {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view where_filters count ({}) exceeds cap {MAX_WHERE_FILTERS}",
+                self.where_filters.len()
+            )));
+        }
+        if self.metrics.is_empty() || self.metrics.len() > 128 {
+            return Err(DbError::InvalidArgument(
+                "rollup view must define 1..=128 metrics".into(),
+            ));
+        }
+        if self.max_groups_per_view == 0 {
+            return Err(DbError::InvalidArgument(
+                "rollup view max_groups_per_view must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate that every rollup `GROUP BY` field name is non-empty and compiles to a distinct
+/// dimension extractor (used by `RollupViewDef::validate` at level 3+ and by Multi-Raft leader
+/// pre-checks before proposing a `CREATE ROLLUP VIEW`).
+pub(crate) fn validate_rollup_group_by_fields(group_by_fields: &[String]) -> Result<()> {
+    let mut seen_dims = HashSet::with_capacity(group_by_fields.len());
+    for field in group_by_fields {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "rollup view group_by_fields cannot contain an empty field name".into(),
+            ));
+        }
+        let compiled = DimField::compile(trimmed);
+        if !seen_dims.insert(compiled) {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view group_by_fields contains duplicate field '{trimmed}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1909,24 +1969,82 @@ impl ViewMutableState {
             .sum();
     }
 
-    /// Release `group_key` and `contribs` buffers from hot records belonging to buckets before
-    /// `retained_from_bucket_ns`. Evicted buckets can never be retracted from `buckets`, while
-    /// keeping the lightweight version/tombstone header preserves exact LWW replay protection.
+    /// Release large `group_key` and excess `contribs` buffers from hot records belonging to
+    /// buckets before `retained_from_bucket_ns`. Evicted buckets can never be retracted from
+    /// `buckets`, while keeping a compact 1-element contribution marker (carrying the record's
+    /// `cost_provenance` tag) ensures cleared in-memory records stay logically identical to
+    /// uncleared run-file records across `preview_matches_seen`, `stale_non_retractable`, and
+    /// snapshot/run serialization.
     fn clear_evicted_seen_payloads(&mut self, retained_from_bucket_ns: u64) {
         let empty_key: Arc<[u8]> = Arc::from([] as [u8; 0]);
         let mut freed = 0usize;
         for rec in self.seen.hot_values_mut() {
             if rec.bucket_start_ns < retained_from_bucket_ns
-                && (!rec.group_key.is_empty() || !rec.contribs.is_empty())
+                && (!rec.group_key.is_empty() || rec.contribs.len() > 1)
             {
                 let before = rec.approx_bytes();
+                let had_contrib = !rec.group_key.is_empty() || !rec.contribs.is_empty();
                 rec.group_key = Arc::clone(&empty_key);
-                rec.contribs.clear();
-                rec.contribs.shrink_to_fit();
+                if had_contrib {
+                    let marker = rec
+                        .contribs
+                        .iter()
+                        .copied()
+                        .find(Option::is_some)
+                        .unwrap_or(if rec.contribs.is_empty() { Some(0.0) } else { None });
+                    rec.contribs = vec![marker];
+                } else {
+                    rec.contribs.clear();
+                    rec.contribs.shrink_to_fit();
+                }
                 freed = freed.saturating_add(before.saturating_sub(rec.approx_bytes()));
             }
         }
         self.hot_seen_bytes = self.hot_seen_bytes.saturating_sub(freed);
+    }
+}
+
+/// Controls which group memory budgets a rollup ingest or backfill pass enforces.
+///
+/// Replicated apply and background backfills spawned by replicated `CREATE ROLLUP VIEW` never let
+/// the cross-thread/cross-view `tenant_group_bytes` counter decide eviction or overflow drops:
+/// - `Direct`: standalone non-replicated writes enforce group count, per-view byte budget, and
+///   shared per-tenant byte budget.
+/// - `ReplicatedLegacy`: replicated apply/backfill below `LEVEL_ROLLUP_BUDGET_AND_VALIDATION`
+///   enforces only `max_groups_per_view`, matching `v1.13.2`.
+/// - `ReplicatedPerView`: replicated apply/backfill at `LEVEL_ROLLUP_BUDGET_AND_VALIDATION`+
+///   enforces `max_groups_per_view` and deterministic per-view `max_group_bytes` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RollupBudgetMode {
+    Direct,
+    ReplicatedLegacy,
+    ReplicatedPerView,
+}
+
+impl RollupBudgetMode {
+    #[inline]
+    pub(crate) fn for_current_thread() -> Self {
+        let in_replicated = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        if !in_replicated {
+            Self::Direct
+        } else if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ) {
+            Self::ReplicatedLegacy
+        } else {
+            Self::ReplicatedPerView
+        }
+    }
+
+    #[inline]
+    fn enforce_view_bytes(self) -> bool {
+        !matches!(self, Self::ReplicatedLegacy)
+    }
+
+    #[inline]
+    fn enforce_tenant_bytes(self) -> bool {
+        matches!(self, Self::Direct)
     }
 }
 
@@ -2203,6 +2321,7 @@ impl CompiledRollupView {
         st: &mut ViewMutableState,
         span: &Span,
         key_scratch: &mut Vec<u8>,
+        budget_mode: RollupBudgetMode,
     ) {
         let lww_key = is_trackable(span).then(|| encode_rollup_lww_key(span));
         let in_ver = span.lww_version();
@@ -2420,15 +2539,20 @@ impl CompiledRollupView {
             self.hll_metric_count,
         );
 
+        let enforce_view_bytes = budget_mode.enforce_view_bytes();
+        let enforce_tenant_bytes = budget_mode.enforce_tenant_bytes();
+
         // New `(time_bucket, group_key)` — enforce bounded rolling retention by evicting
         // oldest time buckets before counting an overflow drop.
         while (st.active_groups >= self.def.max_groups_per_view
-            || st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes
-            || self
-                .tenant_group_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(new_entry_bytes)
-                > MAX_GROUP_BYTES_PER_TENANT)
+            || (enforce_view_bytes
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes)
+            || (enforce_tenant_bytes
+                && self
+                    .tenant_group_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(new_entry_bytes)
+                    > MAX_GROUP_BYTES_PER_TENANT))
             && st.buckets.len() > 1
         {
             let Some((&oldest_ts, _)) = st.buckets.first_key_value() else {
@@ -2464,14 +2588,23 @@ impl CompiledRollupView {
                 return;
             }
         }
-        if st.active_groups >= self.def.max_groups_per_view
-            || st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes
-            || !try_reserve_tenant_bytes(
+        let exceeds_view = st.active_groups >= self.def.max_groups_per_view
+            || (enforce_view_bytes
+                && st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes);
+        let tenant_reserved = if exceeds_view {
+            false
+        } else if enforce_tenant_bytes {
+            try_reserve_tenant_bytes(
                 &self.tenant_group_bytes,
                 new_entry_bytes,
                 MAX_GROUP_BYTES_PER_TENANT,
             )
-        {
+        } else {
+            self.tenant_group_bytes
+                .fetch_add(new_entry_bytes, Ordering::AcqRel);
+            true
+        };
+        if exceeds_view || !tenant_reserved {
             // Group count, view byte budget, or per-tenant byte budget reached -> overflow drop.
             st.cardinality_overflow_drops = st.cardinality_overflow_drops.saturating_add(1);
             keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
@@ -2558,6 +2691,15 @@ impl CompiledRollupView {
     /// Returns whether the view's hot records crossed a multiple of
     /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], so the caller should save early.
     fn ingest_slice(&self, spans: &[&Span], kr: Option<&KeyRing>) -> Result<bool> {
+        self.ingest_slice_with_budget(spans, kr, RollupBudgetMode::for_current_thread())
+    }
+
+    fn ingest_slice_with_budget(
+        &self,
+        spans: &[&Span],
+        kr: Option<&KeyRing>,
+        budget_mode: RollupBudgetMode,
+    ) -> Result<bool> {
         let mut prefetched = None;
         {
             let st = self
@@ -2595,7 +2737,7 @@ impl CompiledRollupView {
         }
         let mut scratch = Vec::with_capacity(64);
         for &sp in spans {
-            self.ingest_one_locked(&mut st, sp, &mut scratch);
+            self.ingest_one_locked(&mut st, sp, &mut scratch, budget_mode);
         }
         // Ask once per threshold crossed, so a failing save is not retried on every batch.
         // Trigger spill on both hot record count and hot record bytes (independent of active
@@ -2860,12 +3002,6 @@ fn decode_aggregate_page(
             CompiledRollupView::encode_group_key_from_dims(&entry.dims, &mut key_scratch);
             let entry_bytes =
                 estimate_group_entry_bytes(key_scratch.len(), &entry.dims, &entry.metrics);
-            if decoded_bytes.saturating_add(entry_bytes) > view.max_group_bytes {
-                return Err(DbError::Corruption(format!(
-                    "rollup aggregate pages of view '{}' exceed per-view byte budget ({})",
-                    view.def.name, view.max_group_bytes
-                )));
-            }
             entry.approx_bytes = entry_bytes;
             if map.insert(Arc::from(key_scratch.as_slice()), entry).is_some() {
                 return Err(DbError::Corruption(format!(
@@ -3016,17 +3152,9 @@ fn load_view_aggregate_pages(
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
     let prev_bytes = std::mem::take(&mut st.active_group_bytes);
     release_tenant_bytes(&view.tenant_group_bytes, prev_bytes);
-    if failed.is_none()
-        && !try_reserve_tenant_bytes(
-            &view.tenant_group_bytes,
-            decoded_bytes,
-            MAX_GROUP_BYTES_PER_TENANT,
-        )
-    {
-        failed = Some(DbError::Corruption(format!(
-            "rollup aggregate pages of view '{}' exceed per-tenant byte budget ({MAX_GROUP_BYTES_PER_TENANT})",
-            view.def.name
-        )));
+    if failed.is_none() {
+        view.tenant_group_bytes
+            .fetch_add(decoded_bytes, Ordering::AcqRel);
     }
     match failed {
         None => {
@@ -3309,7 +3437,17 @@ impl IncrementalRollupEngine {
 
     /// Feed one batch of stored winning spans to a view being filled. The view's state lock
     /// is held for this batch only, so live ingest and saves keep running during the fill.
+    #[cfg(test)]
     pub(crate) fn backfill_batch(&self, fill: &RollupBackfill, batch: &[Span]) -> Result<()> {
+        self.backfill_batch_with_budget(fill, batch, RollupBudgetMode::for_current_thread())
+    }
+
+    pub(crate) fn backfill_batch_with_budget(
+        &self,
+        fill: &RollupBackfill,
+        batch: &[Span],
+        budget_mode: RollupBudgetMode,
+    ) -> Result<()> {
         let tenant_id = fill.view.def.tenant_id.as_str();
         let spans: Vec<&Span> = batch
             .iter()
@@ -3322,7 +3460,11 @@ impl IncrementalRollupEngine {
             return Ok(());
         }
         let kr = self.record_key_ring();
-        self.note_spill_request(fill.view.ingest_slice(&spans, kr.as_ref())?);
+        self.note_spill_request(fill.view.ingest_slice_with_budget(
+            &spans,
+            kr.as_ref(),
+            budget_mode,
+        )?);
         Ok(())
     }
 
@@ -3641,7 +3783,12 @@ impl IncrementalRollupEngine {
                     if !span.is_lww_deleted()
                         && (key.0.is_empty() || key.0.as_str() == span.routing_tenant().as_ref())
                     {
-                        view.ingest_one_locked(&mut state, span, &mut scratch);
+                        view.ingest_one_locked(
+                            &mut state,
+                            span,
+                            &mut scratch,
+                            RollupBudgetMode::for_current_thread(),
+                        );
                     }
                 }
             }
@@ -3673,18 +3820,29 @@ impl IncrementalRollupEngine {
                 def.name, def.tenant_id
             )));
         }
-        let tenant_view_count = reg.by_tenant.get(&def.tenant_id).map_or(0, Vec::len);
-        if tenant_view_count >= MAX_VIEWS_PER_TENANT {
-            return Err(DbError::PayloadTooLarge(format!(
-                "cannot register rollup view '{}': per-tenant views cap ({MAX_VIEWS_PER_TENANT}) reached for tenant '{}'",
-                def.name, def.tenant_id
-            )));
-        }
-        if reg.views.len() >= MAX_SNAPSHOT_TOTAL_VIEWS {
-            return Err(DbError::PayloadTooLarge(format!(
-                "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_TOTAL_VIEWS}) reached",
-                def.name
-            )));
+        if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ) {
+            if reg.views.len() >= MAX_SNAPSHOT_VIEWS {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_VIEWS}) reached",
+                    def.name
+                )));
+            }
+        } else {
+            let tenant_view_count = reg.by_tenant.get(&def.tenant_id).map_or(0, Vec::len);
+            if tenant_view_count >= MAX_VIEWS_PER_TENANT {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "cannot register rollup view '{}': per-tenant views cap ({MAX_VIEWS_PER_TENANT}) reached for tenant '{}'",
+                    def.name, def.tenant_id
+                )));
+            }
+            if reg.views.len() >= MAX_SNAPSHOT_TOTAL_VIEWS {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_TOTAL_VIEWS}) reached",
+                    def.name
+                )));
+            }
         }
         let tenant = def.tenant_id.clone();
         let budget = reg.tenant_budget(&tenant);
@@ -4808,7 +4966,7 @@ impl IncrementalRollupEngine {
             let def_bytes = read_len_bytes(&raw, &mut pos)?;
             let def_str = std::str::from_utf8(def_bytes)
                 .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in MV def: {e}")))?;
-            let def = RollupViewDef::from_json(&json::parse(def_str)?)?;
+            let def = RollupViewDef::from_json_stored(&json::parse(def_str)?)?;
             let ingested_spans = read_u64_le(&raw, &mut pos)?;
             let cardinality_overflow_drops = read_u64_le(&raw, &mut pos)?;
             let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
@@ -4911,12 +5069,6 @@ impl IncrementalRollupEngine {
                                 compiled.def.max_groups_per_view, compiled.def.name
                             )));
                         }
-                        if active_group_bytes > compiled.max_group_bytes {
-                            return Err(DbError::Corruption(format!(
-                                "MV snapshot active_group_bytes ({active_group_bytes}) exceeds per-view byte budget ({}) for view '{}'",
-                                compiled.max_group_bytes, compiled.def.name
-                            )));
-                        }
                     }
                 }
                 buckets.insert(bucket_ts, map);
@@ -4928,16 +5080,9 @@ impl IncrementalRollupEngine {
                 .flat_map(|m| m.values())
                 .map(|e| e.approx_bytes)
                 .sum();
-            if !try_reserve_tenant_bytes(
-                &compiled.tenant_group_bytes,
-                computed_active_bytes,
-                MAX_GROUP_BYTES_PER_TENANT,
-            ) {
-                return Err(DbError::Corruption(format!(
-                    "MV snapshot exceeds per-tenant byte budget ({MAX_GROUP_BYTES_PER_TENANT}) for tenant '{}'",
-                    compiled.def.tenant_id
-                )));
-            }
+            compiled
+                .tenant_group_bytes
+                .fetch_add(computed_active_bytes, Ordering::AcqRel);
             {
                 let mut st = compiled
                     .state
@@ -5502,7 +5647,7 @@ mod record_store_tests {
             let def_bytes = read_len_bytes(&raw, &mut pos)?;
             let def_str = std::str::from_utf8(def_bytes)
                 .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in MV def: {e}")))?;
-            let def = RollupViewDef::from_json(&json::parse(def_str)?)?;
+            let def = RollupViewDef::from_json_stored(&json::parse(def_str)?)?;
             let ingested_spans = read_u64_le(&raw, &mut pos)?;
             let cardinality_overflow_drops = read_u64_le(&raw, &mut pos)?;
             let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
@@ -7395,6 +7540,421 @@ mod rollup_quota_and_budget_tests {
         assert!(
             spill_requested,
             "hot st.seen bytes crossing MAX_INLINE_RECORD_BYTES must request early spill independent of active_group_bytes"
+        );
+    }
+
+    #[test]
+    fn evicted_seen_payload_clearing_keeps_hot_and_run_replicas_identical() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_EQUAL_VERSION_SPAN_REPLACE, LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        };
+        use crate::model::span::CostProvenance;
+
+        const SEC: u64 = 1_000_000_000;
+        const T0: u64 = 1_700_000_000 * SEC;
+
+        let make_def = || RollupViewDef {
+            name: "v_evict_parity".into(),
+            tenant_id: "t_parity".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: (0..8).map(|i| format!("attributes.k{i}")).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.0,
+            }],
+            metrics: vec![
+                RollupMetricSpec::count(),
+                RollupMetricSpec::Min {
+                    field: "cost_usd".into(),
+                    alias: "min_cost".into(),
+                },
+            ],
+            max_groups_per_view: 2,
+            created_ns: 1,
+        };
+
+        let mk_target = |id: u64, cost: f64, prov: CostProvenance, status_msg: &str| {
+            let mut sp = mk_span_with_attrs(
+                "t_parity",
+                id,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("target_{id}_{k}_{}", "z".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = T0;
+            sp.end_ns = T0 + 1_000;
+            sp.cost_usd = cost;
+            sp.cost_provenance = prov;
+            sp.model = "gpt-4o".into();
+            sp.input_tokens = 100;
+            sp.output_tokens = 50;
+            sp.status_message = status_msg.into();
+            sp.attributes
+                .insert("_version".into(), JsonValue::Int(1));
+            sp
+        };
+
+        let filler_spans: Vec<Span> = (1..=60u64)
+            .map(|i| {
+                let mut sp = mk_span_with_attrs(
+                    "t_parity",
+                    100 + i,
+                    (0..8)
+                        .map(|k| (format!("k{k}"), format!("fill_{i:04}_{k}_{}", "x".repeat(3800))))
+                        .collect(),
+                );
+                sp.start_ns = T0 + i * SEC;
+                sp.end_ns = sp.start_ns + 1_000;
+                sp.cost_usd = 1.0;
+                sp.cost_provenance = CostProvenance::ExplicitLevel2;
+                sp
+            })
+            .collect();
+
+        for apply_lvl in [
+            LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+            LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        ] {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "tdb_evict_parity_l{apply_lvl}_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let snap_b = tmp_dir.join("rep_b.timv");
+            let snap_c = tmp_dir.join("rep_c.timv");
+
+            let target_v1 = mk_target(1, 0.01, CostProvenance::AutoEstimated, "initial");
+            let target_v1_rewrite = mk_target(1, 0.01, CostProvenance::AutoEstimated, "updated");
+            // Filtered-out omitted-cost span control (never contributed to the view).
+            let miss_v1 = mk_target(2, 0.0, CostProvenance::OmittedLevel2, "initial_miss");
+            let miss_v1_rewrite = mk_target(2, 0.0, CostProvenance::OmittedLevel2, "updated_miss");
+
+            let rep_a = IncrementalRollupEngine::new();
+            let rep_b = IncrementalRollupEngine::new();
+            let rep_c_raw = IncrementalRollupEngine::new();
+            rep_a.create_view(make_def()).unwrap();
+            rep_b.create_view(make_def()).unwrap();
+            rep_c_raw.create_view(make_def()).unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 901, || {
+                let _lvl = ApplyLevelScope::enter(apply_lvl);
+
+                // Ingest target + filtered-out control span into bucket 0 on all three replicas.
+                rep_a.ingest_batch(&[target_v1.clone(), miss_v1.clone()]).unwrap();
+                rep_b.ingest_batch(&[target_v1.clone(), miss_v1.clone()]).unwrap();
+                rep_c_raw.ingest_batch(&[target_v1.clone(), miss_v1.clone()]).unwrap();
+
+                // Replica B saves now so its target record moves to an on-disk run file with its
+                // full group_key + contribs payload before eviction.
+                rep_b.save_snapshot(&snap_b, None).unwrap();
+
+                // Feed 60 large-key rolling buckets so bucket 0 is evicted and hot_seen_bytes
+                // crosses 1 MiB, triggering clear_evicted_seen_payloads on Replica A and C.
+                for sp in &filler_spans {
+                    rep_a.ingest_span(sp).unwrap();
+                    rep_b.ingest_span(sp).unwrap();
+                    rep_c_raw.ingest_span(sp).unwrap();
+                }
+            });
+
+            // Verify Replica A actually cleared the large group_key payload while keeping hot
+            // memory bounded and preserving the compact contribution marker.
+            {
+                let view_a = rep_a
+                    .registry
+                    .read()
+                    .unwrap()
+                    .views
+                    .get(&("t_parity".to_string(), "v_evict_parity".to_string()))
+                    .cloned()
+                    .unwrap();
+                let st_a = view_a.state.read().unwrap();
+                assert!(
+                    st_a.hot_seen_bytes < 2 * 1024 * 1024,
+                    "hot_seen_bytes must remain bounded after clearing evicted keys (got {})",
+                    st_a.hot_seen_bytes
+                );
+                let lk_target = encode_rollup_lww_key(&target_v1);
+                let rec_a = st_a.seen.get(&lk_target).expect("target seen record on A");
+                assert!(
+                    rec_a.group_key.is_empty(),
+                    "evicted target record must clear large group_key on A"
+                );
+                assert_eq!(
+                    rec_a.contribs.len(),
+                    1,
+                    "evicted contributing record must keep a 1-element contribution marker on A"
+                );
+                assert_eq!(rec_a.cost_provenance, CostProvenance::AutoEstimated);
+            }
+
+            // Replica C persists its cleared hot record to disk and reloads from snapshot.
+            rep_c_raw.save_snapshot(&snap_c, None).unwrap();
+            let rep_c = IncrementalRollupEngine::load_snapshot(&snap_c, None).unwrap();
+
+            // First, equal-version rewrite of the filtered-out span (no prior contribution) must
+            // remain a no-op and keep all three replicas readable.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 902, || {
+                let _lvl = ApplyLevelScope::enter(apply_lvl);
+                rep_a.ingest_span(&miss_v1_rewrite).unwrap();
+                rep_b.ingest_span(&miss_v1_rewrite).unwrap();
+                rep_c.ingest_span(&miss_v1_rewrite).unwrap();
+            });
+            for (label, rep) in [("A", &rep_a), ("B", &rep_b), ("C", &rep_c)] {
+                assert!(
+                    rep.query_rollup("v_evict_parity", "t_parity", None, &[])
+                        .is_ok(),
+                    "level {apply_lvl} replica {label}: filtered-out equal-version rewrite must stay readable"
+                );
+            }
+
+            // Now apply the equal-version non-view-field rewrite of the evicted contributing span.
+            // All three replicas (in-memory cleared A, run-file B, saved+reloaded cleared C) MUST
+            // agree identically and refuse reads alike.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 903, || {
+                let _lvl = ApplyLevelScope::enter(apply_lvl);
+                rep_a.ingest_span(&target_v1_rewrite).unwrap();
+                rep_b.ingest_span(&target_v1_rewrite).unwrap();
+                rep_c.ingest_span(&target_v1_rewrite).unwrap();
+            });
+            for (label, rep) in [("A", &rep_a), ("B", &rep_b), ("C", &rep_c)] {
+                let view = rep
+                    .registry
+                    .read()
+                    .unwrap()
+                    .views
+                    .get(&("t_parity".to_string(), "v_evict_parity".to_string()))
+                    .cloned()
+                    .unwrap();
+                assert!(
+                    view.state.read().unwrap().stale_non_retractable,
+                    "level {apply_lvl} replica {label}: stale_non_retractable must match across hot, run, and reloaded replicas"
+                );
+                assert!(
+                    rep.query_rollup("v_evict_parity", "t_parity", None, &[])
+                        .is_err(),
+                    "level {apply_lvl} replica {label}: query_view must consistently refuse stale non-retractable view"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn replicated_apply_and_backfill_isolate_views_from_shared_tenant_byte_counter() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+
+        let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
+            .map(|i| format!("attributes.k{i}"))
+            .collect();
+        let pad = "q".repeat(MAX_DIM_VALUE_BYTES - 16);
+        let mk_heavy = |i: u64| {
+            let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                .collect();
+            mk_span_with_attrs("tenant_iso_ctr", i, attrs)
+        };
+
+        // Replica A: sibling view v_bg has already reserved >490 MiB in the shared tenant byte
+        // counter (simulating a fast concurrent background backfill).
+        // Replica B: sibling view v_bg has reserved 0 bytes (simulating a slow background backfill).
+        let rep_a = IncrementalRollupEngine::new();
+        let rep_b = IncrementalRollupEngine::new();
+        for rep in [&rep_a, &rep_b] {
+            rep.create_view(mk_view_def("tenant_iso_ctr", "v_live", fields_32.clone()))
+                .unwrap();
+            rep.create_view(mk_view_def("tenant_iso_ctr", "v_bg", fields_32.clone()))
+                .unwrap();
+        }
+        {
+            let reg_a = rep_a.registry.read().unwrap();
+            let v_bg = reg_a
+                .views
+                .get(&("tenant_iso_ctr".to_string(), "v_bg".to_string()))
+                .unwrap();
+            v_bg.tenant_group_bytes
+                .store(MAX_GROUP_BYTES_PER_TENANT - 1024, Ordering::Release);
+        }
+
+        let live_batch: Vec<Span> = (1..=200u64).map(mk_heavy).collect();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 910, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            rep_a.ingest_batch(&live_batch).unwrap();
+            rep_b.ingest_batch(&live_batch).unwrap();
+        });
+
+        let st_a = rep_a.view_stats("v_live", "tenant_iso_ctr").unwrap();
+        let st_b = rep_b.view_stats("v_live", "tenant_iso_ctr").unwrap();
+        assert_eq!(st_a.active_groups, 200);
+        assert_eq!(st_b.active_groups, 200);
+        assert_eq!(st_a.cardinality_overflow_drops, 0);
+        assert_eq!(st_b.cardinality_overflow_drops, 0);
+
+        // Background backfill in ReplicatedPerView mode must likewise ignore the shared tenant
+        // counter while enforcing its own per-view byte budget.
+        let fill = rep_a
+            .begin_backfill(mk_view_def(
+                "tenant_iso_ctr",
+                "v_bg_fill",
+                fields_32.clone(),
+            ))
+            .unwrap();
+        let fill_batch: Vec<Span> = (501..=550u64).map(mk_heavy).collect();
+        rep_a
+            .backfill_batch_with_budget(&fill, &fill_batch, RollupBudgetMode::ReplicatedPerView)
+            .unwrap();
+        rep_a.finish_backfill(&fill).unwrap();
+        let st_fill = rep_a.view_stats("v_bg_fill", "tenant_iso_ctr").unwrap();
+        assert_eq!(st_fill.active_groups, 50);
+        assert_eq!(st_fill.cardinality_overflow_drops, 0);
+    }
+
+    #[test]
+    fn rollup_validation_quota_and_byte_budget_gated_on_level_3() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+
+        // 1. Duplicate and empty GROUP BY fields succeed below level 3 (matching v1.13.2) and
+        // survive snapshot save/reload, while failing at level 3.
+        for legacy_lvl in [1u32, LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1] {
+            let eng = IncrementalRollupEngine::new();
+            let dup_def = mk_view_def(
+                "t_l2",
+                "v_dup",
+                vec!["model".into(), "model".into(), "".into()],
+            );
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 920 + legacy_lvl as u64, || {
+                let _lvl = ApplyLevelScope::enter(legacy_lvl);
+                dup_def
+                    .validate()
+                    .expect("duplicate/empty GROUP BY must remain valid below level 3");
+                eng.create_view(dup_def.clone())
+                    .expect("create_view must accept v1.13.2 duplicate GROUP BY below level 3");
+            });
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "tdb_rollup_l{legacy_lvl}_dup_{}_{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let snap = tmp_dir.join("rollups.timv");
+            eng.save_snapshot(&snap, None).unwrap();
+            let reloaded = IncrementalRollupEngine::load_snapshot(&snap, None)
+                .expect("stored pre-level-3 duplicate GROUP BY view must reload cleanly");
+            assert_eq!(reloaded.list_views("t_l2").unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 925, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            let dup_def = mk_view_def("t_l3", "v_dup", vec!["model".into(), "model".into()]);
+            assert!(matches!(dup_def.validate(), Err(DbError::InvalidArgument(_))));
+            let eng = IncrementalRollupEngine::new();
+            assert!(matches!(
+                eng.create_view(dup_def),
+                Err(DbError::InvalidArgument(_))
+            ));
+        });
+
+        // 2. Global view cap (MAX_SNAPSHOT_VIEWS) applies below level 3; per-tenant cap applies at
+        // level 3.
+        let eng_cap = IncrementalRollupEngine::new();
+        for i in 0..MAX_SNAPSHOT_VIEWS {
+            eng_cap
+                .create_view(mk_view_def(
+                    "tenant_cap_a",
+                    &format!("va_{i}"),
+                    vec!["model".into()],
+                ))
+                .unwrap();
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 926, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+            let err = eng_cap
+                .create_view(mk_view_def(
+                    "tenant_cap_b",
+                    "vb_l2",
+                    vec!["model".into()],
+                ))
+                .expect_err("below level 3 must keep v1.13.2 global MAX_SNAPSHOT_VIEWS cap");
+            assert!(
+                matches!(err, DbError::PayloadTooLarge(ref msg) if msg.contains("total views cap")),
+                "expected legacy global cap error, got {err:?}"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 927, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            eng_cap
+                .create_view(mk_view_def(
+                    "tenant_cap_b",
+                    "vb_l3",
+                    vec!["model".into()],
+                ))
+                .expect("at level 3 tenant_cap_b must have its own per-tenant view quota");
+        });
+
+        // 3. Per-view byte eviction is disabled below level 3 (only max_groups_per_view applies)
+        // and enabled at level 3.
+        let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
+            .map(|i| format!("attributes.k{i}"))
+            .collect();
+        let pad = "b".repeat(MAX_DIM_VALUE_BYTES - 16);
+        let spans_1150: Vec<Span> = (1..=1_150u64)
+            .map(|i| {
+                let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                    .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                    .collect();
+                mk_span_with_attrs("t_bytes", i, attrs)
+            })
+            .collect();
+
+        let eng_l2 = IncrementalRollupEngine::new();
+        let eng_l3 = IncrementalRollupEngine::new();
+        eng_l2
+            .create_view(mk_view_def("t_bytes", "v_bytes", fields_32.clone()))
+            .unwrap();
+        eng_l3
+            .create_view(mk_view_def("t_bytes", "v_bytes", fields_32))
+            .unwrap();
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 928, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+            eng_l2.ingest_batch(&spans_1150).unwrap();
+        });
+        let st_l2 = eng_l2.view_stats("v_bytes", "t_bytes").unwrap();
+        assert_eq!(
+            st_l2.active_groups, 1_150,
+            "below level 3 must not evict/drop on byte budget"
+        );
+        assert_eq!(st_l2.cardinality_overflow_drops, 0);
+
+        // Snapshot save + reload of the >256 MiB pre-level-3 view must also succeed cleanly.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_l2_bytes_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let snap = tmp_dir.join("rollups.timv");
+        eng_l2.save_snapshot(&snap, None).unwrap();
+        let reloaded_l2 = IncrementalRollupEngine::load_snapshot(&snap, None)
+            .expect("snapshot saved from pre-level-3 large view must reload cleanly");
+        assert_eq!(
+            reloaded_l2.view_stats("v_bytes", "t_bytes").unwrap().active_groups,
+            1_150
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 929, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            eng_l3.ingest_batch(&spans_1150).unwrap();
+        });
+        let st_l3 = eng_l3.view_stats("v_bytes", "t_bytes").unwrap();
+        assert!(
+            st_l3.cardinality_overflow_drops > 0 && st_l3.active_groups < 1_100,
+            "at level 3 per-view byte budget must bound active groups (got active={}, drops={})",
+            st_l3.active_groups,
+            st_l3.cardinality_overflow_drops
         );
     }
 }

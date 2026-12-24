@@ -53,12 +53,12 @@ fn known_finite_f64(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/// Returns `true` when Multi-Raft level-1 replicated apply must preserve legacy voice defaults
-/// (e.g., `speaker = AGENT`, `language = "en-US"`, `0.0` stage latencies) during a rolling
-/// upgrade. Direct calls and level-2+ replicated apply use `VoiceSpeaker::Unknown` and `NULL`.
+/// Returns `true` when Multi-Raft replicated apply below `LEVEL_VOICE_TELEMETRY_NULLS` (levels 1
+/// and 2) must preserve exact `v1.13.2` voice defaults during a rolling upgrade. Direct calls and
+/// level-3+ replicated apply use `VoiceSpeaker::Unknown` and `NULL`.
 #[inline]
 pub(crate) fn legacy_voice_telemetry_defaults_active() -> bool {
-    crate::cluster::apply_level::replicated_apply_below(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+    crate::cluster::apply_level::legacy_voice_telemetry_defaults_active()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,12 +304,10 @@ impl VoiceSession {
         m.insert("voice_id".into(), JsonValue::String(self.voice_id.clone()));
         m.insert(
             "language".into(),
-            if self.language.is_empty() {
-                if legacy {
-                    JsonValue::String("en-US".into())
-                } else {
-                    JsonValue::Null
-                }
+            if legacy {
+                JsonValue::String(self.language.clone())
+            } else if self.language.is_empty() {
+                JsonValue::Null
             } else {
                 JsonValue::String(self.language.clone())
             },
@@ -383,12 +381,10 @@ impl VoiceSession {
         );
         m.insert(
             "hangup_reason".into(),
-            if self.hangup_reason.is_empty() {
-                if legacy {
-                    JsonValue::String("completed".into())
-                } else {
-                    JsonValue::Null
-                }
+            if legacy {
+                JsonValue::String(self.hangup_reason.clone())
+            } else if self.hangup_reason.is_empty() {
+                JsonValue::Null
             } else {
                 JsonValue::String(self.hangup_reason.clone())
             },
@@ -756,6 +752,61 @@ impl VoiceTurn {
     /// strictly ordered. Out-of-order or missing stages remain unknown (never stored as 0 ms in
     /// JSON/SQL, and partial stage sums are never stored as complete voice-to-voice latency).
     pub fn normalize_latencies(&mut self) {
+        if legacy_voice_telemetry_defaults_active() {
+            // Preserve exact v1.13.2 normalization below LEVEL_VOICE_TELEMETRY_NULLS:
+            // retain explicit negative latencies, derive stages with `>=`, and fall back to the
+            // stage sum when `tts_first_audio_ns` is missing, earlier than `speech_end_ns`, or
+            // `speech_end_ns == 0`.
+            if self.vad_eou_ms <= 0.0
+                && let Some(eou) = self.eou_detected_ns
+                && eou >= self.speech_end_ns
+            {
+                self.vad_eou_ms = (eou - self.speech_end_ns) as f64 / 1e6;
+            }
+            if self.stt_latency_ms <= 0.0
+                && let (Some(eou), Some(stt)) = (self.eou_detected_ns, self.stt_final_ns)
+                && stt >= eou
+            {
+                self.stt_latency_ms = (stt - eou) as f64 / 1e6;
+            }
+            if self.llm_ttft_ms <= 0.0
+                && let (Some(stt), Some(llm)) = (self.stt_final_ns, self.llm_first_token_ns)
+                && llm >= stt
+            {
+                self.llm_ttft_ms = (llm - stt) as f64 / 1e6;
+            }
+            if self.tts_ttfb_ms <= 0.0
+                && let (Some(llm), Some(tts)) = (self.llm_first_token_ns, self.tts_first_audio_ns)
+                && tts >= llm
+            {
+                self.tts_ttfb_ms = (tts - llm) as f64 / 1e6;
+            }
+            if self.v2v_latency_ms <= 0.0 {
+                if let Some(tts) = self.tts_first_audio_ns
+                    && tts >= self.speech_end_ns
+                    && self.speech_end_ns > 0
+                {
+                    self.v2v_latency_ms = (tts - self.speech_end_ns) as f64 / 1e6;
+                } else {
+                    let sum =
+                        self.vad_eou_ms + self.stt_latency_ms + self.llm_ttft_ms + self.tts_ttfb_ms;
+                    if sum > 0.0 {
+                        self.v2v_latency_ms = sum;
+                    }
+                }
+            }
+            if self.duration_ms <= 0.0 && self.speech_end_ns > self.speech_start_ns {
+                self.duration_ms = (self.speech_end_ns - self.speech_start_ns) as f64 / 1e6;
+            }
+            if self.speaking_rate_wpm <= 0.0
+                && self.duration_ms > 500.0
+                && !self.spoken_text.is_empty()
+            {
+                let words = self.spoken_text.split_whitespace().count() as f64;
+                self.speaking_rate_wpm = words / (self.duration_ms / 60_000.0);
+            }
+            return;
+        }
         if !self.vad_eou_ms.is_finite() || self.vad_eou_ms <= 0.0 {
             self.vad_eou_ms = 0.0;
             if let Some(eou) = self.eou_detected_ns
@@ -794,11 +845,6 @@ impl VoiceTurn {
             if let Some(tts) = self.tts_first_audio_ns {
                 if tts > self.speech_end_ns && self.speech_end_ns > 0 {
                     self.v2v_latency_ms = (tts - self.speech_end_ns) as f64 / 1e6;
-                }
-            } else if legacy_voice_telemetry_defaults_active() {
-                let sum = self.vad_eou_ms + self.stt_latency_ms + self.llm_ttft_ms + self.tts_ttfb_ms;
-                if sum > 0.0 {
-                    self.v2v_latency_ms = sum;
                 }
             } else if let (Some(v), Some(s), Some(l), Some(t)) = (
                 self.known_vad_eou_ms(),
@@ -888,25 +934,32 @@ impl VoiceTurn {
         if let Some(v) = self.playback_end_ns {
             m.insert("playback_end_ns".into(), JsonValue::Int(v as i64));
         }
-        let stage_val = |known: Option<f64>| {
-            known.map(JsonValue::Float).unwrap_or_else(|| {
-                if legacy {
-                    JsonValue::Float(0.0)
-                } else {
-                    JsonValue::Null
-                }
-            })
+        let stage_val = |raw: f64, known: Option<f64>| {
+            if legacy {
+                JsonValue::Float(if raw.is_finite() { raw } else { 0.0 })
+            } else {
+                known.map(JsonValue::Float).unwrap_or(JsonValue::Null)
+            }
         };
-        m.insert("vad_eou_ms".into(), stage_val(self.known_vad_eou_ms()));
+        m.insert(
+            "vad_eou_ms".into(),
+            stage_val(self.vad_eou_ms, self.known_vad_eou_ms()),
+        );
         m.insert(
             "stt_latency_ms".into(),
-            stage_val(self.known_stt_latency_ms()),
+            stage_val(self.stt_latency_ms, self.known_stt_latency_ms()),
         );
-        m.insert("llm_ttft_ms".into(), stage_val(self.known_llm_ttft_ms()));
-        m.insert("tts_ttfb_ms".into(), stage_val(self.known_tts_ttfb_ms()));
+        m.insert(
+            "llm_ttft_ms".into(),
+            stage_val(self.llm_ttft_ms, self.known_llm_ttft_ms()),
+        );
+        m.insert(
+            "tts_ttfb_ms".into(),
+            stage_val(self.tts_ttfb_ms, self.known_tts_ttfb_ms()),
+        );
         m.insert(
             "v2v_latency_ms".into(),
-            stage_val(self.known_v2v_latency_ms()),
+            stage_val(self.v2v_latency_ms, self.known_v2v_latency_ms()),
         );
         m.insert("duration_ms".into(), JsonValue::Float(self.duration_ms));
         m.insert("interrupted".into(), JsonValue::Bool(self.interrupted));
@@ -947,12 +1000,10 @@ impl VoiceTurn {
         }
         m.insert(
             "emotion".into(),
-            if self.emotion.is_empty() {
-                if legacy {
-                    JsonValue::String("neutral".into())
-                } else {
-                    JsonValue::Null
-                }
+            if legacy {
+                JsonValue::String(self.emotion.clone())
+            } else if self.emotion.is_empty() {
+                JsonValue::Null
             } else {
                 JsonValue::String(self.emotion.clone())
             },
@@ -1049,22 +1100,22 @@ impl VoiceTurn {
                 .unwrap_or("")
                 .to_string(),
             turn_index: v.get("turn_index").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-            speaker: v
-                .get("speaker")
-                .and_then(|x| x.as_str())
-                .map(|s| {
-                    let sp = VoiceSpeaker::from_str_loose(s);
-                    if legacy && sp == VoiceSpeaker::Unknown {
-                        VoiceSpeaker::Agent
-                    } else {
-                        sp
-                    }
-                })
-                .unwrap_or(if legacy {
-                    VoiceSpeaker::Agent
-                } else {
-                    VoiceSpeaker::Unknown
-                }),
+            speaker: if legacy {
+                match v.get("speaker").and_then(|x| x.as_str()) {
+                    Some(s) => match s.trim().to_ascii_uppercase().as_str() {
+                        "AGENT" | "ASSISTANT" | "BOT" | "AI" => VoiceSpeaker::Agent,
+                        "SYSTEM" | "IVR" => VoiceSpeaker::System,
+                        "OVERLAP" | "BOTH" | "CROSSTALK" => VoiceSpeaker::Overlap,
+                        _ => VoiceSpeaker::User,
+                    },
+                    None => VoiceSpeaker::Agent,
+                }
+            } else {
+                v.get("speaker")
+                    .and_then(|x| x.as_str())
+                    .map(VoiceSpeaker::from_str_loose)
+                    .unwrap_or(VoiceSpeaker::Unknown)
+            },
             speech_start_ns: v
                 .get("speech_start_ns")
                 .and_then(|x| x.as_u64())
@@ -1854,6 +1905,189 @@ mod tests {
                 "voice_sessions unknown col {col_idx} must be NULL"
             );
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_telemetry_level1_and_level2_byte_identical_to_v1132_and_level3_uses_nulls() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VOICE_TELEMETRY_NULLS};
+
+        let tid_hex = "0102030405060708090a0b0c0d0e0f10";
+
+        // Case 1: Omitted optional fields (default AGENT, 1.0, neutral, en-US, completed, 25.0, 0.0).
+        let omitted_turn_in = format!(
+            r#"{{"turn_id":"vt_omit","trace_id":"{tid_hex}","speech_start_ns":1000000,"speech_end_ns":2000000}}"#
+        );
+        let expected_v1132_omitted_turn = format!(
+            r#"{{"asr_confidence":1.0,"clipping_samples":0,"duration_ms":1.0,"emotion":"neutral","false_interruption":false,"generated_text":"","interrupted":false,"llm_ttft_ms":0.0,"overlap_ms":0,"sentiment_score":0.0,"session_id":"","speaker":"AGENT","speaking_rate_wpm":0.0,"speech_end_ns":2000000,"speech_start_ns":1000000,"spoken_text":"","stt_latency_ms":0.0,"trace_id":"{tid_hex}","tts_ttfb_ms":0.0,"turn_id":"vt_omit","turn_index":0,"unspoken_tail_chars":0,"user_id":"","v2v_latency_ms":0.0,"vad_eou_ms":0.0}}"#
+        );
+
+        // Case 2: Unrecognized speaker text -> USER in v1.13.2 (NOT AGENT!), UNKNOWN at level 3.
+        let unknown_spk_in = format!(
+            r#"{{"turn_id":"vt_spk","trace_id":"{tid_hex}","speaker":"narrator","speech_start_ns":1000000,"speech_end_ns":2000000}}"#
+        );
+        let expected_v1132_unknown_spk = format!(
+            r#"{{"asr_confidence":1.0,"clipping_samples":0,"duration_ms":1.0,"emotion":"neutral","false_interruption":false,"generated_text":"","interrupted":false,"llm_ttft_ms":0.0,"overlap_ms":0,"sentiment_score":0.0,"session_id":"","speaker":"USER","speaking_rate_wpm":0.0,"speech_end_ns":2000000,"speech_start_ns":1000000,"spoken_text":"","stt_latency_ms":0.0,"trace_id":"{tid_hex}","tts_ttfb_ms":0.0,"turn_id":"vt_spk","turn_index":0,"unspoken_tail_chars":0,"user_id":"","v2v_latency_ms":0.0,"vad_eou_ms":0.0}}"#
+        );
+
+        // Case 3: Explicit empty strings ("") stay "" in v1.13.2, become null at level 3.
+        let empty_str_sess_in = format!(
+            r#"{{"session_id":"vs_empty","trace_id":"{tid_hex}","start_ns":1000000,"end_ns":2000000,"language":"","hangup_reason":""}}"#
+        );
+        let expected_v1132_empty_str_sess = format!(
+            r#"{{"agent_talk_ms":0,"channels":1,"codec":"pcm16","conversation_id":"","direction":"inbound","duration_ms":1,"end_ns":2000000,"hangup_reason":"","jitter_ms":0.0,"language":"","llm_model":"","longest_dead_air_ms":0,"overlap_ms":0,"packet_loss_pct":0.0,"pipeline_arch":"CASCADED","rtt_ms":0.0,"sample_rate_hz":16000,"session_id":"vs_empty","snr_db":25.0,"start_ns":1000000,"stt_provider":"","total_cost_usd":0.0,"trace_id":"{tid_hex}","transport":"webrtc","tts_provider":"","user_id":"","user_talk_ms":0,"voice_id":""}}"#
+        );
+        let empty_str_turn_in = format!(
+            r#"{{"turn_id":"vt_empty","trace_id":"{tid_hex}","speaker":"","emotion":"","speech_start_ns":1000000,"speech_end_ns":2000000}}"#
+        );
+        let expected_v1132_empty_str_turn = format!(
+            r#"{{"asr_confidence":1.0,"clipping_samples":0,"duration_ms":1.0,"emotion":"","false_interruption":false,"generated_text":"","interrupted":false,"llm_ttft_ms":0.0,"overlap_ms":0,"sentiment_score":0.0,"session_id":"","speaker":"USER","speaking_rate_wpm":0.0,"speech_end_ns":2000000,"speech_start_ns":1000000,"spoken_text":"","stt_latency_ms":0.0,"trace_id":"{tid_hex}","tts_ttfb_ms":0.0,"turn_id":"vt_empty","turn_index":0,"unspoken_tail_chars":0,"user_id":"","v2v_latency_ms":0.0,"vad_eou_ms":0.0}}"#
+        );
+
+        // Case 4: Negative latencies are preserved verbatim in v1.13.2, become null at level 3.
+        let neg_lat_turn_in = format!(
+            r#"{{"turn_id":"vt_neg","trace_id":"{tid_hex}","speaker":"AGENT","speech_start_ns":1000000,"speech_end_ns":2000000,"vad_eou_ms":-5.0,"stt_latency_ms":-2.5,"llm_ttft_ms":-1.0,"tts_ttfb_ms":-0.5,"v2v_latency_ms":-9.0}}"#
+        );
+        let expected_v1132_neg_lat_turn = format!(
+            r#"{{"asr_confidence":1.0,"clipping_samples":0,"duration_ms":1.0,"emotion":"neutral","false_interruption":false,"generated_text":"","interrupted":false,"llm_ttft_ms":-1.0,"overlap_ms":0,"sentiment_score":0.0,"session_id":"","speaker":"AGENT","speaking_rate_wpm":0.0,"speech_end_ns":2000000,"speech_start_ns":1000000,"spoken_text":"","stt_latency_ms":-2.5,"trace_id":"{tid_hex}","tts_ttfb_ms":-0.5,"turn_id":"vt_neg","turn_index":0,"unspoken_tail_chars":0,"user_id":"","v2v_latency_ms":-9.0,"vad_eou_ms":-5.0}}"#
+        );
+
+        // Case 5: tts_first_audio_ns present but earlier than speech_end_ns -> falls back to stage
+        // sum (300.0) in v1.13.2, null at level 3.
+        let early_tts_in = format!(
+            r#"{{"turn_id":"vt_early_tts","trace_id":"{tid_hex}","speaker":"AGENT","speech_start_ns":500000000,"speech_end_ns":1000000000,"eou_detected_ns":1100000000,"stt_final_ns":1300000000,"tts_first_audio_ns":900000000}}"#
+        );
+        let expected_v1132_early_tts = format!(
+            r#"{{"asr_confidence":1.0,"clipping_samples":0,"duration_ms":500.0,"emotion":"neutral","eou_detected_ns":1100000000,"false_interruption":false,"generated_text":"","interrupted":false,"llm_ttft_ms":0.0,"overlap_ms":0,"sentiment_score":0.0,"session_id":"","speaker":"AGENT","speaking_rate_wpm":0.0,"speech_end_ns":1000000000,"speech_start_ns":500000000,"spoken_text":"","stt_final_ns":1300000000,"stt_latency_ms":200.0,"trace_id":"{tid_hex}","tts_first_audio_ns":900000000,"tts_ttfb_ms":0.0,"turn_id":"vt_early_tts","turn_index":0,"unspoken_tail_chars":0,"user_id":"","v2v_latency_ms":300.0,"vad_eou_ms":100.0}}"#
+        );
+
+        // Case 6: speech_end_ns == 0 with tts_first_audio_ns present -> vad_eou_ms = 100.0 and
+        // v2v_latency_ms falls back to stage sum (100.0) in v1.13.2, null at level 3.
+        let zero_end_in = format!(
+            r#"{{"turn_id":"vt_zero_end","trace_id":"{tid_hex}","speaker":"AGENT","speech_start_ns":0,"speech_end_ns":0,"eou_detected_ns":100000000,"tts_first_audio_ns":500000000}}"#
+        );
+        let expected_v1132_zero_end = format!(
+            r#"{{"asr_confidence":1.0,"clipping_samples":0,"duration_ms":0.0,"emotion":"neutral","eou_detected_ns":100000000,"false_interruption":false,"generated_text":"","interrupted":false,"llm_ttft_ms":0.0,"overlap_ms":0,"sentiment_score":0.0,"session_id":"","speaker":"AGENT","speaking_rate_wpm":0.0,"speech_end_ns":0,"speech_start_ns":0,"spoken_text":"","stt_latency_ms":0.0,"trace_id":"{tid_hex}","tts_first_audio_ns":500000000,"tts_ttfb_ms":0.0,"turn_id":"vt_zero_end","turn_index":0,"unspoken_tail_chars":0,"user_id":"","v2v_latency_ms":100.0,"vad_eou_ms":100.0}}"#
+        );
+
+        for legacy_lvl in [1u32, LEVEL_VOICE_TELEMETRY_NULLS - 1] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 80 + legacy_lvl as u64, || {
+                let _lvl = ApplyLevelScope::enter(legacy_lvl);
+
+                let t1 = VoiceTurn::from_json(&json::parse(&omitted_turn_in).unwrap()).unwrap();
+                assert_eq!(
+                    t1.encode_bin(),
+                    expected_v1132_omitted_turn.as_bytes(),
+                    "level {legacy_lvl} omitted turn bytes must match v1.13.2"
+                );
+
+                let t2 = VoiceTurn::from_json(&json::parse(&unknown_spk_in).unwrap()).unwrap();
+                assert_eq!(
+                    t2.encode_bin(),
+                    expected_v1132_unknown_spk.as_bytes(),
+                    "level {legacy_lvl} unrecognized speaker must map to USER byte-identically to v1.13.2"
+                );
+
+                let s3 = VoiceSession::from_json(&json::parse(&empty_str_sess_in).unwrap()).unwrap();
+                assert_eq!(
+                    s3.encode_bin(),
+                    expected_v1132_empty_str_sess.as_bytes(),
+                    "level {legacy_lvl} explicit empty session strings must remain empty byte-identically to v1.13.2"
+                );
+
+                let t3 = VoiceTurn::from_json(&json::parse(&empty_str_turn_in).unwrap()).unwrap();
+                assert_eq!(
+                    t3.encode_bin(),
+                    expected_v1132_empty_str_turn.as_bytes(),
+                    "level {legacy_lvl} explicit empty turn emotion/speaker must match v1.13.2"
+                );
+
+                let t4 = VoiceTurn::from_json(&json::parse(&neg_lat_turn_in).unwrap()).unwrap();
+                assert_eq!(
+                    t4.encode_bin(),
+                    expected_v1132_neg_lat_turn.as_bytes(),
+                    "level {legacy_lvl} negative latencies must be preserved byte-identically to v1.13.2"
+                );
+
+                let t5 = VoiceTurn::from_json(&json::parse(&early_tts_in).unwrap()).unwrap();
+                assert_eq!(
+                    t5.encode_bin(),
+                    expected_v1132_early_tts.as_bytes(),
+                    "level {legacy_lvl} early tts_first_audio_ns must fall back to stage sum byte-identically to v1.13.2"
+                );
+
+                let t6 = VoiceTurn::from_json(&json::parse(&zero_end_in).unwrap()).unwrap();
+                assert_eq!(
+                    t6.encode_bin(),
+                    expected_v1132_zero_end.as_bytes(),
+                    "level {legacy_lvl} speech_end_ns==0 must match v1.13.2 byte-identically"
+                );
+            });
+        }
+
+        // At level 3 (LEVEL_VOICE_TELEMETRY_NULLS), new UNKNOWN / NULL semantics take effect.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_VOICE_TELEMETRY_NULLS);
+            let t1 = VoiceTurn::from_json(&json::parse(&omitted_turn_in).unwrap()).unwrap();
+            let j1 = t1.to_json();
+            assert_eq!(j1.get("speaker").and_then(|v| v.as_str()), Some("UNKNOWN"));
+            assert_eq!(j1.get("asr_confidence"), Some(&JsonValue::Null));
+            assert_eq!(j1.get("emotion"), Some(&JsonValue::Null));
+
+            let t2 = VoiceTurn::from_json(&json::parse(&unknown_spk_in).unwrap()).unwrap();
+            assert_eq!(t2.speaker, VoiceSpeaker::Unknown);
+
+            let s3 = VoiceSession::from_json(&json::parse(&empty_str_sess_in).unwrap()).unwrap();
+            let js3 = s3.to_json();
+            assert_eq!(js3.get("language"), Some(&JsonValue::Null));
+            assert_eq!(js3.get("hangup_reason"), Some(&JsonValue::Null));
+
+            let t4 = VoiceTurn::from_json(&json::parse(&neg_lat_turn_in).unwrap()).unwrap();
+            let j4 = t4.to_json();
+            assert_eq!(j4.get("vad_eou_ms"), Some(&JsonValue::Null));
+            assert_eq!(j4.get("v2v_latency_ms"), Some(&JsonValue::Null));
+
+            let t5 = VoiceTurn::from_json(&json::parse(&early_tts_in).unwrap()).unwrap();
+            assert_eq!(t5.to_json().get("v2v_latency_ms"), Some(&JsonValue::Null));
+        });
+
+        // Also verify SQL table projections for voice_sessions & voice_turns preserve empty strings
+        // and negative latencies at level 2 while returning NULL at level 3.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_voice_l2_sql_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 84, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_VOICE_TELEMETRY_NULLS - 1);
+            let s = VoiceSession::from_json(&json::parse(&empty_str_sess_in).unwrap()).unwrap();
+            let t_neg = VoiceTurn::from_json(&json::parse(&neg_lat_turn_in).unwrap()).unwrap();
+            let t_empty = VoiceTurn::from_json(&json::parse(&empty_str_turn_in).unwrap()).unwrap();
+            db.put_voice_session(s).unwrap();
+            db.put_voice_turn(t_neg).unwrap();
+            db.put_voice_turn(t_empty).unwrap();
+
+            let qs = db
+                .query("SELECT language, hangup_reason, snr_db FROM voice_sessions")
+                .unwrap();
+            assert_eq!(qs.rows.len(), 1);
+            assert_eq!(qs.rows[0][0], JsonValue::String("".into()));
+            assert_eq!(qs.rows[0][1], JsonValue::String("".into()));
+            assert_eq!(qs.rows[0][2].as_f64(), Some(25.0));
+
+            let qt = db
+                .query("SELECT turn_id, speaker, emotion, vad_eou_ms, v2v_latency_ms FROM voice_turns ORDER BY turn_id ASC")
+                .unwrap();
+            assert_eq!(qt.rows.len(), 2);
+            assert_eq!(qt.rows[0][0], JsonValue::String("vt_empty".into()));
+            assert_eq!(qt.rows[0][1], JsonValue::String("USER".into()));
+            assert_eq!(qt.rows[0][2], JsonValue::String("".into()));
+            assert_eq!(qt.rows[1][0], JsonValue::String("vt_neg".into()));
+            assert_eq!(qt.rows[1][3].as_f64(), Some(-5.0));
+            assert_eq!(qt.rows[1][4].as_f64(), Some(-9.0));
+        });
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13229,6 +13229,13 @@ impl ShardRaftGroup {
         {
             crate::server::routes::precheck_robotics_json_tenant_and_geo(&self.db, req, principal)?;
         }
+        if method == "POST"
+            && path == "/api/v1/streaming/rollups"
+            && let Ok(body_text) = std::str::from_utf8(&req.body)
+            && let Ok(body_json) = json::parse(body_text)
+        {
+            crate::server::routes::pre_check_rollup_view_json(&body_json)?;
+        }
 
         // SQL endpoints (`/api/v1/query` and ClickHouse `POST /`): pre-authorize SQL privileges,
         // database/object existence, and cross-owner DDL access BEFORE proposing to Raft so
@@ -13325,6 +13332,12 @@ impl ShardRaftGroup {
                         &stmt,
                         principal.resolved_role.as_deref(),
                     )?;
+                    crate::query::executor::pre_check_rollup_view_create_with_db(
+                        &self.db,
+                        &stmt,
+                        principal.resolved_role.as_deref(),
+                        dialect,
+                    )?;
                     let principal_tenant = principal
                         .tenant_scopes
                         .iter()
@@ -13400,8 +13413,22 @@ impl ShardRaftGroup {
                             require_no_row_policies,
                             dialect,
                         )?;
+                        crate::query::executor::pre_check_rollup_view_create_with_db(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            dialect,
+                        )?;
                     }
                 }
+            } else if tool == Some("manage_rollup_view")
+                && let Some(args) = params.and_then(|p| p.get("arguments"))
+                && args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("create"))
+            {
+                crate::server::routes::pre_check_rollup_view_json(args)?;
             }
         }
 
@@ -14674,6 +14701,12 @@ impl ShardRaftGroup {
                 // TRA-276: refuse an incremental view body the view cannot compute per row here;
                 // apply skips that check so committed entries keep applying the same way.
                 crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
+                crate::query::executor::pre_check_rollup_view_create_with_db(
+                    &self.db,
+                    &stmt,
+                    caller_role.as_deref(),
+                    crate::query::lexer::SqlDialect::Standard,
+                )?;
                 // Unknown functions in `MATERIALIZED` / `ALIAS` column expressions are refused
                 // here; apply skips that check so committed entries keep applying the same way.
                 crate::query::executor::pre_check_computed_column_functions(&stmt)?;
@@ -25484,6 +25517,28 @@ fn pre_check_http_write_container_text(
     if path == "/api/v1/admin/migrations/record" {
         return pre_check_migration_container_text(db, body, apply_level);
     }
+    if path == "/api/v1/streaming/rollups"
+        && let Ok(body_text) = std::str::from_utf8(body)
+        && let Ok(body_json) = json::parse(body_text)
+    {
+        crate::server::routes::pre_check_rollup_view_json(&body_json)?;
+        return Ok(());
+    }
+    if path == "/mcp"
+        && let Ok(body_text) = std::str::from_utf8(body)
+        && let Ok(body_json) = json::parse(body_text)
+        && body_json.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && let Some(params) = body_json.get("params")
+        && params.get("name").and_then(|v| v.as_str()) == Some("manage_rollup_view")
+        && let Some(args) = params.get("arguments")
+        && args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("create"))
+    {
+        crate::server::routes::pre_check_rollup_view_json(args)?;
+        return Ok(());
+    }
     let Some(sql) = replicated_http_write_sql(path, query, body) else {
         return Ok(());
     };
@@ -25493,6 +25548,7 @@ fn pre_check_http_write_container_text(
             // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
             // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
             crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
+            crate::query::executor::pre_check_rollup_view_create(&stmt)?;
             // Likewise for function names in `MATERIALIZED` / `ALIAS` column expressions.
             crate::query::executor::pre_check_computed_column_functions(&stmt)
         }
@@ -25559,7 +25615,9 @@ fn pre_check_migration_container_text(
     // every statement gets it here. It reads only the statement, not the schema, so a view after
     // a `CREATE TABLE` in the same migration is checked too.
     for (idx, stmt) in stmts.iter().enumerate() {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Err(DbError::InvalidArgument(format!(
                 "migration '{version}' statement {}/{} failed: {e}",
                 idx + 1,
@@ -25577,7 +25635,9 @@ fn pre_check_migration_container_text(
             let Ok(stmt) = crate::query::parser::parse_query(sql) else {
                 continue;
             };
-            if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&stmt) {
+            if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&stmt)
+                .and_then(|()| crate::query::executor::pre_check_rollup_view_create(&stmt))
+            {
                 return Err(DbError::InvalidArgument(format!(
                     "migration '{version}' 'down' entry {}/{} failed: {e}",
                     idx + 1,
@@ -77199,5 +77259,158 @@ mod routed_replication_tests {
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollup_duplicate_group_by_leader_precheck_and_level2_replay() -> Result<()> {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        };
+
+        let dir = temp_dir("rollup_dup_groupby_precheck_and_l2_replay");
+        fs::create_dir_all(&dir)?;
+        let admin_token = "rollup-dup-precheck-admin-token";
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        db.set_api_key(vec![admin_token.to_string()])?;
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19982".to_string());
+        peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            peers,
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))?;
+        let rv = group.trigger_election()?.expect("vote request");
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            let _ = rt.node.handle_vote_response(
+                2,
+                &crate::cluster::raft::RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            );
+        }
+        assert_eq!(group.status()?.role, RaftRole::Leader);
+        let base_log_len = group.status()?.log_len;
+
+        // 1. Leader must refuse duplicate GROUP BY on direct SQL, EXPLAIN ANALYZE, PREPARE,
+        // EXECUTE, HTTP POST /api/v1/streaming/rollups, and MCP manage_rollup_view create
+        // BEFORE appending to the Raft log.
+        for bad_sql in [
+            "CREATE ROLLUP VIEW v_dup_sql BUCKET 60s GROUP BY model, model METRICS COUNT",
+            "EXPLAIN ANALYZE CREATE ROLLUP VIEW v_dup_exp BUCKET 60s GROUP BY model, MODEL METRICS COUNT",
+            "PREPARE p_dup_rollup AS CREATE ROLLUP VIEW v_dup_prep BUCKET 60s GROUP BY model, model METRICS COUNT",
+        ] {
+            let err = group
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, bad_sql.into(), None), None)
+                .expect_err("leader must refuse duplicate rollup GROUP BY before committing");
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+                "{bad_sql}: expected duplicate field InvalidArgument, got {err:?}"
+            );
+        }
+
+        // Also verify pre-existing prepared statement wrapped by EXECUTE is refused on the leader.
+        db.prepare_statement_as_role(
+            "p_legacy_dup",
+            "CREATE ROLLUP VIEW v_dup_exec BUCKET 60s GROUP BY model, model METRICS COUNT",
+            None,
+        )?;
+        let exec_err = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "EXECUTE p_legacy_dup".into(), None),
+                None,
+            )
+            .expect_err("leader must refuse EXECUTE of duplicate rollup GROUP BY before committing");
+        assert!(
+            matches!(exec_err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+            "expected duplicate field InvalidArgument, got {exec_err:?}"
+        );
+
+        let mut json_headers = BTreeMap::new();
+        json_headers.insert("content-type".into(), "application/json".into());
+
+        let rest_body =
+            br#"{"name":"v_dup_http","bucket_secs":60,"group_by":["model","MODEL"],"metrics":["COUNT"]}"#;
+        let rest_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/streaming/rollups".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(rest_body),
+            headers: json_headers.clone(),
+            auth_token: Some(admin_token.into()),
+            principal: None,
+        };
+        let http_err = group
+            .propose_cmd_local(rest_cmd, None)
+            .expect_err("leader must refuse HTTP duplicate rollup GROUP BY before committing");
+        assert!(
+            matches!(http_err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+            "expected duplicate field InvalidArgument, got {http_err:?}"
+        );
+
+        let mcp_body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"manage_rollup_view","arguments":{"action":"create","name":"v_dup_mcp","bucket_secs":60,"group_by":["model","MODEL"],"metrics":["COUNT"]}}}"#;
+        let mcp_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(mcp_body),
+            headers: json_headers,
+            auth_token: Some(admin_token.into()),
+            principal: None,
+        };
+        let mcp_err = group
+            .propose_cmd_local(mcp_cmd, None)
+            .expect_err("leader must refuse MCP duplicate rollup GROUP BY before committing");
+        assert!(
+            matches!(mcp_err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+            "expected duplicate field InvalidArgument, got {mcp_err:?}"
+        );
+
+        assert_eq!(
+            group.status()?.log_len,
+            base_log_len,
+            "refused leader pre-checks must not append any entry to the Raft log"
+        );
+
+        // 2. A committed level-2 entry from a v1.13.2 leader still applies identically at level 2.
+        let l2_sql = "CREATE ROLLUP VIEW v_l2_dup BUCKET 60s GROUP BY model, model METRICS COUNT";
+        with_raft_apply_entry_for_test(0, 701, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+            db.query_as_role_replicated_apply(l2_sql, None)
+                .expect("committed level-2 duplicate GROUP BY rollup must apply like v1.13.2");
+        });
+        db.wait_for_pending_rollup_backfills();
+        let views = db.list_rollup_views(Some(""))?;
+        assert!(
+            views
+                .iter()
+                .any(|v| v.get("name").and_then(|n| n.as_str()) == Some("v_l2_dup")),
+            "level-2 replicated CREATE ROLLUP VIEW must register view"
+        );
+
+        // 3. The same statement at level 3 is refused deterministically.
+        let l3_sql = "CREATE ROLLUP VIEW v_l3_dup BUCKET 60s GROUP BY model, model METRICS COUNT";
+        with_raft_apply_entry_for_test(0, 702, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            let err = db
+                .query_as_role_replicated_apply(l3_sql, None)
+                .expect_err("level-3 replicated duplicate GROUP BY rollup must be rejected");
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+                "expected duplicate field InvalidArgument, got {err:?}"
+            );
+        });
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

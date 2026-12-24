@@ -18300,6 +18300,7 @@ fn handle_admin_record_migration(
         if !replicated {
             for (idx, parsed_stmt) in parsed_stmts.iter().enumerate() {
                 if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(parsed_stmt)
+                    .and_then(|()| crate::query::executor::pre_check_rollup_view_create(parsed_stmt))
                 {
                     // The intent above is already recorded, so record the outcome too, as the
                     // statement-failure path below does.
@@ -18333,6 +18334,9 @@ fn handle_admin_record_migration(
                     };
                     if let Err(e) =
                         crate::query::executor::pre_check_incremental_mv_create(&parsed_down)
+                            .and_then(|()| {
+                                crate::query::executor::pre_check_rollup_view_create(&parsed_down)
+                            })
                     {
                         let err_msg = format!(
                             "migration '{version}' 'down' entry {}/{} failed: {e}",
@@ -29506,6 +29510,16 @@ fn exec_list_rollup_views_json(
     m.insert("count".into(), JsonValue::Int(views.len() as i64));
     m.insert("views".into(), JsonValue::Array(views));
     Ok(JsonValue::Object(m))
+}
+
+/// Leader-side JSON pre-check for `POST /api/v1/streaming/rollups` and MCP rollup `create`:
+/// rejects empty or duplicate `group_by` / `group_by_fields` dimensions before committing to the
+/// Multi-Raft log while level-1/2 apply stays identical to `v1.13.2`.
+pub(crate) fn pre_check_rollup_view_json(val: &JsonValue) -> crate::error::Result<()> {
+    let group_by_fields =
+        parse_string_array_opt(val, &["group_by", "group_by_fields"], 64, "group_by")?
+            .unwrap_or_default();
+    crate::streaming::incremental_mv::validate_rollup_group_by_fields(&group_by_fields)
 }
 
 fn exec_create_rollup_view_json(

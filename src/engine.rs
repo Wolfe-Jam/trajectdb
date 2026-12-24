@@ -9784,6 +9784,7 @@ impl TrajectDb {
                         continue;
                     };
                     if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&parsed)
+                        .and_then(|()| crate::query::executor::pre_check_rollup_view_create(&parsed))
                     {
                         let msg = format!(
                             "migration '{}' statement {}/{} failed: {e}",
@@ -20606,8 +20607,18 @@ impl TrajectDb {
         let chunk_index = db.eval_lsm.next_media_chunk_index(track_id)?;
         let ts_ns = track.start_ns.saturating_add(start_ms.saturating_mul(1_000_000));
         let raw_len = raw_bytes.len() as u64;
+        let allow_pcm16_aliases = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_AUDIO_PCM_ALIASES,
+        );
+        let use_ceil_end_ms = !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_AUDIO_CEIL_END_MS,
+        );
         let is_pcm16_audio = track.modality.eq_ignore_ascii_case("AUDIO")
-            && is_pcm16_codec_alias(&track.codec);
+            && if allow_pcm16_aliases {
+                is_pcm16_codec_alias(&track.codec)
+            } else {
+                track.codec.eq_ignore_ascii_case("pcm16")
+            };
         let is_visual = track.modality.eq_ignore_ascii_case("VIDEO")
             || track.modality.eq_ignore_ascii_case("SCREEN");
 
@@ -20628,15 +20639,28 @@ impl TrajectDb {
         let mut encoded_bytes = 0u64;
 
         if is_pcm16_audio {
-            let sr = track.sample_rate_hz.unwrap_or(16_000).max(1);
-            let ch = track.channels.unwrap_or(1).max(1);
+            let (sr, ch) = if use_ceil_end_ms {
+                (
+                    track.sample_rate_hz.unwrap_or(16_000).max(1),
+                    track.channels.unwrap_or(1).max(1),
+                )
+            } else {
+                (
+                    track.sample_rate_hz.unwrap_or(16_000),
+                    track.channels.unwrap_or(1),
+                )
+            };
             let (analysis, peak) = analyze_pcm16_with_peak(raw_bytes, sr, ch);
-            let total_frames = (raw_bytes.len() / 2) / (ch as usize);
-            if inferred_end_ms <= start_ms && total_frames > 0 {
-                // Use ceiling milliseconds so fractional-ms chunks (e.g. 1024 frames @ 24 kHz)
-                // are not truncated during range selection and WAV export.
-                let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
-                inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
+            if use_ceil_end_ms {
+                let total_frames = (raw_bytes.len() / 2) / (ch as usize);
+                if inferred_end_ms <= start_ms && total_frames > 0 {
+                    // Use ceiling milliseconds so fractional-ms chunks (e.g. 1024 frames @ 24 kHz)
+                    // are not truncated during range selection and WAV export.
+                    let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
+                    inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
+                }
+            } else if inferred_end_ms <= start_ms && analysis.duration_ms > 0 {
+                inferred_end_ms = start_ms + analysis.duration_ms;
             }
             rms_dbfs = Some(analysis.rms_dbfs);
             speech_ratio = Some(analysis.speech_ratio);
@@ -20735,7 +20759,10 @@ impl TrajectDb {
                 track.last_keyframe_dhash = Some(dh);
             }
         } else {
-            if track.modality.eq_ignore_ascii_case("AUDIO") && inferred_end_ms <= start_ms {
+            if use_ceil_end_ms
+                && track.modality.eq_ignore_ascii_case("AUDIO")
+                && inferred_end_ms <= start_ms
+            {
                 let codec_low = track.codec.trim().to_ascii_lowercase();
                 if matches!(
                     codec_low.as_str(),
@@ -59515,6 +59542,7 @@ impl RollupBackfillRunner {
         fills: &[RollupBackfill],
         source: RollupFillSource,
         replicated: bool,
+        budget_mode: crate::streaming::incremental_mv::RollupBudgetMode,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool> {
         if fills.is_empty() {
@@ -59531,7 +59559,8 @@ impl RollupBackfillRunner {
             }
             for fill in fills {
                 if self.rollup_engine.is_fill_current(fill) {
-                    self.rollup_engine.backfill_batch(fill, batch)?;
+                    self.rollup_engine
+                        .backfill_batch_with_budget(fill, batch, budget_mode)?;
                 }
             }
             #[cfg(test)]
@@ -59637,6 +59666,7 @@ impl RollupBackfillRunner {
         fill: RollupBackfill,
         source: RollupFillSource,
         misses_cold: bool,
+        budget_mode: crate::streaming::incremental_mv::RollupBudgetMode,
         coord: Arc<RollupBgFillCoordinator>,
     ) {
         let key = (fill.tenant_id().to_string(), fill.name().to_string());
@@ -59663,6 +59693,7 @@ impl RollupBackfillRunner {
             std::slice::from_ref(&fill),
             source,
             true,
+            budget_mode,
             Some(&coord.shutting_down),
         ) {
             Ok(false) => {
@@ -60953,6 +60984,13 @@ impl TrajectDb {
                 let _ = self.set_rollup_index_entry(&key, false);
                 return Err(e);
             }
+            let bg_budget_mode = if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+            ) {
+                crate::streaming::incremental_mv::RollupBudgetMode::ReplicatedLegacy
+            } else {
+                crate::streaming::incremental_mv::RollupBudgetMode::ReplicatedPerView
+            };
             let coord = Arc::clone(&self.rollup_bg_fills);
             coord.begin(&key);
             let runner = self.rollup_backfill_runner();
@@ -60967,7 +61005,13 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            bg_budget_mode,
+                            coord_for_worker,
+                        );
                     }
                 })
             {
@@ -60985,7 +61029,13 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            bg_budget_mode,
+                            coord_for_worker,
+                        );
                     } else {
                         coord.finish(&key);
                     }
@@ -61086,8 +61136,15 @@ impl TrajectDb {
     /// `ROLLUP_RECORD_SPILL_THRESHOLD` spans the fill has fed, which depends only on the
     /// pinned snapshot and not on node-local memory.
     fn fill_rollup_views(&self, fills: &[RollupBackfill], source: RollupFillSource) -> Result<()> {
+        let budget_mode = if in_rollup_replicated_apply() {
+            crate::streaming::incremental_mv::RollupBudgetMode::for_current_thread()
+        } else if self.is_multi_raft_replica_guard() {
+            crate::streaming::incremental_mv::RollupBudgetMode::ReplicatedPerView
+        } else {
+            crate::streaming::incremental_mv::RollupBudgetMode::Direct
+        };
         self.rollup_backfill_runner()
-            .fill_rollup_views(fills, source, in_rollup_replicated_apply(), None)
+            .fill_rollup_views(fills, source, in_rollup_replicated_apply(), budget_mode, None)
             .map(|_| ())
     }
 
@@ -76375,5 +76432,177 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    #[test]
+    fn audio_pcm16_aliases_and_ceil_end_ms_gated_on_level_3() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_AUDIO_CEIL_END_MS, LEVEL_AUDIO_PCM_ALIASES,
+        };
+        use crate::multimodal::{ChunkEncoding, MediaTrack};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_audio_l3_gate_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+
+        let mk_track = |id: &str, codec: &str, sr: u32| MediaTrack {
+            track_id: id.into(),
+            trace_id: tid,
+            session_id: "s_audio".into(),
+            user_id: "u_audio".into(),
+            track_name: id.into(),
+            modality: "AUDIO".into(),
+            codec: codec.into(),
+            sample_rate_hz: Some(sr),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        };
+
+        // 1024 frames @ 24 kHz PCM16: floor duration = 42 ms, ceiling duration = 43 ms.
+        let mut pcm_1024_nonzero = vec![0u8; 1024 * 2];
+        for i in 0..1024usize {
+            let sample = (i as i16).wrapping_mul(37);
+            pcm_1024_nonzero[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+        }
+        // Silent 160-frame PCM16 chunk (all zeroes).
+        let pcm_silence = vec![0u8; 160 * 2];
+        // 1-frame PCM16 chunk @ 16 kHz: floor duration = 0 ms, ceiling duration = 1 ms.
+        let pcm_1frame = 1000i16.to_le_bytes().to_vec();
+        // 3 frames @ 8 kHz G.711 mu-law / A-law: ceiling duration = 1 ms.
+        let g711_bytes = vec![0x7fu8; 3];
+
+        // Part 3: PCM16 aliases ("pcm_s16le", "s16le", "l16", "pcm") store RawLz4 below level 3
+        // (matching v1.13.2) and take the PCM16 path at level 3; WAV export always accepts them.
+        for alias in ["pcm_s16le", "s16le", "l16", "pcm"] {
+            let l2_id = format!("trk_l2_{alias}");
+            let l3_id = format!("trk_l3_{alias}");
+            db.create_media_track(mk_track(&l2_id, alias, 24_000)).unwrap();
+            db.create_media_track(mk_track(&l3_id, alias, 24_000)).unwrap();
+
+            for legacy_lvl in [1u32, LEVEL_AUDIO_PCM_ALIASES - 1] {
+                let id_lvl = format!("trk_l{legacy_lvl}_{alias}");
+                if legacy_lvl == 1 {
+                    db.create_media_track(mk_track(&id_lvl, alias, 24_000)).unwrap();
+                }
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 60 + legacy_lvl as u64, || {
+                    let _lvl = ApplyLevelScope::enter(legacy_lvl);
+                    let chunk = db
+                        .append_media_chunk(&id_lvl, 0, 0, &pcm_silence, None, None)
+                        .unwrap();
+                    assert_eq!(
+                        chunk.encoding,
+                        ChunkEncoding::RawLz4,
+                        "level {legacy_lvl} alias {alias} must store RawLz4 like v1.13.2"
+                    );
+                    assert_eq!(chunk.rms_dbfs, None);
+                    assert_eq!(chunk.speech_ratio, None);
+                    assert!(!chunk.is_silence);
+                    assert_eq!(chunk.end_ms, 0);
+                });
+                // Read-only WAV export keeps alias support at every apply level.
+                let wav = db.slice_media_track_wav(&id_lvl, 0, 1000).unwrap();
+                assert!(wav.len() >= 44 && &wav[..4] == b"RIFF");
+            }
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 65, || {
+                let _l3 = ApplyLevelScope::enter(LEVEL_AUDIO_PCM_ALIASES);
+                let chunk = db
+                    .append_media_chunk(&l3_id, 0, 0, &pcm_silence, None, None)
+                    .unwrap();
+                assert_eq!(
+                    chunk.encoding,
+                    ChunkEncoding::SilenceDtx,
+                    "level 3 alias {alias} must take the PCM16 silence path"
+                );
+                assert!(chunk.rms_dbfs.is_some());
+                assert!(chunk.speech_ratio.is_some());
+                assert!(chunk.is_silence);
+                assert_eq!(chunk.end_ms, 7);
+            });
+        }
+
+        // Part 2: Rounded-up ceiling end_ms for exact "pcm16" and G.711 mulaw/alaw gated on level 3.
+        db.create_media_track(mk_track("trk_pcm_l2", "pcm16", 24_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_pcm_l3", "pcm16", 24_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_pcm1_l2", "pcm16", 16_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_pcm1_l3", "pcm16", 16_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_mulaw_l2", "mulaw", 8_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_mulaw_l3", "mulaw", 8_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_alaw_l2", "alaw", 8_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_alaw_l3", "alaw", 8_000))
+            .unwrap();
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 66, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_AUDIO_CEIL_END_MS - 1);
+            let c_frac = db
+                .append_media_chunk("trk_pcm_l2", 0, 0, &pcm_1024_nonzero, None, None)
+                .unwrap();
+            assert_eq!(c_frac.end_ms, 42, "level 2 pcm16 must use v1.13.2 floor duration");
+
+            let c_one = db
+                .append_media_chunk("trk_pcm1_l2", 0, 0, &pcm_1frame, None, None)
+                .unwrap();
+            assert_eq!(c_one.end_ms, 0, "level 2 1-frame pcm16 must keep end_ms == 0 like v1.13.2");
+
+            let c_mu = db
+                .append_media_chunk("trk_mulaw_l2", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_mu.end_ms, 0, "level 2 mulaw must not infer ceiling end_ms");
+
+            let c_al = db
+                .append_media_chunk("trk_alaw_l2", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_al.end_ms, 0, "level 2 alaw must not infer ceiling end_ms");
+        });
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 67, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_AUDIO_CEIL_END_MS);
+            let c_frac = db
+                .append_media_chunk("trk_pcm_l3", 0, 0, &pcm_1024_nonzero, None, None)
+                .unwrap();
+            assert_eq!(c_frac.end_ms, 43, "level 3 pcm16 must infer ceiling duration");
+
+            let c_one = db
+                .append_media_chunk("trk_pcm1_l3", 0, 0, &pcm_1frame, None, None)
+                .unwrap();
+            assert_eq!(c_one.end_ms, 1, "level 3 1-frame pcm16 must infer ceil end_ms == 1");
+
+            let c_mu = db
+                .append_media_chunk("trk_mulaw_l3", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_mu.end_ms, 1, "level 3 mulaw must infer ceiling end_ms");
+
+            let c_al = db
+                .append_media_chunk("trk_alaw_l3", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_al.end_ms, 1, "level 3 alaw must infer ceiling end_ms");
+        });
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

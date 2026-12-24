@@ -25018,12 +25018,16 @@ fn central_migration_value_check(
         )
     };
     for (idx, stmt) in stmts.iter().enumerate() {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Some(refuse(idx, e));
         }
     }
     for (idx, stmt) in &down_stmts {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Some(HttpResponse::error_json(
                 400,
                 &format!(
