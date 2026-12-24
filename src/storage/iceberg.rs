@@ -1500,7 +1500,11 @@ pub(crate) fn is_gzip_metadata_filename(name: &str) -> bool {
 
 fn strip_metadata_json_suffix(name: &str) -> Option<&str> {
     let stem = name.strip_suffix(".metadata.json")?;
-    Some(stem.strip_suffix(".gz").unwrap_or(stem))
+    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        Some(stem)
+    } else {
+        Some(stem.strip_suffix(".gz").unwrap_or(stem))
+    }
 }
 
 fn gzip_sibling_metadata_name(name: &str) -> Option<String> {
@@ -1514,8 +1518,8 @@ fn gzip_sibling_metadata_name(name: &str) -> Option<String> {
 
 /// Decode raw Iceberg metadata file bytes, transparently gunzip-decompressing `.gz.metadata.json`
 /// payloads within `max_decompressed_bytes`. During replicated apply below
-/// [`LEVEL_ICEBERG_GZIP_METADATA`], gzip decoding is skipped so mixed-version replicas running
-/// earlier builds fail identically on raw compressed bytes while still selecting the latest file.
+/// [`LEVEL_ICEBERG_GZIP_METADATA`], `.gz` suffix stripping and gzip decoding are skipped so
+/// mixed-version replicas running earlier builds behave identically.
 pub(crate) fn decode_iceberg_metadata_bytes<'a>(
     meta_name: &str,
     raw: &'a [u8],
@@ -5287,30 +5291,68 @@ mod tests {
         assert_eq!(cat_rows.len(), 5);
         assert!(cat_rows.iter().any(|r| r.get("id") == Some(&JsonValue::Int(5))));
 
-        // 3. Apply-level parity: at level 2, replicated apply still picks 00005.gz (never stale v4)
-        //    and returns a UTF-8 Corruption error matching v1.13.2; at level 3 it reads v5 cleanly.
+        // 3. Apply-level parity:
+        //    - At level 2 on a mixed plain-v4 + gzip-v5 table, replicated apply matches v1.13.2
+        //      (skips `.gz` suffix stripping, so plain v4 wins and reads 4 rows identically).
+        //    - At level 2 on a gzip-only table (only `00005-<uuid>.gz.metadata.json`), replicated
+        //      apply selects the `.gz` file via lexical fallback and fails with UTF-8 Corruption
+        //      matching v1.13.2.
+        //    - At level 3, replicated apply selects and decodes `00005-<uuid>.gz.metadata.json`
+        //      cleanly in both layouts (5 rows including `row_v5`).
+        let gz_only_dir = root.join("gzip_only_tbl");
+        fs::create_dir_all(&gz_only_dir).unwrap();
+        build_catalog_table_with_plain_v4_and_gzip_v5(&gz_only_dir);
+        for entry in fs::read_dir(gz_only_dir.join("metadata")).unwrap() {
+            let path = entry.unwrap().path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.ends_with(".metadata.json")
+                && !name.ends_with(".gz.metadata.json")
+            {
+                fs::remove_file(&path).unwrap();
+            }
+        }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 201, || {
             let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_ICEBERG_GZIP_METADATA - 1,
             );
-            let err = db
+            let mixed_l2 = db
                 .query(&format!(
                     "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
                     tbl_dir.display()
                 ))
-                .expect_err("level-2 replicated apply must not silently read stale v4");
-            assert!(
-                matches!(err, DbError::Corruption(ref m) if m.contains("UTF-8")),
-                "level-2 replicated apply must fail with UTF-8 corruption on gzip metadata, got {err:?}"
+                .expect("level-2 replicated apply on mixed plain+gzip table must match v1.13.2");
+            assert_eq!(
+                mixed_l2.rows.len(),
+                4,
+                "level-2 replicated apply must match v1.13.2 plain-v4 selection when plain+gzip coexist"
             );
-            let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+            let (_, cat_l2_rows) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
                 &tbl_dir.to_string_lossy(),
                 &root,
                 None,
                 None,
             )
-            .expect_err("level-2 catalog read must not silently read stale v4");
-            assert!(matches!(cat_err, DbError::Corruption(_)));
+            .expect("level-2 catalog read on mixed plain+gzip table must match v1.13.2");
+            assert_eq!(cat_l2_rows.len(), 4);
+
+            let gz_only_err = db
+                .query(&format!(
+                    "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                    gz_only_dir.display()
+                ))
+                .expect_err("level-2 replicated apply on gzip-only table must fail with UTF-8 corruption");
+            assert!(
+                matches!(gz_only_err, DbError::Corruption(ref m) if m.contains("UTF-8")),
+                "level-2 replicated apply on gzip-only table must match v1.13.2 UTF-8 corruption, got {gz_only_err:?}"
+            );
+            let gz_only_cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+                &gz_only_dir.to_string_lossy(),
+                &root,
+                None,
+                None,
+            )
+            .expect_err("level-2 catalog read on gzip-only table must fail cleanly");
+            assert!(matches!(gz_only_cat_err, DbError::Corruption(_)));
         });
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 202, || {
             let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
@@ -5324,6 +5366,15 @@ mod tests {
                 .expect("level-3 replicated apply must decode gzip metadata cleanly");
             assert_eq!(l3_res.rows.len(), 5);
             assert_eq!(l3_res.rows[4][0], JsonValue::Int(5));
+
+            let l3_gz_only = db
+                .query(&format!(
+                    "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                    gz_only_dir.display()
+                ))
+                .expect("level-3 replicated apply on gzip-only table must decode gzip metadata cleanly");
+            assert_eq!(l3_gz_only.rows.len(), 5);
+            assert_eq!(l3_gz_only.rows[4][0], JsonValue::Int(5));
         });
 
         // 4. Export append must build on v5 (writing v6.metadata.json, NEVER v5.metadata.json).
