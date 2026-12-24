@@ -1092,24 +1092,63 @@ pub fn parse_tagged_internal(input: &str) -> Result<JsonValue> {
     }
 }
 
+/// Parse RFC-8259 JSON with a caller-specified maximum container nesting depth.
+///
+/// Only compiled under the `full` feature so edge/WASM builds keep the fixed 128-level parser
+/// with zero binary-size overhead.
+#[cfg(feature = "full")]
+pub(crate) fn parse_with_depth_limit(input: &str, max_depth: usize) -> Result<JsonValue> {
+    parse_with_mode_and_depth(input, false, None, false, max_depth)
+}
+
 fn parse_with_mode(
     input: &str,
     #[cfg(feature = "full")] preserve_large_u64: bool,
     #[cfg(feature = "full")] preserve_u64_columns: Option<&std::collections::HashSet<String>>,
     #[cfg(feature = "full")] decode_internal_floats: bool,
 ) -> Result<JsonValue> {
-    let mut parser = Parser {
+    #[cfg(feature = "full")]
+    {
+        parse_with_mode_and_depth(
+            input,
+            preserve_large_u64,
+            preserve_u64_columns,
+            decode_internal_floats,
+            128,
+        )
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        run_parser(Parser {
+            src: input,
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        })
+    }
+}
+
+#[cfg(feature = "full")]
+fn parse_with_mode_and_depth(
+    input: &str,
+    preserve_large_u64: bool,
+    preserve_u64_columns: Option<&std::collections::HashSet<String>>,
+    decode_internal_floats: bool,
+    max_depth: usize,
+) -> Result<JsonValue> {
+    run_parser(Parser {
         src: input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
-        #[cfg(feature = "full")]
+        max_depth,
         preserve_large_u64,
-        #[cfg(feature = "full")]
         preserve_u64_columns,
-        #[cfg(feature = "full")]
         decode_internal_floats,
-    };
+    })
+}
+
+fn run_parser(mut parser: Parser<'_>) -> Result<JsonValue> {
     parser.skip_ws();
     let val = parser.parse_value()?;
     parser.skip_ws();
@@ -1130,6 +1169,8 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    #[cfg(feature = "full")]
+    max_depth: usize,
     #[cfg(feature = "full")]
     preserve_large_u64: bool,
     #[cfg(feature = "full")]
@@ -1153,7 +1194,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonValue> {
-        if self.depth > 128 {
+        #[cfg(feature = "full")]
+        let max_depth = self.max_depth;
+        #[cfg(not(feature = "full"))]
+        let max_depth = 128;
+        if self.depth > max_depth {
             return Err(json_err("maximum nesting depth exceeded"));
         }
         self.skip_ws();
