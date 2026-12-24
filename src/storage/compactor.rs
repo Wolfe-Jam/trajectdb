@@ -10,7 +10,8 @@
 //!   into deleting its own newly committed live segment!
 //! - Compaction NEVER deletes replaced input segments immediately; instead it appends them to the
 //!   manifest's `retired_segments` tombstone queue with `retired_at_ns`. `gc_retired_segments(grace_period_ns)`
-//!   ONLY deletes objects after the grace period elapses AND after committing the tombstone removal via CAS!
+//!   waits for the grace period to elapse, deletes retired objects first, and commits tombstone removal via CAS
+//!   only for confirmed deletions so failed deletes remain queued for retry!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;

@@ -6735,23 +6735,57 @@ fn cmd_compactor(args: &[String]) -> Result<()> {
     }
 
     if parsed.bools.contains("--once") {
+        let gc_grace_ns = gc_grace_secs.saturating_mul(1_000_000_000);
+        let mut first_err: Option<DbError> = None;
         for (pfx, compactor) in &compactors {
-            let (merged, rows, orphans) = compactor.maintain_stateless_ingest(gc_grace_secs)?;
-            let rep = compactor.compact_once(max_segments, max_rows)?;
-            let deleted = compactor.gc_retired_segments(gc_grace_secs.saturating_mul(1_000_000_000))?;
-            let pruned = compactor
-                .catalog()
-                .prune_manifests(keep_manifests, gc_grace_secs.saturating_mul(1_000_000_000))?;
+            let mut record_err = |step: &str, e: DbError| {
+                eprintln!("Compactor '{worker_id}' prefix='{pfx}' {step} error: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            };
+            let (merged, rows, orphans) = match compactor.maintain_stateless_ingest(gc_grace_secs) {
+                Ok(v) => v,
+                Err(e) => {
+                    record_err("stateless_maintain", e);
+                    (0, 0, 0)
+                }
+            };
+            let rep = match compactor.compact_once(max_segments, max_rows) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    record_err("compact", e);
+                    None
+                }
+            };
+            let deleted_count = match compactor.gc_retired_segments(gc_grace_ns) {
+                Ok(d) => d.len(),
+                Err(e) => {
+                    record_err("gc_retired_segments", e);
+                    0
+                }
+            };
+            let pruned = match compactor.catalog().prune_manifests(keep_manifests, gc_grace_ns) {
+                Ok(p) => p,
+                Err(e) => {
+                    record_err("prune_manifests", e);
+                    0
+                }
+            };
+            let (new_epoch, input_segments, compacted_rows) = rep
+                .map(|r| (r.new_epoch, r.input_segments, r.compacted_rows))
+                .unwrap_or((None, 0, 0));
             println!(
-                "Compactor '{worker_id}' prefix='{pfx}' cycle complete: epoch={:?}, merged_segments={}, rows={}, gc_deleted={}, manifests_pruned={}",
-                rep.new_epoch,
-                rep.input_segments + merged,
-                rep.compacted_rows + rows,
-                deleted.len() + orphans,
-                pruned
+                "Compactor '{worker_id}' prefix='{pfx}' cycle complete: epoch={new_epoch:?}, merged_segments={}, rows={}, gc_deleted={}, manifests_pruned={pruned}",
+                input_segments + merged,
+                compacted_rows + rows,
+                deleted_count + orphans,
             );
         }
-        return Ok(());
+        return match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
     }
 
     // A prefix with no error-free cycle inside this window reports not ready, which catches a
@@ -6965,35 +6999,70 @@ fn cmd_gc(args: &[String]) -> Result<()> {
     // Releases that predate the format cannot read the prefix afterwards.
     let finalize_stateless = parsed.bools.contains("--finalize-stateless-manifest");
 
+    let gc_grace_ns = gc_grace_secs.saturating_mul(1_000_000_000);
     let mut total_deleted = 0usize;
     let mut total_pruned = 0usize;
+    let mut first_err: Option<DbError> = None;
     for (idx, prefix) in prefixes.iter().enumerate() {
+        let mut record_err = |step: &str, e: DbError| {
+            eprintln!("TrajectDB GC prefix='{prefix}' {step} error: {e}");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        };
         let scratch = env::temp_dir().join(format!("trajectdb_gc_scratch_{idx}"));
-        let compactor = StatelessCompactor::new_with_keyring(
+        let compactor = match StatelessCompactor::new_with_keyring(
             format!("gc-job-{idx}"),
             store.clone(),
             prefix.clone(),
             scratch,
             keyring.clone(),
-        )?;
-        if finalize_stateless
-            && let Some(version) = compactor.finalize_stateless_manifest(gc_grace_secs)?
-        {
-            println!(
-                "TrajectDB GC prefix='{prefix}': stateless manifest uses the retired-segment queue format from v{version}"
-            );
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                record_err("init", e);
+                continue;
+            }
+        };
+        if finalize_stateless {
+            match compactor.finalize_stateless_manifest(gc_grace_secs) {
+                Ok(Some(version)) => {
+                    println!(
+                        "TrajectDB GC prefix='{prefix}': stateless manifest uses the retired-segment queue format from v{version}"
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => record_err("finalize_stateless_manifest", e),
+            }
         }
-        let (merged, _, orphans) = compactor.maintain_stateless_ingest(gc_grace_secs)?;
-        let deleted = compactor.gc_retired_segments(gc_grace_secs.saturating_mul(1_000_000_000))?;
+        let (merged, _, orphans) = match compactor.maintain_stateless_ingest(gc_grace_secs) {
+            Ok(v) => v,
+            Err(e) => {
+                record_err("maintain_stateless_ingest", e);
+                (0, 0, 0)
+            }
+        };
+        let deleted_count = match compactor.gc_retired_segments(gc_grace_ns) {
+            Ok(deleted) => deleted.len(),
+            Err(e) => {
+                record_err("gc_retired_segments", e);
+                0
+            }
+        };
         let catalog = ManifestCatalog::new(store.clone(), prefix.clone())
             .with_key_ring(keyring.clone());
-        let pruned =
-            catalog.prune_manifests(keep_manifests, gc_grace_secs.saturating_mul(1_000_000_000))?;
-        total_deleted += deleted.len() + orphans;
+        let pruned = match catalog.prune_manifests(keep_manifests, gc_grace_ns) {
+            Ok(p) => p,
+            Err(e) => {
+                record_err("prune_manifests", e);
+                0
+            }
+        };
+        total_deleted += deleted_count + orphans;
         total_pruned += pruned;
         println!(
             "TrajectDB GC prefix='{prefix}': retired_segments_deleted={}, old_manifests_pruned={}, stateless_merged_segments={merged}, stateless_orphans_deleted={orphans}",
-            deleted.len() + orphans,
+            deleted_count + orphans,
             pruned
         );
     }
@@ -7001,7 +7070,10 @@ fn cmd_gc(args: &[String]) -> Result<()> {
         "TrajectDB GC complete ({} prefixes): retired_segments_deleted={total_deleted}, old_manifests_pruned={total_pruned}",
         prefixes.len()
     );
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Native HTTP/HTTPS request helper for `healthcheck` and `flush` (eliminates bash `/dev/tcp`!).

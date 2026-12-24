@@ -8833,10 +8833,7 @@ impl MerkleDagStore {
 
     fn write_chunk(&mut self, hash: Hash256, raw: &[u8]) -> Result<()> {
         if self.use_solid_blocks() && !detect_media_format(raw).is_already_compressed() {
-            let _ = self.stage_chunk_for_solid(hash, raw)?;
-            if self.solid_batch_depth == 0 {
-                let _ = self.flush_solid_staging()?;
-            }
+            let _ = self.stage_chunk_for_solid_with_flush(hash, raw, self.solid_batch_depth == 0)?;
             return Ok(());
         }
         let compressed = encode_blob_lossless(raw, self.compression_profile);
@@ -8844,9 +8841,32 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    fn rollback_staged_chunk(&self, hash: Hash256, prev_raw_len: usize, prev_entries_len: usize) {
+        if let Ok(mut idx) = self.index.write()
+            && idx.staged_entries.len() == prev_entries_len + 1
+            && idx
+                .staged_entries
+                .last()
+                .is_some_and(|&(h, off, _)| h == hash && off as usize == prev_raw_len)
+        {
+            idx.staged_entries.pop();
+            idx.staged_raw.truncate(prev_raw_len);
+            idx.staged_index.remove(&hash);
+        }
+    }
+
     fn stage_chunk_for_solid(&mut self, hash: Hash256, raw: &[u8]) -> Result<u64> {
+        self.stage_chunk_for_solid_with_flush(hash, raw, false)
+    }
+
+    fn stage_chunk_for_solid_with_flush(
+        &mut self,
+        hash: Hash256,
+        raw: &[u8],
+        force_flush: bool,
+    ) -> Result<u64> {
         let target_bytes = self.solid_block_target_bytes();
-        let should_flush = {
+        let (should_flush, prev_raw_len, prev_entries_len) = {
             let mut idx = self
                 .index
                 .write()
@@ -8865,24 +8885,38 @@ impl MerkleDagStore {
                     .write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 let off = idx2.staged_raw.len();
+                let entries_len = idx2.staged_entries.len();
                 idx2.staged_raw.extend_from_slice(raw);
                 idx2.staged_entries.push((hash, off as u32, raw.len() as u32));
                 idx2.staged_index.insert(hash, (off, raw.len()));
-                let hit_target = idx2.staged_raw.len() >= target_bytes;
+                let hit_target = force_flush || idx2.staged_raw.len() >= target_bytes;
                 drop(idx2);
                 if hit_target {
-                    return Ok(flushed.saturating_add(self.flush_solid_staging()?));
+                    match self.flush_solid_staging() {
+                        Ok(more) => return Ok(flushed.saturating_add(more)),
+                        Err(e) => {
+                            self.rollback_staged_chunk(hash, off, entries_len);
+                            return Err(e);
+                        }
+                    }
                 }
                 return Ok(flushed);
             }
             let off = idx.staged_raw.len();
+            let entries_len = idx.staged_entries.len();
             idx.staged_raw.extend_from_slice(raw);
             idx.staged_entries.push((hash, off as u32, raw.len() as u32));
             idx.staged_index.insert(hash, (off, raw.len()));
-            idx.staged_raw.len() >= target_bytes
+            (force_flush || idx.staged_raw.len() >= target_bytes, off, entries_len)
         };
         if should_flush {
-            self.flush_solid_staging()
+            match self.flush_solid_staging() {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    self.rollback_staged_chunk(hash, prev_raw_len, prev_entries_len);
+                    Err(e)
+                }
+            }
         } else {
             Ok(0)
         }
@@ -9010,6 +9044,13 @@ impl MerkleDagStore {
             self.active_pack.sync_data()?;
             self.pack_dirty = false;
             let prev_pack_id = self.active_pack_id;
+            if !self
+                .corrupted_frames
+                .iter()
+                .any(|cf| cf.pack_id == prev_pack_id)
+            {
+                write_pack_idx_from_packfile(&self.dir, prev_pack_id)?;
+            }
             let next_pack_id = prev_pack_id
                 .checked_add(1)
                 .ok_or_else(|| DbError::Storage("merkle pack id overflow".into()))?;
@@ -9027,18 +9068,6 @@ impl MerkleDagStore {
                     let _ = fs::remove_file(&p);
                 }
                 return Err(e.into());
-            }
-            if !self
-                .corrupted_frames
-                .iter()
-                .any(|cf| cf.pack_id == prev_pack_id)
-                && let Err(e) = write_pack_idx_from_packfile(&self.dir, prev_pack_id)
-            {
-                drop(new_pack);
-                if !existed {
-                    let _ = fs::remove_file(&p);
-                }
-                return Err(e);
             }
             self.active_pack_id = next_pack_id;
             self.active_pack = new_pack;
