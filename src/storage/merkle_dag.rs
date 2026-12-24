@@ -3699,6 +3699,9 @@ impl MerkleReadHandle {
                 .index
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.corrupted_chunks.contains_key(hash) {
+                return Ok(false);
+            }
             if idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash) {
                 return Ok(true);
             }
@@ -7155,6 +7158,9 @@ impl MerkleDagStore {
                 .index
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if idx.corrupted_chunks.contains_key(hash) {
+                return Ok(false);
+            }
             idx.staged_index.contains_key(hash) || idx.chunks.contains_key(hash)
         };
         if in_ram {
@@ -8851,7 +8857,9 @@ impl MerkleDagStore {
                 .index
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if idx.staged_index.contains_key(&hash) || idx.chunks.contains_key(&hash) {
+            if idx.staged_index.contains_key(&hash)
+                || (idx.chunks.contains_key(&hash) && !idx.corrupted_chunks.contains_key(&hash))
+            {
                 return Ok(0);
             }
             // If adding this chunk would overflow MAX_SOLID_BLOCK_RAW_BYTES, flush first.
@@ -9067,13 +9075,18 @@ impl MerkleDagStore {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             for &(h, inner_off, raw_len) in &pre.toc_entries {
-                idx_w.corrupted_chunks.remove(&h);
-                idx_w.chunks.entry(h).or_insert(ChunkLocation {
+                let cleared = idx_w.corrupted_chunks.remove(&h).is_some();
+                let loc = ChunkLocation {
                     pack_id: solid_pack_id,
                     offset: block_offset,
                     compressed_len: inner_off,
                     raw_len,
-                });
+                };
+                if cleared {
+                    idx_w.chunks.insert(h, loc);
+                } else {
+                    idx_w.chunks.entry(h).or_insert(loc);
+                }
             }
             if let Some(arc_raw) = decompressed_cache {
                 idx_w.solid_cache_insert((real_pack_id, block_offset), arc_raw);
@@ -11067,6 +11080,40 @@ fn scan_packfile_from_offset(
         Ok(())
     };
 
+    let mut verified_existing_frames: HashMap<(u32, u64), bool> = HashMap::new();
+    let mut quarantine_chunk_if_unbacked = |h256: Hash256,
+                                            cur_abs_pos: u64,
+                                            err_msg: String,
+                                            chunks: &HashMap<Hash256, ChunkLocation>,
+                                            corrupted_chunks: &mut HashMap<Hash256, String>,
+                                            affected: &mut Vec<Hash256>|
+     -> Result<()> {
+        let existing_loc = if let Some(&loc) = chunks.get(&h256) {
+            Some(loc)
+        } else {
+            chunk_disk_idx
+                .get(&h256.0)?
+                .map(|raw| ChunkLocation::decode_fixed(&raw))
+        };
+        let has_intact_elsewhere = !corrupted_chunks.contains_key(&h256)
+            && existing_loc.is_some_and(|loc| {
+                let existing_pack_id = loc.pack_id & !SOLID_PACK_BIT;
+                if existing_pack_id == pack_id && loc.offset == cur_abs_pos {
+                    return false;
+                }
+                *verified_existing_frames
+                    .entry((existing_pack_id, loc.offset))
+                    .or_insert_with(|| {
+                        verify_pack_frame_crc_at(&pack_path(dir, existing_pack_id), loc.offset)
+                    })
+            });
+        if !has_intact_elsewhere {
+            corrupted_chunks.insert(h256, err_msg);
+        }
+        affected.push(h256);
+        Ok(())
+    };
+
     while pos < data.len() {
         let abs_pos = start_offset.saturating_add(pos as u64);
         if data[pos] == 0 && data[pos..].iter().all(|&b| b == 0) {
@@ -11136,11 +11183,14 @@ fn scan_packfile_from_offset(
                                     let mut ch = [0u8; 32];
                                     ch.copy_from_slice(&recovered_payload[base..base + 32]);
                                     let h256 = Hash256(ch);
-                                    corrupted_chunks.insert(
+                                    quarantine_chunk_if_unbacked(
                                         h256,
+                                        abs_pos,
                                         format!("{detail} (corrupted chunk {})", h256.to_hex()),
-                                    );
-                                    affected.push(h256);
+                                        chunks,
+                                        corrupted_chunks,
+                                        &mut affected,
+                                    )?;
                                 }
                             }
                         }
@@ -11151,17 +11201,26 @@ fn scan_packfile_from_offset(
                             parse_seekable_dict_block_toc(&data[pos + 44..next_pos])
                     {
                         for (ch, _, _) in toc_entries {
-                            corrupted_chunks.insert(
+                            quarantine_chunk_if_unbacked(
                                 ch,
+                                abs_pos,
                                 format!("{detail} (corrupted chunk {})", ch.to_hex()),
-                            );
-                            affected.push(ch);
+                                chunks,
+                                corrupted_chunks,
+                                &mut affected,
+                            )?;
                         }
                     }
                 } else {
                     let h256 = Hash256(h);
-                    corrupted_chunks.insert(h256, detail.clone());
-                    affected.push(h256);
+                    quarantine_chunk_if_unbacked(
+                        h256,
+                        abs_pos,
+                        detail.clone(),
+                        chunks,
+                        corrupted_chunks,
+                        &mut affected,
+                    )?;
                 }
                 corrupted_frames.push(CorruptedPackFrame {
                     pack_id,
@@ -11232,11 +11291,14 @@ fn scan_packfile_from_offset(
                     }
                 }
                 for ch in bad {
-                    corrupted_chunks.insert(
+                    quarantine_chunk_if_unbacked(
                         ch,
+                        abs_pos,
                         format!("{detail} (corrupted chunk {})", ch.to_hex()),
-                    );
-                    affected.push(ch);
+                        chunks,
+                        corrupted_chunks,
+                        &mut affected,
+                    )?;
                 }
             } else if h == SOLID_BLOCK_SENTINEL {
                 if payload.len() >= 4 {
@@ -11248,21 +11310,27 @@ fn scan_packfile_from_offset(
                             let mut ch = [0u8; 32];
                             ch.copy_from_slice(&payload[base..base + 32]);
                             let h256 = Hash256(ch);
-                            corrupted_chunks.insert(
+                            quarantine_chunk_if_unbacked(
                                 h256,
+                                abs_pos,
                                 format!("{detail} (corrupted chunk {})", h256.to_hex()),
-                            );
-                            affected.push(h256);
+                                chunks,
+                                corrupted_chunks,
+                                &mut affected,
+                            )?;
                         }
                     }
                 }
             } else {
                 let h256 = Hash256(h);
-                corrupted_chunks.insert(
+                quarantine_chunk_if_unbacked(
                     h256,
+                    abs_pos,
                     format!("{detail} (corrupted chunk {})", h256.to_hex()),
-                );
-                affected.push(h256);
+                    chunks,
+                    corrupted_chunks,
+                    &mut affected,
+                )?;
             }
             corrupted_frames.push(CorruptedPackFrame {
                 pack_id,
@@ -13202,7 +13270,162 @@ mod tests {
         assert_eq!(reader.read_blob(new_hash).unwrap(), new_data);
         assert_eq!(reader.read_blob(hash5).unwrap(), data5);
         assert_eq!(reader.read_blob(hash7).unwrap(), data7);
-
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_corrupt_later_duplicate_copy_keeps_intact_earlier_chunk_readable() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_merkle_healthy_then_corrupt_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let hash_chunk = |raw: &[u8]| -> Hash256 {
+            let mut h = Blake3Hasher::new();
+            h.update(&[0x00]);
+            h.update(raw);
+            Hash256(h.finalize())
+        };
+
+        let shared_s = b"shared_system_prompt_payload_for_duplicate_copy_test_0001".repeat(64);
+        let uniq_a = b"unique_output_alpha_payload_for_block_one_0001".repeat(64);
+        let uniq_b = b"unique_output_beta_payload_for_block_two_0002".repeat(64);
+        let uniq_c = b"unique_output_gamma_payload_for_block_three_0003".repeat(64);
+
+        let h_s = hash_chunk(&shared_s);
+        let h_a = hash_chunk(&uniq_a);
+        let h_b = hash_chunk(&uniq_b);
+        let h_c = hash_chunk(&uniq_c);
+
+        let b1 = build_precompressed_solid_block_v1(
+            &[(h_s, shared_s.clone()), (h_a, uniq_a.clone())],
+            3,
+            None,
+        )
+        .unwrap();
+        let b2 = build_precompressed_solid_block_v1(
+            &[(h_s, shared_s.clone()), (h_b, uniq_b.clone())],
+            3,
+            None,
+        )
+        .unwrap();
+        let b3 = build_precompressed_solid_block_v1(&[(h_c, uniq_c.clone())], 3, None).unwrap();
+
+        let b1_len = b1.record_bytes.len();
+        let b2_len = b2.record_bytes.len();
+
+        {
+            let mut store = MerkleDagStore::open(&dir).unwrap();
+            store
+                .commit_precompressed_solid_blocks(vec![b1, b2, b3], 0, 0, 0)
+                .unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.read_blob(h_s).unwrap(), shared_s);
+            assert_eq!(store.read_blob(h_a).unwrap(), uniq_a);
+            assert_eq!(store.read_blob(h_b).unwrap(), uniq_b);
+            assert_eq!(store.read_blob(h_c).unwrap(), uniq_c);
+        }
+
+        let p1 = pack_path(&dir, 1);
+        let mut pack_bytes = fs::read(&p1).unwrap();
+        let flip_idx = b1_len + 44 + 4 + 2 * 40 + 4;
+        assert!(flip_idx < b1_len + b2_len);
+        pack_bytes[flip_idx] ^= 0xFF;
+        fs::write(&p1, &pack_bytes).unwrap();
+
+        {
+            let mut reopened = MerkleDagStore::open(&dir).unwrap();
+            assert!(
+                !reopened.corrupted_frames().is_empty(),
+                "damaged B2 frame must still be recorded in corrupted_frames"
+            );
+            assert_eq!(
+                reopened
+                    .read_blob(h_s)
+                    .expect("intact earlier copy of S must remain readable"),
+                shared_s
+            );
+            assert_eq!(reopened.read_blob(h_a).unwrap(), uniq_a);
+            assert_eq!(reopened.read_blob(h_c).unwrap(), uniq_c);
+            assert!(
+                matches!(reopened.read_blob(h_b), Err(DbError::Corruption(_))),
+                "chunk unique to damaged B2 must stay quarantined"
+            );
+
+            // Re-ingesting quarantined chunk b must repair it instead of deduplicating away.
+            assert!(!reopened.read_handle().contains_chunk_fast(&h_b).unwrap());
+            let h_b2 = reopened.intern_blob(&uniq_b).unwrap();
+            assert_eq!(h_b2, h_b);
+            reopened.sync().unwrap();
+            assert_eq!(reopened.read_blob(h_b).unwrap(), uniq_b);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_solid_block_reingest_repairs_quarantined_chunk_with_stale_index_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_solid_reingest_repair_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let payload = b"solid-block repairable payload for bit-rot recovery test 0123456789".repeat(8);
+        // 1. Store the chunk in a solid-block-enabled store (Balanced profile) and seal it.
+        let hash = {
+            let mut store = MerkleDagStore::open(&dir).unwrap();
+            assert!(store.use_solid_blocks(), "test requires solid-block mode");
+            let stored = store.intern_blob(&payload).unwrap();
+            store.sync().unwrap();
+            stored
+        };
+
+        // 2. Flip a byte inside the solid-block payload on disk so the frame CRC fails on reopen.
+        let p1 = pack_path(&dir, 1);
+        let mut raw = fs::read(&p1).unwrap();
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0xFF;
+        fs::write(&p1, &raw).unwrap();
+
+        // 3. Reopen: the chunk is quarantined. Also verify repair succeeds even when `idx.chunks`
+        //    retains a stale ChunkLocation alongside `idx.corrupted_chunks` (as occurs when an
+        //    earlier indexed frame was bit-rotted or loaded from an index sidecar).
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        assert!(matches!(
+            store.read_handle().read_blob(hash),
+            Err(DbError::Corruption(_))
+        ));
+        {
+            let mut idx = store.index.write().unwrap();
+            assert!(
+                idx.corrupted_chunks.contains_key(&hash),
+                "bit-rotted solid chunk must be quarantined on open"
+            );
+            idx.chunks.insert(
+                hash,
+                ChunkLocation {
+                    pack_id: SOLID_PACK_BIT,
+                    offset: 0,
+                    compressed_len: 0,
+                    raw_len: payload.len() as u32,
+                },
+            );
+        }
+
+        // 4. Re-ingest the exact payload through solid-block staging (`stage_chunk_for_solid`).
+        let repaired = store.intern_blob(&payload).unwrap();
+        assert_eq!(repaired, hash);
+        store.sync().unwrap();
+
+        // Immediate read must succeed with intact bytes.
+        assert_eq!(store.read_handle().read_blob(hash).unwrap(), payload);
+        drop(store);
+
+        // 5. Reopen from disk and confirm the repaired solid copy remains readable durably.
+        let reopened = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(reopened.read_handle().read_blob(hash).unwrap(), payload);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
