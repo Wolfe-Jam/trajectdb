@@ -19744,6 +19744,19 @@ impl TrajectDb {
     pub fn put_memory(&self, mem: MemoryRecord) -> Result<()> {
         self.ensure_writable()?;
         self.enforce_geo_residency_for_memory_with_cache(&mem, true)?;
+        if !Self::is_in_replicated_apply() {
+            crate::storage::eval_lsm::check_new_memory_fits(&mem, None)?;
+        }
+        self.put_memory_inner(mem)
+    }
+
+    pub(crate) fn put_memory_unchecked(&self, mem: MemoryRecord) -> Result<()> {
+        self.ensure_writable()?;
+        self.enforce_geo_residency_for_memory_with_cache(&mem, true)?;
+        self.put_memory_inner(mem)
+    }
+
+    fn put_memory_inner(&self, mem: MemoryRecord) -> Result<()> {
         let mut db = self
             .inner
             .write()
@@ -19759,15 +19772,29 @@ impl TrajectDb {
     pub fn supersede_memory(&self, old_memory_id: &str, new_mem: MemoryRecord) -> Result<()> {
         self.ensure_writable()?;
         self.enforce_geo_residency_for_memory(&new_mem)?;
+        let check_size = !Self::is_in_replicated_apply();
+        if check_size {
+            crate::storage::eval_lsm::check_new_memory_fits(&new_mem, None)?;
+        }
         let mut db = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let old_to_write = if let Some(mut old) = db.eval_lsm.get_memory(old_memory_id)? {
+            let new_recorded_ns = now_unix_nanos().max(old.recorded_ns + 1);
+            crate::storage::eval_lsm::check_superseded_memory_fits(
+                &mut old,
+                new_mem.valid_from_ns,
+                &new_mem.memory_id,
+                new_recorded_ns,
+                check_size,
+            )?;
+            Some(old)
+        } else {
+            None
+        };
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        if let Some(mut old) = db.eval_lsm.get_memory(old_memory_id)? {
-            old.valid_until_ns = Some(new_mem.valid_from_ns);
-            old.superseded_by = Some(new_mem.memory_id.clone());
-            old.recorded_ns = now_unix_nanos().max(old.recorded_ns + 1);
+        if let Some(old) = old_to_write {
             db.wal.append(WalRecordType::Memory, &old.encode_bin())?;
             db.eval_lsm.put_memory(&old)?;
         }
@@ -41807,6 +41834,17 @@ fn upload_eval_ssts_offlock(
     let mut uploaded = Vec::with_capacity(local_ssts.len());
     for (id, level, fname, path) in local_ssts {
         if !path.exists() {
+            continue;
+        }
+        if let Some(meta_len) =
+            crate::storage::eval_lsm::sst_file_meta_len_over_remote_cap(path)
+        {
+            eprintln!(
+                "[trajectdb][eval-lsm] skipping off-lock object-store upload of {:?}: SST index size {} exceeds remote cap {} (keeping local)",
+                path,
+                meta_len,
+                crate::storage::eval_lsm::MAX_SST_META_BYTES
+            );
             continue;
         }
         let raw = fs::read(path)?;
