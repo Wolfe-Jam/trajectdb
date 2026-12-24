@@ -980,6 +980,15 @@ fn cmp_vector_hit(a: &VectorHit, b: &VectorHit) -> Ordering {
 }
 
 #[inline]
+fn clamp_metric_distance(dist: f32, metric: DistanceMetric) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => dist.clamp(0.0, 2.0),
+        DistanceMetric::L2 => dist.max(0.0),
+        DistanceMetric::Dot => dist,
+    }
+}
+
+#[inline]
 fn distance_to_similarity(dist: f32, metric: DistanceMetric) -> f32 {
     match metric {
         DistanceMetric::Cosine => 1.0 - dist,
@@ -6027,14 +6036,15 @@ impl IvfVectorIndex {
             scratch.stage1.truncate(k);
             scratch.scored.clear();
             for cand in &scratch.stage1 {
+                let dist = clamp_metric_distance(cand.est_dist, self.metric);
                 scratch.scored.push(VectorHit {
                     node_id: cand.local_idx,
                     trace_id: cand.trace_id,
                     span_id: cand.span_id,
                     raw_trace_id: None,
                     raw_span_id: None,
-                    distance: cand.est_dist,
-                    similarity: distance_to_similarity(cand.est_dist, self.metric),
+                    distance: dist,
+                    similarity: distance_to_similarity(dist, self.metric),
                 });
             }
             stats.rerank_candidates = 0;
@@ -6069,6 +6079,7 @@ impl IvfVectorIndex {
             if self.directory[cand.cluster_id as usize].exact_len == 0 {
                 scratch.stage15_done[idx] = true;
                 all_evaluated_exact = false;
+                let dist = clamp_metric_distance(cand.est_dist, self.metric);
                 kth_dist = push_top_k_hit(
                     &mut scratch.scored,
                     VectorHit {
@@ -6077,8 +6088,8 @@ impl IvfVectorIndex {
                         span_id: cand.span_id,
                         raw_trace_id: None,
                         raw_span_id: None,
-                        distance: cand.est_dist,
-                        similarity: distance_to_similarity(cand.est_dist, self.metric),
+                        distance: dist,
+                        similarity: distance_to_similarity(dist, self.metric),
                     },
                     k,
                 );
@@ -13137,5 +13148,143 @@ mod tests {
             "a remote index never reports needs_rebuild"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multibit_cosine_distances_stay_within_valid_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_multibit_cosine_bounds_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let dim = 64usize;
+        let mut rng = Rng64::from_seed(0xC051_0E00_0000_0001);
+        let mut items = Vec::with_capacity(2_000);
+        for _ in 0..2_000usize {
+            let mut v = vec![0.0f32; dim];
+            for x in &mut v {
+                *x = (rng.next_f64() as f32) * 2.0 - 1.0;
+            }
+            l2_normalize(&mut v);
+            items.push(IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                tenant_id: "t1".into(),
+                vector: v,
+            });
+        }
+
+        for bits in [2u8, 4u8] {
+            let cfg = IvfBuildConfig {
+                dim,
+                metric: DistanceMetric::Cosine,
+                nlist: 16,
+                kmeans_iters: 8,
+                store_exact_f32: false,
+                seed: 77,
+                ..IvfBuildConfig::default()
+            }
+            .with_rabitq_bits(bits);
+            let path = dir.join(format!("cosine_b{bits}_no_exact.tivf"));
+            let idx = IvfVectorIndex::build_and_save(&items, &cfg, &path).unwrap();
+            assert!(!idx.summary().has_exact_tv01);
+
+            for (i, item) in items.iter().take(200).enumerate() {
+                let (hits, stats) = idx.search_with_stats(&item.vector, 5, 4, None).unwrap();
+                assert!(!stats.used_exact_rerank);
+                assert!(!hits.is_empty(), "bits={bits} item={i} returned no hits");
+                for h in &hits {
+                    assert!(
+                        (0.0..=2.0).contains(&h.distance),
+                        "bits={bits} item={i} returned out-of-range cosine distance {}",
+                        h.distance
+                    );
+                    assert!(
+                        (-1.0..=1.0).contains(&h.similarity),
+                        "bits={bits} item={i} returned out-of-range cosine similarity {}",
+                        h.similarity
+                    );
+                }
+            }
+        }
+
+        // Mixed-skew TIV2 sibling path: has_exact_tv01 == true, but oversized cluster has exact_len == 0.
+        let mut skew_items = Vec::with_capacity(240);
+        for i in 0..240usize {
+            let mut v = vec![0.0f32; dim];
+            let axis = if i < 200 {
+                0
+            } else if i < 220 {
+                16
+            } else {
+                32
+            };
+            v[axis] = 5.0;
+            for x in &mut v {
+                *x += (rng.next_f64() as f32 - 0.5) * 0.5;
+            }
+            l2_normalize(&mut v);
+            skew_items.push(IvfVectorItem {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                tenant_id: "t1".into(),
+                vector: v,
+            });
+        }
+        let skew_cfg = IvfBuildConfig {
+            dim,
+            metric: DistanceMetric::Cosine,
+            nlist: 3,
+            kmeans_iters: 10,
+            store_exact_f32: true,
+            seed: 55,
+            ..IvfBuildConfig::default()
+        }
+        .with_rabitq_bits(4);
+        let skew_path = dir.join("cosine_b4_mixed_skew.tivf");
+        let skew_idx =
+            IvfVectorIndex::build_and_save_with_limits(&skew_items, &skew_cfg, &skew_path, 1, 4_000)
+                .unwrap();
+        assert!(skew_idx.summary().has_exact_tv01);
+        assert!(skew_idx.directory.iter().any(|d| d.count > 0 && d.exact_len == 0));
+        for (i, item) in skew_items.iter().take(100).enumerate() {
+            let (hits, _) = skew_idx.search_with_stats(&item.vector, 5, 3, None).unwrap();
+            assert!(!hits.is_empty());
+            for h in &hits {
+                assert!(
+                    (0.0..=2.0).contains(&h.distance),
+                    "mixed-skew item={i} returned out-of-range cosine distance {}",
+                    h.distance
+                );
+                assert!(
+                    (-1.0..=1.0).contains(&h.similarity),
+                    "mixed-skew item={i} returned out-of-range cosine similarity {}",
+                    h.similarity
+                );
+            }
+        }
+
+        // Positive control: exact TV01 enabled returns distance ~0.0 and valid bounds.
+        let exact_cfg = IvfBuildConfig {
+            dim,
+            metric: DistanceMetric::Cosine,
+            nlist: 16,
+            kmeans_iters: 8,
+            store_exact_f32: true,
+            seed: 77,
+            ..IvfBuildConfig::default()
+        }
+        .with_rabitq_bits(4);
+        let exact_path = dir.join("cosine_b4_exact.tivf");
+        let exact_idx = IvfVectorIndex::build_and_save(&items, &exact_cfg, &exact_path).unwrap();
+        let (exact_hits, exact_stats) = exact_idx
+            .search_with_stats(&items[0].vector, 1, 4, None)
+            .unwrap();
+        assert!(exact_stats.used_exact_rerank);
+        assert_eq!(exact_hits[0].trace_id, items[0].trace_id);
+        assert!((0.0..=1e-5).contains(&exact_hits[0].distance));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
