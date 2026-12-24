@@ -5194,12 +5194,42 @@ impl ShuffleShardServer {
         let auth_arc = Arc::new(auth_token);
 
         let handle = thread::spawn(move || {
+            const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(20);
+            let mut last_err_log: Option<Instant> = None;
+            let mut suppressed_err_logs: u64 = 0;
             for stream_res in listener.incoming() {
                 if shutdown_bg.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut stream) = stream_res else {
-                    continue;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let now = Instant::now();
+                        if last_err_log
+                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_ERR_LOG_INTERVAL)
+                        {
+                            if suppressed_err_logs > 0 {
+                                eprintln!(
+                                    "[trajectdb-shuffle] listener accept error (backing off 20ms; {suppressed_err_logs} suppressed): {e}"
+                                );
+                                suppressed_err_logs = 0;
+                            } else {
+                                eprintln!(
+                                    "[trajectdb-shuffle] listener accept error (backing off 20ms): {e}"
+                                );
+                            }
+                            last_err_log = Some(now);
+                        } else {
+                            suppressed_err_logs = suppressed_err_logs.saturating_add(1);
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                        continue;
+                    }
                 };
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= max_conns {

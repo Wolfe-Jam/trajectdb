@@ -278,6 +278,12 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
+    /// Optional total memory budget in bytes for the in-memory compaction edge index.
+    /// Defaults to a fraction of node/cgroup RAM (clamped to `[256 MiB, 2 GiB]`).
+    pub compaction_index_max_bytes: Option<usize>,
+    /// Optional per-tenant share in bytes of the compaction edge index memory budget
+    /// (defaults to 25% of `compaction_index_max_bytes`).
+    pub compaction_index_per_tenant_max_bytes: Option<usize>,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
     pub query_spill_threshold_bytes: Option<usize>,
@@ -430,6 +436,8 @@ impl DbConfig {
             cli_bare_admin_keys: Vec::new(),
             max_query_ms: Some(30_000),
             max_query_memory_bytes: 256 * 1024 * 1024,
+            compaction_index_max_bytes: None,
+            compaction_index_per_tenant_max_bytes: None,
             query_spill_threshold_bytes: None,
             encryption_key: None,
             key_ring: None,
@@ -2702,6 +2710,7 @@ thread_local! {
     static REPLICATED_PURGE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
     static IN_SNAPSHOT_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SNAPSHOT_INSTALL_APPLY_LEVEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `true` while the current thread executes a statement applied from a replicated log. The
@@ -2714,6 +2723,11 @@ pub(crate) fn in_replicated_apply() -> bool {
 /// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
 pub(crate) fn in_snapshot_install() -> bool {
     IN_SNAPSHOT_INSTALL.get()
+}
+
+#[allow(dead_code)]
+pub(crate) fn snapshot_install_apply_level() -> Option<u32> {
+    SNAPSHOT_INSTALL_APPLY_LEVEL.get()
 }
 
 /// Leader timestamp (Unix nanoseconds) recorded in the replicated entry applied on this thread:
@@ -2898,17 +2912,20 @@ impl Drop for ReplicatedApplyGuard {
 /// Restore the enclosing snapshot-install context on early return or unwind.
 pub(crate) struct SnapshotInstallGuard {
     prev: bool,
+    prev_level: Option<u32>,
 }
 
 impl SnapshotInstallGuard {
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn enter_with_apply_level(level: Option<u32>) -> Self {
         let prev = IN_SNAPSHOT_INSTALL.replace(true);
-        Self { prev }
+        let prev_level = SNAPSHOT_INSTALL_APPLY_LEVEL.replace(level);
+        Self { prev, prev_level }
     }
 }
 
 impl Drop for SnapshotInstallGuard {
     fn drop(&mut self) {
+        SNAPSHOT_INSTALL_APPLY_LEVEL.set(self.prev_level);
         IN_SNAPSHOT_INSTALL.set(self.prev);
     }
 }
@@ -5718,6 +5735,12 @@ impl TrajectDb {
         } else {
             merkle
         };
+        if let Some(max_b) = config.compaction_index_max_bytes {
+            merkle.set_compaction_index_budget(max_b, config.compaction_index_per_tenant_max_bytes);
+        } else if let Some(per_t) = config.compaction_index_per_tenant_max_bytes {
+            let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+            merkle.set_compaction_index_budget(def_total, Some(per_t));
+        }
         let mut columnar = ColumnarStore::open_with_lazy_catalog_mode(
             &segs_dir,
             key_ring.clone(),
@@ -8242,9 +8265,10 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time WAL replay must honour the database's recorded Multi-Raft apply level ONLY for
-        // equal-version live replacement and global MV retraction, without entering a broad
-        // `ApplyLevelScope` that would flip unrelated level-2 gates away from dev's replay rules.
+        // Open-time rollup WAL replay honours the database's recorded Multi-Raft apply level for
+        // equal-version live replacement and global MV retraction via `LegacyEqverViewReplayGuard`,
+        // while the `has_mvs_at_open` MV replay block below enters `ApplyLevelScope::enter` at the
+        // shard's saved `replay_apply_level`.
         let _legacy_eqver_view_replay_guard =
             crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
         let replay_ingest_flags = IngestPrepFlags {
@@ -8254,6 +8278,8 @@ impl TrajectDb {
             async_secondary_indexing: config.async_secondary_indexing,
         };
         if has_mvs_at_open && !read_only {
+            let _mv_replay_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
             // Replay collects inserts before it sees later erasures. Never feed
             // those rows back into the MV when the final snapshot is authoritative.
@@ -9420,6 +9446,8 @@ impl TrajectDb {
             // recovery. This reader's snapshot may predate the manifest commit.
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
+            let _mv_rebuild_level_scope =
+                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -9509,6 +9537,14 @@ impl TrajectDb {
             if max_seq <= min_seq && !has_unbridged_updates {
                 continue;
             }
+            let table_replay_level = load_custom_table_replay_apply_level(
+                &opened.storage_root,
+                &opened.custom_tables,
+                &table_name,
+                replay_apply_level,
+            );
+            let _mv_reconcile_level_scope =
+                table_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let table_schema = opened.custom_tables.describe_table(&table_name).ok();
             let needed_cols = opened
                 .mv_catalog
@@ -9785,7 +9821,14 @@ impl TrajectDb {
                         continue;
                     };
                     if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&parsed)
-                        .and_then(|()| crate::query::executor::pre_check_rollup_view_create(&parsed))
+                        .and_then(|()| {
+                            crate::query::executor::pre_check_rollup_view_create_with_db(
+                                self,
+                                &parsed,
+                                role,
+                                crate::query::lexer::SqlDialect::Standard,
+                            )
+                        })
                     {
                         let msg = format!(
                             "migration '{}' statement {}/{} failed: {e}",
@@ -14051,6 +14094,11 @@ impl TrajectDb {
         self.raft_apply_level.store(new_min, Ordering::Release);
         self.rollup_engine.set_shard_apply_level(Some(new_min));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rollup_shard_apply_level(&self) -> Option<u32> {
+        self.rollup_engine.shard_apply_level()
     }
 
     /// An untagged mount is eligible only in non-replicated mode. A rejected successor
@@ -21725,6 +21773,10 @@ impl TrajectDb {
         // stale append handles pointing at replaced pack files cannot accept later writes and the
         // next restart rescans all packs cleanly (`TRA-19`).
         if any_chunk_written {
+            // Chunk files on disk changed: reset any persisted remote published watermark so
+            // restored and previously unpublished local bytes are streamed cleanly to object
+            // storage without ever being skipped.
+            MerkleDagStore::reset_persisted_remote_watermark(&chunks_dir);
             let merkle_idx_dir = chunks_dir.join("merkle_idx");
             let merkle_idx_bak = chunks_dir.join(format!("merkle_idx.restore_bak.{}", std::process::id()));
             let had_old_idx = if merkle_idx_dir.exists() {
@@ -21759,6 +21811,15 @@ impl TrajectDb {
             };
             if let Some(cache_b) = db.config.solid_block_cache_bytes {
                 reopened_merkle = reopened_merkle.with_solid_block_cache_bytes(cache_b);
+            }
+            if let Some(max_b) = db.config.compaction_index_max_bytes {
+                reopened_merkle.set_compaction_index_budget(
+                    max_b,
+                    db.config.compaction_index_per_tenant_max_bytes,
+                );
+            } else if let Some(per_t) = db.config.compaction_index_per_tenant_max_bytes {
+                let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
+                reopened_merkle.set_compaction_index_budget(def_total, Some(per_t));
             }
             if db.config.object_store_primary
                 && let Some(cs) = db.cold_store.clone()
@@ -29680,14 +29741,14 @@ impl TrajectDb {
                     if let Ok(vs) = VoiceSession::decode_bin(&entry.payload) {
                         db.wal
                             .append(WalRecordType::VoiceSession, &entry.payload)?;
-                        db.eval_lsm.put_voice_session(&vs)?;
+                        db.eval_lsm.put_voice_session_raw(&vs, entry.payload)?;
                         applied += 1;
                     }
                 }
                 WalRecordType::VoiceTurn => {
                     if let Ok(vt) = VoiceTurn::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::VoiceTurn, &entry.payload)?;
-                        db.eval_lsm.put_voice_turn(&vt)?;
+                        db.eval_lsm.put_voice_turn_raw(&vt, entry.payload)?;
                         if !db.config.disable_inmem_secondary_indexes
                             && let Ok(mut idx) = db.indexes.write()
                         {
@@ -35578,6 +35639,7 @@ impl TrajectDb {
             key_ring: Option<KeyRing>,
             target_lsn: u64,
             lsm_flushed: bool,
+            merkle_end_bound: Option<crate::storage::merkle_dag::RemotePublishEndBound>,
             merkle_batch: Option<crate::storage::merkle_dag::PendingRemoteMerkleBatch>,
             columnar_plan: crate::storage::columnar_seg::OffLockColumnarPublishPlan,
             local_sst_uploads: Vec<(u64, u8, String, PathBuf)>,
@@ -35613,7 +35675,17 @@ impl TrajectDb {
                 let prefix = db.config.object_store_prefix.clone();
                 let writer_id = db.config.node_id.clone();
                 let key_ring = db.config.resolved_key_ring();
-                let merkle_batch = match db.merkle.take_pending_remote_batch() {
+                let merkle_end_bound = match db.merkle.snapshot_remote_publish_end_bound() {
+                    Ok(bound) => Some(bound),
+                    Err(e) => {
+                        db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                let merkle_batch = match db
+                    .merkle
+                    .take_pending_remote_batch_bounded(merkle_end_bound)
+                {
                     Ok(b) => b,
                     Err(e) => {
                         db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -35649,6 +35721,7 @@ impl TrajectDb {
                     key_ring,
                     target_lsn,
                     lsm_flushed,
+                    merkle_end_bound,
                     merkle_batch,
                     columnar_plan,
                     local_sst_uploads,
@@ -35701,10 +35774,34 @@ impl TrajectDb {
 
         // Phase 2 (**ZERO `self.inner` LOCK HELD!**):
         // 2a. Upload batched 64 MiB Merkle `.tpak` + `.tidx` packfiles FIRST so remote readers
-        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk!
-        let uploaded_merkle = if let Some(mb) = ctx.merkle_batch {
+        //     NEVER observe a `.tseg` pointing to an absent Merkle chunk! Bounded local backfill
+        //     windows are read and uploaded off-lock one window at a time, persisting the
+        //     published watermark after each window without holding the engine write lock.
+        let mut next_merkle_batch = ctx.merkle_batch;
+        while let Some(mb) = next_merkle_batch.take() {
+            let more_windows = mb.has_more_local_windows();
             match mb.upload() {
-                Ok(u) => Some(u),
+                Ok(u) => {
+                    let mut db = self
+                        .inner
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.merkle.record_uploaded_remote_batch(u);
+                    if more_windows {
+                        match db
+                            .merkle
+                            .take_pending_remote_batch_bounded(ctx.merkle_end_bound)
+                        {
+                            Ok(next_b) => next_merkle_batch = next_b,
+                            Err(e) => {
+                                ctx.columnar_plan.cleanup_materialized();
+                                db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                                db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
                 Err(boxed) => {
                     let (e, failed_batch) = *boxed;
                     ctx.columnar_plan.cleanup_materialized();
@@ -35716,9 +35813,7 @@ impl TrajectDb {
                     return Err(e);
                 }
             }
-        } else {
-            None
-        };
+        }
 
         // 2b. Upload local Eval LSM `.tsst` files completely off-lock!
         let uploaded_ssts = match upload_eval_ssts_offlock(
@@ -35729,10 +35824,7 @@ impl TrajectDb {
             Ok(v) => v,
             Err(e) => {
                 ctx.columnar_plan.cleanup_materialized();
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -35762,10 +35854,7 @@ impl TrajectDb {
         let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -35855,10 +35944,7 @@ impl TrajectDb {
                 }
             }
             if !committed_ct {
-                if let Ok(mut db) = self.inner.write() {
-                    if let Some(um) = uploaded_merkle {
-                        db.merkle.record_uploaded_remote_batch(um);
-                    }
+                if let Ok(db) = self.inner.write() {
                     db.s3_errors_total.fetch_add(1, Ordering::Relaxed);
                     db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -35954,9 +36040,6 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if let Some(um) = uploaded_merkle {
-            db.merkle.record_uploaded_remote_batch(um);
-        }
         if let Err(e) = db.columnar.commit_offlock_publish(uploaded_columnar) {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
@@ -36991,6 +37074,8 @@ impl TrajectDb {
             || stateless_ingestor.is_some_and(|i| i.manifest_faulted());
         let manifest_faults = stateless_ingestor.map_or(0, |i| i.manifest_faults_total());
         let legacy_plaintext_keys = legacy_plaintext_attestation_key_paths(&self.storage_root).len();
+        let (compaction_idx_bytes, compaction_idx_limit, compaction_idx_tenant_limit) =
+            db.merkle.compaction_index_mem_stats();
         let mut out = format!(
             "# HELP trajectdb_spans_total Total stored AI agent spans\n\
              # TYPE trajectdb_spans_total gauge\n\
@@ -37007,6 +37092,13 @@ impl TrajectDb {
              trajectdb_columnar_disk_bytes {}\n\
              # TYPE trajectdb_merkle_dedup_ratio gauge\n\
              trajectdb_merkle_dedup_ratio {:.4}\n\
+             # HELP trajectdb_compaction_index_bytes Approximate RAM used by the compaction edge index\n\
+             # TYPE trajectdb_compaction_index_bytes gauge\n\
+             trajectdb_compaction_index_bytes {compaction_idx_bytes}\n\
+             # TYPE trajectdb_compaction_index_limit_bytes gauge\n\
+             trajectdb_compaction_index_limit_bytes {compaction_idx_limit}\n\
+             # TYPE trajectdb_compaction_index_per_tenant_limit_bytes gauge\n\
+             trajectdb_compaction_index_per_tenant_limit_bytes {compaction_idx_tenant_limit}\n\
              # TYPE trajectdb_eval_scores_total gauge\n\
              trajectdb_eval_scores_total {}\n\
              # TYPE trajectdb_memories_total gauge\n\
@@ -42307,6 +42399,38 @@ fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
         }
     }
     level
+}
+
+/// Determine the Multi-Raft apply level to use when catching up materialized views for custom
+/// table `table_name` on open. When `table_name` records owning shard IDs, reads those shards'
+/// persisted `multi_raft/shard_<id>/apply_level.state` files (falling back to
+/// `raft_apply_level.state` / `fallback_level`) and takes their minimum so a shard at level 2
+/// never catches up views under level 3 rules.
+fn load_custom_table_replay_apply_level(
+    storage_root: &Path,
+    custom_tables: &CustomTableStore,
+    table_name: &str,
+    fallback_level: Option<u32>,
+) -> Option<u32> {
+    let owning_shards = custom_tables.owning_shard_ids(table_name);
+    if owning_shards.is_empty() {
+        return fallback_level;
+    }
+    let mr_dir = storage_root.join("multi_raft");
+    let mut level: Option<u32> = None;
+    for sid in owning_shards {
+        let shard_dir = mr_dir.join(format!("shard_{sid}"));
+        if shard_dir.is_dir() {
+            let state_path = shard_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE);
+            let shard_level =
+                match crate::cluster::apply_level::load_apply_level_state(&state_path) {
+                    Ok(Some(l)) => l,
+                    Ok(None) | Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+                };
+            level = Some(level.map_or(shard_level, |cur| cur.min(shard_level)));
+        }
+    }
+    level.or(fallback_level)
 }
 
 /// Drop replayed live spans that are logically identical to a pre-watermark stored span (from
@@ -54446,6 +54570,44 @@ impl TrajectDb {
 
     // ── 1. Native AI Context Compaction Rehydration & Forensics ────────────────────────────────
 
+    /// Configure total and per-tenant memory budgets for the compaction edge index.
+    pub fn set_compaction_index_budget(
+        &self,
+        max_bytes: usize,
+        per_tenant_max_bytes: Option<usize>,
+    ) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle
+            .set_compaction_index_budget(max_bytes, per_tenant_max_bytes);
+        Ok(())
+    }
+
+    /// Return `(approx_mem_bytes, max_mem_bytes, per_tenant_limit_bytes)` for the compaction index.
+    pub fn compaction_index_mem_stats(&self) -> Result<(usize, usize, usize)> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.merkle.compaction_index_mem_stats())
+    }
+
+    /// Leader pre-proposal validation for compaction edge recording (checks 512-byte identifier
+    /// limits and the leader's global and per-tenant index budgets without mutating state).
+    pub fn pre_check_compaction_edge_proposal(
+        &self,
+        edge: &CompactionEdge,
+        trace_head: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle.pre_check_compaction_record(edge, trace_head)
+    }
+
     /// Durably record a first-class [`CompactionEdge`] in `MerkleDagStore` (`compaction_edges.log`),
     /// enforcing fail-closed tenant ownership, DAG-node authorization, acyclicity, and chain depth
     /// bounds, returning its canonical BLAKE3 `edge_id`.
@@ -57938,6 +58100,41 @@ impl TrajectDb {
         skip_zero_variance: bool,
         cursor_token: Option<&str>,
     ) -> Result<(Vec<GrpoMicroBatch>, Option<String>)> {
+        let (batches, next_cursor, _has_more) = self.stream_grpo_batches_paged(
+            tenant_id,
+            rank,
+            world_size,
+            batch_size,
+            epoch,
+            seed,
+            min_group_size,
+            min_policy_version,
+            skip_zero_variance,
+            cursor_token,
+            None,
+            None,
+        )?;
+        Ok((batches, next_cursor))
+    }
+
+    /// Stream one bounded page of tenant-isolated GRPO micro-batches for `(rank, world_size, epoch, seed)`
+    /// capped by `max_batches` and/or `max_wire_bytes`, returning `(batches, next_cursor, has_more)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_grpo_batches_paged(
+        &self,
+        tenant_id: &str,
+        rank: usize,
+        world_size: usize,
+        batch_size: usize,
+        epoch: u64,
+        seed: u64,
+        min_group_size: usize,
+        min_policy_version: u64,
+        skip_zero_variance: bool,
+        cursor_token: Option<&str>,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, Option<String>, bool)> {
         let tenant = validate_store_label("tenant_id", tenant_id)?;
         let rank_u32 = u32::try_from(rank)
             .map_err(|_| DbError::InvalidArgument(format!("rank {rank} exceeds u32::MAX")))?;
@@ -57955,7 +58152,7 @@ impl TrajectDb {
             .with_skip_zero_variance_groups(skip_zero_variance)
             .with_cursor_signing_key(cursor_key);
 
-        let (batches, _stats) = {
+        let (batches, _stats, has_more) = {
             let stores = self
                 .training_stores
                 .read()
@@ -57994,9 +58191,17 @@ impl TrajectDb {
                         seed
                     )));
                 }
-                sampler.resume_rank_batches(&cfg, &decoded)?
+                sampler.resume_rank_batches_paged(&cfg, &decoded, max_batches, max_wire_bytes)?
             } else {
-                sampler.sample_rank_batches(&cfg, rank_u32, world_u32, epoch, seed)?
+                sampler.sample_rank_batches_paged(
+                    &cfg,
+                    rank_u32,
+                    world_u32,
+                    epoch,
+                    seed,
+                    max_batches,
+                    max_wire_bytes,
+                )?
             }
         };
 
@@ -58009,7 +58214,7 @@ impl TrajectDb {
                 .total_grpo_batches_streamed
                 .saturating_add(batches.len() as u64);
         }
-        Ok((batches, next_cursor))
+        Ok((batches, next_cursor, has_more))
     }
 
     /// Return live PER SumTree and GRPO distributed stream sampler telemetry scoped to `tenant_id`.
@@ -76787,6 +76992,220 @@ mod tests {
     }
 
     #[test]
+    fn rollup_level2_to_level3_adoption_restarted_replicas_match_and_preserve_history_above_256mib() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        const SEC: u64 = 1_000_000_000;
+        let hll_metrics: Vec<RollupMetricSpec> = (0..128)
+            .map(|m| RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: format!("u{m}"),
+            })
+            .collect();
+        let mk_span = |idx: u64| -> Span {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("sp_{idx}"),
+                start_ns: (idx + 1) * SEC,
+                end_ns: (idx + 1) * SEC + 10,
+                model: format!("m_{idx:05}"),
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("t_adopt".into()));
+            sp
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_l2_l3_restart_parity_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let dir_a = dir.join("rep_a_270");
+        let dir_b = dir.join("rep_b_290");
+        let def = RollupViewDef {
+            name: "v_adopt_300".into(),
+            tenant_id: "t_adopt".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: hll_metrics,
+            max_groups_per_view: 4_000,
+            created_ns: 1,
+        };
+        // 1,020 groups ~= 270 MiB; 1,100 groups ~= 291 MiB; 1,140 groups ~= 302 MiB.
+        let batch_270: Vec<Span> = (0..1_020u64).map(mk_span).collect();
+        let batch_290: Vec<Span> = (1_020..1_100u64).map(mk_span).collect();
+        let batch_300: Vec<Span> = (1_100..1_140u64).map(mk_span).collect();
+        let l3_next: Vec<Span> = vec![mk_span(1_140)];
+
+        let lvl2 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1;
+        let lvl3 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION;
+        let mut rep_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+        let mut rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+        rep_a.note_raft_apply_level(0, lvl2).unwrap();
+        rep_b.note_raft_apply_level(0, lvl2).unwrap();
+
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.create_rollup_view(def.clone()).unwrap();
+            });
+            rep.wait_for_pending_rollup_backfills();
+        }
+        // Ingest up to ~270 MiB on both, then restart Replica A at 270 MiB.
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 2, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.ingest_spans(batch_270.clone()).unwrap();
+            });
+        }
+        rep_a.persist_rollup_state().unwrap();
+        drop(rep_a);
+        rep_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+
+        // Ingest up to ~290 MiB on both, then restart Replica B at 290 MiB.
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 3, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.ingest_spans(batch_290.clone()).unwrap();
+            });
+        }
+        rep_b.persist_rollup_state().unwrap();
+        drop(rep_b);
+        rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+
+        // Ingest up to ~300 MiB on both, then adopt level 3 and add one new minute.
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 4, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.ingest_spans(batch_300.clone()).unwrap();
+            });
+            rep.note_raft_apply_level(0, lvl3).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 5, || {
+                let _l3 = ApplyLevelScope::enter(lvl3);
+                rep.ingest_spans(l3_next.clone()).unwrap();
+            });
+        }
+
+        let st_a = rep_a.rollup_engine.view_stats("v_adopt_300", "t_adopt").unwrap();
+        let st_b = rep_b.rollup_engine.view_stats("v_adopt_300", "t_adopt").unwrap();
+        assert_eq!(st_a.active_groups, 1_141);
+        assert_eq!(st_b.active_groups, 1_141);
+        assert_eq!(
+            rep_a.rollup_engine.retained_from_bucket_ns("v_adopt_300", "t_adopt").unwrap(),
+            None
+        );
+        assert_eq!(
+            rep_b.rollup_engine.retained_from_bucket_ns("v_adopt_300", "t_adopt").unwrap(),
+            None
+        );
+
+        let res_a = rep_a.query_rollup_view("v_adopt_300", "t_adopt", None, None).unwrap();
+        let res_b = rep_b.query_rollup_view("v_adopt_300", "t_adopt", None, None).unwrap();
+        assert_eq!(res_a.rows.len(), 1_141);
+        assert_eq!(res_a.rows, res_b.rows);
+        drop(rep_a);
+        drop(rep_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_server_upgrade_delete_trace_preserves_rollup_view_above_limits() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        const SEC: u64 = 1_000_000_000;
+        let hll_metrics: Vec<RollupMetricSpec> = (0..128)
+            .map(|m| RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: format!("u{m}"),
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_single_upgrade_delete_rollup_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let def = RollupViewDef {
+            name: "v_big_upgrade".into(),
+            tenant_id: "t_single_del".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: hll_metrics,
+            max_groups_per_view: 4_000,
+            created_ns: 1,
+        };
+        let mut deleted_tid = TraceId::new_random();
+        let spans: Vec<Span> = (0..1_100u64)
+            .map(|idx| {
+                let tid = TraceId::new_random();
+                if idx == 500 {
+                    deleted_tid = tid;
+                }
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("sp_{idx}"),
+                    start_ns: (idx + 1) * SEC,
+                    end_ns: (idx + 1) * SEC + 10,
+                    model: format!("m_{idx:05}"),
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("tenant_id".into(), JsonValue::String("t_single_del".into()));
+                sp
+            })
+            .collect();
+
+        // Populate a pre-upgrade >256 MiB view (~291 MiB) and persist snapshot without a Raft
+        // apply-level file so reopen runs as a standalone single server in Direct mode.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let lvl2 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1;
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                db.create_rollup_view(def.clone()).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+            });
+            db.wait_for_pending_rollup_backfills();
+            db.persist_rollup_state().unwrap();
+            drop(db);
+        }
+
+        // Reopen as standalone single server (Direct mode), delete 1 trace via SQL DELETE,
+        // and verify all remaining 1,099 minutes are preserved without byte-limit eviction!
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(
+            db.rollup_engine.budget_mode(),
+            crate::streaming::incremental_mv::RollupBudgetMode::Direct
+        );
+        let pre = db.query_rollup_view("v_big_upgrade", "t_single_del", None, None).unwrap();
+        assert_eq!(pre.rows.len(), 1_100);
+
+        let del_sql = format!("DELETE FROM spans WHERE trace_id = '{}'", deleted_tid.to_hex());
+        db.query(&del_sql).unwrap();
+
+        let post = db.query_rollup_view("v_big_upgrade", "t_single_del", None, None).unwrap();
+        assert_eq!(
+            post.rows.len(),
+            1_099,
+            "deleting 1 trace on a single server with a >256 MiB upgraded view must preserve all 1,099 other minutes"
+        );
+        assert_eq!(
+            db.rollup_engine
+                .retained_from_bucket_ns("v_big_upgrade", "t_single_del")
+                .unwrap(),
+            None
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rollup_replica_restart_and_mid_fill_parity_above_256mib_l2_and_512mib_l3() {
         use crate::cluster::apply_level::{
             ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
@@ -76956,14 +77375,22 @@ mod tests {
                 );
             }
 
-            // Simulate reopen mid-fill / rebuild on rep_b at level 3 (>512 MiB tenant total).
-            rep_b.rollup_engine.mark_all_views_needing_rebuild().unwrap();
-            rep_b.persist_rollup_state().unwrap();
+            // Simulate reopen mid-fill / rebuild on rep_b at level 3 (>512 MiB tenant total)
+            // starting from an empty snapshot (`loaded_bytes == 0`) so Direct mode would evict!
+            let empty_rebuild_eng = crate::streaming::incremental_mv::IncrementalRollupEngine::new();
+            for def in &defs {
+                empty_rebuild_eng.create_view(def.clone()).unwrap();
+                empty_rebuild_eng.mark_needs_rebuild("t_rep_l3", &def.name);
+            }
+            empty_rebuild_eng
+                .save_snapshot(&rep_b.rollup_snapshot_path(), None)
+                .unwrap();
             drop(rep_b);
             let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
             for def in &defs {
                 let qa = rep_a.query_rollup_view(&def.name, "t_rep_l3", None, None).unwrap();
                 let qb = rep_b.query_rollup_view(&def.name, "t_rep_l3", None, None).unwrap();
+                assert_eq!(qa.rows.len(), 750);
                 assert_eq!(
                     qb.rows.len(),
                     qa.rows.len(),
@@ -76972,14 +77399,13 @@ mod tests {
                 );
             }
 
-            // Verify snapshot-install temporary level-1 tombstone scope ignores level 1 and keeps
-            // the shard's level-3 `ReplicatedPerView` mode!
+            // Verify snapshot-install keeps `Replicated` mode even under temporary level-1 scope.
             {
-                let _snap = SnapshotInstallGuard::enter();
+                let _snap = SnapshotInstallGuard::enter_with_apply_level(Some(lvl3));
                 let _l1 = ApplyLevelScope::enter(crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1);
                 assert_eq!(
                     rep_b.rollup_engine.budget_mode(),
-                    crate::streaming::incremental_mv::RollupBudgetMode::ReplicatedPerView
+                    crate::streaming::incremental_mv::RollupBudgetMode::Replicated
                 );
             }
 

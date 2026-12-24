@@ -9065,15 +9065,16 @@ impl ShardRaftGroup {
 
     /// If this replica is the shard leader, `preserve_downgrade` is off, the shard's effective
     /// apply level is below this replica's highest supported level, and every voting peer has
-    /// reported support for that level in the current term (with the leader's current-term no-op
-    /// applied and no unconfirmed peer RPC failure), append a replicated
-    /// [`MultiRaftCmd::AdoptApplyLevel`] entry (preceded by a routed-replication barrier if this
-    /// term has not written one yet). Returns `Ok(true)` when an adoption entry was appended.
+    /// reported support for a higher level (up to this replica's highest supported level) in the
+    /// current term (with the leader's current-term no-op applied and no unconfirmed peer RPC
+    /// failure), append a replicated [`MultiRaftCmd::AdoptApplyLevel`] entry for the highest
+    /// mutually supported level (preceded by a routed-replication barrier if this term has not
+    /// written one yet). Returns `Ok(true)` when an adoption entry was appended.
     pub fn maybe_propose_apply_level_adoption(&self) -> Result<bool> {
         if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = self.apply_level_max();
+        let max_supported = self.apply_level_max();
         let is_single_node = {
             let mut rt = self
                 .runtime
@@ -9083,12 +9084,15 @@ impl ShardRaftGroup {
                 return Ok(false);
             }
             let current = rt.effective_apply_level();
-            if target <= current {
+            if max_supported <= current {
                 return Ok(false);
             }
-            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+            let Some(target) = ((current + 1)..=max_supported)
+                .rev()
+                .find(|&lvl| Self::check_voters_support_apply_level_locked(&rt, lvl).is_ok())
+            else {
                 return Ok(false);
-            }
+            };
             let cur_term = rt.node.current_term;
             if self
                 .validate_fencing_term(cur_term, Some(self.node_id))
@@ -10229,6 +10233,8 @@ impl ShardRaftGroup {
 
         if did_install {
             if let Some(level) = installed_apply_level {
+                self.db.note_raft_apply_level(self.shard_id, level)?;
+                self.noted_db_apply_level.fetch_max(level, Ordering::AcqRel);
                 self.db.set_multi_raft_apply_level(level)?;
             }
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
@@ -10684,7 +10690,10 @@ impl ShardRaftGroup {
                 // Spans and scores replay after the purge, so the surviving spans of a partially
                 // deleted trace come back with the rest of the snapshot. Keep snapshot replay on
                 // the cache-only trace-tenant lookup path (no node-local storage fallback).
-                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
+                let effective_snap_level = rt.active_apply_level.max(session.apply_level);
+                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter_with_apply_level(
+                    Some(effective_snap_level),
+                );
                 for (i, &seq) in session.data_chunks.iter().enumerate() {
                     let (part, _) =
                         self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
@@ -10728,7 +10737,10 @@ impl ShardRaftGroup {
                         maybe_trim_snapshot_allocator();
                     }
                 }
-                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
+                let effective_snap_level = rt.active_apply_level.max(session.apply_level);
+                let _snapshot_install = crate::engine::SnapshotInstallGuard::enter_with_apply_level(
+                    Some(effective_snap_level),
+                );
                 for (i, &seq) in session.data_chunks.iter().enumerate() {
                     let (part, _) =
                         self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
@@ -10942,6 +10954,8 @@ impl ShardRaftGroup {
 
         if did_install {
             if let Some(level) = installed_apply_level {
+                self.db.note_raft_apply_level(self.shard_id, level)?;
+                self.noted_db_apply_level.fetch_max(level, Ordering::AcqRel);
                 self.db.set_multi_raft_apply_level(level)?;
             }
             set_db_shard_apply_halted(&self.db, self.shard_id, false);
@@ -11187,7 +11201,8 @@ impl ShardRaftGroup {
         snap_apply_level: u32,
         use_internal_floats: bool,
     ) -> Result<SnapshotInstallOwnership> {
-        let _snapshot_install = crate::engine::SnapshotInstallGuard::enter();
+        let _snapshot_install =
+            crate::engine::SnapshotInstallGuard::enter_with_apply_level(Some(apply_level));
         // Reconcile STRICTLY within this shard's trace ownership (`owned_traces ∪ snap_all_traces`)
         // at exact `SpanLwwKey` granularity (tenant_scope + trace_id + span_id + raw_span_id) so:
         // - Partial-trace `DeleteByFilter` deletions NEVER resurrect on snapshot install (Audit #6),
@@ -13783,6 +13798,9 @@ impl ShardRaftGroup {
                             } if old_name != new_name
                                 && schema.columns.iter().any(|c| c.name == *old_name) =>
                             {
+                                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                    self.effective_apply_level(),
+                                );
                                 let deps = self
                                     .db
                                     .mv_catalog()
@@ -15091,6 +15109,13 @@ impl ShardRaftGroup {
                         _ => DbError::InvalidArgument(msg),
                     })?;
                     pre_check_apply_level = Some(edge_level);
+                }
+                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/compaction/record" {
+                    crate::server::routes::pre_check_replicated_compaction_record(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    )?;
                 }
                 if method.eq_ignore_ascii_case("POST")
                     && path.trim_end_matches('/') == "/api/v1/robotics/mcap"
@@ -19819,6 +19844,10 @@ pub struct MultiRaftClusterNode {
     test_drop_next_propose_reply: Arc<AtomicBool>,
     #[cfg(test)]
     test_kill_after_next_propose_reply_drop: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_inject_accept_errors: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_accept_errors_seen: Arc<std::sync::atomic::AtomicUsize>,
     stopping: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     spawned_peers: Mutex<HashSet<(u64, String)>>,
@@ -19910,6 +19939,10 @@ impl MultiRaftClusterNode {
             test_drop_next_propose_reply: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_kill_after_next_propose_reply_drop: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_inject_accept_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_accept_errors_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             stopping,
             shutdown,
             spawned_peers: Mutex::new(HashSet::new()),
@@ -19987,19 +20020,84 @@ impl MultiRaftClusterNode {
             }));
         }
 
-        // 2. Non-blocking accept loop
+        // 2. Non-blocking accept loop (resilient to transient listener accept errors)
         let sd_accept = shared.shutdown.clone();
+        let node_id_accept = shared.node_id;
+        #[cfg(test)]
+        let inject_accept_errors = shared.test_inject_accept_errors.clone();
+        #[cfg(test)]
+        let accept_errors_seen = shared.test_accept_errors_seen.clone();
         joins.push(thread::spawn(move || {
+            const ACCEPT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+            const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(20);
+            let mut last_err_log: Option<Instant> = None;
+            let mut suppressed_err_logs: u64 = 0;
             while !sd_accept.load(Ordering::SeqCst) {
-                match listener.accept() {
+                #[cfg(test)]
+                let inject_err = {
+                    let mut injected = false;
+                    loop {
+                        let cur = inject_accept_errors.load(Ordering::SeqCst);
+                        if cur == 0 {
+                            break;
+                        }
+                        if inject_accept_errors
+                            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            injected = true;
+                            break;
+                        }
+                    }
+                    injected
+                };
+                #[cfg(test)]
+                let accept_res = if inject_err {
+                    Err(std::io::Error::other("injected transient accept error"))
+                } else {
+                    listener.accept()
+                };
+                #[cfg(not(test))]
+                let accept_res = listener.accept();
+                match accept_res {
                     Ok((stream, _)) => {
+                        if sd_accept.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = consensus_tx.try_send(stream);
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if sd_accept.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        #[cfg(test)]
+                        accept_errors_seen.fetch_add(1, Ordering::SeqCst);
+                        let now = Instant::now();
+                        if last_err_log
+                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_ERR_LOG_INTERVAL)
+                        {
+                            if suppressed_err_logs > 0 {
+                                eprintln!(
+                                    "[trajectdb-multi-raft] node {node_id_accept} listener accept error (backing off 20ms; {suppressed_err_logs} suppressed): {e}"
+                                );
+                                suppressed_err_logs = 0;
+                            } else {
+                                eprintln!(
+                                    "[trajectdb-multi-raft] node {node_id_accept} listener accept error (backing off 20ms): {e}"
+                                );
+                            }
+                            last_err_log = Some(now);
+                        } else {
+                            suppressed_err_logs = suppressed_err_logs.saturating_add(1);
+                        }
+                        thread::sleep(ACCEPT_ERR_BACKOFF);
+                    }
                 }
             }
             drop(consensus_tx);
@@ -20055,6 +20153,16 @@ impl MultiRaftClusterNode {
 
     pub fn addr(&self) -> &str {
         &self.addr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_accept_errors(&self, count: usize) {
+        self.test_inject_accept_errors.store(count, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept_errors_seen(&self) -> usize {
+        self.test_accept_errors_seen.load(Ordering::SeqCst)
     }
 
     pub fn node_id(&self) -> u64 {
@@ -25531,28 +25639,6 @@ fn pre_check_http_write_container_text(
     if path == "/api/v1/admin/migrations/record" {
         return pre_check_migration_container_text(db, body, apply_level);
     }
-    if path == "/api/v1/streaming/rollups"
-        && let Ok(body_text) = std::str::from_utf8(body)
-        && let Ok(body_json) = json::parse(body_text)
-    {
-        crate::server::routes::pre_check_rollup_view_json(Some(db), None, &body_json)?;
-        return Ok(());
-    }
-    if path == "/mcp"
-        && let Ok(body_text) = std::str::from_utf8(body)
-        && let Ok(body_json) = json::parse(body_text)
-        && body_json.get("method").and_then(|v| v.as_str()) == Some("tools/call")
-        && let Some(params) = body_json.get("params")
-        && params.get("name").and_then(|v| v.as_str()) == Some("manage_rollup_view")
-        && let Some(args) = params.get("arguments")
-        && args
-            .get("action")
-            .and_then(|v| v.as_str())
-            .is_some_and(|a| a.trim().eq_ignore_ascii_case("create"))
-    {
-        crate::server::routes::pre_check_rollup_view_json(Some(db), None, args)?;
-        return Ok(());
-    }
     let Some(sql) = replicated_http_write_sql(path, query, body) else {
         return Ok(());
     };
@@ -25562,12 +25648,6 @@ fn pre_check_http_write_container_text(
             // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
             // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
             crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
-            crate::query::executor::pre_check_rollup_view_create_with_db(
-                db,
-                &stmt,
-                None,
-                crate::query::lexer::SqlDialect::Standard,
-            )?;
             // Likewise for function names in `MATERIALIZED` / `ALIAS` column expressions.
             crate::query::executor::pre_check_computed_column_functions(&stmt)
         }
@@ -25635,7 +25715,14 @@ fn pre_check_migration_container_text(
     // a `CREATE TABLE` in the same migration is checked too.
     for (idx, stmt) in stmts.iter().enumerate() {
         if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
-            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+            .and_then(|()| {
+                crate::query::executor::pre_check_rollup_view_create_with_db(
+                    db,
+                    stmt,
+                    None,
+                    crate::query::lexer::SqlDialect::Standard,
+                )
+            })
         {
             return Err(DbError::InvalidArgument(format!(
                 "migration '{version}' statement {}/{} failed: {e}",
@@ -25655,7 +25742,14 @@ fn pre_check_migration_container_text(
                 continue;
             };
             if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&stmt)
-                .and_then(|()| crate::query::executor::pre_check_rollup_view_create(&stmt))
+                .and_then(|()| {
+                    crate::query::executor::pre_check_rollup_view_create_with_db(
+                        db,
+                        &stmt,
+                        None,
+                        crate::query::lexer::SqlDialect::Standard,
+                    )
+                })
             {
                 return Err(DbError::InvalidArgument(format!(
                     "migration '{version}' 'down' entry {}/{} failed: {e}",
@@ -77479,6 +77573,100 @@ mod routed_replication_tests {
         .unwrap();
         crate::server::routes::pre_check_rollup_view_json(Some(&db), None, &ine_json)
             .expect("IF NOT EXISTS on existing rollup view must pass JSON leader pre-check");
+        // Migration containing IF NOT EXISTS for an already-existing view must pass pre-check.
+        pre_check_http_write_container_text(
+            &db,
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            br#"{"version":"20261224_existing_rollup_ine","statements":["CREATE ROLLUP VIEW IF NOT EXISTS v_existing_ine BUCKET 60s GROUP BY model, model METRICS COUNT"]}"#,
+            crate::cluster::apply_level::APPLY_LEVEL_MAX,
+        )
+        .expect("migration IF NOT EXISTS on existing rollup view must pass pre-check");
+
+        // Tenant-scoped IF NOT EXISTS via replicated ApplyLocalHttpWrite (HTTP JSON without
+        // explicit tenant_id and SQL /api/v1/query) must pass propose_cmd_local for an existing
+        // tenant view while still rejecting duplicate GROUP BY on a brand-new view name.
+        let tenant_token = "rollup-tenant-writer-secret";
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_a_writer".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["*".to_string()].into_iter().collect(),
+            api_key: Some(tenant_token.into()),
+            created_ns: now_unix_nanos(),
+        })?;
+        db.query(
+            "CREATE POLICY rp_tenant_a_rollup ON spans FOR tenant_a_writer USING (tenant_id = 'tenant_a')",
+        )?;
+        db.query_as_role(
+            "CREATE ROLLUP VIEW v_tenant_ine BUCKET 60s GROUP BY model METRICS COUNT",
+            Some("tenant_a_writer"),
+        )?;
+        let mut tenant_headers = std::collections::BTreeMap::new();
+        tenant_headers.insert("content-type".into(), "application/json".into());
+        let tenant_http_ine = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/streaming/rollups".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"name":"v_tenant_ine","if_not_exists":true,"bucket_secs":60,"group_by":["model","model"],"metrics":["COUNT"]}"#,
+            ),
+            headers: tenant_headers.clone(),
+            auth_token: Some(tenant_token.into()),
+            principal: None,
+        };
+        let http_ine_res = group.propose_cmd_local(tenant_http_ine, None);
+        assert!(
+            matches!(
+                http_ine_res,
+                Err(DbError::Unavailable { reason: "mixed_version_gate", .. })
+            ),
+            "tenant-scoped HTTP IF NOT EXISTS on existing tenant view must pass leader pre-checks and reach mixed_version_gate, got {http_ine_res:?}"
+        );
+
+        let tenant_sql_ine = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"CREATE ROLLUP VIEW IF NOT EXISTS v_tenant_ine BUCKET 60s GROUP BY model, model METRICS COUNT"}"#,
+            ),
+            headers: tenant_headers.clone(),
+            auth_token: Some(tenant_token.into()),
+            principal: None,
+        };
+        let sql_ine_res = group.propose_cmd_local(tenant_sql_ine, None);
+        assert!(
+            matches!(
+                sql_ine_res,
+                Err(DbError::Unavailable { reason: "mixed_version_gate", .. })
+            ),
+            "tenant-scoped SQL IF NOT EXISTS on existing tenant view must pass leader pre-checks and reach mixed_version_gate, got {sql_ine_res:?}"
+        );
+
+        let tenant_http_new_dup = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/streaming/rollups".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"name":"v_tenant_new_dup","if_not_exists":true,"bucket_secs":60,"group_by":["model","model"],"metrics":["COUNT"]}"#,
+            ),
+            headers: tenant_headers,
+            auth_token: Some(tenant_token.into()),
+            principal: None,
+        };
+        let tenant_new_err = group
+            .propose_cmd_local(tenant_http_new_dup, None)
+            .expect_err("tenant-scoped new view with duplicate GROUP BY must still be refused");
+        assert!(
+            matches!(tenant_new_err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+            "expected duplicate field InvalidArgument, got {tenant_new_err:?}"
+        );
 
         // 2. A committed level-2 entry from a v1.13.2 leader still applies identically at level 2.
         let l2_sql = "CREATE ROLLUP VIEW v_l2_dup BUCKET 60s GROUP BY model, model METRICS COUNT";
@@ -77513,5 +77701,265 @@ mod routed_replication_tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_install_raises_rollup_shard_apply_level_and_persists_state() -> Result<()> {
+        use crate::cluster::apply_level::{
+            load_apply_level_state, APPLY_LEVEL_MIN, LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        };
+
+        for streamed in [false, true] {
+            let dir = temp_dir(if streamed {
+                "snap_stream_rollup_apply_level3"
+            } else {
+                "snap_single_rollup_apply_level3"
+            });
+            let db_dir = dir.join("db");
+            let raft_dir = dir.join("raft");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            persist_apply_level(&raft_dir, APPLY_LEVEL_MIN)?;
+            let mut cfg = ShardRaftConfig::new(
+                9,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            );
+            cfg.apply_level_max_override = None;
+            let follower = ShardRaftGroup::open(cfg)?;
+            assert_eq!(db.rollup_shard_apply_level(), Some(APPLY_LEVEL_MIN));
+            assert_eq!(
+                load_apply_level_state(&db_dir.join("raft_apply_level.state"))?,
+                Some(APPLY_LEVEL_MIN)
+            );
+
+            let tid = TraceId::new_random();
+            let sp = Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "snap_l3_span".into(),
+                start_ns: 1_000_000_000,
+                end_ns: 1_000_000_010,
+                model: "gpt-4o".into(),
+                ..Span::default()
+            };
+            let span_json = sp.to_internal_json().to_canonical_string();
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"apply_level":{LEVEL_ROLLUP_BUDGET_AND_VALIDATION},"shard_id":9,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[{span_json}]}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+            let resp = follower.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(resp.success, "streamed={streamed}: snapshot install must succeed");
+            assert_eq!(
+                db.rollup_shard_apply_level(),
+                Some(LEVEL_ROLLUP_BUDGET_AND_VALIDATION),
+                "streamed={streamed}: rollup shard apply level must advance to snapshot level 3"
+            );
+            assert_eq!(
+                load_apply_level_state(&db_dir.join("raft_apply_level.state"))?,
+                Some(LEVEL_ROLLUP_BUDGET_AND_VALIDATION),
+                "streamed={streamed}: raft_apply_level.state must persist snapshot level 3"
+            );
+            drop(follower);
+            drop(db);
+
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+            assert_eq!(
+                reopened.rollup_shard_apply_level(),
+                Some(LEVEL_ROLLUP_BUDGET_AND_VALIDATION),
+                "streamed={streamed}: reopened DB must retain rollup shard apply level 3"
+            );
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_raft_listener_recovers_from_accept_error_on_leader_and_follower_and_stops_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mr_accept_recovery_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg =
+                MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+            cfg.heartbeat_ms = 30;
+            cfg.election_timeout_ms = 220;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn multi-raft node"));
+        }
+
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let mut peers = HashMap::new();
+            for other in &nodes {
+                if other.node_id() != node.node_id() {
+                    peers.insert(other.node_id(), other.addr().to_string());
+                }
+            }
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{}", node.node_id()))))
+                    .expect("open db"),
+            );
+            node.add_shard(0, peers, Arc::clone(&db), None)
+                .expect("add shard 0");
+            dbs.push(db);
+        }
+
+        // Wait for shard 0 leader election.
+        let elect_deadline = Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(idx) = nodes.iter().position(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|st| st.role == RaftRole::Leader)
+            }) {
+                break idx;
+            }
+            assert!(Instant::now() < elect_deadline, "shard 0 failed to elect a leader");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let leader_id = nodes[leader_idx].node_id();
+        let follower_idx = (leader_idx + 1) % nodes.len();
+
+        let mut replicas_by_shard = HashMap::new();
+        replicas_by_shard.insert(
+            0u32,
+            nodes
+                .iter()
+                .map(|n| ShardReplicaEndpoint {
+                    node_id: n.node_id(),
+                    shard_id: 0,
+                    raft_addr: n.addr().to_string(),
+                    http_addr: format!("http://{}", n.addr()),
+                })
+                .collect(),
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas_by_shard, None, "localhost");
+
+        // 1. Baseline write over TCP succeeds before fault injection.
+        let tid0 = TraceId::new_random();
+        let out0 = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid0,
+                    span_id: SpanId::new_random(),
+                    name: "before_accept_err".into(),
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("baseline write must commit");
+        assert_eq!(out0.leader_id, leader_id);
+
+        // 2. Inject a transient accept() error on the leader and verify it recovers without restart.
+        nodes[leader_idx].inject_accept_errors(1);
+        let err_deadline = Instant::now() + Duration::from_secs(3);
+        while nodes[leader_idx].accept_errors_seen() < 1 {
+            assert!(
+                Instant::now() < err_deadline,
+                "leader accept loop did not observe injected error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Next write over a fresh TCP connection to the SAME leader must commit cleanly.
+        let tid1 = TraceId::new_random();
+        let out1 = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid1,
+                    span_id: SpanId::new_random(),
+                    name: "after_leader_accept_err".into(),
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("write after leader accept() error must commit without restarting leader");
+        assert_eq!(out1.leader_id, leader_id);
+
+        let apply_deadline = Instant::now() + Duration::from_secs(5);
+        while dbs
+            .iter()
+            .any(|db| db.get_trace_spans(&tid1).unwrap().is_empty())
+        {
+            assert!(
+                Instant::now() < apply_deadline,
+                "write after leader accept() error did not replicate to all replicas"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 3. Inject a transient accept() error on a follower and verify it keeps accepting
+        //    replicated entries from the leader.
+        nodes[follower_idx].inject_accept_errors(1);
+        let ferr_deadline = Instant::now() + Duration::from_secs(3);
+        while nodes[follower_idx].accept_errors_seen() < 1 {
+            assert!(
+                Instant::now() < ferr_deadline,
+                "follower accept loop did not observe injected error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let tid2 = TraceId::new_random();
+        let out2 = router
+            .propose_span_batch_quorum(
+                0,
+                vec![Span {
+                    trace_id: tid2,
+                    span_id: SpanId::new_random(),
+                    name: "after_follower_accept_err".into(),
+                    ..Span::default()
+                }],
+                Duration::from_secs(5),
+            )
+            .expect("write after follower accept() error must commit");
+        assert_eq!(out2.leader_id, leader_id);
+
+        let fapply_deadline = Instant::now() + Duration::from_secs(5);
+        while dbs[follower_idx].get_trace_spans(&tid2).unwrap().is_empty() {
+            assert!(
+                Instant::now() < fapply_deadline,
+                "follower did not receive replicated write after its transient accept() error"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors.
+        nodes[leader_idx].inject_accept_errors(100);
+        let stop_start = Instant::now();
+        for n in &nodes {
+            n.stop();
+        }
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(4),
+            "MultiRaftClusterNode::stop() took too long under accept errors: {:?}",
+            stop_start.elapsed()
+        );
+
+        drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

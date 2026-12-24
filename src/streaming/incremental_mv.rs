@@ -2008,19 +2008,17 @@ impl ViewMutableState {
 
 /// Controls which group memory budgets a rollup ingest or backfill pass enforces.
 ///
-/// Replicated apply and background backfills spawned by replicated `CREATE ROLLUP VIEW` never let
-/// the cross-thread/cross-view `tenant_group_bytes` counter decide eviction or overflow drops:
-/// - `Direct`: standalone non-replicated writes enforce group count, per-view byte budget, and
-///   shared per-tenant byte budget.
-/// - `ReplicatedLegacy`: replicated apply/backfill below `LEVEL_ROLLUP_BUDGET_AND_VALIDATION`
-///   enforces only `max_groups_per_view`, matching `v1.13.2`.
-/// - `ReplicatedPerView`: replicated apply/backfill at `LEVEL_ROLLUP_BUDGET_AND_VALIDATION`+
-///   enforces `max_groups_per_view` and deterministic per-view `max_group_bytes` only.
+/// Memory-budget enforcement mode for incremental rollup views:
+/// - `Direct`: standalone single-server mode enforces `max_groups_per_view`, per-view
+///   `max_group_bytes`, and shared per-tenant `limit_bytes` (with fair-share protection).
+/// - `Replicated`: Multi-Raft shard mode (at all apply levels, including WAL replay, backfill,
+///   rebuilds, and snapshot install) enforces `max_groups_per_view` only, matching `v1.13.2` so
+///   replicas never diverge across restarts or upgrades and existing large-view history stays
+///   intact across level-3 adoption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RollupBudgetMode {
     Direct,
-    ReplicatedLegacy,
-    ReplicatedPerView,
+    Replicated,
 }
 
 impl RollupBudgetMode {
@@ -2029,30 +2027,24 @@ impl RollupBudgetMode {
         Self::resolve(None)
     }
 
-    /// Resolve rollup memory-budget mode from the active Raft entry apply level (when inside an
-    /// entry outside snapshot install) or the shard's persisted apply level (`shard_apply_level`).
-    /// During snapshot install, the temporary level-1 tombstone scope is ignored so snapshot
-    /// import follows the shard's persisted apply level. Returns `Direct` only when neither an
-    /// active entry scope nor a shard apply level exists (standalone single-server database).
+    /// Resolve rollup memory-budget mode from snapshot install, the active Raft entry scope, or
+    /// the shard's persisted apply level (`shard_apply_level`). Returns `Direct` only on a
+    /// standalone single-server database where none of those is present.
     #[inline]
     pub(crate) fn resolve(shard_apply_level: Option<u32>) -> Self {
-        let level = if crate::engine::in_snapshot_install() {
-            shard_apply_level
+        if crate::engine::in_snapshot_install()
+            || crate::cluster::apply_level::scoped_apply_level().is_some()
+            || shard_apply_level.is_some()
+        {
+            Self::Replicated
         } else {
-            crate::cluster::apply_level::scoped_apply_level().or(shard_apply_level)
-        };
-        match level {
-            None => Self::Direct,
-            Some(l) if l < crate::cluster::apply_level::LEVEL_ROLLUP_BUDGET_AND_VALIDATION => {
-                Self::ReplicatedLegacy
-            }
-            Some(_) => Self::ReplicatedPerView,
+            Self::Direct
         }
     }
 
     #[inline]
     fn enforce_view_bytes(self) -> bool {
-        !matches!(self, Self::ReplicatedLegacy)
+        matches!(self, Self::Direct)
     }
 
     #[inline]
@@ -3501,8 +3493,12 @@ impl IncrementalRollupEngine {
         let mut out = Vec::with_capacity(stale.len());
         for (key, old) in stale {
             let budget = reg.tenant_budget(&key.0);
+            let old_view_limit = old.max_group_bytes.load(Ordering::Acquire);
             old.clear_buckets_and_release_budget();
             let fresh = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
+            fresh
+                .max_group_bytes
+                .fetch_max(old_view_limit, Ordering::AcqRel);
             {
                 let mut st = fresh
                     .state
@@ -3678,10 +3674,17 @@ impl IncrementalRollupEngine {
             };
             if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
                 reg.views.remove(&key);
-                if let Some(list) = reg.by_tenant.get_mut(&key.0) {
+                let remaining = if let Some(list) = reg.by_tenant.get_mut(&key.0) {
                     list.retain(|v| !Arc::ptr_eq(v, &fill.view));
-                }
+                    list.len()
+                } else {
+                    0
+                };
                 fill.view.clear_buckets_and_release_budget();
+                fill.view
+                    .tenant_budget
+                    .view_count
+                    .store(remaining, Ordering::Release);
                 true
             } else {
                 false
@@ -3872,7 +3875,12 @@ impl IncrementalRollupEngine {
         let budget_mode = self.budget_mode();
         for (key, old) in &reg.views {
             let budget = fresh.tenant_budget(&key.0);
+            budget
+                .limit_bytes
+                .fetch_max(old.tenant_budget.limit_bytes.load(Ordering::Acquire), Ordering::AcqRel);
             let view = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
+            view.max_group_bytes
+                .fetch_max(old.max_group_bytes.load(Ordering::Acquire), Ordering::AcqRel);
             fresh.views.insert(key.clone(), Arc::clone(&view));
             let list = fresh.by_tenant.entry(key.0.clone()).or_default();
             list.push(view);
@@ -5456,10 +5464,17 @@ impl IncrementalRollupEngine {
                 "[trajectdb] rollup view '{}' was dropped at open: its CREATE ROLLUP VIEW did not finish",
                 key.1
             );
-            if let Some(view) = registry.views.remove(key)
-                && let Some(list) = registry.by_tenant.get_mut(&key.0)
-            {
-                list.retain(|v| !Arc::ptr_eq(v, &view));
+            if let Some(view) = registry.views.remove(key) {
+                view.clear_buckets_and_release_budget();
+                let remaining = if let Some(list) = registry.by_tenant.get_mut(&key.0) {
+                    list.retain(|v| !Arc::ptr_eq(v, &view));
+                    list.len()
+                } else {
+                    0
+                };
+                view.tenant_budget
+                    .view_count
+                    .store(remaining, Ordering::Release);
             }
         }
         let marks: BTreeSet<(String, String)> = registry
@@ -7884,70 +7899,114 @@ mod rollup_quota_and_budget_tests {
     fn replicated_apply_and_backfill_isolate_views_from_shared_tenant_byte_counter() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
 
-        let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
-            .map(|i| format!("attributes.k{i}"))
+        let hll_128: Vec<RollupMetricSpec> = (0..128)
+            .map(|m| RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: format!("u{m}"),
+            })
             .collect();
-        let pad = "q".repeat(MAX_DIM_VALUE_BYTES - 16);
-        let mk_heavy = |i: u64| {
-            let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
-                .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
-                .collect();
-            mk_span_with_attrs("tenant_iso_ctr", i, attrs)
+        let mk_hll_view = |tenant: &str, name: &str| RollupViewDef {
+            name: name.into(),
+            tenant_id: tenant.into(),
+            time_bucket_ns: 1_000_000_000,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: hll_128.clone(),
+            max_groups_per_view: 4_000,
+            created_ns: 1,
+        };
+        let mk_span = |i: u64| {
+            let mut sp = mk_span_with_attrs("tenant_iso_ctr", i, Vec::new());
+            sp.start_ns = (i + 1) * 1_000_000_000;
+            sp.end_ns = sp.start_ns + 10;
+            sp.model = format!("m_{i:05}");
+            sp
         };
 
-        // Replica A: sibling view v_bg has already reserved >490 MiB in the shared tenant byte
-        // counter (simulating a fast concurrent background backfill).
-        // Replica B: sibling view v_bg has reserved 0 bytes (simulating a slow background backfill).
+        // 3 views in one tenant => fair share is 512 MiB / 3 ~= 170.6 MiB.
+        // 700 groups * ~265 KiB ~= 185 MiB exceeds fair share, so Direct mode MUST evict when
+        // the shared tenant byte counter is pre-bumped, while Replicated mode keeps all 700
+        // groups identically across replicas regardless of the shared tenant byte counter.
         let rep_a = IncrementalRollupEngine::new();
         let rep_b = IncrementalRollupEngine::new();
-        for rep in [&rep_a, &rep_b] {
-            rep.create_view(mk_view_def("tenant_iso_ctr", "v_live", fields_32.clone()))
-                .unwrap();
-            rep.create_view(mk_view_def("tenant_iso_ctr", "v_bg", fields_32.clone()))
-                .unwrap();
+        let direct_ctrl = IncrementalRollupEngine::new();
+        for eng in [&rep_a, &rep_b, &direct_ctrl] {
+            eng.create_view(mk_hll_view("tenant_iso_ctr", "v_live")).unwrap();
+            eng.create_view(mk_hll_view("tenant_iso_ctr", "v_bg1")).unwrap();
+            eng.create_view(mk_hll_view("tenant_iso_ctr", "v_bg2")).unwrap();
         }
-        {
-            let reg_a = rep_a.registry.read().unwrap();
-            let v_bg = reg_a
+        for eng in [&rep_a, &direct_ctrl] {
+            let reg = eng.registry.read().unwrap();
+            let v_bg = reg
                 .views
-                .get(&("tenant_iso_ctr".to_string(), "v_bg".to_string()))
+                .get(&("tenant_iso_ctr".to_string(), "v_bg1".to_string()))
                 .unwrap();
             v_bg.tenant_budget
                 .used_bytes
                 .store(MAX_GROUP_BYTES_PER_TENANT - 1024, Ordering::Release);
         }
 
-        let live_batch: Vec<Span> = (1..=200u64).map(mk_heavy).collect();
+        // Control: standalone Direct mode MUST evict once v_live exceeds its 170.6 MiB fair share.
+        let live_batch: Vec<Span> = (0..700u64).map(mk_span).collect();
+        direct_ctrl.ingest_batch(&live_batch).unwrap();
+        let st_direct = direct_ctrl.view_stats("v_live", "tenant_iso_ctr").unwrap();
+        assert!(
+            st_direct.active_groups < 690 && st_direct.retained_from.is_some(),
+            "Direct control must evict above 170.6 MiB fair share, got active={} retained_from={:?}",
+            st_direct.active_groups,
+            st_direct.retained_from
+        );
+
+        // Replicated mode must keep all 700 groups identically on both replicas.
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 910, || {
             let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
             rep_a.ingest_batch(&live_batch).unwrap();
             rep_b.ingest_batch(&live_batch).unwrap();
         });
-
         let st_a = rep_a.view_stats("v_live", "tenant_iso_ctr").unwrap();
         let st_b = rep_b.view_stats("v_live", "tenant_iso_ctr").unwrap();
-        assert_eq!(st_a.active_groups, 200);
-        assert_eq!(st_b.active_groups, 200);
+        assert_eq!(st_a.active_groups, 700);
+        assert_eq!(st_b.active_groups, 700);
         assert_eq!(st_a.cardinality_overflow_drops, 0);
         assert_eq!(st_b.cardinality_overflow_drops, 0);
 
-        // Background backfill in ReplicatedPerView mode must likewise ignore the shared tenant
-        // counter while enforcing its own per-view byte budget.
+        // Background backfill in Replicated mode also ignores the shared tenant byte counter.
         let fill = rep_a
-            .begin_backfill(mk_view_def(
-                "tenant_iso_ctr",
-                "v_bg_fill",
-                fields_32.clone(),
-            ))
+            .begin_backfill(mk_hll_view("tenant_iso_ctr", "v_bg_fill"))
             .unwrap();
-        let fill_batch: Vec<Span> = (501..=550u64).map(mk_heavy).collect();
+        let fill_batch: Vec<Span> = (1_000..1_700u64).map(mk_span).collect();
         rep_a
-            .backfill_batch_with_budget(&fill, &fill_batch, RollupBudgetMode::ReplicatedPerView)
+            .backfill_batch_with_budget(&fill, &fill_batch, RollupBudgetMode::Replicated)
             .unwrap();
         rep_a.finish_backfill(&fill).unwrap();
         let st_fill = rep_a.view_stats("v_bg_fill", "tenant_iso_ctr").unwrap();
-        assert_eq!(st_fill.active_groups, 50);
+        assert_eq!(st_fill.active_groups, 700);
         assert_eq!(st_fill.cardinality_overflow_drops, 0);
+
+        // Abandoning an unfinished backfill must decrement tenant_budget.view_count behind fair share.
+        let before_count = rep_a
+            .registry
+            .read()
+            .unwrap()
+            .views
+            .get(&("tenant_iso_ctr".to_string(), "v_live".to_string()))
+            .unwrap()
+            .tenant_budget
+            .view_count
+            .load(Ordering::Acquire);
+        let abandoned = rep_a
+            .begin_backfill(mk_hll_view("tenant_iso_ctr", "v_abandoned"))
+            .unwrap();
+        assert_eq!(
+            abandoned.view.tenant_budget.view_count.load(Ordering::Acquire),
+            before_count + 1
+        );
+        rep_a.abandon_backfill(&abandoned);
+        assert_eq!(
+            abandoned.view.tenant_budget.view_count.load(Ordering::Acquire),
+            before_count,
+            "abandon_backfill must lower tenant_budget.view_count"
+        );
     }
 
     #[test]
@@ -8033,8 +8092,8 @@ mod rollup_quota_and_budget_tests {
                 .expect("at level 3 tenant_cap_b must have its own per-tenant view quota");
         });
 
-        // 3. Per-view byte eviction is disabled below level 3 (only max_groups_per_view applies)
-        // and enabled at level 3.
+        // 3. Replicated shards enforce only max_groups_per_view (no byte eviction at any apply
+        // level, matching v1.13.2), while standalone Direct mode enforces the per-view byte cap.
         let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
             .map(|i| format!("attributes.k{i}"))
             .collect();
@@ -8050,25 +8109,32 @@ mod rollup_quota_and_budget_tests {
 
         let eng_l2 = IncrementalRollupEngine::new();
         let eng_l3 = IncrementalRollupEngine::new();
-        eng_l2
-            .create_view(mk_view_def("t_bytes", "v_bytes", fields_32.clone()))
-            .unwrap();
-        eng_l3
-            .create_view(mk_view_def("t_bytes", "v_bytes", fields_32))
-            .unwrap();
+        let eng_direct = IncrementalRollupEngine::new();
+        for eng in [&eng_l2, &eng_l3, &eng_direct] {
+            eng.create_view(mk_view_def("t_bytes", "v_bytes", fields_32.clone()))
+                .unwrap();
+        }
 
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 928, || {
             let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
             eng_l2.ingest_batch(&spans_1150).unwrap();
         });
         let st_l2 = eng_l2.view_stats("v_bytes", "t_bytes").unwrap();
-        assert_eq!(
-            st_l2.active_groups, 1_150,
-            "below level 3 must not evict/drop on byte budget"
-        );
+        assert_eq!(st_l2.active_groups, 1_150);
         assert_eq!(st_l2.cardinality_overflow_drops, 0);
 
-        // Snapshot save + reload of the >256 MiB pre-level-3 view must also succeed cleanly.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 929, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
+            eng_l3.ingest_batch(&spans_1150).unwrap();
+        });
+        let st_l3 = eng_l3.view_stats("v_bytes", "t_bytes").unwrap();
+        assert_eq!(
+            st_l3.active_groups, 1_150,
+            "replicated shard at level 3 must not evict/drop on byte budget"
+        );
+        assert_eq!(st_l3.cardinality_overflow_drops, 0);
+
+        // Snapshot save + reload of the >256 MiB replicated view must succeed cleanly.
         let tmp_dir = std::env::temp_dir().join(format!(
             "tdb_rollup_l2_bytes_{}_{}",
             std::process::id(),
@@ -8078,23 +8144,21 @@ mod rollup_quota_and_budget_tests {
         let snap = tmp_dir.join("rollups.timv");
         eng_l2.save_snapshot(&snap, None).unwrap();
         let reloaded_l2 = IncrementalRollupEngine::load_snapshot(&snap, None)
-            .expect("snapshot saved from pre-level-3 large view must reload cleanly");
+            .expect("snapshot saved from large replicated view must reload cleanly");
         assert_eq!(
             reloaded_l2.view_stats("v_bytes", "t_bytes").unwrap().active_groups,
             1_150
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 929, || {
-            let _l3 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION);
-            eng_l3.ingest_batch(&spans_1150).unwrap();
-        });
-        let st_l3 = eng_l3.view_stats("v_bytes", "t_bytes").unwrap();
+        // Standalone Direct mode enforces the 256 MiB per-view byte cap.
+        eng_direct.ingest_batch(&spans_1150).unwrap();
+        let st_direct = eng_direct.view_stats("v_bytes", "t_bytes").unwrap();
         assert!(
-            st_l3.cardinality_overflow_drops > 0 && st_l3.active_groups < 1_100,
-            "at level 3 per-view byte budget must bound active groups (got active={}, drops={})",
-            st_l3.active_groups,
-            st_l3.cardinality_overflow_drops
+            st_direct.cardinality_overflow_drops > 0 && st_direct.active_groups < 1_100,
+            "standalone Direct mode must bound active groups by byte cap (got active={}, drops={})",
+            st_direct.active_groups,
+            st_direct.cardinality_overflow_drops
         );
     }
     #[test]
