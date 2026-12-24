@@ -584,7 +584,7 @@ impl Slot {
         let value = result?;
         let current = self.current()?;
         staged.defer_wal_reset = false;
-        let mut reset_result = Ok(());
+        let mut wal_reset_failed = false;
         if current.next_seq > start {
             // A durable manifest may cover only rows below the snapshot's
             // next sequence. Keep the complete WAL; replay skips its prefix.
@@ -620,12 +620,23 @@ impl Slot {
             staged.applied_op_id_order = current.applied_op_id_order.clone();
             staged.wal_frames = current.wal_frames;
             staged.wal_bytes = current.wal_bytes;
-        } else if staged.wal_reset_pending {
-            reset_result = reset_wal();
+        } else if staged.wal_reset_pending
+            && let Err(err) = reset_wal()
+        {
+            // The rewrite's manifest has already committed with the updated
+            // `flushed_through_seq`. Keep `wal_reset_pending = true` so a later flush or
+            // empty-memtable insert retries WAL truncation, and return success without
+            // reverting published state.
+            eprintln!(
+                "[trajectdb] WARN: custom table '{}' manifest committed, but deferred WAL reset failed ({err}); retrying later",
+                staged.schema.name
+            );
+            staged.wal_frames = current.wal_frames;
+            staged.wal_bytes = current.wal_bytes;
+            wal_reset_failed = true;
         }
-        staged.wal_reset_pending = false;
+        staged.wal_reset_pending = wal_reset_failed;
         self.publish(staged);
-        reset_result?;
         Ok(value)
     }
 

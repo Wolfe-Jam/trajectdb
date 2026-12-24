@@ -12,6 +12,8 @@ mod columnar_open_ranges;
 mod crash_recovery;
 #[path = "custom_table_delete_rows_and_cleanup.rs"]
 mod custom_table_delete_rows_and_cleanup;
+#[path = "custom_table_post_manifest_wal_reset.rs"]
+mod custom_table_post_manifest_wal_reset;
 #[path = "custom_table_recovery_fail_closed.rs"]
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_seg_stats_and_bloom.rs"]
