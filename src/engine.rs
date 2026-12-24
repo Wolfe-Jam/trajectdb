@@ -1388,11 +1388,29 @@ fn is_pcm16_codec_alias(codec: &str) -> bool {
     )
 }
 
+/// Returns whether a linked voice turn uses the primary HNSW vector slot
+/// (`vector.dim()`) — either because its usable explicit embedding matches the
+/// primary width, or because it has no usable explicit embedding and therefore
+/// relies on primary-graph sketching.
+pub(crate) fn voice_turn_uses_primary_vector_slot(turn: &VoiceTurn, primary_dim: usize) -> bool {
+    match turn.embedding.as_deref() {
+        Some(emb)
+            if !emb.is_empty()
+                && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
+                && emb.iter().all(|v| v.is_finite()) =>
+        {
+            emb.len() == primary_dim
+        }
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_multimodal_vector_for_dim(
     trace_id: TraceId,
     span_id: SpanId,
     emb: &[f32],
+    own_id: bool,
     vector: &mut HnswIndex,
     vector_partitions: &mut BTreeMap<usize, HnswIndex>,
     vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
@@ -1404,7 +1422,8 @@ pub(crate) fn insert_multimodal_vector_for_dim(
     {
         return false;
     }
-    if let Some(&prev_dim) = vector_partition_dims.get(&(trace_id, span_id))
+    if own_id
+        && let Some(&prev_dim) = vector_partition_dims.get(&(trace_id, span_id))
         && prev_dim != emb.len()
     {
         vector_partition_dims.remove(&(trace_id, span_id));
@@ -1418,10 +1437,14 @@ pub(crate) fn insert_multimodal_vector_for_dim(
     if emb.len() == vector.dim() {
         vector.insert(trace_id, span_id, emb);
         true
+    } else if !own_id && vector_partition_dims.contains_key(&(trace_id, span_id)) {
+        true
     } else if vector_partitions.contains_key(&emb.len())
         || vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
     {
-        let _ = vector.remove(trace_id, span_id);
+        if own_id {
+            let _ = vector.remove(trace_id, span_id);
+        }
         let part = vector_partitions.entry(emb.len()).or_insert_with(|| {
             let mut h = HnswIndex::new(emb.len(), DistanceMetric::Cosine);
             h.set_compression_profile(compression_profile);
@@ -1468,6 +1491,7 @@ pub(crate) fn index_media_chunk_into_secondary(
             trace_id,
             sid,
             emb,
+            true,
             vector,
             vector_partitions,
             vector_partition_dims,
@@ -6235,8 +6259,11 @@ impl TrajectDb {
 
         let mut linked_vector_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
         if let Ok(turns) = eval_lsm.all_voice_turns() {
+            let primary_dim = vector.dim();
             for turn in turns {
-                if let Some(sid) = turn.span_id {
+                if let Some(sid) = turn.span_id
+                    && voice_turn_uses_primary_vector_slot(&turn, primary_dim)
+                {
                     linked_vector_ids.insert((turn.trace_id, sid));
                 }
             }
@@ -7667,6 +7694,7 @@ impl TrajectDb {
                                 vt.trace_id,
                                 sid,
                                 emb,
+                                vt.span_id.is_none(),
                                 &mut vector,
                                 &mut vector_partitions,
                                 &mut vector_partition_dims,
@@ -7674,7 +7702,9 @@ impl TrajectDb {
                             )
                         });
                         if indexed_emb {
-                            if vt.span_id.is_some() {
+                            if vt.span_id.is_some()
+                                && voice_turn_uses_primary_vector_slot(&vt, vector.dim())
+                            {
                                 linked_vector_ids.insert((vt.trace_id, sid));
                             }
                             indexes_dirty = true;
@@ -20328,6 +20358,7 @@ impl TrajectDb {
                     turn.trace_id,
                     sid,
                     emb,
+                    turn.span_id.is_none(),
                     &mut idx_ref.vector,
                     &mut idx_ref.vector_partitions,
                     &mut idx_ref.vector_partition_dims,
@@ -20335,7 +20366,9 @@ impl TrajectDb {
                 )
             });
             if indexed_emb {
-                if turn.span_id.is_some() {
+                if turn.span_id.is_some()
+                    && voice_turn_uses_primary_vector_slot(&turn, idx_ref.vector.dim())
+                {
                     idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
                 }
                 let tags = extract_multimodal_tenant_tags(&turn.attributes);
@@ -20865,6 +20898,7 @@ impl TrajectDb {
                         track.trace_id,
                         sid,
                         emb,
+                        true,
                         &mut idx_ref.vector,
                         &mut idx_ref.vector_partitions,
                         &mut idx_ref.vector_partition_dims,
@@ -29722,6 +29756,7 @@ impl TrajectDb {
                                     vt.trace_id,
                                     sid,
                                     emb,
+                                    vt.span_id.is_none(),
                                     &mut idx_ref.vector,
                                     &mut idx_ref.vector_partitions,
                                     &mut idx_ref.vector_partition_dims,
@@ -29729,7 +29764,9 @@ impl TrajectDb {
                                 )
                             });
                             if indexed_emb {
-                                if vt.span_id.is_some() {
+                                if vt.span_id.is_some()
+                                    && voice_turn_uses_primary_vector_slot(&vt, idx_ref.vector.dim())
+                                {
                                     idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
                                 }
                                 let tags = extract_multimodal_tenant_tags(&vt.attributes);
@@ -32589,36 +32626,49 @@ impl TrajectDb {
             let raw_hits = self.search_vector_raw(query_vec, over_k)?;
             let mut filtered = Vec::with_capacity(k.min(raw_hits.len()));
             let mut filtered_out = 0usize;
+            const TENANT_KEYS: [&str; 5] = [
+                "project_id",
+                "org_id",
+                "workspace_id",
+                "customer_id",
+                "tenant_id",
+            ];
             for h in raw_hits {
-                let mut matches_tenant = self
-                    .get_trace_spans(&h.trace_id)
-                    .ok()
-                    .map(|spans| {
-                        spans.iter().any(|sp| {
-                            sp.span_id == h.span_id
-                                && ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"]
-                                    .iter()
-                                    .any(|key| {
-                                        sp.attributes.get(*key).and_then(|v| v.as_str())
-                                            == Some(want_t)
+                let matches_tenant = match self.get_trace_spans(&h.trace_id) {
+                    Err(_) => false,
+                    Ok(spans) => {
+                        let mut span_has_tenant = false;
+                        let mut span_matches = false;
+                        for sp in spans.iter().filter(|sp| sp.span_id == h.span_id) {
+                            for key in TENANT_KEYS {
+                                if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
+                                    let trimmed = val.trim();
+                                    if !trimmed.is_empty() {
+                                        span_has_tenant = true;
+                                        if trimmed == want_t {
+                                            span_matches = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if span_has_tenant {
+                            span_matches
+                        } else {
+                            self.inner
+                                .read()
+                                .ok()
+                                .and_then(|db| {
+                                    db.indexes.read().ok().map(|idx| {
+                                        idx.multimodal_vector_tenants
+                                            .get(&(h.trace_id, h.span_id))
+                                            .is_some_and(|tags| tags.iter().any(|t| t == want_t))
                                     })
-                        })
-                    })
-                    .unwrap_or(false);
-                if !matches_tenant {
-                    matches_tenant = self
-                        .inner
-                        .read()
-                        .ok()
-                        .and_then(|db| {
-                            db.indexes.read().ok().map(|idx| {
-                                idx.multimodal_vector_tenants
-                                    .get(&(h.trace_id, h.span_id))
-                                    .is_some_and(|tags| tags.iter().any(|t| t == want_t))
-                            })
-                        })
-                        .unwrap_or(false);
-                }
+                                })
+                                .unwrap_or(false)
+                        }
+                    }
+                };
                 if matches_tenant {
                     filtered.push(h);
                     if filtered.len() >= k {
@@ -47288,6 +47338,7 @@ fn insert_matching_multimodal_records(
                     vt.trace_id,
                     sid,
                     emb,
+                    vt.span_id.is_none(),
                     vector,
                     vector_partitions,
                     vector_partition_dims,
@@ -47745,6 +47796,7 @@ fn index_multimodal_docs_into_secondary(
                 vt.trace_id,
                 sid,
                 emb,
+                vt.span_id.is_none(),
                 vector,
                 vector_partitions,
                 vector_partition_dims,

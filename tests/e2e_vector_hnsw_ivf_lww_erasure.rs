@@ -5605,3 +5605,363 @@ fn object_store_primary_wal_replay_preserves_post_erasure_live_span_with_ivf_pre
     let db3 = open_osp(crash_tmp.path());
     assert_preserved(&db3, "after flush and second reopen");
 }
+
+#[test]
+fn linked_turn_keeps_span_vector() {
+    use trajectdb::multimodal::voice::{VoiceSpeaker, VoiceTurn};
+
+    let tmp = TempDirGuard::new("linked_turn_keeps_span_vector");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.async_secondary_indexing = false;
+    cfg.vector_dim = 128;
+
+    let rest_hits = |db: &TrajectDb, qvec: &[f32]| -> Vec<String> {
+        let body = format!(
+            r#"{{"vector":[{}],"k":10}}"#,
+            qvec.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",")
+        );
+        let resp = handle_request(
+            db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/vectors/search".into(),
+                query: String::new(),
+                headers: std::collections::HashMap::new(),
+                body: body.into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "REST vector search must succeed");
+        let parsed = trajectdb::codec::json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        parsed
+            .get("hits")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|h| h.get("span_id").and_then(|v| v.as_str()).map(str::to_string))
+            .collect()
+    };
+
+    let t1 = TraceId::new_random();
+    let s1 = SpanId::new_random();
+    let s1_hex = s1.to_hex();
+    let mut emb_1536 = vec![0.0f32; 1536];
+    emb_1536[17] = 1.0;
+    let mut emb_512 = vec![0.0f32; 512];
+    emb_512[9] = 1.0;
+    let mut emb_128_turn = vec![0.0f32; 128];
+    emb_128_turn[23] = 1.0;
+
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let mut sp1 = Span {
+        trace_id: t1,
+        span_id: s1,
+        user_id: "u_linked_keep".into(),
+        name: "span_1536".into(),
+        output_text: "span with 1536 embedding".into(),
+        embedding: Some(emb_1536.clone()),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_000_001_000,
+        ..Span::default()
+    };
+    sp1.kind = trajectdb::model::span::SpanKind::Llm;
+    db.ingest_span(sp1).unwrap();
+    db.flush().unwrap();
+
+    // Link a 512-wide voice turn to S1 (1536-wide): S1 must remain searchable by its 1536 vector.
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_512_on_1536".into(),
+        session_id: "sess_keep".into(),
+        trace_id: t1,
+        span_id: Some(s1),
+        user_id: "u_linked_keep".into(),
+        speaker: VoiceSpeaker::User,
+        spoken_text: "linked audio 512".into(),
+        embedding: Some(emb_512.clone()),
+        ..VoiceTurn::default()
+    })
+    .unwrap();
+    assert!(
+        rest_hits(&db, &emb_1536).contains(&s1_hex),
+        "live: S1 (1536-wide) must remain searchable after linking 512-wide voice turn"
+    );
+
+    // Repeat after reopen.
+    db.flush().unwrap();
+    drop(db);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        rest_hits(&db, &emb_1536).contains(&s1_hex),
+        "reopen: S1 (1536-wide) must remain searchable"
+    );
+
+    // Repeat after VACUUM.
+    db.vacuum().unwrap();
+    assert!(
+        rest_hits(&db, &emb_1536).contains(&s1_hex),
+        "VACUUM: S1 (1536-wide) must remain searchable"
+    );
+
+    // Repeat with a 128-wide turn linked to S1 (1536-wide).
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_128_on_1536".into(),
+        session_id: "sess_keep".into(),
+        trace_id: t1,
+        span_id: Some(s1),
+        user_id: "u_linked_keep".into(),
+        speaker: VoiceSpeaker::Agent,
+        spoken_text: "linked audio 128".into(),
+        embedding: Some(emb_128_turn.clone()),
+        ..VoiceTurn::default()
+    })
+    .unwrap();
+    assert!(
+        rest_hits(&db, &emb_1536).contains(&s1_hex),
+        "after 128-wide turn: S1 (1536-wide) must remain searchable"
+    );
+    db.vacuum().unwrap();
+    assert!(
+        rest_hits(&db, &emb_1536).contains(&s1_hex),
+        "after 128-wide turn + VACUUM: S1 (1536-wide) must remain searchable"
+    );
+
+    // With S2 128-wide + linked 512-wide turn, BOTH vectors find S2; after DELETE USER neither does.
+    let t2 = TraceId::new_random();
+    let s2 = SpanId::new_random();
+    let s2_hex = s2.to_hex();
+    let mut emb_128_s2 = vec![0.0f32; 128];
+    emb_128_s2[5] = 1.0;
+    let mut emb_512_s2 = vec![0.0f32; 512];
+    emb_512_s2[31] = 1.0;
+
+    let sp2 = Span {
+        trace_id: t2,
+        span_id: s2,
+        user_id: "u_erase_both".into(),
+        name: "span_128".into(),
+        embedding: Some(emb_128_s2.clone()),
+        start_ns: 1_700_000_000_000_010_000,
+        end_ns: 1_700_000_000_000_011_000,
+        ..Span::default()
+    };
+    db.ingest_span(sp2).unwrap();
+    db.put_voice_turn(VoiceTurn {
+        turn_id: "vt_512_on_128".into(),
+        session_id: "sess_both".into(),
+        trace_id: t2,
+        span_id: Some(s2),
+        user_id: "u_erase_both".into(),
+        speaker: VoiceSpeaker::User,
+        embedding: Some(emb_512_s2.clone()),
+        ..VoiceTurn::default()
+    })
+    .unwrap();
+    assert!(
+        rest_hits(&db, &emb_128_s2).contains(&s2_hex),
+        "128-wide span vector must find S2 after linking 512-wide voice turn"
+    );
+    assert!(
+        rest_hits(&db, &emb_512_s2).contains(&s2_hex),
+        "512-wide voice vector must find S2 when S2 holds primary 128-wide vector"
+    );
+
+    db.delete_user_data("u_erase_both").unwrap();
+    assert!(
+        !rest_hits(&db, &emb_128_s2).contains(&s2_hex),
+        "DELETE USER must erase S2's 128-wide vector"
+    );
+    assert!(
+        !rest_hits(&db, &emb_512_s2).contains(&s2_hex),
+        "DELETE USER must erase S2's 512-wide linked turn vector"
+    );
+}
+
+#[test]
+fn resent_span_drops_old_vector() {
+    use trajectdb::multimodal::voice::{VoiceSpeaker, VoiceTurn};
+
+    let tmp = TempDirGuard::new("resent_span_drops_old_vector");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.async_secondary_indexing = false;
+    cfg.vector_dim = 128;
+
+    let t = TraceId::new_random();
+    let s = SpanId::new_random();
+    let mut emb_128 = vec![0.0f32; 128];
+    emb_128[13] = 1.0;
+    let mut emb_512 = vec![0.0f32; 512];
+    emb_512[29] = 1.0;
+
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let sp = Span {
+            trace_id: t,
+            span_id: s,
+            name: "resent_span".into(),
+            embedding: Some(emb_128.clone()),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Span::default()
+        };
+        db.ingest_span(sp).unwrap();
+        db.put_voice_turn(VoiceTurn {
+            turn_id: "vt_512_resent".into(),
+            session_id: "sess_resent".into(),
+            trace_id: t,
+            span_id: Some(s),
+            speaker: VoiceSpeaker::User,
+            embedding: Some(emb_512.clone()),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let before_hits = db
+        .search_vector_index(&emb_128, 10, 16, None, false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        before_hits.iter().any(|h| h.span_id == s),
+        "span's 128-wide vector must survive reopen alongside 512-wide linked turn, got {before_hits:?}"
+    );
+    // Send S again without an embedding: S's old 128-wide vector must be removed.
+    let sp_no_emb = Span {
+        trace_id: t,
+        span_id: s,
+        name: "resent_span_no_emb".into(),
+        embedding: None,
+        start_ns: 1_700_000_000_000_005_000,
+        end_ns: 1_700_000_000_000_006_000,
+        ..Span::default()
+    };
+    db.ingest_span(sp_no_emb).unwrap();
+
+    let hits = db
+        .search_vector_index(&emb_128, 10, 16, None, false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits.iter().all(|h| h.span_id != s),
+        "resending span without embedding must drop its old 128-wide vector, got {hits:?}"
+    );
+}
+
+#[test]
+fn turn_tenant_cannot_see_foreign_span() {
+    use trajectdb::multimodal::voice::{VoiceSpeaker, VoiceTurn};
+
+    let tmp = TempDirGuard::new("turn_tenant_cannot_see_foreign_span");
+    let mut cfg = DbConfig::new(tmp.path());
+    cfg.async_secondary_indexing = false;
+    cfg.vector_dim = 128;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let t1 = TraceId::new_random();
+    let s1 = SpanId::new_random();
+    let mut emb_s1 = vec![0.0f32; 1536];
+    emb_s1[11] = 1.0;
+    let mut sp1 = Span {
+        trace_id: t1,
+        span_id: s1,
+        name: "tenant_b_span_1".into(),
+        embedding: Some(emb_s1.clone()),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_000_001_000,
+        ..Span::default()
+    };
+    sp1.attributes
+        .insert("tenant_id".into(), JsonValue::String("b".into()));
+    db.ingest_span(sp1).unwrap();
+
+    // Case 1: text-only turn tagged tenant "a" linked to tenant "b" span.
+    let mut vt_text = VoiceTurn {
+        turn_id: "vt_text_tenant_a".into(),
+        session_id: "sess_ten".into(),
+        trace_id: t1,
+        span_id: Some(s1),
+        speaker: VoiceSpeaker::User,
+        spoken_text: "foreign tenant text turn".into(),
+        embedding: None,
+        ..VoiceTurn::default()
+    };
+    vt_text
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("a".into()));
+    db.put_voice_turn(vt_text).unwrap();
+
+    let hits_a = db
+        .search_vector_index(&emb_s1, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_a.is_empty(),
+        "tenant a must not see tenant b span via linked text-only turn, got {hits_a:?}"
+    );
+    let hits_b = db
+        .search_vector_index(&emb_s1, 10, 16, Some("b"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_b.iter().any(|h| h.span_id == s1),
+        "tenant b must still see its own span, got {hits_b:?}"
+    );
+
+    // Case 2: repeat with a 512-wide turn tagged tenant "a" linked to tenant "b" span.
+    let t2 = TraceId::new_random();
+    let s2 = SpanId::new_random();
+    let mut emb_s2 = vec![0.0f32; 1536];
+    emb_s2[22] = 1.0;
+    let mut emb_turn_512 = vec![0.0f32; 512];
+    emb_turn_512[3] = 1.0;
+    let mut sp2 = Span {
+        trace_id: t2,
+        span_id: s2,
+        name: "tenant_b_span_2".into(),
+        embedding: Some(emb_s2.clone()),
+        start_ns: 1_700_000_000_000_010_000,
+        end_ns: 1_700_000_000_000_011_000,
+        ..Span::default()
+    };
+    sp2.attributes
+        .insert("tenant_id".into(), JsonValue::String("b".into()));
+    db.ingest_span(sp2).unwrap();
+
+    let mut vt_512 = VoiceTurn {
+        turn_id: "vt_512_tenant_a".into(),
+        session_id: "sess_ten2".into(),
+        trace_id: t2,
+        span_id: Some(s2),
+        speaker: VoiceSpeaker::User,
+        spoken_text: "foreign tenant 512 turn".into(),
+        embedding: Some(emb_turn_512),
+        ..VoiceTurn::default()
+    };
+    vt_512
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("a".into()));
+    db.put_voice_turn(vt_512).unwrap();
+
+    let hits_a2 = db
+        .search_vector_index(&emb_s2, 10, 16, Some("a"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_a2.is_empty(),
+        "tenant a must not see tenant b span via linked 512-wide turn, got {hits_a2:?}"
+    );
+    let hits_b2 = db
+        .search_vector_index(&emb_s2, 10, 16, Some("b"), false)
+        .unwrap()
+        .unwrap()
+        .hits;
+    assert!(
+        hits_b2.iter().any(|h| h.span_id == s2),
+        "tenant b must still see its own span after linking 512-wide turn, got {hits_b2:?}"
+    );
+}
