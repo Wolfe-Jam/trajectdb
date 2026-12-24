@@ -43,7 +43,7 @@ If you change databases or servers, Studio checks the destination before sending
 | **Connected!** followed by a query 401 | **Test Connection** checks public `/health` only. Check the database key or replace an expired pasted Bearer token. |
 | A request returns 403 | Check the saved target, database grants and Studio's process-wide mode. Save a new endpoint before testing it. |
 | A profile vanishes after refresh | Check that `TRAJECTDB_STUDIO_HOME` is writable by the Studio user and persists across restarts. The UI can miss a profile-save error. |
-| **Statement completed successfully** with no expected rows | Run the [catalog example](trajectdb-studio.md#check-the-connection). Compare it with the same query sent directly to TrajectDB. The proxy excludes the browser's `Accept-Encoding`, but Studio can still interpret a non-JSON success response as an empty result. Check intermediary compression and the response content type before trusting an empty grid. |
+| **Invalid JSON response from server** or empty grid with no expected rows | Run the [catalog example](trajectdb-studio.md#check-the-connection). Compare it with the same query sent directly to TrajectDB. Studio surfaces invalid or non-JSON HTTP 200 query replies as an error instead of showing an empty result; check intermediary proxies, compression, and the response content type. |
 
 ## Remove saved data
 

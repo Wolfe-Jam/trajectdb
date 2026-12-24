@@ -775,78 +775,272 @@
     return h;
   }
 
-  const TDB_BIGINT_PREFIX = '\u0000__TDB_BIGINT__';
-  const TDB_RAW_INT_PREFIX = '\u0000__TDB_RAW_INT__';
-  const TDB_RAW_INT_SUFFIX = '__\u0000';
   function parseJsonLossless(text) {
     if (typeof text !== 'string') return text;
-    let out = '';
     let i = 0;
     const n = text.length;
-    let hasBigInt = false;
-    while (i < n) {
-      const ch = text[i];
-      if (ch === '"') {
-        const start = i++;
-        while (i < n) {
-          const c = text[i++];
-          if (c === '\\') { i++; }
-          else if (c === '"') break;
-        }
-        out += text.slice(start, i);
-        continue;
+    function skipWs() {
+      while (i < n) {
+        const c = text.charCodeAt(i);
+        if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+        else break;
       }
-      if (ch === '-' || (ch >= '0' && ch <= '9')) {
-        const start = i;
-        if (ch === '-') i++;
-        while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-        let isFloat = false;
-        if (i < n && text[i] === '.') {
-          isFloat = true;
-          i++;
-          while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-        }
-        if (i < n && (text[i] === 'e' || text[i] === 'E')) {
-          isFloat = true;
-          i++;
-          if (i < n && (text[i] === '+' || text[i] === '-')) i++;
-          while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-        }
-        const tok = text.slice(start, i);
-        const digitCount = tok[0] === '-' ? tok.length - 1 : tok.length;
-        if (!isFloat && digitCount >= 16) {
-          try {
-            const bi = BigInt(tok);
-            if (bi > 9007199254740991n || bi < -9007199254740991n) {
-              hasBigInt = true;
-              out += JSON.stringify(TDB_BIGINT_PREFIX + tok);
-              continue;
-            }
-          } catch { /* fall through to native JSON.parse */ }
-        }
-        out += tok;
-        continue;
-      }
-      out += ch;
-      i++;
     }
-    if (!hasBigInt) return JSON.parse(text);
-    return JSON.parse(out, (k, v) => {
-      // Fail closed: a bare number used as an object key is invalid JSON, even once quoted above.
-      if (typeof k === 'string' && k.startsWith(TDB_BIGINT_PREFIX)) throw new SyntaxError('Unexpected number used as an object key');
-      return typeof v === 'string' && v.startsWith(TDB_BIGINT_PREFIX)
-        ? BigInt(v.slice(TDB_BIGINT_PREFIX.length))
-        : v;
-    });
+    function parseString() {
+      const start = i;
+      i++;
+      while (i < n) {
+        const c = text.charCodeAt(i);
+        if (c === 92) { i += 2; continue; }
+        if (c === 34) { i++; return JSON.parse(text.slice(start, i)); }
+        i++;
+      }
+      throw new SyntaxError('Unterminated JSON string');
+    }
+    function parseNumber() {
+      const start = i;
+      if (text.charCodeAt(i) === 45) i++;
+      if (i >= n) throw new SyntaxError('Unexpected end of JSON number');
+      const first = text.charCodeAt(i);
+      if (first === 48) {
+        i++;
+        if (i < n) {
+          const next = text.charCodeAt(i);
+          if (next >= 48 && next <= 57) throw new SyntaxError('Leading zero in JSON number');
+        }
+      } else if (first >= 49 && first <= 57) {
+        i++;
+        while (i < n) {
+          const c = text.charCodeAt(i);
+          if (c >= 48 && c <= 57) i++;
+          else break;
+        }
+      } else {
+        throw new SyntaxError('Invalid JSON number');
+      }
+      let isFloat = false;
+      if (i < n && text.charCodeAt(i) === 46) {
+        isFloat = true;
+        i++;
+        const fracStart = i;
+        while (i < n) {
+          const c = text.charCodeAt(i);
+          if (c >= 48 && c <= 57) i++;
+          else break;
+        }
+        if (i === fracStart) throw new SyntaxError('Missing fraction digits in JSON number');
+      }
+      if (i < n && (text.charCodeAt(i) === 101 || text.charCodeAt(i) === 69)) {
+        isFloat = true;
+        i++;
+        if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i++;
+        const expStart = i;
+        while (i < n) {
+          const c = text.charCodeAt(i);
+          if (c >= 48 && c <= 57) i++;
+          else break;
+        }
+        if (i === expStart) throw new SyntaxError('Missing exponent digits in JSON number');
+      }
+      const tok = text.slice(start, i);
+      if (!isFloat) {
+        const digitCount = tok.charCodeAt(0) === 45 ? tok.length - 1 : tok.length;
+        if (digitCount >= 16) {
+          const bi = BigInt(tok);
+          if (bi > 9007199254740991n || bi < -9007199254740991n) return bi;
+        }
+      }
+      return Number(tok);
+    }
+
+    const stack = [];
+    let root;
+    let hasRoot = false;
+    let expectingValue = true;
+
+    function attach(val) {
+      if (stack.length === 0) {
+        root = val;
+        hasRoot = true;
+      } else {
+        const top = stack[stack.length - 1];
+        if (top.type === 'arr') {
+          top.container.push(val);
+        } else {
+          if (top.key === '__proto__') {
+            Object.defineProperty(top.container, '__proto__', {
+              value: val,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          } else {
+            top.container[top.key] = val;
+          }
+          top.key = null;
+        }
+      }
+    }
+
+    while (true) {
+      skipWs();
+      if (expectingValue) {
+        if (i >= n) throw new SyntaxError('Unexpected end of JSON');
+        const c = text.charCodeAt(i);
+        if (c === 123) {
+          i++;
+          const obj = {};
+          attach(obj);
+          skipWs();
+          if (i < n && text.charCodeAt(i) === 125) {
+            i++;
+            expectingValue = false;
+          } else {
+            if (i >= n || text.charCodeAt(i) !== 34) throw new SyntaxError('Expected object key');
+            const k = parseString();
+            skipWs();
+            if (i >= n || text.charCodeAt(i) !== 58) throw new SyntaxError('Expected :');
+            i++;
+            stack.push({ type: 'obj', container: obj, key: k });
+            expectingValue = true;
+          }
+        } else if (c === 91) {
+          i++;
+          const arr = [];
+          attach(arr);
+          skipWs();
+          if (i < n && text.charCodeAt(i) === 93) {
+            i++;
+            expectingValue = false;
+          } else {
+            stack.push({ type: 'arr', container: arr });
+            expectingValue = true;
+          }
+        } else {
+          let val;
+          if (c === 34) val = parseString();
+          else if (c === 116 && text.slice(i, i + 4) === 'true') { i += 4; val = true; }
+          else if (c === 102 && text.slice(i, i + 5) === 'false') { i += 5; val = false; }
+          else if (c === 110 && text.slice(i, i + 4) === 'null') { i += 4; val = null; }
+          else if (c === 45 || (c >= 48 && c <= 57)) val = parseNumber();
+          else throw new SyntaxError('Unexpected token in JSON');
+          attach(val);
+          expectingValue = false;
+        }
+      } else {
+        if (stack.length === 0) break;
+        const top = stack[stack.length - 1];
+        if (i >= n) throw new SyntaxError('Unexpected end of JSON');
+        const sep = text.charCodeAt(i);
+        if (top.type === 'arr') {
+          if (sep === 44) {
+            i++;
+            expectingValue = true;
+          } else if (sep === 93) {
+            i++;
+            stack.pop();
+          } else {
+            throw new SyntaxError('Expected , or ]');
+          }
+        } else {
+          if (sep === 44) {
+            i++;
+            skipWs();
+            if (i >= n || text.charCodeAt(i) !== 34) throw new SyntaxError('Expected object key');
+            top.key = parseString();
+            skipWs();
+            if (i >= n || text.charCodeAt(i) !== 58) throw new SyntaxError('Expected :');
+            i++;
+            expectingValue = true;
+          } else if (sep === 125) {
+            i++;
+            stack.pop();
+          } else {
+            throw new SyntaxError('Expected , or }');
+          }
+        }
+      }
+    }
+    skipWs();
+    if (!hasRoot || i !== n) throw new SyntaxError('Trailing characters in JSON');
+    return root;
   }
   function stringifyJsonLossless(val, space) {
-    const raw = JSON.stringify(
-      val,
-      (_, v) => (typeof v === 'bigint' ? TDB_RAW_INT_PREFIX + v.toString() + TDB_RAW_INT_SUFFIX : v),
-      space
-    );
-    if (typeof raw !== 'string') return raw;
-    return raw.replace(/"\\u0000__TDB_RAW_INT__(-?\d+)__\\u0000"/g, '$1');
+    const unit = typeof space === 'number'
+      ? ' '.repeat(Math.max(0, Math.min(10, Math.floor(space))))
+      : (typeof space === 'string' ? space.slice(0, 10) : '');
+    const unwrap = (v) => (v && typeof v === 'object' && typeof v.toJSON === 'function' ? v.toJSON() : v);
+    const rootVal = unwrap(val);
+    if (rootVal === undefined || typeof rootVal === 'function' || typeof rootVal === 'symbol') return undefined;
+    const out = [];
+    const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
+    while (stack.length > 0) {
+      const frame = stack.pop();
+      if (frame.kind === 'lit') {
+        out.push(frame.text);
+        continue;
+      }
+      const v = unwrap(frame.val);
+      const depth = frame.depth;
+      if (v === null || v === undefined || typeof v === 'function' || typeof v === 'symbol') {
+        out.push('null');
+        continue;
+      }
+      if (typeof v === 'bigint') {
+        out.push(v.toString());
+        continue;
+      }
+      if (typeof v === 'boolean') {
+        out.push(v ? 'true' : 'false');
+        continue;
+      }
+      if (typeof v === 'number') {
+        out.push(Number.isFinite(v) ? String(v) : 'null');
+        continue;
+      }
+      if (typeof v === 'string') {
+        out.push(JSON.stringify(v));
+        continue;
+      }
+      if (Array.isArray(v)) {
+        if (v.length === 0) {
+          out.push('[]');
+          continue;
+        }
+        const pad = unit ? '\n' + unit.repeat(depth + 1) : '';
+        const closePad = unit ? '\n' + unit.repeat(depth) : '';
+        out.push('[' + pad);
+        stack.push({ kind: 'lit', text: closePad + ']' });
+        for (let idx = v.length - 1; idx >= 0; idx--) {
+          stack.push({ kind: 'val', val: v[idx], depth: depth + 1 });
+          if (idx > 0) stack.push({ kind: 'lit', text: ',' + pad });
+        }
+        continue;
+      }
+      const entries = [];
+      for (const k of Object.keys(v)) {
+        const ev = unwrap(v[k]);
+        if (ev !== undefined && typeof ev !== 'function' && typeof ev !== 'symbol') {
+          entries.push([k, ev]);
+        }
+      }
+      if (entries.length === 0) {
+        out.push('{}');
+        continue;
+      }
+      const pad = unit ? '\n' + unit.repeat(depth + 1) : '';
+      const closePad = unit ? '\n' + unit.repeat(depth) : '';
+      const colon = unit ? ': ' : ':';
+      out.push('{' + pad);
+      stack.push({ kind: 'lit', text: closePad + '}' });
+      for (let idx = entries.length - 1; idx >= 0; idx--) {
+        const [k, ev] = entries[idx];
+        stack.push({ kind: 'val', val: ev, depth: depth + 1 });
+        stack.push({ kind: 'lit', text: JSON.stringify(k) + colon });
+        if (idx > 0) stack.push({ kind: 'lit', text: ',' + pad });
+      }
+    }
+    return out.join('');
   }
   function hasDuplicateColumnLabels(cols) {
     const seen = new Set();
@@ -875,10 +1069,14 @@
     if (opts.raw) return res;
     const text = await res.text();
     let data = null;
-    try { data = parseJsonLossless(text); } catch { data = text; }
+    let parseErr = null;
+    try { data = text.length ? parseJsonLossless(text) : null; } catch (err) { parseErr = err; data = text; }
     if (!res.ok) {
       const msg = (data && typeof data === 'object' && (data.error || data.message)) || text || ('HTTP ' + res.status);
       throw new Error(msg);
+    }
+    if (parseErr) {
+      throw new Error('Invalid JSON response from server (' + (ct || 'unknown content-type') + '): ' + parseErr.message);
     }
     return data;
   }
@@ -893,6 +1091,9 @@
       body: JSON.stringify({ sql }),
       profile: profileOverride,
     });
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('Unexpected non-object JSON response from /api/v1/query');
+    }
     const rttMs = performance.now() - t0;
     const rawRows = Array.isArray(data?.rows) ? data.rows : [];
     const cols = Array.isArray(data?.columns) && data.columns.length

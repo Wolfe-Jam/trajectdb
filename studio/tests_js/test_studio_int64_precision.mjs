@@ -16,7 +16,7 @@ function extractBlock(startMarker, endMarker) {
   return html.slice(s, e);
 }
 
-const jsonHelpers = extractBlock('const TDB_BIGINT_PREFIX =', 'async function apiFetch(');
+const jsonHelpers = extractBlock('function parseJsonLossless(', 'async function apiFetch(');
 const importHelpers = extractBlock('function parseImportRows(', "$('btn-run-import').onclick");
 const csvHelper = extractBlock('function parseCsvRecords(', 'function parseImportRows(');
 

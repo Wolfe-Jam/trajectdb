@@ -23,6 +23,7 @@ STUDIO = Path(__file__).resolve().parent
 NODE_ONLY_TESTS = (
     "test_studio_int64_precision.mjs",
     "test_studio_duplicate_columns_json.mjs",
+    "test_studio_bigint_marker_strings.mjs",
 )
 
 
