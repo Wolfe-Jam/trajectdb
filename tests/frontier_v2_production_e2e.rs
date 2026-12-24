@@ -515,16 +515,6 @@ fn test_https_mtls_arrow_flight_and_zstd_parquet_v2_interop() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn allocate_free_ports(n: usize) -> Vec<u16> {
-    let listeners: Vec<TcpListener> = (0..n)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect()
-}
-
 /// 3. Live 3-node networked mTLS Raft cluster: real sockets, leader election, follower forwarding,
 ///    leader KILL + re-election + snapshot compaction + node restart catch-up + HTTPS Coordinator auto-sync!
 #[test]
@@ -556,17 +546,18 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
     let url_a = format!("https://localhost:{}", srv_a.addr.rsplit(':').next().unwrap());
     let url_b = format!("https://localhost:{}", srv_b.addr.rsplit(':').next().unwrap());
 
-    // Allocate 3 ports & spawn a live 3-node mTLS Raft control-plane cluster!
-    let ports = allocate_free_ports(3);
-    let addrs: HashMap<u64, String> = [
-        (1, format!("127.0.0.1:{}", ports[0])),
-        (2, format!("127.0.0.1:{}", ports[1])),
-        (3, format!("127.0.0.1:{}", ports[2])),
-    ]
-    .into_iter()
-    .collect();
+    // Reserve 3 disjoint ports below the OS ephemeral range and keep each listener bound until
+    // immediately before its `NetworkedRaftNode::spawn` binds that address.
+    let mut reserved = crate::ports::reserve_bound_ports(3);
+    let mut port_guards: HashMap<u64, TcpListener> = HashMap::new();
+    let mut addrs: HashMap<u64, String> = HashMap::new();
+    for (idx, (port, listener)) in reserved.drain(..).enumerate() {
+        let id = (idx + 1) as u64;
+        addrs.insert(id, format!("127.0.0.1:{port}"));
+        port_guards.insert(id, listener);
+    }
 
-    let spawn_raft_node = |id: u64| -> Arc<NetworkedRaftNode> {
+    let mut spawn_raft_node = |id: u64| -> Arc<NetworkedRaftNode> {
         let peers: HashMap<u64, String> = addrs
             .iter()
             .filter(|&(&k, _)| k != id)
@@ -581,6 +572,7 @@ fn test_live_3_node_mtls_raft_cluster_failover_snapshot_and_coordinator_sync() {
         cfg.heartbeat_ms = 60;
         cfg.election_timeout_ms = 300;
         cfg.snapshot_threshold = 4; // Force frequent InstallSnapshot testing!
+        drop(port_guards.remove(&id));
         NetworkedRaftNode::spawn(cfg).unwrap()
     };
 

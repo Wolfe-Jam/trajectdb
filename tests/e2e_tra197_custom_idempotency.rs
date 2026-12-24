@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,30 +32,6 @@ fn make_temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
-}
-
-fn free_local_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
-}
-
-struct ChildGuard {
-    child: Option<Child>,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
 }
 
 type HttpTestResponse = (u16, Vec<(String, String)>, Vec<u8>);
@@ -190,105 +166,127 @@ fn run_multiraft_custom_idempotency_e2e(use_policy_key: bool) {
             .expect("write api keys file");
     }
 
-    let http_addrs: Vec<String> = (0..3)
-        .map(|_| format!("127.0.0.1:{}", free_local_port()))
-        .collect();
-    let raft_addrs: Vec<String> = (0..3)
-        .map(|_| format!("127.0.0.1:{}", free_local_port()))
-        .collect();
-    let coord_addr = format!("127.0.0.1:{}", free_local_port());
+    let (http_addrs, raft_addrs, coord_addr, _children) = crate::ports::retry_on_addr_in_use(
+        4,
+        "spawn 3-node multi-raft cluster + coordinator",
+        |attempt| {
+            let attempt_dir = dir.join(format!("attempt_{attempt}"));
+            fs::create_dir_all(&attempt_dir).expect("create attempt dir");
 
-    let peers_spec = format!(
-        "1={},2={},3={}",
-        raft_addrs[0], raft_addrs[1], raft_addrs[2]
-    );
-    let multi_raft_shards_spec = format!(
-        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
-        http_addrs[0],
-        raft_addrs[0],
-        http_addrs[1],
-        raft_addrs[1],
-        http_addrs[2],
-        raft_addrs[2]
-    );
+            let mut reserved = crate::ports::reserve_bound_ports(7);
+            let (coord_port, coord_listener) = reserved.pop().unwrap();
+            let coord_addr = format!("127.0.0.1:{coord_port}");
+            let mut http_listeners = Vec::with_capacity(3);
+            let mut raft_listeners = Vec::with_capacity(3);
+            let mut http_addrs = Vec::with_capacity(3);
+            let mut raft_addrs = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let (hp, hl) = reserved.pop().unwrap();
+                let (rp, rl) = reserved.pop().unwrap();
+                http_addrs.push(format!("127.0.0.1:{hp}"));
+                raft_addrs.push(format!("127.0.0.1:{rp}"));
+                http_listeners.push(Some(hl));
+                raft_listeners.push(Some(rl));
+            }
 
-    let mut shard_procs = Vec::new();
-    for idx in 0..3usize {
-        let node_id = (idx + 1) as u64;
-        let data_dir = dir.join(format!("shard0_node_{node_id}"));
-        let mut cmd = Command::new(bin);
-        cmd.args([
-            "serve",
-            "--data",
-            data_dir.to_str().unwrap(),
-            "--node-id",
-            &format!("tra197-shard0-node-{node_id}"),
-            "--bind",
-            &http_addrs[idx],
-            "--workers",
-            "4",
-            "--drain-secs",
-            "0",
-            "--scrub-interval-secs",
-            "0",
-            "--wal-fsync-every",
-            "1",
-            "--multi-raft-shard-id",
-            "0",
-            "--multi-raft-node-id",
-            &node_id.to_string(),
-            "--multi-raft-bind",
-            &raft_addrs[idx],
-            "--multi-raft-peers",
-            &peers_spec,
-            "--multi-raft-heartbeat-ms",
-            "30",
-            "--multi-raft-election-timeout-ms",
-            "180",
-        ]);
-        if use_policy_key {
-            cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
-        }
-        let child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn trajectdb serve");
-        shard_procs.push(ChildGuard::new(child));
-    }
+            let peers_spec = format!(
+                "1={},2={},3={}",
+                raft_addrs[0], raft_addrs[1], raft_addrs[2]
+            );
+            let multi_raft_shards_spec = format!(
+                "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+                http_addrs[0],
+                raft_addrs[0],
+                http_addrs[1],
+                raft_addrs[1],
+                http_addrs[2],
+                raft_addrs[2]
+            );
 
-    let mut coord_cmd = Command::new(bin);
-    coord_cmd.args([
-        "coordinator",
-        "--bind",
-        &coord_addr,
-        "--workers",
-        "8",
-        "--drain-secs",
-        "0",
-        "--multi-raft-shards",
-        &multi_raft_shards_spec,
-    ]);
-    if use_policy_key {
-        coord_cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
-    }
-    let _coord_proc = ChildGuard::new(
-        coord_cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn trajectdb coordinator"),
-    );
+            let mut children = Vec::with_capacity(4);
+            for idx in 0..3usize {
+                let node_id = (idx + 1) as u64;
+                let data_dir = attempt_dir.join(format!("shard0_node_{node_id}"));
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "serve",
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--node-id",
+                    &format!("tra197-shard0-node-{node_id}"),
+                    "--bind",
+                    &http_addrs[idx],
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--wal-fsync-every",
+                    "1",
+                    "--multi-raft-shard-id",
+                    "0",
+                    "--multi-raft-node-id",
+                    &node_id.to_string(),
+                    "--multi-raft-bind",
+                    &raft_addrs[idx],
+                    "--multi-raft-peers",
+                    &peers_spec,
+                    "--multi-raft-heartbeat-ms",
+                    "30",
+                    "--multi-raft-election-timeout-ms",
+                    "180",
+                ]);
+                if use_policy_key {
+                    cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
+                }
+                drop(http_listeners[idx].take());
+                drop(raft_listeners[idx].take());
+                let stderr_path = attempt_dir.join(format!("shard0_node_{node_id}.stderr"));
+                let child = crate::ports::ManagedChild::spawn(
+                    format!("shard0-node-{node_id}"),
+                    &mut cmd,
+                    stderr_path,
+                )
+                .expect("spawn trajectdb serve");
+                children.push(child);
+            }
 
-    wait_until(
-        Duration::from_secs(12),
-        "all 3 shard servers and coordinator respond /health",
-        || {
-            http_addrs.iter().all(|a| {
-                http_request_with_headers(a, "GET", "/health", &[], None)
-                    .is_ok_and(|(c, _, _)| c == 200)
-            }) && http_request_with_headers(&coord_addr, "GET", "/health", &[], None)
-                .is_ok_and(|(c, _, _)| c == 200)
+            let mut coord_cmd = Command::new(bin);
+            coord_cmd.args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &multi_raft_shards_spec,
+            ]);
+            if use_policy_key {
+                coord_cmd.args(["--api-keys-file", keys_file.to_str().unwrap()]);
+            }
+            drop(coord_listener);
+            let coord_stderr = attempt_dir.join("coordinator.stderr");
+            let coord_child =
+                crate::ports::ManagedChild::spawn("coordinator", &mut coord_cmd, coord_stderr)
+                    .expect("spawn trajectdb coordinator");
+            children.push(coord_child);
+
+            crate::ports::wait_ready_or_addr_in_use(
+                Duration::from_secs(20),
+                "all 3 shard servers and coordinator respond /health",
+                &mut children,
+                || {
+                    http_addrs.iter().all(|a| {
+                        http_request_with_headers(a, "GET", "/health", &[], None)
+                            .is_ok_and(|(c, _, _)| c == 200)
+                    }) && http_request_with_headers(&coord_addr, "GET", "/health", &[], None)
+                        .is_ok_and(|(c, _, _)| c == 200)
+                },
+            )?;
+            Ok((http_addrs, raft_addrs, coord_addr, children))
         },
     );
 
@@ -497,19 +495,32 @@ fn test_tra197_broadcast_dimension_table_idempotency() {
     let dir = make_temp_dir("broadcast_dim");
     let bin = env!("CARGO_BIN_EXE_trajectdb");
 
-    // 2 shards, 1 replica each (or 3 replicas on shard 0 + 1 on shard 1)
-    let s0_http = format!("127.0.0.1:{}", free_local_port());
-    let s0_raft = format!("127.0.0.1:{}", free_local_port());
-    let s1_http = format!("127.0.0.1:{}", free_local_port());
-    let s1_raft = format!("127.0.0.1:{}", free_local_port());
-    let coord_addr = format!("127.0.0.1:{}", free_local_port());
+    // 2 shards, 1 replica each (reserved bound ports + child liveness monitoring)
+    let (s0_http, s1_http, coord_addr, _children) = crate::ports::retry_on_addr_in_use(
+        4,
+        "spawn 2 shards + broadcast coordinator",
+        |attempt| {
+            let attempt_dir = dir.join(format!("attempt_{attempt}"));
+            fs::create_dir_all(&attempt_dir).expect("create attempt dir");
 
-    let _s0 = ChildGuard::new(
-        Command::new(bin)
-            .args([
+            let mut reserved = crate::ports::reserve_bound_ports(5);
+            let (coord_port, coord_listener) = reserved.pop().unwrap();
+            let (s1_raft_port, s1_raft_listener) = reserved.pop().unwrap();
+            let (s1_http_port, s1_http_listener) = reserved.pop().unwrap();
+            let (s0_raft_port, s0_raft_listener) = reserved.pop().unwrap();
+            let (s0_http_port, s0_http_listener) = reserved.pop().unwrap();
+
+            let s0_http = format!("127.0.0.1:{s0_http_port}");
+            let s0_raft = format!("127.0.0.1:{s0_raft_port}");
+            let s1_http = format!("127.0.0.1:{s1_http_port}");
+            let s1_raft = format!("127.0.0.1:{s1_raft_port}");
+            let coord_addr = format!("127.0.0.1:{coord_port}");
+
+            let mut s0_cmd = Command::new(bin);
+            s0_cmd.args([
                 "serve",
                 "--data",
-                dir.join("s0").to_str().unwrap(),
+                attempt_dir.join("s0").to_str().unwrap(),
                 "--bind",
                 &s0_http,
                 "--workers",
@@ -526,18 +537,21 @@ fn test_tra197_broadcast_dimension_table_idempotency() {
                 &s0_raft,
                 "--multi-raft-peers",
                 &format!("1={s0_raft}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn s0"),
-    );
-    let _s1 = ChildGuard::new(
-        Command::new(bin)
-            .args([
+            ]);
+            drop(s0_http_listener);
+            drop(s0_raft_listener);
+            let s0 = crate::ports::ManagedChild::spawn(
+                "shard-0",
+                &mut s0_cmd,
+                attempt_dir.join("s0.stderr"),
+            )
+            .expect("spawn s0");
+
+            let mut s1_cmd = Command::new(bin);
+            s1_cmd.args([
                 "serve",
                 "--data",
-                dir.join("s1").to_str().unwrap(),
+                attempt_dir.join("s1").to_str().unwrap(),
                 "--bind",
                 &s1_http,
                 "--workers",
@@ -554,15 +568,18 @@ fn test_tra197_broadcast_dimension_table_idempotency() {
                 &s1_raft,
                 "--multi-raft-peers",
                 &format!("1={s1_raft}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn s1"),
-    );
-    let _coord = ChildGuard::new(
-        Command::new(bin)
-            .args([
+            ]);
+            drop(s1_http_listener);
+            drop(s1_raft_listener);
+            let s1 = crate::ports::ManagedChild::spawn(
+                "shard-1",
+                &mut s1_cmd,
+                attempt_dir.join("s1.stderr"),
+            )
+            .expect("spawn s1");
+
+            let mut coord_cmd = Command::new(bin);
+            coord_cmd.args([
                 "coordinator",
                 "--bind",
                 &coord_addr,
@@ -574,19 +591,30 @@ fn test_tra197_broadcast_dimension_table_idempotency() {
                 &format!("0=1@http://{s0_http}|{s0_raft},1=1@http://{s1_http}|{s1_raft}"),
                 "--broadcast-dimension-tables",
                 "end_users",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn coordinator"),
-    );
+            ]);
+            drop(coord_listener);
+            let coord = crate::ports::ManagedChild::spawn(
+                "coordinator",
+                &mut coord_cmd,
+                attempt_dir.join("coordinator.stderr"),
+            )
+            .expect("spawn coordinator");
 
-    wait_until(Duration::from_secs(10), "2 shards + coord ready", || {
-        [&s0_http, &s1_http, &coord_addr].iter().all(|a| {
-            http_request_with_headers(a, "GET", "/health", &[], None)
-                .is_ok_and(|(c, _, _)| c == 200)
-        })
-    });
+            let mut children = vec![s0, s1, coord];
+            crate::ports::wait_ready_or_addr_in_use(
+                Duration::from_secs(20),
+                "2 shards + coord ready",
+                &mut children,
+                || {
+                    [&s0_http, &s1_http, &coord_addr].iter().all(|a| {
+                        http_request_with_headers(a, "GET", "/health", &[], None)
+                            .is_ok_and(|(c, _, _)| c == 200)
+                    })
+                },
+            )?;
+            Ok((s0_http, s1_http, coord_addr, children))
+        },
+    );
 
     // `end_users` is in default `broadcast_dimension_tables`
     let (c, _, b) = http_request_with_headers(
@@ -902,12 +930,25 @@ fn test_tra197_op_id_receipts_survive_install_snapshot_catchup() {
         }
         snap_idx = snap_idx.min(node.force_compact_snapshot(0).expect("compact"));
     }
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        Duration::from_secs(10),
+    );
     nodes[lag_idx].set_partitioned(false);
-    wait_until(Duration::from_secs(15), "F installs the snapshot", || {
-        nodes[lag_idx]
-            .shard_status(0)
-            .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
-    });
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lag_idx],
+        snap_idx,
+        snap_idx,
+        Duration::from_secs(15),
+        "F installs the snapshot",
+    );
     wait_until(Duration::from_secs(10), "F holds A + B after install", || {
         count_rows(&dbs[lag_idx]) == Some(15)
     });

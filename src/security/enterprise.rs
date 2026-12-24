@@ -12242,9 +12242,9 @@ mod tests {
         let guard = al.shared.inner.lock().unwrap();
         let writers = 8usize;
         let mut handles = Vec::with_capacity(writers);
-        for i in 0..writers {
+        let spawn_failing_writer = |i: usize| {
             let logger = Arc::clone(&al);
-            handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 logger.log_event(
                     format!("writer-{i}"),
                     "writer",
@@ -12253,7 +12253,26 @@ mod tests {
                     format!("INSERT INTO fail_{i} VALUES (1)"),
                     "requested",
                 )
-            }));
+            })
+        };
+        handles.push(spawn_failing_writer(0));
+
+        let leader_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.is_empty() {
+                break;
+            }
+            drop(st);
+            assert!(
+                Instant::now() < leader_deadline,
+                "timed out waiting for leader to drain initial failing audit batch"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 1..writers {
+            handles.push(spawn_failing_writer(i));
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -12282,9 +12301,9 @@ mod tests {
         fs::remove_dir(&anchor_tmp).unwrap();
         let guard = al.shared.inner.lock().unwrap();
         let mut recovery_handles = Vec::with_capacity(writers);
-        for i in 0..writers {
+        let spawn_recovery_writer = |i: usize| {
             let logger = Arc::clone(&al);
-            recovery_handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 logger
                     .log_event(
                         format!("recover-{i}"),
@@ -12295,7 +12314,26 @@ mod tests {
                         "requested",
                     )
                     .unwrap()
-            }));
+            })
+        };
+        recovery_handles.push(spawn_recovery_writer(0));
+
+        let recovery_leader_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = al.shared.group_commit.state.lock().unwrap();
+            if st.leader_active && st.pending.is_empty() {
+                break;
+            }
+            drop(st);
+            assert!(
+                Instant::now() < recovery_leader_deadline,
+                "timed out waiting for leader to drain initial recovery audit batch"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 1..writers {
+            recovery_handles.push(spawn_recovery_writer(i));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

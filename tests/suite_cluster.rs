@@ -5,6 +5,8 @@ mod cluster_http_common;
 mod ports;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
+#[path = "support/raft_snapshot.rs"]
+mod raft_snapshot;
 #[path = "support/require.rs"]
 mod require;
 

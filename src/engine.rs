@@ -74979,23 +74979,58 @@ mod tests {
 
     #[test]
     fn test_blob_and_compaction_sync_offlock_on_object_store_primary() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        struct PutGateState {
+            blocked: bool,
+            entered: usize,
+        }
 
         struct ControlledRemoteStore {
             inner: crate::storage::object_store::InMemoryObjectStore,
-            put_delay_ms: AtomicU64,
+            gate: Mutex<PutGateState>,
+            gate_cv: Condvar,
             fail_puts: AtomicBool,
             put_calls: AtomicUsize,
+        }
+
+        impl ControlledRemoteStore {
+            fn wait_gate(&self) {
+                let mut st = self.gate.lock().unwrap();
+                st.entered += 1;
+                self.gate_cv.notify_all();
+                while st.blocked {
+                    st = self.gate_cv.wait(st).unwrap();
+                }
+            }
+
+            fn set_blocked(&self, blocked: bool) {
+                let mut st = self.gate.lock().unwrap();
+                st.blocked = blocked;
+                self.gate_cv.notify_all();
+            }
+
+            fn wait_until_put_entered(&self, min_entered: usize, timeout: Duration) {
+                let (st, res) = self
+                    .gate_cv
+                    .wait_timeout_while(self.gate.lock().unwrap(), timeout, |s| {
+                        s.entered < min_entered
+                    })
+                    .unwrap();
+                assert!(
+                    !res.timed_out() && st.entered >= min_entered,
+                    "timed out waiting for off-lock remote PUT to enter gate (entered={})",
+                    st.entered
+                );
+            }
         }
 
         impl ObjectStore for ControlledRemoteStore {
             fn put(&self, key: &str, data: &[u8]) -> Result<()> {
                 self.put_calls.fetch_add(1, Ordering::SeqCst);
-                let d = self.put_delay_ms.load(Ordering::Acquire);
-                if d > 0 {
-                    std::thread::sleep(Duration::from_millis(d));
-                }
+                self.wait_gate();
                 if self.fail_puts.load(Ordering::Acquire) {
                     return Err(DbError::Storage("injected remote PUT error".into()));
                 }
@@ -75003,10 +75038,7 @@ mod tests {
             }
             fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
                 self.put_calls.fetch_add(1, Ordering::SeqCst);
-                let d = self.put_delay_ms.load(Ordering::Acquire);
-                if d > 0 {
-                    std::thread::sleep(Duration::from_millis(d));
-                }
+                self.wait_gate();
                 if self.fail_puts.load(Ordering::Acquire) {
                     return Err(DbError::Storage("injected remote conditional PUT error".into()));
                 }
@@ -75038,7 +75070,11 @@ mod tests {
 
         let remote = Arc::new(ControlledRemoteStore {
             inner: crate::storage::object_store::InMemoryObjectStore::new(),
-            put_delay_ms: AtomicU64::new(0),
+            gate: Mutex::new(PutGateState {
+                blocked: false,
+                entered: 0,
+            }),
+            gate_cv: Condvar::new(),
             fail_puts: AtomicBool::new(false),
             put_calls: AtomicUsize::new(0),
         });
@@ -75055,37 +75091,18 @@ mod tests {
             "empty object-store-primary db should report no pending writes"
         );
 
-        // Phase A: slow S3 PUTs (400ms each) must NOT stall put_blob_fastcdc, put_raw_image_lossless,
-        // or concurrent readers acquiring the engine lock.
-        remote.put_delay_ms.store(400, Ordering::Release);
+        // Phase A: while remote PUTs are completely blocked on a synchronization gate,
+        // put_blob_fastcdc, put_raw_image_lossless, and concurrent readers acquiring the engine
+        // lock must all complete BEFORE the gate is released.
+        remote.set_blocked(true);
         remote.put_calls.store(0, Ordering::SeqCst);
 
-        let db_reader = db.clone();
-        let reader_handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
-            let t0 = Instant::now();
-            let _g = db_reader.inner.read().unwrap();
-            t0.elapsed()
-        });
-
         let payload = b"offlock-fastcdc-blob-payload-data".to_vec();
-        let t_put = Instant::now();
         let info = db.put_blob_fastcdc(&payload).unwrap();
-        let put_elapsed = t_put.elapsed();
-        let reader_wait = reader_handle.join().unwrap();
-
         assert_eq!(
             remote.put_calls.load(Ordering::SeqCst),
             0,
             "put_blob_fastcdc must not perform remote object-store PUTs under the engine write lock"
-        );
-        assert!(
-            put_elapsed < Duration::from_millis(350),
-            "put_blob_fastcdc should complete locally without waiting on slow S3 PUTs (took {put_elapsed:?})"
-        );
-        assert!(
-            reader_wait < Duration::from_millis(350),
-            "concurrent engine reader must not stall behind S3 PUTs (waited {reader_wait:?})"
         );
 
         let img_pixels = vec![0x42u8; 4 * 4 * 4];
@@ -75115,8 +75132,19 @@ mod tests {
             db.has_unflushed_writes(),
             "pending remote merkle blob must be reported by has_unflushed_writes()"
         );
-        remote.put_delay_ms.store(0, Ordering::Release);
-        db.flush().unwrap();
+
+        // Prove off-lock publication deterministically: start flush() while the remote PUT gate
+        // is closed, wait until flush() is actively blocked inside a remote PUT, acquire
+        // `db.inner.read()` BEFORE releasing the gate, and only then release the gate.
+        let entered_before = remote.gate.lock().unwrap().entered;
+        let db_flush = db.clone();
+        let flush_handle = std::thread::spawn(move || db_flush.flush());
+        remote.wait_until_put_entered(entered_before + 1, Duration::from_secs(10));
+        {
+            let _read_guard = db.inner.read().unwrap();
+        }
+        remote.set_blocked(false);
+        flush_handle.join().unwrap().unwrap();
         assert!(
             remote.put_calls.load(Ordering::SeqCst) >= 2,
             "flush() must publish the pending remote merkle pack off-lock"
