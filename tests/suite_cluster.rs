@@ -14,6 +14,8 @@ mod distributed_cluster;
 mod dst_fault_injection;
 #[path = "e2e_apply_level_2_adoption.rs"]
 mod e2e_apply_level_2_adoption;
+#[path = "e2e_multiraft_legacy_alter_action_index.rs"]
+mod e2e_multiraft_legacy_alter_action_index;
 #[path = "e2e_cdc_live_tra250.rs"]
 mod e2e_cdc_live_tra250;
 #[path = "e2e_cdc_live_tra251.rs"]
