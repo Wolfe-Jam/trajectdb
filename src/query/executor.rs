@@ -4410,8 +4410,18 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             {
                 // Validate literal DATE_TRUNC units up front so 0-row tables fail closed (`TRA-10`).
                 trunc_ns_by_unit_checked(0, &unit.to_ascii_lowercase())?;
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+                ) {
+                    validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
+                }
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
+            } else if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+            ) && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
+            {
+                validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
             } else if matches!(name.as_str(), "DATEDIFF" | "DATE_DIFF")
                 && let Some(Expr::Literal(Literal::Str(unit))) = args.first()
             {
@@ -4810,6 +4820,44 @@ fn enforce_statement_privileges(
                 return Err(DbError::PermissionDenied(format!(
                     "permission denied: active query inspection and cancellation are not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
                     role.role_name
+                )));
+            }
+            return Ok(());
+        }
+        Statement::Listen { .. } => {
+            if !role.can_admin {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+                )));
+            }
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            ) && db.role_is_rls_bound(&role.role_name)?
+            {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied: LISTEN event stream is not filtered by row-level security; role '{}' requires a superuser or an unscoped admin role",
+                    role.role_name
+                )));
+            }
+            return Ok(());
+        }
+        Statement::AnalyzeTable {
+            database,
+            table_name,
+            ..
+        } => {
+            if !role.can_admin {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: role '{role_name}' requires admin/superuser privileges for this statement"
+                )));
+            }
+            let allowed = role.allows_table(table_name)
+                || database
+                    .as_deref()
+                    .is_some_and(|db_name| role.allows_table(&format!("{db_name}.{table_name}")));
+            if !allowed {
+                return Err(DbError::PermissionDenied(format!(
+                    "permission denied for role '{role_name}' on table '{table_name}'"
                 )));
             }
             return Ok(());
@@ -6464,6 +6512,7 @@ fn validate_live_view_acyclic(db: &TrajectDb, root_name: &str, root_sql: &str) -
                 }
             }
             Expr::Literal(_)
+            | Expr::Ordinal(_)
             | Expr::Column(_)
             | Expr::JsonExtract { .. }
             | Expr::Matches(_)
@@ -6682,6 +6731,7 @@ fn expr_contains_subquery_for_mv_rls(expr: &Expr) -> bool {
                     .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_subquery_for_mv_rls))
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -6835,6 +6885,7 @@ fn collect_mv_expr_base_tables(
             Ok(())
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -7820,20 +7871,34 @@ fn enforce_explain_table_access(
             .is_some_and(|rl| role.allowed_tables.contains(rl))
         || (matches!(tref, TableRef::QueryLog)
             && (role.allowed_tables.contains("query_log")
-                || role.allowed_tables.contains("system.query_log")));
+                || role.allowed_tables.contains("system.query_log")))
+        || (matches!(tref, TableRef::TableStats)
+            && (role.allowed_tables.contains("table_stats")
+                || role.allowed_tables.contains("pg_stats")
+                || role.allowed_tables.contains("system.table_stats")));
     if role.can_admin
         && !has_explicit_tbl_grant
         && !crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
         )
-        && (matches!(tref, TableRef::QueryLog)
+        && (matches!(tref, TableRef::QueryLog | TableRef::TableStats)
             || matches!(
                 effective_lower,
-                "query_log" | "system.query_log" | "system.processes"
+                "query_log"
+                    | "system.query_log"
+                    | "system.processes"
+                    | "table_stats"
+                    | "pg_stats"
+                    | "system.table_stats"
             )
             || matches!(
                 table_lower.as_str(),
-                "query_log" | "system.query_log" | "system.processes"
+                "query_log"
+                    | "system.query_log"
+                    | "system.processes"
+                    | "table_stats"
+                    | "pg_stats"
+                    | "system.table_stats"
             ))
         && guard
             .all_policies_effective()?
@@ -8342,6 +8407,7 @@ fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
         | Expr::Window { .. }
         | Expr::InSubquery { .. }
         | Expr::NotInSubquery { .. }
+        | Expr::Ordinal(_)
         | Expr::Exists(_)
         | Expr::ScalarSubquery(_)
         | Expr::Matches(_)
@@ -9065,10 +9131,10 @@ fn execute_statement_inner_body(
                         if join_exact_int_agg_legacy() {
                             return None;
                         }
-                        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                        if let Some(Expr::Ordinal(ord)) = &ob.expr
                             && *ord >= 1
                         {
-                            return col_sort_types.get((*ord - 1) as usize).cloned().flatten();
+                            return col_sort_types.get(*ord - 1).cloned().flatten();
                         }
                         if let Some(pos) = cols
                             .iter()
@@ -9082,9 +9148,9 @@ fn execute_statement_inner_body(
                     })
                     .collect();
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
-                    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                    if let Some(Expr::Ordinal(ord)) = &ob.expr
                         && *ord >= 1
-                        && let Some(v) = row.get((*ord - 1) as usize)
+                        && let Some(v) = row.get(*ord - 1)
                     {
                         return v.clone();
                     }
@@ -11568,8 +11634,11 @@ fn execute_statement_inner_body(
                 extra_json: None,
             })
         }
-        Statement::AnalyzeTable { table_name, .. } => {
-            let stats = db.analyze_table(&table_name)?;
+        Statement::AnalyzeTable {
+            database,
+            table_name,
+        } => {
+            let stats = db.analyze_table_as_role(database.as_deref(), &table_name, active_role)?;
             let rows = stats
                 .into_iter()
                 .map(|s| {
@@ -20112,6 +20181,7 @@ fn authorize_expr_dict_reads_with_ctx(
             }
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -25189,6 +25259,7 @@ fn is_native_simd_span_col(col_low: &str) -> bool {
 fn expr_references_any_col_in(expr: &Expr, names: &HashSet<String>) -> bool {
     match expr {
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Matches(_)
         | Expr::SimilarTo { .. }
         | Expr::Trajectory(_)
@@ -25803,6 +25874,7 @@ fn col_name_is_raw_id_sensitive(col: &str) -> bool {
 fn expr_references_raw_id_cols(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Matches(_)
         | Expr::SimilarTo { .. }
         | Expr::Trajectory(_)
@@ -28509,6 +28581,7 @@ fn subquery_is_correlated_dml_scoped(
             // Literals carry no column reference. `MATCHES`, `SIMILAR TO` and `TRAJECTORY` take
             // only literal operands and read the subquery's own current row.
             Expr::Literal(_)
+            | Expr::Ordinal(_)
             | Expr::Matches(_)
             | Expr::SimilarTo { .. }
             | Expr::Trajectory(_) => false,
@@ -30081,11 +30154,15 @@ fn expr_contains_volatile_function(expr: &Expr) -> bool {
         Expr::Window {
             func,
             args,
+            partition_by_exprs,
             order_by,
             ..
         } => {
             is_volatile_function_name(func)
                 || args.iter().any(expr_contains_volatile_function)
+                || partition_by_exprs
+                    .iter()
+                    .any(expr_contains_volatile_function)
                 || order_by
                     .iter()
                     .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_volatile_function))
@@ -31388,6 +31465,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             *oe = substitute_expr_columns(oe, &subst, Some(&outer_select_aliases));
             if let Expr::Column(ref c) = *oe {
                 ob.column = c.clone();
+            } else if !matches!(oe, Expr::Ordinal(_)) {
+                ob.column.clear();
             }
         } else if !ob.column.is_empty() {
             let low = ob.column.to_ascii_lowercase();
@@ -31397,6 +31476,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                 if let Expr::Column(rc) = repl {
                     ob.column = rc.clone();
                 } else {
+                    ob.column.clear();
                     ob.expr = Some(repl.clone());
                 }
             }
@@ -40500,17 +40580,26 @@ fn execute_select_leaf_inner(
         let has_explicit_tbl_grant = role.allowed_tables.contains(&table_name_lower)
             || (matches!(&stmt.from, TableRef::QueryLog)
                 && (role.allowed_tables.contains("query_log")
-                    || role.allowed_tables.contains("system.query_log")));
+                    || role.allowed_tables.contains("system.query_log")))
+            || (matches!(&stmt.from, TableRef::TableStats)
+                && (role.allowed_tables.contains("table_stats")
+                    || role.allowed_tables.contains("pg_stats")
+                    || role.allowed_tables.contains("system.table_stats")));
         if !role.is_superuser
             && role.can_admin
             && !has_explicit_tbl_grant
             && !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             )
-            && (matches!(&stmt.from, TableRef::QueryLog)
+            && (matches!(&stmt.from, TableRef::QueryLog | TableRef::TableStats)
                 || matches!(
                     table_name_lower.as_str(),
-                    "query_log" | "system.query_log" | "system.processes"
+                    "query_log"
+                        | "system.query_log"
+                        | "system.processes"
+                        | "table_stats"
+                        | "pg_stats"
+                        | "system.table_stats"
                 ))
             && guard
                 .all_policies_effective()?
@@ -46670,6 +46759,7 @@ fn execute_select_leaf_inner(
                         }
                         match expr {
                             Expr::Literal(_)
+                            | Expr::Ordinal(_)
                             | Expr::Matches(_)
                             | Expr::SimilarTo { .. }
                             | Expr::Trajectory(_)
@@ -52808,23 +52898,43 @@ fn eval_expr(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
+        Expr::Ordinal(ord) => JsonValue::Int(*ord as i64),
         Expr::Binary {
             left,
             op: BinOp::And,
             right,
         } => {
             let l = eval_expr(left, row, ctx);
-            if json_is_non_null_falsy(&l) {
+            if expr_val_non_null_falsy(left, &l, ctx) {
                 return JsonValue::Bool(false);
             }
             let r = eval_expr(right, row, ctx);
-            eval_3vl_and(&l, &r)
+            if expr_val_non_null_falsy(right, &r, ctx) {
+                JsonValue::Bool(false)
+            } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
+                JsonValue::Null
+            } else {
+                JsonValue::Bool(true)
+            }
         }
         Expr::Binary {
             left,
             op: BinOp::Or,
             right,
-        } => sql_or(eval_expr(left, row, ctx), || eval_expr(right, row, ctx)),
+        } => {
+            let l = eval_expr(left, row, ctx);
+            if expr_val_truthy(left, &l, ctx) {
+                return JsonValue::Bool(true);
+            }
+            let r = eval_expr(right, row, ctx);
+            if expr_val_truthy(right, &r, ctx) {
+                JsonValue::Bool(true)
+            } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
+                JsonValue::Null
+            } else {
+                JsonValue::Bool(false)
+            }
+        }
         Expr::Binary {
             left,
             op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
@@ -52854,6 +52964,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             Literal::Float(f) => JsonValue::Float(*f),
             Literal::Str(s) => JsonValue::String(s.clone()),
         },
+        Expr::Ordinal(ord) => JsonValue::Int(*ord as i64),
         Expr::Column(c) => {
             if let Some(v) = row.get(c) {
                 return clone_row_value_checked(v, ctx);
@@ -52916,7 +53027,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         }
         Expr::Not(inner) => match eval_expr(inner, row, ctx) {
             JsonValue::Null => JsonValue::Null,
-            v => JsonValue::Bool(!json_truthy(&v)),
+            v => JsonValue::Bool(!expr_val_truthy(inner, &v, ctx)),
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(eval_expr(expr, row, ctx), JsonValue::Null);
@@ -52976,9 +53087,22 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                JsonValue::Bool(json_truthy(&l) && json_truthy(&r))
+                JsonValue::Bool(expr_val_truthy(left, &l, ctx) && expr_val_truthy(right, &r, ctx))
             }
-            BinOp::Or => sql_or(eval_expr(left, row, ctx), || eval_expr(right, row, ctx)),
+            BinOp::Or => {
+                let l = eval_expr(left, row, ctx);
+                if expr_val_truthy(left, &l, ctx) {
+                    return JsonValue::Bool(true);
+                }
+                let r = eval_expr(right, row, ctx);
+                if expr_val_truthy(right, &r, ctx) {
+                    JsonValue::Bool(true)
+                } else if matches!(l, JsonValue::Null) || matches!(r, JsonValue::Null) {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Bool(false)
+                }
+            }
             BinOp::Like | BinOp::ILike | BinOp::NotLike | BinOp::NotILike => {
                 let lv = eval_expr(left, row, ctx);
                 let rv = eval_expr(right, row, ctx);
@@ -53314,7 +53438,26 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
         }
         Expr::CountDistinct(_) | Expr::Lambda { .. } => JsonValue::Null,
-        Expr::Function { name, args } => match name.to_ascii_uppercase().as_str() {
+        Expr::Function { name, args } => {
+            let fn_upper = name.to_ascii_uppercase();
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
+            ) && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
+                && let Some(tz_arg) = args.get(tz_idx)
+            {
+                let tz_val = eval_expr(tz_arg, row, ctx);
+                if !matches!(tz_val, JsonValue::Null) {
+                    let is_utc =
+                        matches!(&tz_val, JsonValue::String(s) if is_utc_timezone_name(s));
+                    if !is_utc {
+                        ctx.record_eval_error(DbError::InvalidArgument(format!(
+                            "{name} non-UTC timezone argument is not supported"
+                        )));
+                        return JsonValue::Null;
+                    }
+                }
+            }
+            match fn_upper.as_str() {
             "LOWER" | "LOWERUTF8" => args
                 .first()
                 .map(|a| {
@@ -57739,7 +57882,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 .unwrap_or(JsonValue::Null),
             "HOSTNAME" => JsonValue::String("trajectdb-local".into()),
             _ => JsonValue::Null,
-        },
+            }
+        }
     }
 }
 
@@ -61088,6 +61232,7 @@ fn validate_expr_functions_depth(
             validate_select_functions_depth(sub, allow_mv_state, next)
         }
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -61346,6 +61491,7 @@ fn validate_no_agg_or_window_in_where(expr: &Expr, depth: usize) -> Result<()> {
         Expr::Exists(_)
         | Expr::ScalarSubquery(_)
         | Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Column(_)
         | Expr::JsonExtract { .. }
         | Expr::Matches(_)
@@ -62074,14 +62220,75 @@ fn json_truthy(v: &JsonValue) -> bool {
     match v {
         JsonValue::Bool(b) => *b,
         JsonValue::Int(i) => *i != 0,
+        JsonValue::UInt(u)
+            if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
+            ) =>
+        {
+            *u != 0
+        }
         JsonValue::Float(f) => *f != 0.0,
         _ => false,
     }
 }
 
+fn is_wide_int_or_uint64_col_type(ct: &CustomColType) -> bool {
+    match ct {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_wide_int_or_uint64_col_type(inner)
+        }
+        CustomColType::UInt64 | CustomColType::Int128 | CustomColType::UInt128 => true,
+        _ => false,
+    }
+}
+
+fn expr_is_wide_int_or_uint64(expr: &Expr, ctx: &EvalContext) -> bool {
+    let Expr::Column(name) = expr else {
+        return false;
+    };
+    let Some(types) = ctx
+        .extras
+        .as_ref()
+        .and_then(|e| e.subscript_column_types.as_ref())
+    else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    types
+        .get(&low)
+        .is_some_and(is_wide_int_or_uint64_col_type)
+}
+
+fn numeric_int_str_is_nonzero(s: &str) -> bool {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.bytes().any(|b| b != b'0')
+}
+
+#[inline]
+fn expr_val_truthy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
+    if let JsonValue::String(s) = v
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
+        )
+        && expr_is_wide_int_or_uint64(expr, ctx)
+    {
+        return numeric_int_str_is_nonzero(s);
+    }
+    json_truthy(v)
+}
+
+#[inline]
+fn expr_val_non_null_falsy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
+    !matches!(v, JsonValue::Null) && !expr_val_truthy(expr, v, ctx)
+}
+
 fn eval_bool(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> bool {
     let mark = eval_thread_charged();
-    let hit = json_truthy(&eval_expr(expr, row, ctx));
+    let val = eval_expr(expr, row, ctx);
+    let hit = expr_val_truthy(expr, &val, ctx);
     let charged = eval_thread_charged().saturating_sub(mark);
     if charged > 0 {
         ctx.release_eval_memory(charged);
@@ -63470,8 +63677,7 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
     };
     if let Some(tz_arg) = args.get(2) {
         match tz_arg {
-            Expr::Literal(Literal::Str(tz))
-                if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("Etc/UTC") => {}
+            Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
             _ => {
                 return Err(DbError::InvalidArgument(format!(
                     "{fn_name} non-UTC timezone argument is not supported"
@@ -63480,6 +63686,104 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
         }
     }
     Ok(mode % 2 != 0)
+}
+
+#[inline]
+fn is_utc_timezone_name(tz: &str) -> bool {
+    matches!(
+        tz.trim().to_ascii_uppercase().as_str(),
+        "UTC"
+            | "ETC/UTC"
+            | "GMT"
+            | "ETC/GMT"
+            | "GMT0"
+            | "ETC/GMT0"
+            | "ETC/GMT+0"
+            | "ETC/GMT-0"
+            | "Z"
+            | "+00:00"
+            | "-00:00"
+    )
+}
+
+fn temporal_fn_tz_arg_index(fn_upper: &str, args: &[Expr]) -> Option<usize> {
+    match fn_upper {
+        "TODATETIME"
+        | "PARSEDATETIMEBESTEFFORT"
+        | "PARSEDATETIMEBESTEFFORTORNULL"
+        | "PARSEDATETIMEBESTEFFORTORZERO" => Some(1),
+        "TODATETIME64"
+        | "PARSEDATETIME64BESTEFFORT"
+        | "PARSEDATETIME64BESTEFFORTORNULL"
+        | "PARSEDATETIME64BESTEFFORTORZERO"
+        | "FORMATDATETIME"
+        | "TOSTARTOFINTERVAL"
+        | "DATE_TRUNC"
+        | "DATETRUNC" => Some(2),
+        "TODAYOFWEEK" => {
+            if args.len() >= 3 {
+                Some(2)
+            } else if args
+                .get(1)
+                .is_some_and(|a| matches!(a, Expr::Literal(Literal::Str(_))))
+            {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        "TOHOUR"
+        | "TOMINUTE"
+        | "TOSECOND"
+        | "TOYEAR"
+        | "TOMONTH"
+        | "TODAYOFMONTH"
+        | "TODAYOFYEAR"
+        | "TOQUARTER"
+        | "TOYYYYMM"
+        | "TOYYYYMMDD"
+        | "TODATE"
+        | "TODATE32"
+        | "TOMONDAY"
+        | "TOSTARTOFSECOND"
+        | "TOSTARTOFMINUTE"
+        | "TOSTARTOFFIVEMINUTES"
+        | "TOSTARTOFTENMINUTES"
+        | "TOSTARTOFFIFTEENMINUTES"
+        | "TOSTARTOFHOUR"
+        | "TOSTARTOFDAY"
+        | "TOSTARTOFMONTH"
+        | "TOSTARTOFQUARTER"
+        | "TOSTARTOFYEAR" => Some(1),
+        _ => None,
+    }
+}
+
+fn validate_temporal_fn_tz_arg_static(fn_name: &str, args: &[Expr]) -> Result<()> {
+    let fn_upper = fn_name.to_ascii_uppercase();
+    let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args) else {
+        return Ok(());
+    };
+    if args.len() > tz_idx + 1 {
+        return Err(DbError::InvalidArgument(format!(
+            "{fn_name} expects at most {} arguments, got {}",
+            tz_idx + 1,
+            args.len()
+        )));
+    }
+    if let Some(tz_arg) = args.get(tz_idx) {
+        match tz_arg {
+            Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
+            Expr::Literal(Literal::Null) => {}
+            Expr::Literal(_) => {
+                return Err(DbError::InvalidArgument(format!(
+                    "{fn_name} non-UTC timezone argument is not supported"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Floor a Unix nanosecond timestamp to UTC Sunday midnight (ClickHouse `toStartOfWeek` mode 0).
@@ -64984,6 +65288,7 @@ fn default_expr_name(expr: &Expr) -> String {
             Literal::Float(f) => f.to_string(),
             Literal::Str(s) => format!("'{s}'"),
         },
+        Expr::Ordinal(ord) => ord.to_string(),
         Expr::JsonExtract { column, path, .. } => format!("{column}->{path}"),
         Expr::CountDistinct(inner) => format!("COUNT(DISTINCT {})", default_expr_name(inner)),
         Expr::Window { func, .. } => format!("{func}_over"),
@@ -65186,7 +65491,7 @@ fn collect_projected_ref_names_expr(
         return;
     }
     match expr {
-        Expr::Literal(_) => {}
+        Expr::Literal(_) | Expr::Ordinal(_) => {}
         Expr::Column(c) => {
             if c == "*" || c.ends_with(".*") {
                 *keep_all = true;
@@ -65277,9 +65582,9 @@ fn collect_order_limit_by_projected_names(
     let mut needed = HashSet::new();
     let mut keep_all = false;
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && (*ord as usize) <= num_columns
+            && *ord <= num_columns
         {
             continue;
         }
@@ -65294,9 +65599,9 @@ fn collect_order_limit_by_projected_names(
     }
     if let Some((_, ref by_exprs)) = stmt.limit_by {
         for e in by_exprs {
-            if let Expr::Literal(Literal::Int(ord)) = e
+            if let Expr::Ordinal(ord) = e
                 && *ord >= 1
-                && (*ord as usize) <= num_columns
+                && *ord <= num_columns
             {
                 continue;
             }
@@ -65959,6 +66264,7 @@ fn infer_sort_expr_type_with_aliases(
         | Expr::InList { .. }
         | Expr::NotInList { .. }
         | Expr::InSubquery { .. }
+        | Expr::Ordinal(_)
         | Expr::NotInSubquery { .. }
         | Expr::Exists(_)
         | Expr::Matches(_)
@@ -66618,10 +66924,10 @@ fn order_by_sort_expr_type(
     ctx: &EvalContext,
     source_has_exact: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<SortExprType> {
-    if let Some(Expr::Literal(Literal::Int(pos))) = &ob.expr
+    if let Some(Expr::Ordinal(pos)) = &ob.expr
         && *pos >= 1
     {
-        let target_idx = (*pos - 1) as usize;
+        let target_idx = *pos - 1;
         let wildcard_count = projections
             .iter()
             .filter(|p| is_select_wildcard_item(p))
@@ -67042,9 +67348,8 @@ fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
     raw_exprs
         .into_iter()
         .map(|e| match &e {
-            Expr::Literal(Literal::Int(ord)) if *ord >= 1 => {
-                if let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get((*ord - 1) as usize)
-                {
+            Expr::Ordinal(ord) if *ord >= 1 => {
+                if let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1) {
                     return expr.clone();
                 }
                 e
@@ -67370,7 +67675,7 @@ fn execute_aggregation(
             }
         }
         for ob in &stmt.order_by {
-            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_))))
+            if matches!(ob.expr, Some(Expr::Ordinal(_)))
                 || (!legacy_order_by_window_apply()
                     && ob.expr.as_ref().is_some_and(expr_contains_window))
             {
@@ -68116,7 +68421,7 @@ fn try_execute_spilled_aggregation(
 
     let mut extra_order_rewrites: Vec<(String, Expr)> = Vec::new();
     for ob in &stmt.order_by {
-        if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_)))) {
+        if matches!(ob.expr, Some(Expr::Ordinal(_))) {
             continue;
         }
         if columns.iter().any(|c| c == &ob.column)
@@ -71735,21 +72040,26 @@ fn eval_order_key(
     projections: &[SelectItem],
     ctx: &EvalContext,
 ) -> JsonValue {
-    if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+    if let Some(Expr::Ordinal(ord)) = &ob.expr
         && *ord >= 1
-        && let Some(v) = projected_vals.get((*ord - 1) as usize)
+        && let Some(v) = projected_vals.get(*ord - 1)
     {
         return v.clone();
     }
-    if let Some(v) = projected.get(&ob.column) {
-        return v.clone();
+    if let Some(Expr::Literal(lit)) = &ob.expr {
+        return eval_expr(&Expr::Literal(lit.clone()), source, ctx);
     }
-    if let Some(v) = source.get(&ob.column) {
-        return v.clone();
-    }
-    for (k, v) in projected {
-        if k.eq_ignore_ascii_case(&ob.column) {
+    if !ob.column.is_empty() {
+        if let Some(v) = projected.get(&ob.column) {
             return v.clone();
+        }
+        if let Some(v) = source.get(&ob.column) {
+            return v.clone();
+        }
+        for (k, v) in projected {
+            if k.eq_ignore_ascii_case(&ob.column) {
+                return v.clone();
+            }
         }
     }
     if let Some(ref e) = ob.expr {
@@ -74576,12 +74886,12 @@ fn try_eval_scores_fast_agg(
     let mut order_rewrites: Vec<(ScoreOrdKey, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && ((*ord - 1) as usize) < proj_rewrites.len()
+            && (*ord - 1) < proj_rewrites.len()
         {
             order_rewrites.push((
-                ScoreOrdKey::ProjIdx((*ord - 1) as usize),
+                ScoreOrdKey::ProjIdx(*ord - 1),
                 ob.desc,
                 ob.nulls_first,
             ));
@@ -75845,11 +76155,11 @@ fn try_custom_table_fast_agg(
     let mut order_col_indices: Vec<(usize, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && ((*ord - 1) as usize) < out_names.len()
+            && (*ord - 1) < out_names.len()
         {
-            order_col_indices.push(((*ord - 1) as usize, ob.desc, ob.nulls_first));
+            order_col_indices.push((*ord - 1, ob.desc, ob.nulls_first));
             continue;
         }
         let key_name = if let Some(ref e) = ob.expr {
@@ -93955,6 +94265,7 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     for ob in &stmt.order_by {
         let key_name = if let Some(ref e) = ob.expr {
             match e {
+                Expr::Ordinal(_) => return Ok(None),
                 Expr::Column(c) => c.clone(),
                 other => default_expr_name(other),
             }
@@ -95675,7 +95986,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let mut order_specs: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
         let pos: Option<usize> = match ob.expr.as_ref() {
-            Some(Expr::Literal(_)) => {
+            Some(Expr::Literal(_) | Expr::Ordinal(_)) => {
                 // Positional ordinals (`ORDER BY 1`, `ORDER BY 2`) and constant keys route to the
                 // generic path so an ordinal never binds to a projected literal expression.
                 return Ok(None);
@@ -96634,7 +96945,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         Vec::with_capacity(outer.order_by.len());
     for ob in &outer.order_by {
         let key_name = match &ob.expr {
-            Some(Expr::Literal(_)) => return Ok(None),
+            Some(Expr::Literal(_) | Expr::Ordinal(_)) => return Ok(None),
             Some(Expr::Column(c)) => c.clone(),
             Some(other) => default_expr_name(other),
             None if ob.column.trim().parse::<i64>().is_ok() => return Ok(None),
@@ -96760,7 +97071,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                     )
                     || args.iter().any(expr_needs_outer_eval_ctx)
             }
-            Expr::Column(_) | Expr::Literal(_) | Expr::JsonExtract { .. } => false,
+            Expr::Column(_) | Expr::Literal(_) | Expr::Ordinal(_) | Expr::JsonExtract { .. } => false,
         }
     }
     if residual_outer_expr
@@ -103304,9 +103615,9 @@ fn try_vectorized_span_aggregation(
     let mut order_rewrites: Vec<(OrderKeyRewrite, bool, Option<bool>)> =
         Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && let Some((cname, _)) = proj_rewrites.get((*ord - 1) as usize)
+            && let Some((cname, _)) = proj_rewrites.get(*ord - 1)
         {
             order_rewrites.push((
                 OrderKeyRewrite::ProjectedCol(cname.clone()),
@@ -114618,6 +114929,7 @@ fn try_vectorized_entity_rollup(
                     }
                 }
                 Expr::Literal(_)
+                | Expr::Ordinal(_)
                 | Expr::Matches(_)
                 | Expr::SimilarTo { .. }
                 | Expr::Trajectory(_)
@@ -116605,6 +116917,7 @@ fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
         | Expr::InSubquery { expr, .. }
         | Expr::NotInSubquery { expr, .. } => expr_needs_payload_hydration_inner(expr, legacy),
         Expr::Literal(_)
+        | Expr::Ordinal(_)
         | Expr::Exists(_)
         | Expr::ScalarSubquery(_)
         | Expr::Trajectory(_)
@@ -116727,6 +117040,7 @@ pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
         | Expr::NotInSubquery { .. }
         | Expr::Exists(_)
         | Expr::ScalarSubquery(_)
+        | Expr::Ordinal(_)
         | Expr::JsonExtract { .. }
         | Expr::Window { .. }
         | Expr::Matches(_)
@@ -116736,7 +117050,7 @@ pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
     }
 }
 
-fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
+pub(crate) fn eval_arithmetic(lv: &JsonValue, op: BinOp, rv: &JsonValue) -> JsonValue {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
         return JsonValue::Null;
     }
@@ -122349,7 +122663,7 @@ fn collect_and_validate_analysis_where(
     trajectory_patterns: &mut Vec<String>,
 ) -> Result<()> {
     match expr {
-        Expr::Literal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Ordinal(_) | Expr::Column(_) | Expr::JsonExtract { .. } => Ok(()),
         Expr::Function { args, .. } => {
             for a in args {
                 collect_and_validate_analysis_where(a, trajectory_patterns)?;
@@ -128646,9 +128960,9 @@ fn extract_canonical_rrf_args_key(stmt: &SelectStmt) -> Option<String> {
                 break;
             }
         }
-    } else if let Some(Expr::Literal(Literal::Int(ord))) = target_expr
+    } else if let Some(Expr::Ordinal(ord)) = target_expr
         && *ord >= 1
-        && let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get((*ord - 1) as usize)
+        && let Some(SelectItem::Expr { expr, .. }) = stmt.projections.get(*ord - 1)
     {
         target_expr = Some(expr);
     } else if target_expr.is_none() {
@@ -145943,6 +146257,613 @@ mod tests {
             vec![vec![JsonValue::String("other".into())]],
             "level-1 replicated DELETE using fixed-schema aliased RLS must delete 'acme'"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_partition_by_volatile_skips_cache_and_triggers_replicated_guard() {
+        for volatile_sql in [
+            "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY ts >= now()) AS n FROM audit) s WHERE n = 1)",
+            "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY rand()) AS n FROM audit) s WHERE n = 1)",
+        ] {
+            let stmt = crate::query::parser::parse_query(volatile_sql).unwrap();
+            assert!(
+                replicated_write_evaluates_volatile_function(&stmt),
+                "volatile function inside window PARTITION BY must trigger replicated write guard: {volatile_sql}"
+            );
+        }
+        // Positive control: deterministic window PARTITION BY is allowed.
+        let det_del = crate::query::parser::parse_query(
+            "DELETE FROM audit WHERE id IN (SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY ts >= 100) AS n FROM audit) s WHERE n = 1)",
+        )
+        .unwrap();
+        assert!(
+            !replicated_write_evaluates_volatile_function(&det_del),
+            "deterministic window PARTITION BY must pass replicated write guard"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_win_part_vol_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE events (id Int64, ts DateTime64(9)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO events VALUES (1, now64(9))").unwrap();
+
+        // Positive control: deterministic window query uses the query cache on repeat.
+        let det_sql =
+            "SELECT id, count(*) OVER (PARTITION BY ts >= 0) AS n FROM events ORDER BY id";
+        let _ = db.query(det_sql).unwrap();
+        let hits_before_det = db.stats().unwrap().query_cache_hits;
+        let _ = db.query(det_sql).unwrap();
+        assert_eq!(
+            db.stats().unwrap().query_cache_hits,
+            hits_before_det + 1,
+            "deterministic window query must remain cacheable"
+        );
+
+        // Volatile window PARTITION BY must never be served from the query cache.
+        let vol_sql = "SELECT id, count(*) OVER (PARTITION BY ts >= now() - INTERVAL 1 HOUR) AS n FROM events ORDER BY id";
+        let _ = db.query(vol_sql).unwrap();
+        let hits_before_vol = db.stats().unwrap().query_cache_hits;
+        let _ = db.query(vol_sql).unwrap();
+        assert_eq!(
+            db.stats().unwrap().query_cache_hits,
+            hits_before_vol,
+            "volatile function in window PARTITION BY must not hit query cache"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uint64_and_wide_int_truthiness_in_predicates_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_uint64_truthy_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE flags (id Int64, mask UInt64, big Int128) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO flags VALUES \
+             (1, 9223372036854775808, '170141183460469231731687303715884105728'), \
+             (2, 1, '1'), \
+             (3, 0, '0')",
+        )
+        .unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                db.query("FLUSH").unwrap();
+            }
+            let c_where = db.query("SELECT count() FROM flags WHERE mask").unwrap();
+            assert_eq!(
+                c_where.rows,
+                vec![vec![JsonValue::Int(2)]],
+                "WHERE mask must count UInt64 > i64::MAX as truthy (flushed={flushed})"
+            );
+            let c_not = db.query("SELECT count() FROM flags WHERE NOT mask").unwrap();
+            assert_eq!(
+                c_not.rows,
+                vec![vec![JsonValue::Int(1)]],
+                "WHERE NOT mask must match only 0 (flushed={flushed})"
+            );
+            let c_big = db.query("SELECT count() FROM flags WHERE big").unwrap();
+            assert_eq!(
+                c_big.rows,
+                vec![vec![JsonValue::Int(2)]],
+                "WHERE big must count wide Int128 > i64::MAX as truthy (flushed={flushed})"
+            );
+            let c_if = db
+                .query("SELECT countIf(mask), countIf(NOT mask) FROM flags")
+                .unwrap();
+            assert_eq!(
+                c_if.rows,
+                vec![vec![JsonValue::Int(2), JsonValue::Int(1)]],
+                "countIf(mask) must treat UInt64 > i64::MAX as truthy (flushed={flushed})"
+            );
+        }
+
+        // Scalar IF / CASE / AND / OR / NOT on UInt64 literals above i64::MAX + positive controls.
+        let scalar = db
+            .query(
+                "SELECT if(18446744073709551615, 'y', 'n'), \
+                        if(0, 'y', 'n'), \
+                        CASE WHEN 9223372036854775808 THEN 'y' ELSE 'n' END, \
+                        NOT 9223372036854775808, \
+                        9223372036854775808 AND true, \
+                        9223372036854775808 OR false",
+            )
+            .unwrap();
+        assert_eq!(
+            scalar.rows,
+            vec![vec![
+                JsonValue::String("y".into()),
+                JsonValue::String("n".into()),
+                JsonValue::String("y".into()),
+                JsonValue::Bool(false),
+                JsonValue::Bool(true),
+                JsonValue::Bool(true),
+            ]]
+        );
+
+        // DELETE ... WHERE NOT mask must delete only id = 3 and preserve id = 1 and id = 2.
+        db.query("DELETE FROM flags WHERE NOT mask").unwrap();
+        let remaining = db.query("SELECT id FROM flags ORDER BY id").unwrap();
+        assert_eq!(
+            remaining.rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+            "DELETE WHERE NOT mask must not remove rows with UInt64 >= 2^63"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_decimal_row_number_and_star_join_after_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_long_dec_rn_join_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE dec_t (id Int64, amt Decimal(38, 18)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO dec_t VALUES (1, '1.234567890123456789'), (1, '2.345678901234567891')",
+        )
+        .unwrap();
+        db.query("CREATE TABLE dec_d (id Int64, name String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO dec_d VALUES (1, 'alpha')").unwrap();
+
+        let rn2_sql = "SELECT id, amt FROM (SELECT id, amt, ROW_NUMBER() OVER (PARTITION BY id ORDER BY amt DESC) AS rn FROM dec_t) x WHERE rn <= 2";
+        let rn3_sql = "SELECT id, amt FROM (SELECT id, amt, ROW_NUMBER() OVER (PARTITION BY id ORDER BY amt DESC) AS rn FROM dec_t) x WHERE rn <= 3";
+        let join_sql = "SELECT d.name, sum(f.amt) AS total FROM dec_t f JOIN dec_d d ON f.id = d.id GROUP BY d.name";
+        let join_filter_sql = "SELECT count() FROM dec_t f JOIN dec_d d ON f.id = d.id WHERE f.amt > 1";
+
+        let pre_rn2 = db.query(rn2_sql).unwrap().rows;
+        let pre_rn3 = db.query(rn3_sql).unwrap().rows;
+        let pre_join = db.query(join_sql).unwrap().rows;
+        assert_eq!(pre_rn2, pre_rn3, "pre-flush rn <= 2 must match rn <= 3");
+        assert!(
+            !matches!(pre_rn2[0][1], JsonValue::Null),
+            "pre-flush amt must not be NULL"
+        );
+        assert!(
+            !matches!(pre_join[0][1], JsonValue::Null),
+            "pre-flush join sum must not be NULL"
+        );
+
+        db.query("FLUSH").unwrap();
+
+        let post_rn2 = db.query(rn2_sql).unwrap().rows;
+        let post_rn3 = db.query(rn3_sql).unwrap().rows;
+        let post_join = db.query(join_sql).unwrap().rows;
+        let post_filter = db.query(join_filter_sql).unwrap().rows;
+        assert_eq!(
+            post_rn2, post_rn3,
+            "post-flush ROW_NUMBER() <= 2 must match rn <= 3 without turning long decimals into NULL"
+        );
+        assert_eq!(
+            post_rn2, pre_rn2,
+            "post-flush ROW_NUMBER() <= 2 must match pre-flush values"
+        );
+        assert!(
+            !matches!(post_join[0][1], JsonValue::Null),
+            "post-flush star-join sum(f.amt) must not be NULL: got {post_join:?}"
+        );
+        assert_eq!(
+            post_filter,
+            vec![vec![JsonValue::Int(2)]],
+            "post-flush join filter f.amt > 1 must keep both long decimal rows"
+        );
+
+        // Positive control: mixed short + long decimal segment stays exact.
+        db.query("INSERT INTO dec_t VALUES (2, 1.5), (2, '3.123456789012345678')")
+            .unwrap();
+        db.query("FLUSH").unwrap();
+        let mixed_rn2 = db.query(rn2_sql).unwrap().rows;
+        assert_eq!(mixed_rn2.len(), 4);
+        assert!(
+            mixed_rn2.iter().all(|r| !matches!(r[1], JsonValue::Null)),
+            "mixed short+long decimal segments must produce no NULLs"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_order_by_and_group_by_not_treated_as_ordinal() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_const_ord_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE items (name String, amount Int64) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query("INSERT INTO items VALUES ('a', 1), ('b', 100)")
+            .unwrap();
+
+        // 1. Constant column from a merged derived table must sort as constant 1, not column 1.
+        let r1 = db
+            .query("SELECT name, amount FROM (SELECT 1 AS prio, name, amount FROM items) s ORDER BY prio, amount DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r1.rows,
+            vec![vec![JsonValue::String("b".into()), JsonValue::Int(100)]],
+            "merged derived constant prio=1 must not be treated as ORDER BY column 1"
+        );
+
+        // 2. Constant CASE / arithmetic / parenthesized literals must sort as constants, not ordinals.
+        for sql in [
+            "SELECT name, amount FROM items ORDER BY CASE WHEN 'x' = 'x' THEN 1 ELSE 0 END, amount DESC LIMIT 1",
+            "SELECT name, amount FROM items ORDER BY 1 + 0, amount DESC LIMIT 1",
+            "SELECT name, amount FROM items ORDER BY (1), amount DESC LIMIT 1",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(
+                r.rows,
+                vec![vec![JsonValue::String("b".into()), JsonValue::Int(100)]],
+                "constant ORDER BY expression must not be treated as column position: {sql}"
+            );
+        }
+
+        // 3. Merged derived constant and folded CASE in GROUP BY must group all rows together.
+        for sql in [
+            "SELECT count(*) FROM (SELECT 1 AS prio, name FROM items) s GROUP BY prio",
+            "SELECT count(*) FROM items GROUP BY CASE WHEN 'x' = 'x' THEN 1 ELSE 0 END",
+            "SELECT count(*) FROM items GROUP BY (1)",
+        ] {
+            let r = db.query(sql).unwrap();
+            assert_eq!(
+                r.rows,
+                vec![vec![JsonValue::Int(2)]],
+                "constant GROUP BY expression must not be treated as column position: {sql}"
+            );
+        }
+
+        // Positive controls: explicit written ordinals ORDER BY 1 and GROUP BY 1 still work.
+        let ctrl_ord = db
+            .query("SELECT name, amount FROM items ORDER BY 1, amount DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            ctrl_ord.rows,
+            vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+            "written ordinal ORDER BY 1 must still sort by output column 1"
+        );
+        let ctrl_grp = db
+            .query("SELECT name, count(*) FROM items GROUP BY 1 ORDER BY 1")
+            .unwrap();
+        assert_eq!(
+            ctrl_grp.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1)],
+            ],
+            "written ordinal GROUP BY 1 must still group by output column 1"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporal_functions_reject_non_utc_timezone_argument() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tz_arg_check_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let base_ns = 1_756_857_600_000_000_000u64; // 2025-09-03 00:00:00 UTC
+        for h in 0..10u64 {
+            let s = Span {
+                trace_id: TraceId([0x41; 16]),
+                span_id: SpanId([h as u8 + 1; 8]),
+                step_index: h as u32,
+                start_ns: base_ns + h * 3_600_000_000_000,
+                end_ns: base_ns + h * 3_600_000_000_000 + 1_000,
+                name: format!("h{h}"),
+                ..Default::default()
+            };
+            db.ingest_span(s).unwrap();
+        }
+
+        // Non-UTC timezone arguments (static and dynamic) must return InvalidArgument.
+        for bad_sql in [
+            "SELECT count(), min(start_time) FROM spans WHERE start_time >= toDateTime('2025-09-03 00:00:00', 'America/New_York') AND start_time < toDateTime('2025-09-03 05:00:00', 'America/New_York')",
+            "SELECT toDateTime64('2025-09-03 00:00:00', 3, 'America/New_York')",
+            "SELECT parseDateTimeBestEffort('2025-09-03 00:00:00', 'America/New_York')",
+            "SELECT parseDateTime64BestEffort('2025-09-03 00:00:00', 3, 'America/New_York')",
+            "SELECT formatDateTime(toDateTime('2025-09-03 04:00:00'), '%H', 'America/New_York')",
+            "SELECT toHour(toDateTime('2025-09-03 04:00:00'), 'America/New_York')",
+            "SELECT toDateTime('2025-09-03 00:00:00', concat('America/', 'New_York'))",
+            "SELECT toDate(toDateTime('2025-09-03 04:00:00'), 'Asia/Tokyo')",
+        ] {
+            let err = db
+                .query(bad_sql)
+                .expect_err(&format!("non-UTC timezone must be rejected: {bad_sql}"));
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument for `{bad_sql}`, got {err:?}"
+            );
+        }
+
+        // Positive controls: explicit 'UTC' / 'Etc/UTC' and omitted timezone continue to succeed.
+        let ok_where = db
+            .query("SELECT count() FROM spans WHERE start_time >= toDateTime('2025-09-03 00:00:00', 'UTC') AND start_time < toDateTime('2025-09-03 05:00:00', 'Etc/UTC')")
+            .unwrap();
+        assert_eq!(ok_where.rows, vec![vec![JsonValue::Int(5)]]);
+        let ok_hour = db
+            .query("SELECT toHour(toDateTime('2025-09-03 04:00:00'), 'UTC'), formatDateTime(toDateTime('2025-09-03 04:00:00'), '%H', 'UTC')")
+            .unwrap();
+        assert_eq!(
+            ok_hour.rows,
+            vec![vec![JsonValue::Int(4), JsonValue::String("04".into())]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_listen_refused_for_policy_bound_admin_role() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_listen_rls_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_a_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "unscoped_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_tenant_a".into(),
+            table_name: "*".into(),
+            role_name: "tenant_a_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "A".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        db.query("CREATE TRIGGER vt_notify ON voice_turns WHEN speaker = 'user' NOTIFY vchan")
+            .unwrap();
+        let mut turn = crate::multimodal::voice::VoiceTurn {
+            turn_id: "turn-b-1".into(),
+            session_id: "sess-b".into(),
+            user_id: "user-b".into(),
+            speaker: crate::multimodal::voice::VoiceSpeaker::User,
+            spoken_text: "tenant-b-transcript".into(),
+            ..Default::default()
+        };
+        turn.attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        db.put_voice_turn(turn).unwrap();
+
+        // Policy-bound admin must be refused for named channel, wildcard LISTEN, and EXPLAIN.
+        for sql in ["LISTEN vchan", "LISTEN '*'", "EXPLAIN LISTEN vchan"] {
+            let err = db
+                .query_as_role(sql, Some("tenant_a_admin"))
+                .expect_err(&format!("policy-bound admin must be refused `{sql}`"));
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied for `{sql}`, got {err:?}"
+            );
+        }
+
+        // Positive control: unscoped admin (without RLS policies) can still LISTEN and see event.
+        let ok = db
+            .query_as_role("LISTEN vchan", Some("unscoped_admin"))
+            .unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        assert!(
+            format!("{:?}", ok.rows[0]).contains("tenant-b-transcript"),
+            "unscoped admin must receive the trigger event"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_table_enforces_caller_role_grants_identifier_and_table_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_analyze_rls_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE payroll (id Int64, secret String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO payroll VALUES (1, 'top-secret')").unwrap();
+
+        for (idx, proj, user) in [(1u8, "acme", "alice"), (2u8, "other", "bob")] {
+            let mut s = Span {
+                trace_id: TraceId([idx; 16]),
+                span_id: SpanId([idx; 8]),
+                step_index: 0,
+                start_ns: 1_700_000_000_000_000_000 + u64::from(idx) * 1_000,
+                end_ns: 1_700_000_000_000_001_000 + u64::from(idx) * 1_000,
+                name: format!("span-{proj}"),
+                user_id: user.into(),
+                ..Default::default()
+            };
+            s.attributes
+                .insert("project_id".into(), JsonValue::String(proj.into()));
+            db.ingest_span(s).unwrap();
+        }
+
+        db.create_role(crate::security::RoleDef {
+            role_name: "acme_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["spans".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_acme_spans".into(),
+            table_name: "*".into(),
+            role_name: "acme_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        // 1. ANALYZE TABLE spans under acme_admin must only see acme's 1 row, not other's row.
+        let analyzed = db
+            .query_as_role("ANALYZE TABLE spans", Some("acme_admin"))
+            .unwrap();
+        let name_row = analyzed
+            .rows
+            .iter()
+            .find(|r| r.get(1) == Some(&JsonValue::String("name".into())))
+            .expect("name column stat present");
+        assert_eq!(
+            name_row[2],
+            JsonValue::Int(1),
+            "ANALYZE TABLE spans for policy-bound admin must count only visible tenant rows"
+        );
+        assert_eq!(name_row[5], JsonValue::String("span-acme".into()));
+        assert_eq!(name_row[6], JsonValue::String("span-acme".into()));
+
+        // 2. ANALYZE TABLE on a table without SELECT grant must be denied.
+        let denied_tbl = db
+            .query_as_role("ANALYZE TABLE payroll", Some("acme_admin"))
+            .expect_err("ANALYZE TABLE without table grant must fail");
+        assert!(
+            matches!(
+                denied_tbl,
+                DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+            ),
+            "unexpected error for ungranted ANALYZE TABLE: {denied_tbl:?}"
+        );
+
+        // 3. String literal table name in ANALYZE TABLE must be rejected at parse time.
+        let lit_err = db
+            .query_as_role(
+                "ANALYZE TABLE 'spans WHERE user_id = ''bob'' LIMIT 1'",
+                Some("acme_admin"),
+            )
+            .expect_err("string literal table name in ANALYZE TABLE must be rejected");
+        assert!(
+            matches!(lit_err, DbError::QueryParse(_)),
+            "expected QueryParse for string literal table name, got {lit_err:?}"
+        );
+
+        // 4. Superuser ANALYZE populates table_stats (positive control), while policy-bound admin
+        //    reading table_stats (direct or subquery) is refused.
+        let su_analyzed = db.query("ANALYZE TABLE spans").unwrap();
+        let su_name_row = su_analyzed
+            .rows
+            .iter()
+            .find(|r| r.get(1) == Some(&JsonValue::String("name".into())))
+            .expect("superuser name stat present");
+        assert_eq!(su_name_row[2], JsonValue::Int(2));
+        let su_ts = db.query("SELECT * FROM table_stats").unwrap();
+        assert!(!su_ts.rows.is_empty());
+
+        db.create_role(crate::security::RoleDef {
+            role_name: "acme_wildcard_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_acme_wildcard".into(),
+            table_name: "*".into(),
+            role_name: "acme_wildcard_admin".into(),
+            filter_column: "project_id".into(),
+            filter_value: "acme".into(),
+            created_ns: 1,
+        })
+        .unwrap();
+
+        for ts_sql in [
+            "SELECT * FROM table_stats",
+            "SELECT * FROM (SELECT * FROM table_stats) s",
+        ] {
+            let rls_ts_err = db
+                .query_as_role(ts_sql, Some("acme_wildcard_admin"))
+                .expect_err(&format!("policy-bound admin must be refused `{ts_sql}`"));
+            assert!(
+                matches!(rls_ts_err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied for `{ts_sql}`, got {rls_ts_err:?}"
+            );
+            let scoped_ts_err = db
+                .query_as_role(ts_sql, Some("acme_admin"))
+                .expect_err(&format!("ungranted role must be refused `{ts_sql}`"));
+            assert!(
+                matches!(
+                    scoped_ts_err,
+                    DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+                ),
+                "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
+            );
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

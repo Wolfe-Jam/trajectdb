@@ -142,7 +142,7 @@ ORDER BY request_id;
 
 A custom `Date` or `Date32` stores the supplied integer without automatic rescaling. Use epoch days for compatibility with the Native wire type. `toDate(ts)` returns UTC midnight in **epoch nanoseconds**. Storing that result directly in `Date` keeps the nanoseconds. Use `toRelativeDayNum` for epoch days or store midnight in `DateTime64(9)`.
 
-A zone name in a `DateTime('tz')` or `DateTime64(P, 'tz')` declaration is metadata (preserved by `DESCRIBE` and `toTypeName`). Calendar operations and timestamp storage use UTC. Some functions ignore an extra zone argument and the week functions reject it. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
+A zone name in a `DateTime('tz')` or `DateTime64(P, 'tz')` declaration is metadata (preserved by `DESCRIBE` and `toTypeName`). Calendar operations and timestamp storage use UTC. Explicit UTC zone arguments (`'UTC'`, `'Etc/UTC'`) are accepted; non-UTC zone arguments in temporal conversion, formatting, bucketing, and extraction functions return an error. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
 
 **ClickHouse Native Wire & Zone Semantics:**
 
@@ -181,7 +181,7 @@ SELECT event_date, created_at FROM audit_events;
 - Accepts either the string label (`'PENDING'`) or the numeric value (`1`) on insert.
 - Declared labels serialize as compact 1-byte (`Int8`) or 2-byte (`Int16`) integers over ClickHouse Native TCP `:9000`.
 
-Custom tables translate recognized numeric codes to labels. Enum membership is **not validated**. An undeclared label survives as text, as does an unrecognized numeric code converted to a string. Check labels before insertion, especially if exporting through a numeric enum wire type.
+Custom tables translate recognized numeric codes to labels and reject undeclared labels or numeric codes on insert and update. When encoding `Enum8` or `Enum16` columns for ClickHouse Native TCP or HTTP `FORMAT Native`, any undeclared value returns an error naming the value instead of writing code `0`.
 
 <!-- test -->
 ```sql
@@ -318,7 +318,7 @@ ORDER BY (model, ts);
 
 ## Check conversions on a small batch
 
-The following example demonstrates custom-table coercion, including an undeclared enum value, a large unsigned number, an invalid IP and UTC midnight in nanoseconds. In a production pipeline, validate before loading.
+The following example demonstrates custom-table coercion, including a numeric enum code, a large unsigned number, an invalid IP and UTC midnight in nanoseconds. In a production pipeline, validate before loading.
 
 <!-- test -->
 ```sql
@@ -327,9 +327,9 @@ CREATE TABLE conversion_sample (
     val UInt64, address IPv4, raw_midnight Date
 ) ENGINE = MergeTree() ORDER BY id;
 INSERT INTO conversion_sample VALUES
-    (1, 'unlisted', 1.239, 'yes', -1, 'invalid', toDate('2024-01-01T12:00:00Z')),
+    (1, 1, 1.239, 'yes', -1, 'invalid', toDate('2024-01-01T12:00:00Z')),
     (2, 'ok', 1.5, 'true', '18446744073709551615', '127.0.0.1', 19723);
--- expect [{"state":"unlisted","amount":1.24,"flag":false,"val":0,"address":"invalid","raw_midnight":1704067200000000000}]
+-- expect [{"state":"ok","amount":1.24,"flag":false,"val":0,"address":"invalid","raw_midnight":1704067200000000000}]
 SELECT state, amount, flag, val, address, raw_midnight FROM conversion_sample WHERE id = 1;
 -- expect [{"val":"18446744073709551615","flag":true}]
 SELECT val, flag FROM conversion_sample WHERE id = 2;
@@ -345,7 +345,7 @@ To defend against adversarial wire payloads, recursive wrapper types (`Nullable`
 
 ## Not supported
 
-A `Decimal` declaration does not provide exact accounting. `Enum` and IP types cannot replace input validation.
+A `Decimal` declaration does not provide exact accounting. IP types do not validate address syntax on write.
 
 ## Related Documentation
 

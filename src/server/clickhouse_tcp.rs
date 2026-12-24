@@ -5171,28 +5171,15 @@ impl ChType {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             return Ok(custom_col_type_to_ch_type(&ty));
         }
-        if let Some(inner) = strip_wrapper(s, "Decimal32") {
-            let scale = inner.trim().parse::<u8>().unwrap_or(2).min(9);
-            return Ok(ChType::Decimal(9, scale));
-        }
-        if let Some(inner) = strip_wrapper(s, "Decimal64") {
-            let scale = inner.trim().parse::<u8>().unwrap_or(4).min(18);
-            return Ok(ChType::Decimal(18, scale));
-        }
-        if let Some(inner) = strip_wrapper(s, "Decimal128") {
-            let scale = inner.trim().parse::<u8>().unwrap_or(6).min(38);
-            return Ok(ChType::Decimal(38, scale));
-        }
-        if let Some(inner) = strip_wrapper(s, "Decimal") {
-            let (p_str, s_str) = split_top_level_comma(inner).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid Decimal type '{spec}'"),
-                )
-            })?;
-            let p = p_str.trim().parse::<u8>().unwrap_or(18).clamp(1, 38);
-            let sc = s_str.trim().parse::<u8>().unwrap_or(0).min(p);
-            return Ok(ChType::Decimal(p, sc));
+        if strip_wrapper(s, "Decimal32").is_some()
+            || strip_wrapper(s, "Decimal64").is_some()
+            || strip_wrapper(s, "Decimal128").is_some()
+            || strip_wrapper(s, "Decimal256").is_some()
+            || strip_wrapper(s, "Decimal").is_some()
+        {
+            let ty = crate::storage::custom_tables::CustomColType::parse_ch_type(s)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(custom_col_type_to_ch_type(&ty));
         }
         if let Some(inner) = strip_wrapper(s, "Enum8") {
             let entries = parse_enum_entries_i8(inner)?;
@@ -5871,8 +5858,8 @@ fn read_block_inner<R: Read>(
             ));
         }
 
+        let ch_ty = ChType::parse(&col_type_str)?;
         let vals = if num_rows > 0 {
-            let ch_ty = ChType::parse(&col_type_str)?;
             read_column_state_prefix(r, &ch_ty)?;
             read_column_data(r, &ch_ty, num_rows, budget)?
         } else {
@@ -5907,19 +5894,18 @@ fn write_server_data_block<W: Write>(
     col_specs: &[(String, ChType)],
     rows: &[Vec<JsonValue>],
 ) -> io::Result<usize> {
+    let mut raw_buf =
+        Vec::with_capacity(rows.len().saturating_mul(col_specs.len()).saturating_mul(16) + 128);
+    write_block_uncompressed(&mut raw_buf, rev, col_specs, rows)?;
     write_varint(w, SERVER_DATA)?;
     if rev >= REV_TEMPORARY_TABLES {
         write_ch_string(w, "")?;
     }
     if compression {
-        let mut raw_buf = Vec::with_capacity(rows.len().saturating_mul(col_specs.len()).saturating_mul(16) + 128);
-        write_block_uncompressed(&mut raw_buf, rev, col_specs, rows)?;
         let frame = encode_clickhouse_lz4_frame(&raw_buf);
         w.write_all(&frame)?;
         Ok(raw_buf.len())
     } else {
-        let mut raw_buf = Vec::with_capacity(rows.len().saturating_mul(col_specs.len()).saturating_mul(16) + 128);
-        write_block_uncompressed(&mut raw_buf, rev, col_specs, rows)?;
         w.write_all(&raw_buf)?;
         Ok(raw_buf.len())
     }
@@ -5982,10 +5968,10 @@ pub(crate) fn resolve_http_native_col_specs(
 
 /// Encode a single positional-row slice as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block
 /// using pre-resolved `col_specs`.
-pub(crate) fn encode_http_native_chunk(
+pub(crate) fn try_encode_http_native_chunk(
     col_specs: &[(String, ChType)],
     rows: &[Vec<JsonValue>],
-) -> Vec<u8> {
+) -> io::Result<Vec<u8>> {
     let cap = rows
         .len()
         .saturating_mul(col_specs.len())
@@ -5993,8 +5979,23 @@ pub(crate) fn encode_http_native_chunk(
         .min(4 * 1024 * 1024)
         .saturating_add(64);
     let mut out = Vec::with_capacity(cap);
-    let _ = write_block_uncompressed(&mut out, 0, col_specs, rows);
-    out
+    write_block_uncompressed(&mut out, 0, col_specs, rows)?;
+    Ok(out)
+}
+
+pub(crate) fn try_encode_http_native_block_rows_with_hints_and_rev(
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+    type_hints: &[String],
+    rev: u64,
+) -> io::Result<Vec<u8>> {
+    let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
+    if rev == 0 {
+        return try_encode_http_native_chunk(&col_specs, rows);
+    }
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
+    write_block_uncompressed(&mut out, rev, &col_specs, rows)?;
+    Ok(out)
 }
 
 pub(crate) fn encode_http_native_block_rows_with_hints_and_rev(
@@ -6003,13 +6004,8 @@ pub(crate) fn encode_http_native_block_rows_with_hints_and_rev(
     type_hints: &[String],
     rev: u64,
 ) -> Vec<u8> {
-    let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
-    if rev == 0 {
-        return encode_http_native_chunk(&col_specs, rows);
-    }
-    let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
-    let _ = write_block_uncompressed(&mut out, rev, &col_specs, rows);
-    out
+    try_encode_http_native_block_rows_with_hints_and_rev(cols, rows, type_hints, rev)
+        .unwrap_or_default()
 }
 
 /// Schema-aware ClickHouse HTTP `FORMAT Native` encoder using declared column type hints when
@@ -6896,30 +6892,100 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             Ok(())
         }
         ChType::Enum8(entries) => {
+            let null_placeholder = entries.first().map(|(_, c)| *c).unwrap_or(0);
             for v in vals {
                 let code: i8 = match v {
-                    JsonValue::Int(i) => *i as i8,
+                    JsonValue::Null => null_placeholder,
+                    JsonValue::Int(i) => i8::try_from(*i)
+                        .ok()
+                        .filter(|c| entries.iter().any(|(_, ec)| ec == c))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("undeclared Enum8 value '{i}'"),
+                            )
+                        })?,
+                    JsonValue::UInt(u) => i8::try_from(*u)
+                        .ok()
+                        .filter(|c| entries.iter().any(|(_, ec)| ec == c))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("undeclared Enum8 value '{u}'"),
+                            )
+                        })?,
                     JsonValue::String(s) => entries
                         .iter()
                         .find(|(k, _)| k == s)
                         .map(|(_, c)| *c)
-                        .unwrap_or_else(|| s.parse::<i8>().unwrap_or(0)),
-                    _ => 0,
+                        .or_else(|| {
+                            s.trim()
+                                .parse::<i8>()
+                                .ok()
+                                .filter(|c| entries.iter().any(|(_, ec)| ec == c))
+                        })
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("undeclared Enum8 value '{s}'"),
+                            )
+                        })?,
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("undeclared Enum8 value '{}'", other.to_canonical_string()),
+                        ));
+                    }
                 };
                 w.write_all(&[code as u8])?;
             }
             Ok(())
         }
         ChType::Enum16(entries) => {
+            let null_placeholder = entries.first().map(|(_, c)| *c).unwrap_or(0);
             for v in vals {
                 let code: i16 = match v {
-                    JsonValue::Int(i) => *i as i16,
+                    JsonValue::Null => null_placeholder,
+                    JsonValue::Int(i) => i16::try_from(*i)
+                        .ok()
+                        .filter(|c| entries.iter().any(|(_, ec)| ec == c))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("undeclared Enum16 value '{i}'"),
+                            )
+                        })?,
+                    JsonValue::UInt(u) => i16::try_from(*u)
+                        .ok()
+                        .filter(|c| entries.iter().any(|(_, ec)| ec == c))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("undeclared Enum16 value '{u}'"),
+                            )
+                        })?,
                     JsonValue::String(s) => entries
                         .iter()
                         .find(|(k, _)| k == s)
                         .map(|(_, c)| *c)
-                        .unwrap_or_else(|| s.parse::<i16>().unwrap_or(0)),
-                    _ => 0,
+                        .or_else(|| {
+                            s.trim()
+                                .parse::<i16>()
+                                .ok()
+                                .filter(|c| entries.iter().any(|(_, ec)| ec == c))
+                        })
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("undeclared Enum16 value '{s}'"),
+                            )
+                        })?,
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("undeclared Enum16 value '{}'", other.to_canonical_string()),
+                        ));
+                    }
                 };
                 w.write_all(&code.to_le_bytes())?;
             }
@@ -9956,5 +10022,164 @@ mod tests {
         }
         assert!(parse_ch_schema_hint_type(&deep).is_none());
         assert!(ChType::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn native_decoder_rejects_decimal_precision_above_38_and_invalid_scale() {
+        for invalid in [
+            "Decimal(76, 0)",
+            "Decimal(39, 0)",
+            "Decimal(0, 0)",
+            "Decimal(10, 12)",
+            "Decimal256(0)",
+            "Decimal32(10)",
+            "Decimal32(bad)",
+            "Decimal64(20)",
+            "Decimal128(39)",
+            "Nullable(Decimal(76, 0))",
+        ] {
+            assert!(
+                ChType::parse(invalid).is_err(),
+                "ChType::parse must reject `{invalid}`"
+            );
+        }
+
+        // Positive controls: valid Decimal types still parse with exact (precision, scale).
+        assert_eq!(
+            ChType::parse("Decimal(38, 0)").unwrap(),
+            ChType::Decimal(38, 0)
+        );
+        assert_eq!(
+            ChType::parse("Decimal(18, 4)").unwrap(),
+            ChType::Decimal(18, 4)
+        );
+        assert_eq!(
+            ChType::parse("Decimal32(2)").unwrap(),
+            ChType::Decimal(9, 2)
+        );
+        assert_eq!(
+            ChType::parse("Decimal64(4)").unwrap(),
+            ChType::Decimal(18, 4)
+        );
+        assert_eq!(
+            ChType::parse("Decimal128(6)").unwrap(),
+            ChType::Decimal(38, 6)
+        );
+
+        // Raw HTTP FORMAT Native block with Decimal(76, 0) (32-byte values 7 and 5) must fail.
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 1).unwrap();
+        write_varint(&mut blk, 2).unwrap();
+        write_ch_string(&mut blk, "d").unwrap();
+        write_ch_string(&mut blk, "Decimal(76, 0)").unwrap();
+        let mut v1 = [0u8; 32];
+        v1[0] = 7;
+        let mut v2 = [0u8; 32];
+        v2[0] = 5;
+        blk.extend_from_slice(&v1);
+        blk.extend_from_slice(&v2);
+        assert!(
+            decode_http_native_blocks(&blk).is_err(),
+            "HTTP FORMAT Native block declaring Decimal(76, 0) must be rejected"
+        );
+
+        // Positive control: valid Decimal(38, 0) (16-byte values 7 and 5) decodes cleanly.
+        let mut ok_blk = Vec::new();
+        write_varint(&mut ok_blk, 1).unwrap();
+        write_varint(&mut ok_blk, 2).unwrap();
+        write_ch_string(&mut ok_blk, "d").unwrap();
+        write_ch_string(&mut ok_blk, "Decimal(38, 0)").unwrap();
+        ok_blk.extend_from_slice(&7i128.to_le_bytes());
+        ok_blk.extend_from_slice(&5i128.to_le_bytes());
+        let (_, ok_rows) = decode_http_native_blocks(&ok_blk).unwrap();
+        assert_eq!(ok_rows.len(), 2);
+        assert_eq!(ok_rows[0].get("d"), Some(&JsonValue::Float(7.0)));
+        assert_eq!(ok_rows[1].get("d"), Some(&JsonValue::Float(5.0)));
+    }
+
+    #[test]
+    fn enum_undeclared_value_rejected_on_write_and_native_output() {
+        let enum_zero = ChType::Enum8(vec![("ok".into(), 0), ("err".into(), 1)]);
+        let enum_nonzero = ChType::Enum8(vec![("a".into(), 1), ("b".into(), 2)]);
+        let enum16 = ChType::Enum16(vec![("low".into(), 10), ("high".into(), 20)]);
+
+        // Positive controls: declared labels, declared codes, and Nullable(Enum8) NULL encode cleanly.
+        let mut ok_buf = Vec::new();
+        let v_ok = JsonValue::String("ok".into());
+        let v_err = JsonValue::String("err".into());
+        write_column_data(&mut ok_buf, &enum_zero, &[&v_ok, &v_err]).unwrap();
+        assert_eq!(ok_buf, vec![0u8, 1u8]);
+
+        let mut null_buf = Vec::new();
+        let v_a = JsonValue::String("a".into());
+        let v_null = JsonValue::Null;
+        write_column_data(
+            &mut null_buf,
+            &ChType::Nullable(Box::new(enum_nonzero.clone())),
+            &[&v_a, &v_null],
+        )
+        .unwrap();
+        assert_eq!(null_buf, vec![0u8, 1u8, 1u8, 1u8]);
+
+        // Undeclared labels and numeric codes must return Err instead of silently encoding 0.
+        let v_bad = JsonValue::String("timeout".into());
+        let v_bad_code = JsonValue::Int(99);
+        for (ty, val) in [
+            (&enum_zero, &v_bad),
+            (&enum_nonzero, &v_bad),
+            (&enum_nonzero, &v_bad_code),
+            (&enum16, &v_bad),
+            (&enum16, &v_bad_code),
+        ] {
+            let mut buf = Vec::new();
+            let err = write_column_data(&mut buf, ty, &[val])
+                .expect_err("undeclared Enum value must fail Native encoding instead of writing 0");
+            assert!(
+                err.to_string().contains("timeout") || err.to_string().contains("99"),
+                "error must name the undeclared value: {err}"
+            );
+        }
+
+        // HTTP FORMAT Native fallible encoder must propagate undeclared Enum value errors.
+        let http_err = try_encode_http_native_block_rows_with_hints_and_rev(
+            &["state".into()],
+            &[vec![JsonValue::String("timeout".into())]],
+            &["Enum8('ok' = 0, 'err' = 1)".into()],
+            0,
+        )
+        .expect_err("HTTP FORMAT Native must return error for undeclared Enum8 value");
+        assert!(http_err.to_string().contains("timeout"));
+
+        // Write-time validation: inserting or updating an undeclared Enum label/code fails.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_enum_strict_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE jobs (id Int64, state Enum8('ok' = 0, 'err' = 1)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        // Positive control: declared label and declared numeric code succeed.
+        db.query("INSERT INTO jobs VALUES (1, 'ok'), (2, 1)").unwrap();
+        assert!(
+            db.query("INSERT INTO jobs VALUES (3, 'timeout')").is_err(),
+            "undeclared Enum8 label must be rejected on INSERT"
+        );
+        assert!(
+            db.query("INSERT INTO jobs VALUES (4, 99)").is_err(),
+            "undeclared Enum8 numeric code must be rejected on INSERT"
+        );
+        assert!(
+            db.query("UPDATE jobs SET state = 'timeout' WHERE id = 1")
+                .is_err(),
+            "undeclared Enum8 label must be rejected on UPDATE"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
