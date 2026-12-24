@@ -8740,7 +8740,7 @@ fn resolve_analyze_table_stmt_with_pending(
             | Statement::ExplainEstimate(child) => {
                 if depth >= MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
                     return Err(DbError::InvalidArgument(format!(
-                        "statement wrapper nesting depth exceeded maximum ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH})"
+                        "statement wrapper nesting depth limit ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH}) exceeded"
                     )));
                 }
                 inner(db, child, active_role, pending_prepared, depth + 1)
@@ -8748,7 +8748,7 @@ fn resolve_analyze_table_stmt_with_pending(
             Statement::ExecutePrepared { name, params } => {
                 if depth >= MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
                     return Err(DbError::InvalidArgument(format!(
-                        "statement wrapper nesting depth exceeded maximum ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH})"
+                        "statement wrapper nesting depth limit ({MAX_PREPARED_ANALYZE_UNWRAP_DEPTH}) exceeded"
                     )));
                 }
                 let key = name.to_ascii_lowercase();
