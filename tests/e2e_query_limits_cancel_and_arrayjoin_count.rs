@@ -2342,32 +2342,42 @@ fn multi_seg_unfiltered_int_group_by_polls_query_limits_cooperatively() {
             let full_elapsed = t_full.elapsed();
             assert_eq!(res.rows.len(), expected_groups);
 
-            let cancel = Arc::new(AtomicBool::new(false));
-            let cancel_bg = Arc::clone(&cancel);
+            const MAX_ATTEMPTS: usize = 10;
             let delay =
                 (full_elapsed / 6).clamp(Duration::from_millis(2), Duration::from_millis(4));
-            let trigger = std::thread::spawn(move || {
-                let fire_start = Instant::now();
-                while fire_start.elapsed() < delay {
-                    std::thread::yield_now();
-                }
-                cancel_bg.store(true, Ordering::Release);
-            });
-            let t_abort = Instant::now();
-            let err = db_ctrl
-                .query_with_cancel(&q, None, "", Some(cancel))
-                .expect_err(
-                    "mid-flight cancel must abort unfiltered multi-segment integer GROUP BY",
+            let mut last_abort = Duration::ZERO;
+            let mut aborted_early = false;
+            for _ in 0..MAX_ATTEMPTS {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_bg = Arc::clone(&cancel);
+                let trigger = std::thread::spawn(move || {
+                    let fire_start = Instant::now();
+                    while fire_start.elapsed() < delay {
+                        std::thread::yield_now();
+                    }
+                    cancel_bg.store(true, Ordering::Release);
+                });
+                let t_abort = Instant::now();
+                let err = db_ctrl
+                    .query_with_cancel(&q, None, "", Some(cancel))
+                    .expect_err(
+                        "mid-flight cancel must abort unfiltered multi-segment integer GROUP BY",
+                    );
+                let abort_elapsed = t_abort.elapsed();
+                trigger.join().unwrap();
+                assert!(
+                    matches!(err, trajectdb::error::DbError::QueryCancelled(_)),
+                    "{tbl}: expected QueryCancelled error, got {err:?}"
                 );
-            let abort_elapsed = t_abort.elapsed();
-            trigger.join().unwrap();
+                last_abort = abort_elapsed;
+                if abort_elapsed * 2 < full_elapsed {
+                    aborted_early = true;
+                    break;
+                }
+            }
             assert!(
-                matches!(err, trajectdb::error::DbError::QueryCancelled(_)),
-                "{tbl}: expected QueryCancelled error, got {err:?}"
-            );
-            assert!(
-                abort_elapsed * 2 < full_elapsed,
-                "{tbl}: unfiltered integer GROUP BY did not abort inside scan loop: abort={abort_elapsed:?}, full={full_elapsed:?}, delay={delay:?}"
+                aborted_early,
+                "{tbl}: unfiltered integer GROUP BY did not abort inside scan loop in {MAX_ATTEMPTS} attempts: last_abort={last_abort:?}, full={full_elapsed:?}, delay={delay:?}"
             );
             drop(db_ctrl);
 

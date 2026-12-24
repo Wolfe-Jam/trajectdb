@@ -1030,9 +1030,12 @@ pub(crate) fn legacy_tuple_element_object_active() -> bool {
 
 /// Returns `true` when the custom-table `LEFT JOIN` `COUNT(right.col)` fast path must preserve
 /// pre-level-3 nullability detection on this thread or on a scoped worker executing on its behalf.
+///
+/// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`].
 #[inline]
 pub(crate) fn legacy_left_join_lc_nullable_count_active() -> bool {
-    replicated_apply_below(LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT)
+    !apply_semantics_at_least(LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT)
         || WORKER_LEGACY_LEFT_JOIN_LC_NULLABLE_COUNT.with(Cell::get)
 }
 
@@ -2416,7 +2419,7 @@ mod tests {
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
             let _level = ApplyLevelScope::enter(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT - 1);
             assert!(legacy_tuple_element_object_active());
-                assert!(legacy_left_join_lc_nullable_count_active());
+            assert!(legacy_left_join_lc_nullable_count_active());
             let worker_ctx = capture_worker_apply_context();
             let barrier = Barrier::new(2);
             pool.run_scoped_limited(2, 2, |_| {
@@ -2470,6 +2473,27 @@ mod tests {
         assert!(
             helper_checked_l3.load(Ordering::SeqCst),
             "regression test must execute on a ScopedWorkerPool helper thread at level 3"
+        );
+
+        // Standalone single-node migrations enter `ReplicatedApplyGuard::enter(0)` outside
+        // Multi-Raft (no `ApplyLevelScope`), so `legacy_left_join_lc_nullable_count_active()`
+        // must stay false on both the caller thread and scoped worker threads.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_left_join_lc_nullable_count_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_left_join_lc_nullable_count_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(
+            helper_checked_mig.load(Ordering::SeqCst),
+            "standalone migration check must execute on a ScopedWorkerPool helper thread"
         );
     }
 }

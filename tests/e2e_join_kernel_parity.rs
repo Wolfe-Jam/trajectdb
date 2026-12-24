@@ -837,6 +837,26 @@ fn left_join_count_right_low_cardinality_nullable_skips_nulls() {
         );
     }
 
+    // Standalone single-node migrations (outside Multi-Raft) must also run at level 3 and skip
+    // NULLs in LowCardinality(Nullable(String)).
+    let mig_dir = dir.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("001_lc_left_join_count.sql"),
+        "CREATE TABLE lc_mig_out (target_id Int64) ENGINE = MergeTree ORDER BY target_id;\n\
+         INSERT INTO lc_mig_out VALUES (1), (2), (3);\n\
+         DELETE FROM lc_mig_out WHERE target_id IN (SELECT uid_out FROM (SELECT u_lc.id AS uid_out, COUNT(o_lc.note) AS c FROM u_lc LEFT JOIN o_lc ON u_lc.id = o_lc.uid GROUP BY u_lc.id) AS sub WHERE sub.c = 0);\n",
+    )
+    .unwrap();
+    let mig_records = db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert_eq!(mig_records.len(), 1, "expected 1 migration applied");
+    let mig_rows = run(&db, "SELECT target_id FROM lc_mig_out ORDER BY target_id", None);
+    assert_rows(
+        &mig_rows,
+        &[vec![i(2)]],
+        "standalone migration LEFT JOIN COUNT(LowCardinality(Nullable(String))) skips NULLs",
+    );
+
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
