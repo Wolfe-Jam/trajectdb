@@ -5195,10 +5195,25 @@ fn fetch_registered_lake_external_tables(
     out
 }
 
+fn split_table_db_and_bare(raw: &str, active_db: &str) -> (bool, String) {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+    let (db, bare) = crate::query::namespace::split_name(trimmed, active_db);
+    let is_default = db
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .eq_ignore_ascii_case("default");
+    let bare_low = bare
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    (is_default, bare_low)
+}
+
 fn select_reads_only_reference_sources(
     sel: &crate::query::ast::SelectStmt,
     broadcast_dims: &HashSet<String>,
     external_lake_tables: &HashSet<String>,
+    active_db: &str,
     outer_ctes: &HashSet<String>,
     depth: usize,
 ) -> bool {
@@ -5212,6 +5227,7 @@ fn select_reads_only_reference_sources(
             &cte.query,
             broadcast_dims,
             external_lake_tables,
+            active_db,
             &ctes,
             depth + 1,
         ) {
@@ -5220,51 +5236,43 @@ fn select_reads_only_reference_sources(
         ctes.insert(cte.name.to_ascii_lowercase());
     }
     let is_ref_source = |tref: &TableRef, raw_name: Option<&str>| -> bool {
-        let bare_raw = raw_name.map(|raw| {
-            raw.rsplit('.')
-                .next()
-                .unwrap_or(raw)
-                .trim_matches(|c| c == '`' || c == '"')
-                .trim()
-                .to_ascii_lowercase()
-        });
+        let resolved_raw = raw_name.map(|raw| split_table_db_and_bare(raw, active_db));
+        let raw_is_default_db = resolved_raw
+            .as_ref()
+            .map_or_else(|| active_db.trim().eq_ignore_ascii_case("default"), |(d, _)| *d);
+        let bare_raw = resolved_raw.as_ref().map(|(_, b)| b.as_str());
         match tref {
-            TableRef::Experiments
-            | TableRef::ExperimentNamed { .. }
-            | TableRef::Generations
-            | TableRef::ExternalParquet { .. }
-            | TableRef::ExternalIceberg { .. } => true,
+            TableRef::ExternalParquet { .. } | TableRef::ExternalIceberg { .. } => true,
+            TableRef::Experiments | TableRef::Generations => {
+                raw_is_default_db || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
+            }
             TableRef::Subquery(sub) => select_reads_only_reference_sources(
                 sub,
                 broadcast_dims,
                 external_lake_tables,
+                active_db,
                 &ctes,
                 depth + 1,
             ),
             TableRef::MaterializedView(n) => {
-                let bare = n
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(n)
-                    .trim_matches(|c| c == '`' || c == '"')
-                    .trim()
-                    .to_ascii_lowercase();
+                let (n_is_default, bare) = split_table_db_and_bare(n, active_db);
                 // Do NOT treat `__dual__` or `system.*` as reference tables here; tableless and
                 // `system.*` queries (including CTEs over `system.*`) are governed exclusively by
                 // `is_single_shard_metadata_sql` and the node-metadata refusal guard.
                 if bare == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
                     return false;
                 }
-                ctes.contains(&bare)
+                let is_cte = raw_name.map_or(!n.contains('.'), |r| !r.contains('.'))
+                    && ctes.contains(&bare);
+                let is_default = resolved_raw.as_ref().map_or(n_is_default, |(d, _)| *d);
+                is_cte
                     || broadcast_dims.contains(&bare)
-                    || external_lake_tables.contains(&bare)
-                    || bare_raw
-                        .as_deref()
-                        .is_some_and(|b| broadcast_dims.contains(b) || external_lake_tables.contains(b))
+                    || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
+                    || (is_default
+                        && (external_lake_tables.contains(&bare)
+                            || bare_raw.is_some_and(|b| external_lake_tables.contains(b))))
             }
-            _ => bare_raw
-                .as_deref()
-                .is_some_and(|b| broadcast_dims.contains(b)),
+            _ => bare_raw.is_some_and(|b| broadcast_dims.contains(b)),
         }
     };
     if !is_ref_source(&sel.from, sel.from_raw_name.as_deref()) {
@@ -5280,6 +5288,7 @@ fn select_reads_only_reference_sources(
             rhs,
             broadcast_dims,
             external_lake_tables,
+            active_db,
             &ctes,
             depth + 1,
         ) {
@@ -15153,7 +15162,7 @@ fn extract_pinned_trace_id_from_select(sel: &crate::query::ast::SelectStmt) -> O
         return extract_pinned_id_col_from_expr(sel.where_clause.as_ref()?, false);
     }
     let allow_id_col = match &sel.from {
-        TableRef::Spans | TableRef::Scores => false,
+        TableRef::Spans | TableRef::Scores | TableRef::ExperimentNamed { .. } => false,
         TableRef::Traces => true,
         TableRef::MaterializedView(n) => {
             let low = n.to_ascii_lowercase();
@@ -17406,8 +17415,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         HashSet::new()
     };
 
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+
     // Single-shard read when every table referenced by the SELECT is held in full on every shard:
-    // broadcast dimension tables, built-in reference tables (`experiments`, `generations`),
+    // broadcast dimension tables, default-db built-in reference tables (`experiments`, `generations`),
     // external lake table functions (`parquet()`, `iceberg()`), and registered lake external tables.
     let is_reference_single_read = parsed_select.as_ref().is_some_and(|sel| {
         !select_is_tableless_source(sel)
@@ -17416,6 +17427,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 sel,
                 &state.broadcast_dimension_tables,
                 &external_lake_tables,
+                active_db,
                 &HashSet::new(),
                 0,
             )
@@ -17531,15 +17543,14 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 .min(state.max_fanin_bytes)
                                 .max(16 * 1024)
                         });
-                let mut shuffle_broadcast_dims = state.broadcast_dimension_tables.clone();
-                shuffle_broadcast_dims.extend(external_lake_tables.iter().cloned());
                 let exchange = ShuffleExchange::new(shard_eps)
                     .with_mtls_client(state.effective_client_tls().cloned())
                     .with_max_fanin_bytes(state.max_fanin_bytes)
                     .with_spill_dir(Some(spill_dir))
                     .with_spill_budget_bytes(spill_budget)
                     .with_spill_key_ring(state.spill_key_ring.clone())
-                    .with_broadcast_dimension_tables(shuffle_broadcast_dims)
+                    .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
+                    .with_external_lake_tables(external_lake_tables.clone())
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,
@@ -27048,7 +27059,9 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
 fn is_trace_partitioned_table(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
     use crate::query::ast::TableRef;
     match table {
-        TableRef::Spans | TableRef::Scores | TableRef::Traces => true,
+        TableRef::Spans | TableRef::Scores | TableRef::Traces | TableRef::ExperimentNamed { .. } => {
+            true
+        }
         TableRef::MaterializedView(n) => matches!(
             n.to_ascii_lowercase().as_str(),
             "traces" | "tracer_eval_logger" | "tracer_eval_logger_v2"
