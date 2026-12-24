@@ -25104,55 +25104,17 @@ fn central_migration_value_check(
         if writes_values(stmt) {
             // A target the check could not resolve, and why.
             let mut blocked: Option<(MigrationColumns, String)> = None;
-            let mut pre_resolved_table: Option<String> = None;
-            let mut pre_resolved_cols: Option<Vec<crate::storage::custom_tables::CustomColDef>> =
-                None;
-            // Pre-resolve the statement's target columns once so we know whether it touches an
-            // enum column before probing `/health`.
-            let unwrapped = crate::query::executor::unwrap_explain_analyze(stmt);
-            match unwrapped {
-                Statement::InsertInto { table, .. }
-                | Statement::UpdateTable { table, .. }
-                | Statement::AlterTable { table, .. } => {
-                    pre_resolved_table = Some(table.clone());
-                    match migration_columns_for(table.as_str(), &plans, &mut reader) {
-                        MigrationColumns::Columns(cols) => {
-                            pre_resolved_cols = Some(cols);
-                        }
-                        MigrationColumns::Skip => {}
-                        other => {
-                            blocked = Some((other, table.clone()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let target_has_enum = pre_resolved_cols.as_ref().is_some_and(|cols| {
-                cols.iter().any(|c| {
-                    crate::storage::custom_tables::col_type_contains_enum(&c.col_type)
-                })
-            });
-            let stmt_apply_level = if target_has_enum {
-                *probed_enum_apply_level.get_or_insert_with(&probe_shards_apply_level)
-            } else {
-                crate::cluster::apply_level::APPLY_LEVEL_MAX
-            };
-            let checked = crate::query::executor::pre_check_container_text_for_columns_at_level(
+            let checked = crate::query::executor::pre_check_container_text_for_columns_with_level(
                 stmt,
-                stmt_apply_level,
-                &mut |table| {
-                    if pre_resolved_table.as_deref() == Some(table) {
-                        return pre_resolved_cols.clone();
-                    }
-                    match migration_columns_for(table, &plans, &mut reader) {
-                        MigrationColumns::Columns(cols) => Some(cols),
-                        MigrationColumns::Skip => None,
-                        other => {
-                            blocked = Some((other, table.to_string()));
-                            None
-                        }
+                &mut |table| match migration_columns_for(table, &plans, &mut reader) {
+                    MigrationColumns::Columns(cols) => Some(cols),
+                    MigrationColumns::Skip => None,
+                    other => {
+                        blocked = Some((other, table.to_string()));
+                        None
                     }
                 },
+                &mut || *probed_enum_apply_level.get_or_insert_with(&probe_shards_apply_level),
             );
             if let Err(e) = checked {
                 return Some(refuse(idx, e));
@@ -55519,6 +55481,32 @@ mod route_fence_cutover_tests {
                 .iter()
                 .any(|r| r.starts_with("POST /api/v1/admin/migrations/record ")),
             "migration must reach level-2 shard: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        // 3. Zero-literal statements (e.g. `USE analytics` + `UPDATE items SET n = n + 1` or
+        //    `INSERT INTO items SELECT ...`) must not eagerly resolve target table columns or fail
+        //    with a false missing-table 400.
+        l2_seen.lock().unwrap().clear();
+        let zero_lit_body = br#"{"version":"v_zero_lit","statements":["USE analytics","UPDATE items SET n = n + 1","INSERT INTO items VALUES (1 + 2, now())","ALTER TABLE items UPDATE n = n + 1 WHERE id > 0"]}"#;
+        let zero_lit_resp = broadcast_admin_all_replicas(
+            coord2.state(),
+            "/api/v1/admin/migrations/record",
+            zero_lit_body,
+            &[],
+        );
+        assert_eq!(
+            zero_lit_resp.status,
+            200,
+            "zero-literal migration must not fail catalog lookup: {}",
+            String::from_utf8_lossy(&zero_lit_resp.body)
+        );
+        assert!(
+            !l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query ") || r.starts_with("GET /health ")),
+            "zero-literal migration must not query catalog or /health: {:?}",
             l2_seen.lock().unwrap()
         );
         drop(coord2);

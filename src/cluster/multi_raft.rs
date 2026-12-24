@@ -15212,13 +15212,16 @@ impl ShardRaftGroup {
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
                 {
-                    let (mig_erasure, mig_unverified, mig_compaction) =
+                    let (mig_erasure, mig_unverified, mig_compaction, mig_touches_enum) =
                         self.pre_check_replicated_migration_http_write(
                             &auth_req,
                             verified.resolved_role.as_deref(),
                             verified.is_admin,
                             effective_level,
                         )?;
+                    if mig_touches_enum {
+                        pre_check_apply_level = Some(effective_level);
+                    }
                     erasure = mig_erasure;
                     unverified_vector = mig_unverified;
                     compaction_stmt = mig_compaction;
@@ -15899,13 +15902,16 @@ impl ShardRaftGroup {
                     pre_check_apply_level = Some(stamp_level);
                 }
                 self.pre_check_migration_dict_reads(&req_copy, role_copy.as_deref(), stamp_level)?;
-                let (new_erasure, new_unverified, new_compaction) = self
+                let (new_erasure, new_unverified, new_compaction, new_touches_enum) = self
                     .pre_check_replicated_migration_http_write(
                         &req_copy,
                         role_copy.as_deref(),
                         is_admin,
                         stamp_level,
                     )?;
+                if new_touches_enum {
+                    pre_check_apply_level = Some(stamp_level);
+                }
                 erasure = new_erasure;
                 unverified_vector = new_unverified;
                 compaction_stmt = new_compaction;
@@ -16524,9 +16530,9 @@ impl ShardRaftGroup {
         resolved_role: Option<&str>,
         is_admin: bool,
         apply_level: u32,
-    ) -> Result<(bool, Option<String>, Option<bool>)> {
+    ) -> Result<(bool, Option<String>, Option<bool>, bool)> {
         let erasure = replicated_request_is_erasure(auth_req, apply_level);
-        let _ = pre_check_http_write_container_text_tracked(
+        let touches_enum = pre_check_http_write_container_text_tracked(
             &self.db,
             auth_req.method.as_str(),
             auth_req.path.as_str(),
@@ -16590,7 +16596,7 @@ impl ShardRaftGroup {
                 ));
             }
         }
-        Ok((erasure, unverified_vector, compaction_stmt))
+        Ok((erasure, unverified_vector, compaction_stmt, touches_enum))
     }
 
     /// Check whether any unapplied Raft log entry (`IngestSpanBatch` or `ApplyLocalHttpWrite`)
@@ -25721,7 +25727,10 @@ fn pre_check_http_write_container_text_tracked(
         return Ok(false);
     }
     if path == "/"
-        && let Some((_, table_name, rows)) = parse_ch_jsoneachrow_insert(db, query, body)
+        && let Some((table_name, rows)) =
+            crate::server::routes::decode_clickhouse_http_custom_insert_rows_parts(
+                db, query, headers, body,
+            )
     {
         db.custom_tables()
             .reject_undecodable_container_rows_at_level(&table_name, &rows, apply_level)?;
@@ -25763,15 +25772,56 @@ fn pre_check_http_write_container_text_tracked(
         });
         (sql.to_string(), ch)
     } else if path == "/" {
-        let Some(body_str) = std::str::from_utf8(body).ok() else {
+        let Some((raw_sql, prepared_sql)) =
+            crate::server::routes::clickhouse_http_request_sql_parts(query, headers, body)
+        else {
             return Ok(false);
         };
-        let sql = match crate::server::routes::parse_query_param(query, "query") {
-            Some(q) if body_str.trim().is_empty() => q,
-            Some(q) => format!("{q}\n{body_str}"),
-            None => body_str.to_string(),
+        let effective_sql = prepared_sql.unwrap_or(raw_sql);
+        (effective_sql, true)
+    } else if path == "/api/v1/query" {
+        let content_encoding = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str());
+        let decoded_body: std::borrow::Cow<'_, [u8]> = match content_encoding {
+            Some(ce) => match crate::server::http::decompress_http_request_body(
+                body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            ) {
+                Ok(b) => std::borrow::Cow::Owned(b),
+                Err(_) => return Ok(false),
+            },
+            None => std::borrow::Cow::Borrowed(body),
         };
-        (sql, true)
+        let Ok(body_str) = std::str::from_utf8(&decoded_body) else {
+            return Ok(false);
+        };
+        let sql = match json::parse(body_str) {
+            Ok(parsed) => match parsed
+                .get("query")
+                .or_else(|| parsed.get("sql"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => s.to_string(),
+                None => return Ok(false),
+            },
+            Err(_) => {
+                let trimmed = body_str.trim();
+                if trimmed.is_empty() {
+                    return Ok(false);
+                }
+                trimmed.to_string()
+            }
+        };
+        let ch = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                && v.trim().eq_ignore_ascii_case("clickhouse")
+        });
+        (sql, ch)
     } else {
         let Some(sql) = replicated_http_write_sql(path, query, body) else {
             return Ok(false);
@@ -25927,11 +25977,21 @@ fn pre_check_migration_container_text(
             break;
         };
         let keeps_schema = match &resolved {
-            Statement::InsertInto { .. } | Statement::UpdateTable { .. } => true,
+            Statement::InsertInto { .. }
+            | Statement::UpdateTable { .. }
+            | Statement::BeginTx { .. }
+            | Statement::CommitTx { .. }
+            | Statement::RollbackTx { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::RollbackToSavepoint { .. }
+            | Statement::DeleteFrom { .. }
+            | Statement::TruncateTable { .. }
+            | Statement::OptimizeTable { .. } => true,
             Statement::AlterTable { actions, .. } => actions
                 .iter()
                 .all(|action| matches!(action, AlterTableAction::Update { .. })),
-            _ => false,
+            other => crate::query::executor::is_read_only_sql_stmt(other),
         };
         if !keeps_schema {
             break;
@@ -79037,20 +79097,93 @@ mod routed_replication_tests {
                     b"INSERT INTO jobs FORMAT JSONEachRow\n{\"id\":5,\"state\":\"timeout\",\"note\":\"x\"}\n".to_vec(),
                 ),
                 (
+                    "http_query_raw_text",
+                    "/api/v1/query",
+                    "",
+                    b"INSERT INTO jobs VALUES (4, 'timeout', 'raw')".to_vec(),
+                ),
+                (
+                    "ch_param_sub",
+                    "/",
+                    "query=INSERT%20INTO%20jobs%20VALUES%20(4%2C%20%7Bs%3AString%7D%2C%20%27p%27)&param_s=timeout",
+                    Vec::new(),
+                ),
+                (
+                    "ch_trailing_settings",
+                    "/",
+                    "",
+                    b"INSERT INTO jobs VALUES (4, 'timeout', 's') SETTINGS max_execution_time=10".to_vec(),
+                ),
+                (
+                    "ch_native_insert",
+                    "/",
+                    "query=INSERT%20INTO%20jobs%20FORMAT%20Native",
+                    {
+                        let mut r = BTreeMap::new();
+                        r.insert("id".to_string(), JsonValue::Int(5));
+                        r.insert("state".to_string(), JsonValue::String("timeout".into()));
+                        r.insert("note".to_string(), JsonValue::String("nat".into()));
+                        crate::server::clickhouse_tcp::encode_http_native_block(
+                            &["id".to_string(), "state".to_string(), "note".to_string()],
+                            &[r],
+                        )
+                    },
+                ),
+                (
                     "migration_exec",
                     "/api/v1/admin/migrations/record",
                     "",
                     br#"{"version":"v_enum_exec","statements":["PREPARE p_m AS INSERT INTO jobs VALUES (6, $1, 'm')","EXECUTE p_m('timeout')"]}"#.to_vec(),
                 ),
+                (
+                    "migration_tx_begin",
+                    "/api/v1/admin/migrations/record",
+                    "",
+                    br#"{"version":"v_enum_tx","statements":["BEGIN","INSERT INTO jobs VALUES (7, 'timeout', 'tx')","COMMIT"]}"#.to_vec(),
+                ),
+                (
+                    "migration_tx_savepoint_delete",
+                    "/api/v1/admin/migrations/record",
+                    "",
+                    br#"{"version":"v_enum_sp","statements":["BEGIN","SAVEPOINT sp1","DELETE FROM jobs WHERE id = 999","INSERT INTO jobs VALUES (8, 'timeout', 'sp')","RELEASE SAVEPOINT sp1","COMMIT"]}"#.to_vec(),
+                ),
             ];
-            for (label, path, query, body) in http_cases {
+            let gzip_bytes = |raw: &[u8]| -> Vec<u8> {
+                use std::io::Write;
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(raw).unwrap();
+                enc.finish().unwrap()
+            };
+            let mut gzip_hdrs = BTreeMap::new();
+            gzip_hdrs.insert("content-encoding".to_string(), "gzip".to_string());
+            let mut http_cases_with_hdrs: Vec<_> =
+                http_cases
+                    .into_iter()
+                    .map(|(l, p, q, b)| (l, p, q, b, BTreeMap::new()))
+                    .collect();
+            http_cases_with_hdrs.push((
+                "ch_gzip_sql",
+                "/",
+                "",
+                gzip_bytes(b"INSERT INTO jobs VALUES (9, 'timeout', 'gz') SETTINGS max_execution_time=5"),
+                gzip_hdrs.clone(),
+            ));
+            http_cases_with_hdrs.push((
+                "ch_gzip_jsoneachrow",
+                "/",
+                "",
+                gzip_bytes(b"INSERT INTO jobs FORMAT JSONEachRow\n{\"id\":9,\"state\":\"timeout\",\"note\":\"gz\"}\n"),
+                gzip_hdrs,
+            ));
+            for (label, path, query, body, headers) in http_cases_with_hdrs {
                 let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
                     fencing_term: 0,
                     method: "POST".into(),
                     path: path.into(),
                     query: query.into(),
                     body_b64: base64_encode(&body),
-                    headers: BTreeMap::new(),
+                    headers,
                     auth_token: None,
                     principal: None,
                 };

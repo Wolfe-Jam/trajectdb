@@ -5889,17 +5889,14 @@ pub(crate) fn pre_check_container_text_for_columns(
     stmt: &Statement,
     columns_for: &mut dyn FnMut(&str) -> Option<Vec<CustomColDef>>,
 ) -> Result<()> {
-    pre_check_container_text_for_columns_at_level(
-        stmt,
-        crate::cluster::apply_level::current_apply_level(),
-        columns_for,
-    )
+    let mut level = || crate::cluster::apply_level::current_apply_level();
+    pre_check_container_text_for_columns_with_level(stmt, columns_for, &mut level)
 }
 
-pub(crate) fn pre_check_container_text_for_columns_at_level(
+pub(crate) fn pre_check_container_text_for_columns_with_level(
     stmt: &Statement,
-    apply_level: u32,
     columns_for: &mut dyn FnMut(&str) -> Option<Vec<CustomColDef>>,
+    apply_level_for_enum: &mut dyn FnMut() -> u32,
 ) -> Result<()> {
     fn string_literal(expr: &Expr) -> Option<JsonValue> {
         match expr {
@@ -5942,7 +5939,6 @@ pub(crate) fn pre_check_container_text_for_columns_at_level(
             .collect()
     }
     let stmt = unwrap_explain_analyze(stmt);
-    let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
     let mut cols: Option<Vec<CustomColDef>> = None;
     let (table, rows, vector_rows, enum_rows): (&str, Vec<CustomRow>, Vec<CustomRow>, Vec<CustomRow>) =
         match stmt {
@@ -5952,6 +5948,16 @@ pub(crate) fn pre_check_container_text_for_columns_at_level(
                 values,
                 ..
             } => {
+                if values.is_empty()
+                    || values.iter().all(|tuple| {
+                        tuple.iter().all(|expr| {
+                            string_literal(expr).is_none()
+                                && pre_check_enum_literal(expr).is_none()
+                        })
+                    })
+                {
+                    return Ok(());
+                }
                 let target_cols: Vec<String> = if columns.is_empty() {
                     let Some(declared) = columns_for(table.as_str()) else {
                         return Ok(());
@@ -5972,22 +5978,18 @@ pub(crate) fn pre_check_container_text_for_columns_at_level(
                             .collect::<CustomRow>()
                     })
                     .collect();
-                let enum_rows = if check_enum {
-                    values
-                        .iter()
-                        .map(|tuple| {
-                            target_cols
-                                .iter()
-                                .zip(tuple.iter())
-                                .filter_map(|(col, expr)| {
-                                    pre_check_enum_literal(expr).map(|v| (col.clone(), v))
-                                })
-                                .collect::<CustomRow>()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let enum_rows = values
+                    .iter()
+                    .map(|tuple| {
+                        target_cols
+                            .iter()
+                            .zip(tuple.iter())
+                            .filter_map(|(col, expr)| {
+                                pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                            })
+                            .collect::<CustomRow>()
+                    })
+                    .collect();
                 // `INSERT` applies the `Vector(N)` check on every replica.
                 (table.as_str(), rows, Vec::new(), enum_rows)
             }
@@ -5997,11 +5999,7 @@ pub(crate) fn pre_check_container_text_for_columns_at_level(
                 table.as_str(),
                 vec![row_of(assignments, string_literal)],
                 vec![row_of(assignments, vector_literal)],
-                if check_enum {
-                    vec![row_of(assignments, pre_check_enum_literal)]
-                } else {
-                    Vec::new()
-                },
+                vec![row_of(assignments, pre_check_enum_literal)],
             ),
             Statement::AlterTable { table, actions, .. } => {
                 let updates: Vec<&[(String, Expr)]> = actions
@@ -6015,14 +6013,10 @@ pub(crate) fn pre_check_container_text_for_columns_at_level(
                     table.as_str(),
                     updates.iter().map(|a| row_of(a, string_literal)).collect(),
                     updates.iter().map(|a| row_of(a, vector_literal)).collect(),
-                    if check_enum {
-                        updates
-                            .iter()
-                            .map(|a| row_of(a, pre_check_enum_literal))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
+                    updates
+                        .iter()
+                        .map(|a| row_of(a, pre_check_enum_literal))
+                        .collect(),
                 )
             }
             _ => return Ok(()),
@@ -6050,7 +6044,15 @@ pub(crate) fn pre_check_container_text_for_columns_at_level(
             }
         }
     }
-    if check_enum {
+    let has_enum_candidate = enum_rows.iter().any(|row| {
+        cols.iter().any(|col| {
+            crate::storage::custom_tables::col_type_contains_enum(&col.col_type)
+                && row.contains_key(&col.name)
+        })
+    });
+    if has_enum_candidate
+        && apply_level_for_enum() >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES
+    {
         for row in &enum_rows {
             for col in &cols {
                 if let Some(value) = row.get(&col.name) {
