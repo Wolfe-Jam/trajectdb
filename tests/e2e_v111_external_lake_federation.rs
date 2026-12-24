@@ -2408,6 +2408,159 @@ fn test_lake_parquet_and_iceberg_case_distinct_columns() {
     }
     got_ids.sort_unstable();
     assert_eq!(got_ids, vec![10, 30]);
+
+    // 7. Federated join on case-distinct join key `ID` while projecting only lowercase `id` & `val`:
+    //    `federated_join_with_hot_rows` must merge `ID` with exact equality so `id` does not mask it.
+    let fed_exec = FederatedLakeExecutor::new(ExternalAccessPolicy::with_local_root(root));
+    let mut case_join = FederatedJoinSpec::inner_parquet(pq_str.clone(), "hot_id", "ID");
+    case_join.external_projection = Some(vec!["id".to_string(), "val".to_string()]);
+    let cj_res = fed_exec
+        .federated_join_with_hot_rows(
+            &["hot_id".to_string()],
+            &[vec![JsonValue::Int(2)]],
+            &case_join,
+        )
+        .unwrap();
+    assert_eq!(cj_res.matched_hot_rows, 1);
+    assert_eq!(cj_res.columns, vec!["hot_id", "id", "val"]);
+    assert_eq!(
+        cj_res.rows,
+        vec![vec![
+            JsonValue::Int(2),
+            JsonValue::Int(20),
+            JsonValue::String("r2".into()),
+        ]]
+    );
+
+    // 8. Two-file Iceberg schema evolution + equality deletes + case-insensitive projection:
+    //    File 0 lacks evolved column `AddedCol`, File 1 has `AddedCol`, equality delete targets `ID`,
+    //    and caller projects lowercase `["addedcol", "name"]`. Both files must retain canonical
+    //    `AddedCol` and `Name` (null on File 0, real value on File 1) and strip `ID`!
+    let evtbl = root.join("ice_schema_evo_eq_proj");
+    fs::create_dir_all(evtbl.join("data")).unwrap();
+    fs::create_dir_all(evtbl.join("metadata")).unwrap();
+    let old_schema = Arc::new(Schema::new(vec![
+        mk_field(1, "ID", DataType::Int64),
+        mk_field(2, "Name", DataType::Utf8),
+    ]));
+    let new_schema = Arc::new(Schema::new(vec![
+        mk_field(1, "ID", DataType::Int64),
+        mk_field(2, "Name", DataType::Utf8),
+        mk_field(3, "AddedCol", DataType::Utf8),
+    ]));
+    let f0_path = evtbl.join("data/f0_old.parquet");
+    let f1_path = evtbl.join("data/f1_new.parquet");
+    let f0_batch = RecordBatch::try_new(
+        Arc::clone(&old_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1i64, 2])),
+            Arc::new(arrow_array::StringArray::from(vec!["old_keep", "old_del"])),
+        ],
+    )
+    .unwrap();
+    let f1_batch = RecordBatch::try_new(
+        Arc::clone(&new_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![3i64, 4])),
+            Arc::new(arrow_array::StringArray::from(vec!["new_keep", "new_del"])),
+            Arc::new(arrow_array::StringArray::from(vec!["evo_v3", "evo_v4"])),
+        ],
+    )
+    .unwrap();
+    fs::write(&f0_path, write_arrow_parquet_bytes(old_schema, &f0_batch)).unwrap();
+    fs::write(&f1_path, write_arrow_parquet_bytes(new_schema, &f1_batch)).unwrap();
+
+    let ev_eq_schema = Arc::new(Schema::new(vec![mk_field(1, "ID", DataType::Int64)]));
+    let ev_eq_batch = RecordBatch::try_new(
+        Arc::clone(&ev_eq_schema),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![2i64, 4]))],
+    )
+    .unwrap();
+    let ev_eq_path = evtbl.join("data/eq_del.parquet");
+    fs::write(&ev_eq_path, write_arrow_parquet_bytes(ev_eq_schema, &ev_eq_batch)).unwrap();
+
+    let ev_dmf = evtbl.join("metadata/d0.avro");
+    fs::write(
+        &ev_dmf,
+        lake_avro_ocf(
+            mf_schema,
+            &[
+                enc_mf(1, 0, &f0_path, 2, None),
+                enc_mf(1, 0, &f1_path, 2, None),
+            ],
+        ),
+    )
+    .unwrap();
+    let ev_em = evtbl.join("metadata/e0.avro");
+    fs::write(
+        &ev_em,
+        lake_avro_ocf(mf_schema, &[enc_mf(2, 2, &ev_eq_path, 2, Some(&[1]))]),
+    )
+    .unwrap();
+    let ev_ml = evtbl.join("metadata/snap-1.avro");
+    fs::write(
+        &ev_ml,
+        lake_avro_ocf(ml_schema, &[enc_ml(&ev_dmf, 0, 1), enc_ml(&ev_em, 1, 2)]),
+    )
+    .unwrap();
+    let ev_meta = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "ice-schema-evo-eq-proj",
+  "location": "file://{}",
+  "last-sequence-number": 2,
+  "current-schema-id": 1,
+  "schemas": [
+    {{"type":"struct","schema-id":0,"fields":[
+      {{"id":1,"name":"ID","required":true,"type":"long"}},
+      {{"id":2,"name":"Name","required":true,"type":"string"}}
+    ]}},
+    {{"type":"struct","schema-id":1,"fields":[
+      {{"id":1,"name":"ID","required":true,"type":"long"}},
+      {{"id":2,"name":"Name","required":true,"type":"string"}},
+      {{"id":3,"name":"AddedCol","required":false,"type":"string"}}
+    ]}}
+  ],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 1,
+  "snapshots": [{{"snapshot-id":1,"sequence-number":2,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":1}}]
+}}"#,
+        evtbl.display(),
+        ev_ml.display()
+    );
+    fs::write(evtbl.join("metadata/v1.metadata.json"), ev_meta).unwrap();
+
+    let (ev_cols, ev_rows) = read_iceberg_table_to_rows(
+        evtbl.to_str().unwrap(),
+        root,
+        None,
+        Some(&["addedcol".to_string(), "name".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(ev_cols, vec!["AddedCol", "Name"]);
+    assert_eq!(ev_rows.len(), 2);
+    for row in &ev_rows {
+        assert_eq!(
+            row.keys().cloned().collect::<Vec<_>>(),
+            vec!["AddedCol".to_string(), "Name".to_string()],
+            "extra equality-delete key 'ID' must be stripped and canonical AddedCol/Name retained"
+        );
+    }
+    let by_name: HashMap<&str, &JsonValue> = ev_rows
+        .iter()
+        .map(|r| {
+            (
+                r.get("Name").and_then(|v| v.as_str()).unwrap(),
+                r.get("AddedCol").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(by_name.get("old_keep"), Some(&&JsonValue::Null));
+    assert_eq!(
+        by_name.get("new_keep"),
+        Some(&&JsonValue::String("evo_v3".into()))
+    );
 }
 
 #[test]
@@ -3282,6 +3435,56 @@ fn test_lake_parquet_and_iceberg_map_and_tuple_roundtrip() {
         matches!(cat_budget_err, DbError::PayloadTooLarge(_)),
         "expected PayloadTooLarge, got {cat_budget_err:?}"
     );
+
+    // 6. Many rows of empty Map values must also charge cell budget (exercising entries.is_empty()).
+    let empty_map_schema = Arc::new(Schema::new(vec![Field::new(
+        "m",
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(arrow_schema::Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                false,
+            )),
+            false,
+        ),
+        true,
+    )]));
+    let mut emb = arrow_array::builder::MapBuilder::new(
+        None,
+        StringBuilder::new(),
+        StringBuilder::new(),
+    );
+    for _ in 0..128usize {
+        emb.append(true).unwrap();
+    }
+    let empty_map_batch =
+        RecordBatch::try_new(Arc::clone(&empty_map_schema), vec![Arc::new(emb.finish())]).unwrap();
+    let empty_map_pq = root.join("empty_maps.parquet");
+    let empty_map_bytes = write_arrow_parquet_bytes(empty_map_schema, &empty_map_batch);
+    fs::write(&empty_map_pq, &empty_map_bytes).unwrap();
+
+    let empty_budget_err = tight_scanner
+        .scan(empty_map_pq.to_str().unwrap(), &ExternalScanOptions::full())
+        .expect_err("128 empty Map rows must exceed 64-byte cell budget");
+    assert!(
+        matches!(empty_budget_err, DbError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge for empty maps, got {empty_budget_err:?}"
+    );
+    let cat_empty_budget_err =
+        trajectdb::storage::iceberg_catalog::read_parquet_bytes_to_rows_bounded(
+            &empty_map_bytes,
+            None,
+            1024,
+            64,
+        )
+        .expect_err("iceberg_catalog Map decoder must also charge empty Map rows");
+    assert!(
+        matches!(cat_empty_budget_err, DbError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge for empty maps, got {cat_empty_budget_err:?}"
+    );
 }
 
 #[test]
@@ -3978,4 +4181,18 @@ fn test_lake_tuple_element_object_apply_level_2_vs_3_determinism() {
             vec![JsonValue::Int(3), JsonValue::Int(7), JsonValue::String("x".into()), JsonValue::Int(7)],
         ]
     );
+
+    // Array TUPLEELEMENT parity with Float (1.0) and numeric String ('1') indices must hold
+    // identically across direct queries and apply levels 1, 2, and 3!
+    let arr_sql = "SELECT tupleElement([10, 20], 1.0), tupleElement([10, 20], '1'), tupleElement([10, 20], 2.0)";
+    let expected_arr = vec![vec![JsonValue::Int(10), JsonValue::Int(10), JsonValue::Int(20)]];
+    assert_eq!(db.query(arr_sql).unwrap().rows, expected_arr);
+    for lvl in [1u32, 2, 3] {
+        let _scope = ApplyLevelScope::enter(lvl);
+        assert_eq!(
+            db.query(arr_sql).unwrap().rows,
+            expected_arr,
+            "TUPLEELEMENT(Array, Float/String) must keep parity at apply level {lvl}"
+        );
+    }
 }

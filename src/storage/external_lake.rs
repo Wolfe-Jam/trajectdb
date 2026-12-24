@@ -7218,11 +7218,16 @@ pub(crate) fn extract_single_pos_delete_target_paths(del_file: &JsonValue) -> Op
         return None;
     }
     let mut candidates = Vec::with_capacity(2);
-    if let Ok(raw_bytes) = base64_decode_bounded(lo, 64 * 1024)
-        && let Ok(decoded) = String::from_utf8(raw_bytes)
-        && !decoded.is_empty()
-    {
-        candidates.push(decoded);
+    match base64_decode_bounded(lo, 64 * 1024) {
+        Ok(raw_bytes) => {
+            if let Ok(decoded) = String::from_utf8(raw_bytes)
+                && !decoded.is_empty()
+            {
+                candidates.push(decoded);
+            }
+        }
+        Err(DbError::PayloadTooLarge(_)) => return None,
+        Err(_) => {}
     }
     if !candidates.iter().any(|c| c == lo) {
         candidates.push(lo.to_string());
@@ -8293,10 +8298,7 @@ impl FederatedLakeExecutor {
         if let Some(ref req_proj) = spec.external_projection {
             keep_ext_output_cols = Some(req_proj.clone());
             let mut merged = req_proj.clone();
-            if !merged
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&spec.external_join_column))
-            {
+            if !merged.iter().any(|c| c == &spec.external_join_column) {
                 merged.push(spec.external_join_column.clone());
             }
             scan_proj = Some(merged);
@@ -8803,5 +8805,24 @@ mod tests {
         // Large i64 where casting to f64 loses precision!
         let big = (1i64 << 53) + 1;
         assert_eq!(cmp_i64_f64(big, (1i64 << 53) as f64), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn test_extract_single_pos_delete_target_paths_oversized_base64_fails_safe() {
+        let huge_path = "a".repeat(70 * 1024);
+        let huge_b64 = base64_encode(huge_path.as_bytes());
+        let mut bounds = BTreeMap::new();
+        bounds.insert(
+            ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID.to_string(),
+            JsonValue::String(huge_b64),
+        );
+        let mut del_file = BTreeMap::new();
+        del_file.insert("lower_bounds".into(), JsonValue::Object(bounds.clone()));
+        del_file.insert("upper_bounds".into(), JsonValue::Object(bounds));
+        assert_eq!(
+            extract_single_pos_delete_target_paths(&JsonValue::Object(del_file)),
+            None,
+            "oversized base64 bound must fail safe (None) rather than skipping delete file"
+        );
     }
 }

@@ -8827,6 +8827,27 @@ pub fn read_iceberg_table_at_target_bounded(
         }
     }
 
+    // Canonicalize projected column names against the Iceberg table schema once (exact match
+    // first, then ASCII case-insensitive fallback) so schema-evolved older data files that lack
+    // a newly added column still emit the canonical column name matching newer data files!
+    let canonical_projected: Option<Vec<String>> = projected_columns.map(|proj| {
+        proj.iter()
+            .map(|wanted| {
+                schema_columns
+                    .iter()
+                    .find(|sc| *sc == wanted)
+                    .or_else(|| {
+                        schema_columns
+                            .iter()
+                            .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| wanted.clone())
+            })
+            .collect()
+    });
+    let canonical_proj_slice: Option<&[String]> = canonical_projected.as_deref();
+
     let mut result_columns: Vec<String> = Vec::new();
     let mut all_rows: Vec<BTreeMap<String, JsonValue>> = Vec::new();
 
@@ -8852,7 +8873,7 @@ pub fn read_iceberg_table_at_target_bounded(
         // the equality key columns in the Parquet projection so we can evaluate equality deletes,
         // then strip any unrequested columns before returning!
         let mut extra_eq_proj: Option<Vec<String>> = None;
-        if let Some(proj) = projected_columns
+        if let Some(proj) = canonical_proj_slice
             && !applicable_eq.is_empty()
         {
             let mut merged = proj.to_vec();
@@ -8871,7 +8892,7 @@ pub fn read_iceberg_table_at_target_bounded(
         }
         let read_proj: Option<&[String]> = match &extra_eq_proj {
             Some(v) => Some(v.as_slice()),
-            None => projected_columns,
+            None => canonical_proj_slice,
         };
 
         let raw_row_cap = if applicable_pos.is_empty() && applicable_eq.is_empty() {
@@ -8892,7 +8913,7 @@ pub fn read_iceberg_table_at_target_bounded(
         )?;
 
         if result_columns.is_empty() {
-            result_columns = if let Some(proj) = projected_columns {
+            result_columns = if let Some(proj) = canonical_proj_slice {
                 proj.iter()
                     .map(|wanted| {
                         cols.iter()
