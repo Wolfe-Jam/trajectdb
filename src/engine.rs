@@ -28900,6 +28900,22 @@ impl TrajectDb {
         Ok(db.prepared_stmts.get(&key).map(|e| e.sql_template.clone()))
     }
 
+    pub(crate) fn get_prepared_statement_with_dialect(
+        &self,
+        role: Option<&str>,
+        name: &str,
+    ) -> Result<Option<(String, crate::query::lexer::SqlDialect)>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = Self::prepared_stmt_key(role, name);
+        Ok(db
+            .prepared_stmts
+            .get(&key)
+            .map(|e| (e.sql_template.clone(), e.sql_dialect)))
+    }
+
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
         self.execute_prepared_as_role_in_session(name, params, None, DEFAULT_TX_SESSION)
     }
