@@ -7217,6 +7217,71 @@ fn is_recorded_migration_statement_error(
         )
 }
 
+/// `true` when `command` is a committed migration record or rollback HTTP write
+/// (`/api/v1/admin/migrations/record` or `/api/v1/admin/migrations/rollback`).
+///
+/// Fast-paths away non-migration entries with a byte scan before decoding the log entry; a decode
+/// error returns `false` so `apply_single_entry` still halts on it as before.
+fn is_migration_entry(command: &[u8]) -> bool {
+    const MIGRATION_PATH_PREFIX: &[u8] = b"/api/v1/admin/migrations/";
+    if !command
+        .windows(MIGRATION_PATH_PREFIX.len())
+        .any(|w| w == MIGRATION_PATH_PREFIX)
+    {
+        return false;
+    }
+    matches!(
+        MultiRaftCmd::decode_log_entry(command),
+        Ok((MultiRaftCmd::ApplyLocalHttpWrite { path, .. }, _))
+            if matches!(
+                path.trim_end_matches('/'),
+                "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+            )
+    )
+}
+
+#[cfg(test)]
+type AfterSnapshotTargetHook = Box<dyn FnMut(&Path, u64)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_SNAPSHOT_TARGET_HOOK: std::cell::RefCell<Option<AfterSnapshotTargetHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+struct AfterSnapshotTargetHookGuard {
+    prev: Option<AfterSnapshotTargetHook>,
+}
+
+#[cfg(test)]
+impl AfterSnapshotTargetHookGuard {
+    fn install(hook: impl FnMut(&Path, u64) + 'static) -> Self {
+        let prev = AFTER_SNAPSHOT_TARGET_HOOK
+            .with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for AfterSnapshotTargetHookGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = AFTER_SNAPSHOT_TARGET_HOOK.try_with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+#[cfg(test)]
+fn fire_after_snapshot_target_hook(persist_dir: &Path, target_idx: u64) {
+    AFTER_SNAPSHOT_TARGET_HOOK.with(|slot| {
+        if let Some(ref mut cb) = *slot.borrow_mut() {
+            cb(persist_dir, target_idx);
+        }
+    });
+}
+
 /// `true` when an Iceberg REST `DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}` reply at
 /// HTTP 501 reports an unsupported remote-location purge (`UnsupportedOperationException`) tagged
 /// `deterministic_client`. That outcome depends solely on the replicated catalog state (remote
@@ -7981,6 +8046,13 @@ pub struct ShardRaftGroup {
     /// Dedicated lock serializing snapshot file generation off-lock so Raft writes NEVER stall!
     snapshot_io_lock: Arc<Mutex<()>>,
     bg_snapshot_running: Arc<AtomicBool>,
+    /// Highest committed Raft log index at which a migration entry has started applying.
+    /// Updated under `apply_lock` strictly before `apply_single_entry` runs so off-lock snapshot
+    /// builders detect concurrent migrations and drop any staged snapshot spanning them.
+    last_migration_index: Arc<AtomicU64>,
+    /// Count of staged snapshots dropped because a migration at index `> target_idx` started
+    /// while the snapshot was being built.
+    dropped_migration_snapshots: Arc<AtomicU64>,
     runtime: Arc<Mutex<ShardRaftRuntime>>,
     pending_snapshot: Mutex<Option<PendingSnapshotAssembly>>,
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
@@ -8461,6 +8533,8 @@ impl ShardRaftGroup {
             apply_lock: Arc::new(Mutex::new(())),
             snapshot_io_lock: Arc::new(Mutex::new(())),
             bg_snapshot_running: Arc::new(AtomicBool::new(false)),
+            last_migration_index: Arc::new(AtomicU64::new(0)),
+            dropped_migration_snapshots: Arc::new(AtomicU64::new(0)),
             runtime: Arc::new(Mutex::new(rt)),
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
@@ -8492,6 +8566,11 @@ impl ShardRaftGroup {
 
     pub fn db(&self) -> &Arc<TrajectDb> {
         &self.db
+    }
+
+    /// Number of staged snapshots dropped because a migration started concurrently while building.
+    pub fn dropped_migration_snapshots(&self) -> u64 {
+        self.dropped_migration_snapshots.load(Ordering::Relaxed)
     }
 
     /// Transition an already-open single-group shard into shared-DB mode when a second shard
@@ -11523,6 +11602,19 @@ impl ShardRaftGroup {
         let mut added_keys: Vec<String> = Vec::new();
         let mut halted_err: Option<(u64, u64, bool, DbError)> = None;
 
+        // Record the highest committed migration index under `apply_lock` before executing any
+        // entry in this batch so an off-lock snapshot builder (`compact_snapshot_io`) cannot
+        // publish a staged snapshot for an earlier index after a migration starts mutating state.
+        {
+            let _supported_levels = self.supported_apply_level_scope();
+            for entry in &entries {
+                if is_migration_entry(&entry.command) {
+                    self.last_migration_index
+                        .fetch_max(entry.index, Ordering::Release);
+                }
+            }
+        }
+
         for entry in &entries {
             let is_locally_proposed = locally_proposed.contains(&(entry.index, entry.term));
             match self.apply_single_entry(entry, is_locally_proposed) {
@@ -11881,6 +11973,8 @@ impl ShardRaftGroup {
             let runtime = self.runtime.clone();
             let snap_lock = self.snapshot_io_lock.clone();
             let bg_flag = self.bg_snapshot_running.clone();
+            let last_migration_index = self.last_migration_index.clone();
+            let dropped_migration_snapshots = self.dropped_migration_snapshots.clone();
             let shutdown = self.shutdown.clone();
             let election_timeout_ms = self.election_timeout_ms;
             let key_ring = self.key_ring.clone();
@@ -11904,6 +11998,8 @@ impl ShardRaftGroup {
                         &apply_lock,
                         &runtime,
                         &snap_lock,
+                        &last_migration_index,
+                        &dropped_migration_snapshots,
                         &shutdown,
                         election_timeout_ms,
                         key_ring.as_ref(),
@@ -12540,6 +12636,8 @@ impl ShardRaftGroup {
             &self.apply_lock,
             &self.runtime,
             &self.snapshot_io_lock,
+            &self.last_migration_index,
+            &self.dropped_migration_snapshots,
             &self.shutdown,
             self.election_timeout_ms,
             self.key_ring.as_ref(),
@@ -27946,6 +28044,8 @@ fn compact_snapshot_io(
     apply_lock: &Mutex<()>,
     runtime: &Mutex<ShardRaftRuntime>,
     snapshot_io_lock: &Mutex<()>,
+    last_migration_index: &AtomicU64,
+    dropped_migration_snapshots: &AtomicU64,
     shutdown: &AtomicBool,
     election_timeout_ms: u64,
     key_ring: Option<&KeyRing>,
@@ -28027,6 +28127,8 @@ fn compact_snapshot_io(
             durable_tombstone_snapshot,
         )
     };
+    #[cfg(test)]
+    fire_after_snapshot_target_hook(persist_dir, target_idx);
     // Refuse before exporting any spans: a custom table held unavailable (corrupt catalog
     // entry) cannot be put in the authoritative reset header, and followers would delete it
     // (`TRA-40`). `stream_snapshot_chunks` re-checks this for any other caller.
@@ -28423,6 +28525,26 @@ fn compact_snapshot_io(
                 }
             })
         })?;
+
+    // Acquire `apply_lock` briefly before promoting the staged snapshot so any migration that
+    // started while reading the store has updated `last_migration_index` (and completed its
+    // apply pass). If a migration above `target_idx` ran concurrently, drop the staged snapshot
+    // rather than publishing a mixed pre-/post-migration view; the next compaction will build a
+    // clean snapshot past the migration.
+    let migration_idx = {
+        let _apply_guard = apply_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        last_migration_index.load(Ordering::Acquire)
+    };
+    if migration_idx > target_idx {
+        dropped_migration_snapshots.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] dropping staged snapshot at target_idx={target_idx} because migration at index={migration_idx} started while building (keeping snap_idx={snap_idx})"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(snap_idx);
+    }
 
     let chunks_dir = promote_snapshot_stream_dir(persist_dir, &tmp_dir, target_idx)?;
     let manifest = SnapshotStreamManifest {
@@ -54063,6 +54185,212 @@ mod tests {
         );
         drop(group);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_dropped_when_migration_starts() {
+        // Verify `is_migration_entry` matches record & rollback (with or without trailing slash)
+        // and rejects non-migration writes.
+        let rec = det_migration_admin_write("/api/v1/admin/migrations/record", b"{}");
+        let rec_slash = det_migration_admin_write("/api/v1/admin/migrations/record/", b"{}");
+        let rb = det_migration_admin_write("/api/v1/admin/migrations/rollback", b"{}");
+        let rb_slash = det_migration_admin_write("/api/v1/admin/migrations/rollback/", b"{}");
+        let other = det_migration_admin_write("/api/v1/query", br#"{"query":"SELECT 1"}"#);
+        let non_target = det_migration_admin_write("/api/v1/admin/migrations", b"{}");
+        for level in [1u32, 2, 3] {
+            let enc = |c: &MultiRaftCmd| {
+                c.to_log_bytes_issued(level, None, LogEnvelopeFlags::default())
+            };
+            assert!(is_migration_entry(&enc(&rec)));
+            assert!(is_migration_entry(&enc(&rec_slash)));
+            assert!(is_migration_entry(&enc(&rb)));
+            assert!(is_migration_entry(&enc(&rb_slash)));
+            assert!(!is_migration_entry(&enc(&other)));
+            assert!(!is_migration_entry(&enc(&non_target)));
+        }
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("snapshot_dropped_when_migration_starts_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19966".to_string());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers,
+                dir.join("raft"),
+                db.clone(),
+            );
+            cfg.snapshot_threshold = 0;
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            group.runtime.lock().unwrap().active_apply_level = level;
+
+            let make_ae = |prev_idx: u64, entries: Vec<(u64, MultiRaftCmd)>| {
+                let last = entries.last().map_or(prev_idx, |(i, _)| *i);
+                AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: prev_idx,
+                    prev_log_term: if prev_idx == 0 { 0 } else { 1 },
+                    entries: entries
+                        .into_iter()
+                        .map(|(index, cmd)| RaftLogEntry {
+                            index,
+                            term: 1,
+                            command: cmd.to_log_bytes_issued(
+                                level,
+                                None,
+                                LogEnvelopeFlags::default(),
+                            ),
+                        })
+                        .collect(),
+                    leader_commit: last,
+                }
+            };
+
+            // Entries 1..=2 create relational tables `t` and `u`; compact a clean baseline snapshot
+            // at index 2 so `snap_idx == 2` is non-zero.
+            let ae_setup = make_ae(
+                0,
+                vec![
+                    (
+                        1,
+                        det_migration_admin_write(
+                            "/api/v1/query",
+                            br#"{"query":"CREATE TABLE t (id INT PRIMARY KEY, v INT)"}"#,
+                        ),
+                    ),
+                    (
+                        2,
+                        det_migration_admin_write(
+                            "/api/v1/query",
+                            br#"{"query":"CREATE TABLE u (id INT PRIMARY KEY, v INT)"}"#,
+                        ),
+                    ),
+                ],
+            );
+            let (resp, _) = group.handle_append_entries_deferred(&ae_setup).unwrap();
+            assert!(resp.success);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 2);
+            let baseline_snap = group.force_compact_snapshot().unwrap();
+            assert_eq!(baseline_snap, 2, "level={level}: baseline snapshot must advance to 2");
+            assert_eq!(group.dropped_migration_snapshots(), 0);
+
+            // Entry 3 inserts a baseline row so the next compaction targets index 3.
+            let ae_row = make_ae(
+                2,
+                vec![(
+                    3,
+                    det_migration_admin_write(
+                        "/api/v1/query",
+                        br#"{"query":"INSERT INTO t VALUES (0, 0)"}"#,
+                    ),
+                )],
+            );
+            let (resp, _) = group.handle_append_entries_deferred(&ae_row).unwrap();
+            assert!(resp.success);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 3);
+
+            // While compacting target_idx=3, start and apply a migration at index 4 (> target_idx).
+            let group_for_hook = group.clone();
+            let expected_persist_dir = group.persist_dir.clone();
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_fired_clone = hook_fired.clone();
+            let ae_mig = make_ae(
+                3,
+                vec![(
+                    4,
+                    det_migration_admin_write(
+                        "/api/v1/admin/migrations/record",
+                        br#"{"version":"snap_guard_1","sql":"BEGIN; INSERT INTO t VALUES (1, 1); COMMIT; INSERT INTO u VALUES (5, 5);"}"#,
+                    ),
+                )],
+            );
+            {
+                let _hook_guard = AfterSnapshotTargetHookGuard::install(move |pdir, target_idx| {
+                    if pdir == expected_persist_dir.as_path()
+                        && target_idx == 3
+                        && !hook_fired_clone.swap(true, Ordering::SeqCst)
+                    {
+                        let (r, _) = group_for_hook
+                            .handle_append_entries_deferred(&ae_mig)
+                            .unwrap();
+                        assert!(r.success);
+                        group_for_hook.apply_committed().unwrap();
+                    }
+                });
+
+                let res_snap = group.force_compact_snapshot().unwrap();
+                assert!(
+                    hook_fired.load(Ordering::SeqCst),
+                    "level={level}: concurrent migration hook must fire"
+                );
+                assert_eq!(
+                    res_snap, baseline_snap,
+                    "level={level}: snapshot must be dropped and return old snap_idx={baseline_snap}"
+                );
+            }
+
+            assert_eq!(
+                group.dropped_migration_snapshots(),
+                1,
+                "level={level}: dropped snapshot counter must increment"
+            );
+            assert_eq!(
+                group.runtime.lock().unwrap().node.snapshot_index,
+                baseline_snap,
+                "level={level}: Raft snapshot_index must stay at old snap_idx={baseline_snap}"
+            );
+            assert!(
+                !group.persist_dir.join("snapshot_stream_v2.tmp").exists(),
+                "level={level}: staging directory must be removed when dropped"
+            );
+            let snap_base = group.persist_dir.join("snapshot_stream_v2");
+            let has_target3_dir = fs::read_dir(&snap_base)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("snap_000000000003_"));
+            assert!(
+                !has_target3_dir,
+                "level={level}: dropped snapshot for index 3 must never be promoted"
+            );
+
+            // The very next compaction (with no concurrent migration) succeeds and advances to 4.
+            assert_eq!(group.last_applied_index(), 4);
+            let next_snap = group.force_compact_snapshot().unwrap();
+            assert_eq!(
+                next_snap, 4,
+                "level={level}: next compaction after migration must advance to index 4"
+            );
+            assert_eq!(group.runtime.lock().unwrap().node.snapshot_index, 4);
+            assert_eq!(
+                group.dropped_migration_snapshots(),
+                1,
+                "level={level}: clean follow-up compaction must not increment drop counter"
+            );
+            assert_eq!(
+                db.query("SELECT count() FROM t").unwrap().rows[0][0],
+                JsonValue::Int(2),
+                "level={level}: baseline + migrated rows in t must remain intact"
+            );
+            assert_eq!(
+                db.query("SELECT count() FROM u").unwrap().rows[0][0],
+                JsonValue::Int(1),
+                "level={level}: migrated row in u must remain intact"
+            );
+            assert!(
+                db.migrations().get_applied("snap_guard_1").unwrap().is_some(),
+                "level={level}: migration record must be applied"
+            );
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     fn det_migration_append_entries(cmds: &[MultiRaftCmd]) -> AppendEntriesReq {
