@@ -217,3 +217,11 @@ mod e2e_lww_mixed_fast_count;
 mod tra287_mv_work_stats;
 #[path = "e2e_regex_deadline_explain_and_guardrails.rs"]
 mod e2e_regex_deadline_explain_and_guardrails;
+#[path = "e2e_wide_int_optimize_legacy_and_groupby_topk.rs"]
+mod e2e_wide_int_optimize_legacy_and_groupby_topk;
+#[path = "e2e_derived_identity_merge_and_wide_int_fast_topk.rs"]
+mod e2e_derived_identity_merge_and_wide_int_fast_topk;
+#[path = "e2e_mv_map_missing_key_default_and_coalesce.rs"]
+mod e2e_mv_map_missing_key_default_and_coalesce;
+#[path = "e2e_radix_pass2_cancellation_and_deadline.rs"]
+mod e2e_radix_pass2_cancellation_and_deadline;

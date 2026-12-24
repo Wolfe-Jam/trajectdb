@@ -1583,7 +1583,7 @@ pub(crate) fn decode_iceberg_metadata_bytes<'a>(
         return Ok(std::borrow::Cow::Borrowed(raw));
     };
     if codec != "gz" {
-        return Err(DbError::InvalidArgument(format!(
+        return Err(DbError::Corruption(format!(
             "compressed metadata is not supported for '{meta_name}' (codec '.{codec}')"
         )));
     }
@@ -1660,7 +1660,7 @@ fn v1132_metadata_filename(names: impl IntoIterator<Item = String>) -> Option<St
         {
             if best_num
                 .as_ref()
-                .is_none_or(|(b_num, b_name)| num > *b_num || (num == *b_num && fname > *b_name))
+                .is_none_or(|(b_num, b_name)| num > *b_num || (num == *b_num && fname < *b_name))
             {
                 best_num = Some((num, fname));
             }
@@ -5663,7 +5663,7 @@ mod tests {
             .query(&format!("SELECT * FROM iceberg('{}')", tbl_dir.display()))
             .expect_err("zst metadata must fail with unsupported-codec error, never downgrade to v4");
         assert!(
-            matches!(sql_err, DbError::InvalidArgument(ref m) if m.contains("compressed metadata is not supported")),
+            matches!(sql_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
             "expected 'compressed metadata is not supported', got {sql_err:?}"
         );
         let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
@@ -5674,7 +5674,7 @@ mod tests {
         )
         .expect_err("catalog read of zst metadata must fail cleanly");
         assert!(
-            matches!(cat_err, DbError::InvalidArgument(ref m) if m.contains("compressed metadata is not supported")),
+            matches!(cat_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
             "expected 'compressed metadata is not supported', got {cat_err:?}"
         );
         let cols = vec!["id".to_string(), "label".to_string()];
@@ -5682,7 +5682,7 @@ mod tests {
         let exp_err = append_iceberg_v2_data_local(&tbl_dir, "gzip_events", &cols, &v6_rows)
             .expect_err("export over zst metadata must fail cleanly");
         assert!(
-            matches!(exp_err, DbError::InvalidArgument(ref m) if m.contains("compressed metadata is not supported")),
+            matches!(exp_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
             "expected 'compressed metadata is not supported', got {exp_err:?}"
         );
         assert!(!tbl_dir.join("metadata/v5.metadata.json").exists());

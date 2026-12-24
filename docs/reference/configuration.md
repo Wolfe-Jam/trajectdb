@@ -70,6 +70,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `cli_bare_admin_keys` | `Vec::new()` |
 | `max_query_ms` | `Some(30_000)` |
 | `max_query_memory_bytes` | `256 * 1024 * 1024` |
+| `compaction_index_max_bytes` | `None` |
+| `compaction_index_per_tenant_max_bytes` | `None` |
 | `query_spill_threshold_bytes` | `None` |
 | `encryption_key` | `None` |
 | `key_ring` | `None` |
@@ -125,6 +127,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--block-cache-bytes` | value | `TRAJECTDB_BLOCK_CACHE_BYTES` | 67,108,864 bytes |
 | `--block-cache-mb` | value | `TRAJECTDB_BLOCK_CACHE_MB` | 64 MiB |
 | `--clickhouse-tcp-port` | value | `TRAJECTDB_CLICKHOUSE_TCP_PORT` | 0 (off) |
+| `--compaction-index-max-mb` | value | `TRAJECTDB_COMPACTION_INDEX_MAX_MB` | Unset |
+| `--compaction-index-per-tenant-max-mb` | value | `TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB` | Unset |
 | `--compression-profile` | value | `TRAJECTDB_COMPRESSION_PROFILE` | balanced |
 | `--copy-allowed-dir` | value | `TRAJECTDB_COPY_ALLOWED_DIR` | `backups/`, `exports/` and `dlpack/` under the data directory |
 | `--cors-allow-origin` | repeatable | `TRAJECTDB_CORS_ALLOW_ORIGINS`, `TRAJECTDB_CORS_ALLOW_ORIGIN` | Unset |
@@ -255,6 +259,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--block-cache-bytes` | value | `TRAJECTDB_BLOCK_CACHE_BYTES` | 67,108,864 bytes |
 | `--block-cache-mb` | value | `TRAJECTDB_BLOCK_CACHE_MB` | 64 MiB |
 | `--clickhouse-tcp-port` | value | `TRAJECTDB_CLICKHOUSE_TCP_PORT` | 0 (off) |
+| `--compaction-index-max-mb` | value | `TRAJECTDB_COMPACTION_INDEX_MAX_MB` | Unset |
+| `--compaction-index-per-tenant-max-mb` | value | `TRAJECTDB_COMPACTION_INDEX_PER_TENANT_MAX_MB` | Unset |
 | `--cors-allow-origin` | repeatable | `TRAJECTDB_CORS_ALLOW_ORIGINS`, `TRAJECTDB_CORS_ALLOW_ORIGIN` | Unset |
 | `--cors-allow-origins` | repeatable | `TRAJECTDB_CORS_ALLOW_ORIGINS`, `TRAJECTDB_CORS_ALLOW_ORIGIN` | Unset |
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
