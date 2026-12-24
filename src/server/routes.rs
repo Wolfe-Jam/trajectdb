@@ -4536,6 +4536,64 @@ fn resolve_rl_signal_explicit_tenant_l2(
 /// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
 /// disallowed writes are refused before entering the Raft log without weakening fail-closed
 /// follower halt semantics on policy drift.
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export`: inspects any existing
+/// Iceberg target metadata (including `.gz.metadata.json` at apply level 3+) before the request
+/// enters the Multi-Raft log so damaged metadata is refused on the leader rather than halting
+/// followers with HTTP 500 during apply. Returns `Ok(true)` when a target check ran.
+pub(crate) fn pre_check_local_http_write_iceberg_export_target(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    apply_level: u32,
+) -> crate::error::Result<bool> {
+    if !req.method.eq_ignore_ascii_case("POST")
+        || req.path.trim_end_matches('/') != "/api/v1/iceberg/export"
+        || !principal.is_admin
+    {
+        return Ok(false);
+    }
+    let Ok(s) = std::str::from_utf8(&req.body) else {
+        return Ok(false);
+    };
+    let Ok(val) = json::parse(s) else {
+        return Ok(false);
+    };
+    let table_name = val
+        .get("table_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("spans");
+    let use_s3 = val
+        .get("object_store")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let target = val
+        .get("path")
+        .or_else(|| val.get("prefix"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if target.trim().is_empty() {
+        return Ok(false);
+    }
+    let validated_target = if use_s3 {
+        if target.contains(' ')
+            || target.contains("..")
+            || target.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Ok(false);
+        }
+        target.to_string()
+    } else {
+        match validate_local_export_path(db, target, "exports") {
+            Ok(p) => p,
+            Err(_) => return Ok(false),
+        }
+    };
+    let allow_gzip_meta =
+        apply_level >= crate::cluster::apply_level::LEVEL_LAKE_READER_V3;
+    db.pre_check_export_iceberg_v2_target(&validated_target, table_name, use_s3, allow_gzip_meta)?;
+    Ok(true)
+}
+
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,

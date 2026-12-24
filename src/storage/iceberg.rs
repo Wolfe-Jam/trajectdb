@@ -4715,6 +4715,306 @@ impl IcebergRefreshScheduler {
     }
 }
 
+fn pre_check_strip_metadata_suffix(name: &str, allow_gzip_meta: bool) -> Option<&str> {
+    let stem = name.strip_suffix(".metadata.json")?;
+    if allow_gzip_meta {
+        Some(stem.strip_suffix(".gz").unwrap_or(stem))
+    } else {
+        Some(stem)
+    }
+}
+
+fn pre_check_metadata_version(name: &str, allow_gzip_meta: bool) -> Option<i64> {
+    let stem = pre_check_strip_metadata_suffix(name, allow_gzip_meta)?;
+    if let Some(rest) = stem.strip_prefix('v') {
+        let numeric = rest.split_once("-ref-").map_or(rest, |(v, _)| v);
+        if let Ok(v) = numeric.parse::<i64>()
+            && v >= 0
+        {
+            return Some(v);
+        }
+    }
+    let (prefix, rest) = stem.split_once('-')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if is_uuid_like(stem) {
+        return None;
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    prefix.parse::<i64>().ok().filter(|v| *v >= 0)
+}
+
+fn pre_check_pick_latest_metadata_filename(
+    names: impl IntoIterator<Item = String>,
+    allow_gzip_meta: bool,
+) -> Option<String> {
+    let mut best_num: Option<(i64, bool, String)> = None;
+    let mut best_lex: Option<String> = None;
+    for name in names {
+        if !name.ends_with(".metadata.json") || name.starts_with('.') {
+            continue;
+        }
+        if let Some(ver) = pre_check_metadata_version(&name, allow_gzip_meta) {
+            let has_ref_suffix = name.contains("-ref-");
+            let better = match &best_num {
+                None => true,
+                Some((bv, bref, bn)) => {
+                    ver > *bv || (ver == *bv && (!has_ref_suffix && *bref || name > *bn))
+                }
+            };
+            if better {
+                best_num = Some((ver, has_ref_suffix, name));
+            }
+        } else if best_lex.as_ref().is_none_or(|b| name > *b) {
+            best_lex = Some(name);
+        }
+    }
+    best_num.map(|(_, _, n)| n).or(best_lex)
+}
+
+fn pre_check_latest_metadata_name(
+    hint: Option<&str>,
+    allow_gzip_meta: bool,
+    mut exists: impl FnMut(&str) -> Result<bool>,
+) -> Result<Option<String>> {
+    let mut selected = None;
+    if let Some(h) = hint.map(str::trim)
+        && !h.is_empty()
+        && !h.contains('/')
+        && !h.contains('\\')
+        && !h.contains("..")
+    {
+        if let Ok(version) = h.parse::<i64>() {
+            let plain = format!("v{version}.metadata.json");
+            let gzip = format!("v{version}.gz.metadata.json");
+            if exists(&plain)? {
+                selected = Some(plain);
+            } else if allow_gzip_meta && exists(&gzip)? {
+                selected = Some(gzip);
+            }
+        } else if h.ends_with(".metadata.json") {
+            if exists(h)? {
+                selected = Some(h.to_owned());
+            }
+        } else {
+            let plain = format!("{h}.metadata.json");
+            let gzip = format!("{h}.gz.metadata.json");
+            if exists(&plain)? {
+                selected = Some(plain);
+            } else if allow_gzip_meta && exists(&gzip)? {
+                selected = Some(gzip);
+            }
+        }
+    }
+    let mut name = if let Some(name) = selected {
+        name
+    } else if exists("v1.metadata.json")? {
+        "v1.metadata.json".to_owned()
+    } else if allow_gzip_meta && exists("v1.gz.metadata.json")? {
+        "v1.gz.metadata.json".to_owned()
+    } else if exists("v0.metadata.json")? {
+        "v0.metadata.json".to_owned()
+    } else if allow_gzip_meta && exists("v0.gz.metadata.json")? {
+        "v0.gz.metadata.json".to_owned()
+    } else {
+        return Ok(None);
+    };
+    if let Some(mut version) = pre_check_metadata_version(&name, allow_gzip_meta) {
+        while let Some(next) = version.checked_add(1) {
+            let plain = format!("v{next}.metadata.json");
+            let gzip = format!("v{next}.gz.metadata.json");
+            if exists(&plain)? {
+                name = plain;
+                version = next;
+            } else if allow_gzip_meta && exists(&gzip)? {
+                name = gzip;
+                version = next;
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(Some(name))
+}
+
+fn pre_check_decode_metadata_bytes<'a>(
+    meta_name: &str,
+    raw: &'a [u8],
+    allow_gzip_meta: bool,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if !allow_gzip_meta || !meta_name.ends_with(".gz.metadata.json") {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
+    if raw.len() < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+        return Err(DbError::Corruption(format!(
+            "Iceberg gzip metadata '{meta_name}' is missing a valid gzip header"
+        )));
+    }
+    use std::io::Read as _;
+    let decoder = flate2::read::MultiGzDecoder::new(raw);
+    let mut out = Vec::new();
+    decoder
+        .take(MAX_ICEBERG_ARTIFACT_READ_BYTES.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| DbError::Corruption(format!("Iceberg gzip metadata decode error: {e}")))?;
+    if (out.len() as u64) > MAX_ICEBERG_ARTIFACT_READ_BYTES {
+        return Err(DbError::PayloadTooLarge(format!(
+            "decompressed Iceberg metadata '{meta_name}' exceeds {MAX_ICEBERG_ARTIFACT_READ_BYTES} byte limit"
+        )));
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against a local directory:
+/// validates that any existing target Iceberg metadata (including `.gz.metadata.json` when
+/// `allow_gzip_meta` is true) and its referenced manifest list decode cleanly before proposing
+/// the export into the Multi-Raft log, so a damaged target table fails on the leader instead of
+/// halting every replica during apply.
+pub(crate) fn pre_check_iceberg_v2_export_target_local(
+    table_dir: impl AsRef<Path>,
+    allow_gzip_meta: bool,
+) -> Result<()> {
+    let dir = &std::path::absolute(table_dir)?;
+    let meta_dir = dir.join("metadata");
+    if !meta_dir.try_exists()? {
+        return Ok(());
+    }
+    ensure_non_symlink_dir(dir)?;
+    ensure_non_symlink_dir(&meta_dir)?;
+
+    let hint_path = meta_dir.join("version-hint.text");
+    let hint_bytes = if hint_path.try_exists()? {
+        Some(read_file_bounded_nofollow(&hint_path, 4096)?)
+    } else {
+        None
+    };
+    let hint_str = hint_bytes
+        .as_deref()
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|e| DbError::Corruption(format!("version-hint.text UTF-8 error: {e}")))?;
+    let hinted = pre_check_latest_metadata_name(hint_str, allow_gzip_meta, |name| {
+        Ok(meta_dir.join(name).try_exists()?)
+    })?;
+    if hint_str.is_some() && hinted.is_none() {
+        return Err(DbError::Corruption(
+            "Iceberg version hint has no matching metadata".into(),
+        ));
+    }
+    let meta_name = match hinted {
+        Some(name) => Some(name),
+        None => {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+                let entry = entry.map_err(DbError::Io)?;
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".metadata.json") || fname.starts_with('.') {
+                    continue;
+                }
+                let md = fs::symlink_metadata(entry.path()).map_err(DbError::Io)?;
+                if md.file_type().is_symlink() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "symlinked Iceberg metadata file forbidden: {}",
+                        entry.path().display()
+                    )));
+                }
+                if md.is_file() {
+                    names.push(fname);
+                }
+            }
+            pre_check_pick_latest_metadata_filename(names, allow_gzip_meta)
+        }
+    };
+    let Some(meta_name) = meta_name else {
+        return Ok(());
+    };
+    let meta_path = meta_dir.join(&meta_name);
+    let raw = read_local_iceberg_artifact_bounded(
+        &meta_path.to_string_lossy(),
+        dir,
+        MAX_ICEBERG_ARTIFACT_READ_BYTES,
+    )?;
+    let decoded = pre_check_decode_metadata_bytes(&meta_name, &raw, allow_gzip_meta)?;
+    let existing_meta = parse_existing_metadata(&decoded)?;
+    let _ = current_schema(&existing_meta)?;
+    let (_, _, ml_uri) = current_manifest_list(&existing_meta)?;
+    let ml_bytes =
+        read_local_iceberg_artifact_bounded(ml_uri, dir, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let _ = decode_manifest_list_entries_from_avro(&ml_bytes)?;
+    Ok(())
+}
+
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against an object store.
+pub(crate) fn pre_check_iceberg_v2_export_target_object_store(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    table_name: &str,
+    allow_gzip_meta: bool,
+) -> Result<()> {
+    let clean_prefix = prefix.trim_matches('/');
+    let table_prefix = if clean_prefix.is_empty() {
+        format!("iceberg/{table_name}")
+    } else {
+        format!("{clean_prefix}/iceberg/{table_name}")
+    };
+    let dir = format!("{table_prefix}/metadata");
+    let hint_key = format!("{dir}/version-hint.text");
+    let hint_bytes = if store.exists(&hint_key)? {
+        Some(store.get_bounded(&hint_key, 4096)?)
+    } else {
+        None
+    };
+    let hint_str = hint_bytes
+        .as_deref()
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|e| DbError::Corruption(format!("version-hint.text UTF-8 error: {e}")))?;
+    let hinted = pre_check_latest_metadata_name(hint_str, allow_gzip_meta, |name| {
+        store.exists(&format!("{dir}/{name}"))
+    })?;
+    if hint_str.is_some() && hinted.is_none() {
+        return Err(DbError::Corruption(
+            "Iceberg version hint has no matching metadata".into(),
+        ));
+    }
+    let meta_name = match hinted {
+        Some(name) => Some(name),
+        None => {
+            let trimmed_dir = dir.trim_matches('/');
+            let prefix_slash = format!("{trimmed_dir}/");
+            let mut names = Vec::new();
+            for k in store.list(&prefix_slash)? {
+                let clean = k.trim_start_matches('/');
+                let Some(fname) = clean.strip_prefix(&prefix_slash) else {
+                    continue;
+                };
+                if fname.is_empty() || fname.contains('/') || !fname.ends_with(".metadata.json") {
+                    continue;
+                }
+                names.push(fname.to_string());
+            }
+            pre_check_pick_latest_metadata_filename(names, allow_gzip_meta)
+        }
+    };
+    let Some(meta_name) = meta_name else {
+        return Ok(());
+    };
+    let meta_key = format!("{dir}/{meta_name}");
+    let raw = store.get_bounded(&meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let decoded = pre_check_decode_metadata_bytes(&meta_name, &raw, allow_gzip_meta)?;
+    let existing_meta = parse_existing_metadata(&decoded)?;
+    let location = existing_store_location(store, &table_prefix, &existing_meta)?;
+    let _ = current_schema(&existing_meta)?;
+    let (_, _, ml_uri) = current_manifest_list(&existing_meta)?;
+    let ml_key = resolve_store_artifact_key(ml_uri, &table_prefix, &location)?;
+    let ml_bytes = store.get_bounded(&ml_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let _ = decode_manifest_list_entries_from_avro(&ml_bytes)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

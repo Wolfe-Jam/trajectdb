@@ -40977,6 +40977,43 @@ impl TrajectDb {
         }
     }
 
+    /// Validate that an existing Iceberg v2 export target (local directory or attached object
+    /// store prefix) has readable, non-corrupt metadata and manifest-list artifacts before a
+    /// Multi-Raft shard leader proposes `POST /api/v1/iceberg/export` into the Raft log.
+    pub(crate) fn pre_check_export_iceberg_v2_target(
+        &self,
+        table_dir_or_prefix: &str,
+        table_name: &str,
+        use_object_store: bool,
+        allow_gzip_meta: bool,
+    ) -> Result<()> {
+        if use_object_store {
+            let store = {
+                let db = self
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                db.cold_store.clone()
+            };
+            let Some(store) = store else {
+                // Missing cold_store returns deterministic HTTP 400 in the route handler.
+                return Ok(());
+            };
+            crate::storage::iceberg::pre_check_iceberg_v2_export_target_object_store(
+                &store,
+                table_dir_or_prefix,
+                table_name,
+                allow_gzip_meta,
+            )
+        } else {
+            let validated_dir = self.validate_local_admin_path(table_dir_or_prefix, true)?;
+            crate::storage::iceberg::pre_check_iceberg_v2_export_target_local(
+                validated_dir,
+                allow_gzip_meta,
+            )
+        }
+    }
+
     pub fn add_iceberg_refresh_schedule(
         &self,
         sched: IcebergRefreshSchedule,

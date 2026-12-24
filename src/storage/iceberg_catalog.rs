@@ -167,6 +167,18 @@ pub fn resolve_snapshot_from_metadata(
     metadata: &JsonValue,
     target: &IcebergReadTarget,
 ) -> Result<Option<IcebergResolvedSnapshot>> {
+    resolve_snapshot_from_metadata_with_mode(
+        metadata,
+        target,
+        crate::cluster::apply_level::legacy_lake_reader_active(),
+    )
+}
+
+pub(crate) fn resolve_snapshot_from_metadata_with_mode(
+    metadata: &JsonValue,
+    target: &IcebergReadTarget,
+    legacy: bool,
+) -> Result<Option<IcebergResolvedSnapshot>> {
     let snapshots = metadata
         .get("snapshots")
         .and_then(|v| v.as_array())
@@ -201,11 +213,14 @@ pub fn resolve_snapshot_from_metadata(
                 DbError::Corruption("Iceberg snapshot missing 'manifest-list' path".into())
             })?
             .to_string();
-        let schema_id = snap
-            .get("schema-id")
-            .and_then(|v| v.as_i64())
-            .map(|id| id as i32)
-            .unwrap_or(current_schema_id);
+        let schema_id = if legacy {
+            snap.get("schema-id").and_then(|v| v.as_i64()).unwrap_or(0) as i32
+        } else {
+            snap.get("schema-id")
+                .and_then(|v| v.as_i64())
+                .map(|id| id as i32)
+                .unwrap_or(current_schema_id)
+        };
         Ok(IcebergResolvedSnapshot {
             snapshot_id,
             sequence_number,
@@ -285,6 +300,46 @@ pub fn resolve_snapshot_from_metadata(
             Ok(Some(build_resolved(snap, Some(name.clone()), Some(ref_type))?))
         }
         IcebergReadTarget::TimestampMs(target_ts_ms) => {
+            if legacy {
+                // Pre-level-3 (v1.13.2) timestamp resolution: walk snapshot-log skipping expired
+                // snapshots, then fall back to the full snapshots array.
+                let mut best: Option<(i64, usize, &JsonValue)> = None;
+                if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array()) {
+                    for (ord, entry) in log.iter().enumerate() {
+                        let ts = entry.get("timestamp-ms").and_then(|v| v.as_i64());
+                        let sid = entry.get("snapshot-id").and_then(|v| v.as_i64());
+                        if let (Some(ts), Some(sid)) = (ts, sid)
+                            && ts <= *target_ts_ms
+                            && let Some(snap) = snapshots
+                                .iter()
+                                .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
+                            && best
+                                .as_ref()
+                                .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                        {
+                            best = Some((ts, ord, snap));
+                        }
+                    }
+                }
+                if best.is_none() {
+                    for (ord, snap) in snapshots.iter().enumerate() {
+                        if let Some(ts) = snap.get("timestamp-ms").and_then(|v| v.as_i64())
+                            && ts <= *target_ts_ms
+                            && best
+                                .as_ref()
+                                .is_none_or(|(bts, bord, _)| (ts, ord) >= (*bts, *bord))
+                        {
+                            best = Some((ts, ord, snap));
+                        }
+                    }
+                }
+                let Some((_, _, snap)) = best else {
+                    return Err(DbError::NotFound(format!(
+                        "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
+                    )));
+                };
+                return Ok(Some(build_resolved(snap, None, None)?));
+            }
             // Walk snapshot-log first (canonical main history timeline). Pick the last log entry
             // at or before `target_ts_ms` BEFORE checking `snapshots` so an expired snapshot in
             // that window returns NotFound rather than silently falling back to an older snapshot.
@@ -3056,6 +3111,9 @@ impl IcebergRestCatalog {
         };
 
         // 1. Validate ALL requirements atomically against existing table metadata.
+        let staged_commit_v3 = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
+        );
         let mut req_ref_names: Vec<String> = Vec::new();
         let mut has_assert_table_uuid = false;
         for req in requirements {
@@ -4087,26 +4145,31 @@ impl IcebergRestCatalog {
                             .and_then(|v| v.as_i64())
                             .is_none_or(|id| !to_remove.contains(&id))
                     });
-                    let live_ids: HashSet<i64> = snapshots
-                        .iter()
-                        .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
-                        .collect();
-                    updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
-                    if let Some(log) = updated_meta
-                        .get("snapshot-log")
-                        .and_then(|v| v.as_array())
-                        .map(<[JsonValue]>::to_vec)
-                    {
-                        let last_missing = log.iter().rposition(|entry| {
-                            entry
-                                .get("snapshot-id")
-                                .and_then(|v| v.as_i64())
-                                .is_some_and(|sid| !live_ids.contains(&sid))
-                        });
-                        if let Some(cut) = last_missing {
-                            let trimmed = log.into_iter().skip(cut + 1).collect();
-                            updated_meta.insert("snapshot-log".into(), JsonValue::Array(trimmed));
+                    if staged_commit_v3 {
+                        let live_ids: HashSet<i64> = snapshots
+                            .iter()
+                            .filter_map(|s| s.get("snapshot-id").and_then(|v| v.as_i64()))
+                            .collect();
+                        updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
+                        if let Some(log) = updated_meta
+                            .get("snapshot-log")
+                            .and_then(|v| v.as_array())
+                            .map(<[JsonValue]>::to_vec)
+                        {
+                            let last_missing = log.iter().rposition(|entry| {
+                                entry
+                                    .get("snapshot-id")
+                                    .and_then(|v| v.as_i64())
+                                    .is_some_and(|sid| !live_ids.contains(&sid))
+                            });
+                            if let Some(cut) = last_missing {
+                                let trimmed = log.into_iter().skip(cut + 1).collect();
+                                updated_meta
+                                    .insert("snapshot-log".into(), JsonValue::Array(trimmed));
+                            }
                         }
+                    } else {
+                        updated_meta.insert("snapshots".into(), JsonValue::Array(snapshots));
                     }
                 }
                 "set-statistics" | "add-statistics" => {
@@ -4194,13 +4257,15 @@ impl IcebergRestCatalog {
         // (`assert-table-uuid` without `assert-ref-snapshot-id`). Also never silently rewind an
         // existing ref to a snapshot whose explicit `parent-snapshot-id` does not match the
         // current ref head.
-        let is_staged_rest_commit = has_assert_table_uuid && req_ref_names.is_empty();
+        let is_staged_rest_commit =
+            staged_commit_v3 && has_assert_table_uuid && req_ref_names.is_empty();
         for &(sid, snap_ts, explicit_parent) in &added_snapshots {
             if explicitly_ref_targeted_snaps.contains(&sid) || is_staged_rest_commit {
                 continue;
             }
             let target_ref = default_fallback_ref.as_str();
-            if req_ref_names.is_empty()
+            if staged_commit_v3
+                && req_ref_names.is_empty()
                 && let Some(pid) = explicit_parent
                 && let Some(cur_head) = extract_current_snapshot_id(
                     &JsonValue::Object(updated_meta.clone()),
@@ -6142,6 +6207,7 @@ fn arrow_cell_to_json(
     row_idx: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<JsonValue> {
     let charge = |acc: &mut usize, delta: usize| -> Result<()> {
         *acc = acc.saturating_add(delta);
@@ -6461,6 +6527,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6478,6 +6545,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6495,6 +6563,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -6511,12 +6580,13 @@ fn arrow_cell_to_json(
                     row_idx,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 m.insert(field.name().clone(), val);
             }
             Ok(JsonValue::Object(m))
         }
-        DataType::Map(_, _) => {
+        DataType::Map(_, _) if !legacy => {
             let a = array
                 .as_any()
                 .downcast_ref::<MapArray>()
@@ -6543,6 +6613,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let key_str = match key_val {
                     JsonValue::String(s) => s,
@@ -6558,6 +6629,7 @@ fn arrow_cell_to_json(
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 m.insert(key_str, val);
             }
@@ -6576,6 +6648,7 @@ fn append_record_batch_rows_named(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<()> {
     let num_rows = batch.num_rows();
     if out_rows.len().saturating_add(num_rows) > max_rows {
@@ -6594,6 +6667,7 @@ fn append_record_batch_rows_named(
                 r,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )?;
             row_map.insert((*col_name).to_string(), val);
         }
@@ -6636,6 +6710,7 @@ fn read_parquet_source_to_rows_bounded<T: ChunkReader + 'static>(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<ExternalRowSet> {
     read_parquet_source_to_rows_with_field_ids(
         source,
@@ -6645,6 +6720,7 @@ fn read_parquet_source_to_rows_bounded<T: ChunkReader + 'static>(
         max_rows,
         cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )
 }
 
@@ -6657,6 +6733,7 @@ fn read_parquet_source_to_rows_with_field_ids<T: ChunkReader + 'static>(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<ExternalRowSet> {
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(source)
         .map_err(|e| DbError::Corruption(format!("Parquet reader open failed: {e}")))?;
@@ -6810,6 +6887,7 @@ fn read_parquet_source_to_rows_with_field_ids<T: ChunkReader + 'static>(
             max_rows,
             cell_bytes_acc,
             max_cell_bytes,
+            legacy,
         )?;
         if !missing_projected.is_empty() {
             for row in &mut rows[start_idx..] {
@@ -6851,6 +6929,7 @@ pub fn read_parquet_bytes_to_rows_bounded(
     max_rows: usize,
     max_cell_bytes: usize,
 ) -> Result<ExternalRowSet> {
+    let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut cell_bytes_acc = 0usize;
     read_parquet_source_to_rows_bounded(
         Bytes::copy_from_slice(bytes),
@@ -6859,6 +6938,7 @@ pub fn read_parquet_bytes_to_rows_bounded(
         max_rows,
         &mut cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )
 }
 
@@ -6899,6 +6979,7 @@ pub fn read_parquet_file_to_rows_bounded(
             safe_path.display()
         )));
     }
+    let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut cell_bytes_acc = 0usize;
     read_parquet_source_to_rows_bounded(
         file,
@@ -6907,6 +6988,7 @@ pub fn read_parquet_file_to_rows_bounded(
         max_rows,
         &mut cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )
 }
 
@@ -7705,9 +7787,15 @@ enum IcebergSource {
     },
 }
 
+fn parse_metadata_version_num_legacy(fname: &str) -> Option<i64> {
+    let rest = fname.strip_prefix('v')?.strip_suffix(".metadata.json")?;
+    rest.parse::<i64>().ok()
+}
+
 fn resolve_local_iceberg_metadata_path(
     target: &Path,
     allowed_local_dir: &Path,
+    legacy: bool,
 ) -> Result<(PathBuf, PathBuf)> {
     let md = fs::symlink_metadata(target).map_err(DbError::Io)?;
     if md.file_type().is_symlink() {
@@ -7746,22 +7834,49 @@ fn resolve_local_iceberg_metadata_path(
         return Ok((target.to_path_buf(), candidate));
     }
 
-    // Fallback: pick latest metadata file in `metadata/` using shared writer/reader ordering.
-    let mut candidates: HashMap<String, PathBuf> = HashMap::new();
-    for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
-        let entry = entry.map_err(DbError::Io)?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
-            continue;
+    if legacy {
+        // Pre-level-3 (v1.13.2): prefer highest `v{N}.metadata.json`, else lexicographical max.
+        let mut best_num: Option<(i64, PathBuf)> = None;
+        let mut best_lex: Option<(String, PathBuf)> = None;
+        for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+            let entry = entry.map_err(DbError::Io)?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".metadata.json") {
+                continue;
+            }
+            let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
+            if let Some(num) = parse_metadata_version_num_legacy(&fname) {
+                if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best_num = Some((num, candidate));
+                }
+            } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
+                best_lex = Some((fname, candidate));
+            }
         }
-        let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
-        candidates.insert(fname, candidate);
-    }
-    if let Some(best_name) =
-        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
-        && let Some(p) = candidates.remove(&best_name)
-    {
-        return Ok((target.to_path_buf(), p));
+        if let Some(p) = best_num
+            .map(|(_, p)| p)
+            .or_else(|| best_lex.map(|(_, p)| p))
+        {
+            return Ok((target.to_path_buf(), p));
+        }
+    } else {
+        // Fallback: pick latest metadata file in `metadata/` using shared writer/reader ordering.
+        let mut candidates: HashMap<String, PathBuf> = HashMap::new();
+        for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+            let entry = entry.map_err(DbError::Io)?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
+                continue;
+            }
+            let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
+            candidates.insert(fname, candidate);
+        }
+        if let Some(best_name) =
+            crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+            && let Some(p) = candidates.remove(&best_name)
+        {
+            return Ok((target.to_path_buf(), p));
+        }
     }
     Err(DbError::NotFound(format!(
         "no Iceberg metadata.json found under '{}'",
@@ -7819,6 +7934,7 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
 fn resolve_remote_iceberg_metadata_key(
     store: &Arc<dyn ObjectStore>,
     key: &str,
+    legacy: bool,
 ) -> Result<(String, String)> {
     let trimmed = collapse_remote_object_key(key.trim_matches('/'));
     if trimmed.ends_with(".metadata.json") {
@@ -7849,26 +7965,47 @@ fn resolve_remote_iceberg_metadata_key(
     }
     let meta_prefix = format!("{trimmed}/metadata/");
     let keys = store.list(&meta_prefix)?;
-    let trimmed_meta_prefix = meta_prefix.trim_start_matches('/');
-    let mut candidates: HashMap<String, String> = HashMap::new();
-    for k in keys {
-        if !k.ends_with(".metadata.json") {
-            continue;
+    if legacy {
+        let mut best_num: Option<(i64, String)> = None;
+        let mut best_lex: Option<String> = None;
+        for k in keys {
+            if !k.ends_with(".metadata.json") {
+                continue;
+            }
+            let fname = k.rsplit('/').next().unwrap_or(&k);
+            if let Some(num) = parse_metadata_version_num_legacy(fname) {
+                if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best_num = Some((num, k));
+                }
+            } else if best_lex.as_ref().is_none_or(|b| k > *b) {
+                best_lex = Some(k);
+            }
         }
-        let clean = k.trim_start_matches('/');
-        let Some(fname) = clean.strip_prefix(trimmed_meta_prefix) else {
-            continue;
-        };
-        if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
-            continue;
+        if let Some(meta_key) = best_num.map(|(_, k)| k).or(best_lex) {
+            return Ok((trimmed.to_string(), meta_key));
         }
-        candidates.insert(fname.to_string(), k);
-    }
-    if let Some(best_name) =
-        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
-        && let Some(meta_key) = candidates.remove(&best_name)
-    {
-        return Ok((trimmed.to_string(), meta_key));
+    } else {
+        let trimmed_meta_prefix = meta_prefix.trim_start_matches('/');
+        let mut candidates: HashMap<String, String> = HashMap::new();
+        for k in keys {
+            if !k.ends_with(".metadata.json") {
+                continue;
+            }
+            let clean = k.trim_start_matches('/');
+            let Some(fname) = clean.strip_prefix(trimmed_meta_prefix) else {
+                continue;
+            };
+            if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
+                continue;
+            }
+            candidates.insert(fname.to_string(), k);
+        }
+        if let Some(best_name) =
+            crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+            && let Some(meta_key) = candidates.remove(&best_name)
+        {
+            return Ok((trimmed.to_string(), meta_key));
+        }
     }
     Err(DbError::NotFound(format!(
         "no Iceberg metadata.json found under object-store prefix '{meta_prefix}'"
@@ -8133,6 +8270,7 @@ pub(crate) fn target_iceberg_schema_id(
 fn extract_iceberg_schema_fields(
     metadata: &JsonValue,
     explicit_schema_id: Option<i32>,
+    legacy: bool,
 ) -> Vec<(i32, String)> {
     let target_id = explicit_schema_id
         .map(|id| id as i64)
@@ -8147,8 +8285,10 @@ fn extract_iceberg_schema_fields(
             .iter()
             .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
             .or_else(|| schemas.first())
-    } else {
+    } else if !legacy {
         metadata.get("schema")
+    } else {
+        None
     };
     let Some(schema_obj) = chosen else {
         return Vec::new();
@@ -8246,6 +8386,7 @@ fn read_iceberg_parquet_artifact_rows(
     max_rows: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<ExternalRowSet> {
     match (source, source.resolve_artifact_location(uri)?) {
         (IcebergSource::Local { .. }, ExternalLocation::LocalPath(p)) => {
@@ -8265,6 +8406,7 @@ fn read_iceberg_parquet_artifact_rows(
                 max_rows,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )
         }
         (IcebergSource::Remote { store, .. }, ExternalLocation::ObjectStoreUri { key, .. }) => {
@@ -8283,6 +8425,7 @@ fn read_iceberg_parquet_artifact_rows(
                 max_rows,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )
         }
         _ => Err(DbError::InvalidArgument(
@@ -8447,11 +8590,12 @@ pub fn read_iceberg_table_at_target_bounded(
     max_cell_bytes: usize,
     max_data_files: usize,
 ) -> Result<ExternalRowSet> {
+    let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
     let loc = validate_external_location(table_location, allowed_local_dir)?;
     let (source, metadata_bytes) = match loc {
         ExternalLocation::LocalPath(local_path) => {
             let (table_root, meta_path) =
-                resolve_local_iceberg_metadata_path(&local_path, allowed_local_dir)?;
+                resolve_local_iceberg_metadata_path(&local_path, allowed_local_dir, legacy)?;
             let bytes = read_file_bounded_nofollow(&meta_path, max_file_bytes)?;
             (
                 IcebergSource::Local {
@@ -8478,7 +8622,8 @@ pub fn read_iceberg_table_at_target_bounded(
             let relative_key = key.strip_prefix(&bucket_prefix).ok_or_else(|| {
                 DbError::InvalidArgument("Iceberg URI bucket differs from store".into())
             })?;
-            let (prefix, meta_key) = resolve_remote_iceberg_metadata_key(store, relative_key)?;
+            let (prefix, meta_key) =
+                resolve_remote_iceberg_metadata_key(store, relative_key, legacy)?;
             let table_prefix = format!("{bucket_prefix}{prefix}");
             let bytes = store.get_bounded(&meta_key, max_file_bytes)?;
             if (bytes.len() as u64) > max_file_bytes {
@@ -8511,11 +8656,13 @@ pub fn read_iceberg_table_at_target_bounded(
         )));
     }
 
-    let resolved_snap = resolve_snapshot_from_metadata(&metadata, target)?;
-    let schema_fields = extract_iceberg_schema_fields(
-        &metadata,
-        target_iceberg_schema_id(target, resolved_snap.as_ref()),
-    );
+    let resolved_snap = resolve_snapshot_from_metadata_with_mode(&metadata, target, legacy)?;
+    let explicit_schema_id = if legacy {
+        resolved_snap.as_ref().map(|s| s.schema_id)
+    } else {
+        target_iceberg_schema_id(target, resolved_snap.as_ref())
+    };
+    let schema_fields = extract_iceberg_schema_fields(&metadata, explicit_schema_id, legacy);
     let schema_columns: Vec<String> = schema_fields.iter().map(|(_, n)| n.clone()).collect();
     let field_id_to_name: HashMap<i32, String> = schema_fields.into_iter().collect();
     let fallback_columns = if let Some(proj) = projected_columns {
@@ -8667,23 +8814,27 @@ pub fn read_iceberg_table_at_target_bounded(
                 .get("sequence_number")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(*manifest_seq);
-            if (content == 1 && delete_seq < min_data_seq)
-                || (content == 2 && delete_seq <= min_data_seq)
-            {
-                continue;
-            }
-            if content == 1
-                && let Some(target_candidates) =
-                    crate::storage::external_lake::extract_single_pos_delete_target_paths(del_file)
-            {
-                let matches_active = target_candidates.into_iter().any(|cand| {
-                    let norm = norm_path_cache
-                        .entry(cand)
-                        .or_insert_with_key(|k| source.canonical_delete_match_key(k));
-                    data_norm_set.contains(norm.as_str())
-                });
-                if !matches_active {
+            if !legacy {
+                if (content == 1 && delete_seq < min_data_seq)
+                    || (content == 2 && delete_seq <= min_data_seq)
+                {
                     continue;
+                }
+                if content == 1
+                    && let Some(target_candidates) =
+                        crate::storage::external_lake::extract_single_pos_delete_target_paths(
+                            del_file,
+                        )
+                {
+                    let matches_active = target_candidates.into_iter().any(|cand| {
+                        let norm = norm_path_cache
+                            .entry(cand)
+                            .or_insert_with_key(|k| source.canonical_delete_match_key(k));
+                        data_norm_set.contains(norm.as_str())
+                    });
+                    if !matches_active {
+                        continue;
+                    }
                 }
             }
             if pos_deletes.len().saturating_add(eq_deletes.len()) >= max_delete_files {
@@ -8728,6 +8879,7 @@ pub fn read_iceberg_table_at_target_bounded(
                     MAX_EXTERNAL_ROWS,
                     &mut cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let mut by_file: HashMap<String, HashSet<i64>> = HashMap::new();
                 for r in del_rows {
@@ -8746,7 +8898,7 @@ pub fn read_iceberg_table_at_target_bounded(
                             .or_insert(computed)
                             .as_str()
                     };
-                    if !data_norm_set.contains(norm) {
+                    if !legacy && !data_norm_set.contains(norm) {
                         continue;
                     }
                     if let Some(set) = by_file.get_mut(norm) {
@@ -8782,6 +8934,7 @@ pub fn read_iceberg_table_at_target_bounded(
                     MAX_EXTERNAL_ROWS,
                     &mut cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let key_columns: Vec<String> = if !eq_ids.is_empty() {
                     let mut mapped = Vec::with_capacity(eq_ids.len());
@@ -8830,23 +8983,31 @@ pub fn read_iceberg_table_at_target_bounded(
     // Canonicalize projected column names against the Iceberg table schema once (exact match
     // first, then ASCII case-insensitive fallback) so schema-evolved older data files that lack
     // a newly added column still emit the canonical column name matching newer data files!
-    let canonical_projected: Option<Vec<String>> = projected_columns.map(|proj| {
-        proj.iter()
-            .map(|wanted| {
-                schema_columns
-                    .iter()
-                    .find(|sc| *sc == wanted)
-                    .or_else(|| {
-                        schema_columns
-                            .iter()
-                            .find(|sc| sc.eq_ignore_ascii_case(wanted))
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| wanted.clone())
-            })
-            .collect()
-    });
-    let canonical_proj_slice: Option<&[String]> = canonical_projected.as_deref();
+    let canonical_projected: Option<Vec<String>> = if legacy {
+        None
+    } else {
+        projected_columns.map(|proj| {
+            proj.iter()
+                .map(|wanted| {
+                    schema_columns
+                        .iter()
+                        .find(|sc| *sc == wanted)
+                        .or_else(|| {
+                            schema_columns
+                                .iter()
+                                .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| wanted.clone())
+                })
+                .collect()
+        })
+    };
+    let canonical_proj_slice: Option<&[String]> = if legacy {
+        projected_columns
+    } else {
+        canonical_projected.as_deref()
+    };
 
     let mut result_columns: Vec<String> = Vec::new();
     let mut all_rows: Vec<BTreeMap<String, JsonValue>> = Vec::new();
@@ -8880,7 +9041,12 @@ pub fn read_iceberg_table_at_target_bounded(
             let mut added_extra = false;
             for ed in &applicable_eq {
                 for kc in &ed.key_columns {
-                    if !merged.iter().any(|c| c == kc) {
+                    let already = if legacy {
+                        merged.iter().any(|c| c.eq_ignore_ascii_case(kc))
+                    } else {
+                        merged.iter().any(|c| c == kc)
+                    };
+                    if !already {
                         merged.push(kc.clone());
                         added_extra = true;
                     }
@@ -8910,20 +9076,25 @@ pub fn read_iceberg_table_at_target_bounded(
             raw_row_cap,
             &mut cell_bytes_acc,
             max_cell_bytes,
+            legacy,
         )?;
 
         if result_columns.is_empty() {
             result_columns = if let Some(proj) = canonical_proj_slice {
                 proj.iter()
                     .map(|wanted| {
-                        cols.iter()
-                            .find(|c| *c == wanted)
-                            .or_else(|| cols.iter().find(|c| c.eq_ignore_ascii_case(wanted)))
-                            .cloned()
-                            .unwrap_or_else(|| wanted.clone())
+                        if legacy {
+                            cols.iter().find(|c| c.eq_ignore_ascii_case(wanted))
+                        } else {
+                            cols.iter()
+                                .find(|c| *c == wanted)
+                                .or_else(|| cols.iter().find(|c| c.eq_ignore_ascii_case(wanted)))
+                        }
+                        .cloned()
+                        .unwrap_or_else(|| wanted.clone())
                     })
                     .collect()
-            } else if !schema_columns.is_empty() {
+            } else if !legacy && !schema_columns.is_empty() {
                 schema_columns.clone()
             } else {
                 cols
@@ -8960,8 +9131,14 @@ pub fn read_iceberg_table_at_target_bounded(
                 }
             }
             if extra_eq_proj.is_some() {
-                row.retain(|k, _| result_columns.iter().any(|rc| rc == k));
-            } else if projected_columns.is_none() && !schema_columns.is_empty() {
+                if legacy {
+                    if let Some(proj) = projected_columns {
+                        row.retain(|k, _| proj.iter().any(|p| p.eq_ignore_ascii_case(k)));
+                    }
+                } else {
+                    row.retain(|k, _| result_columns.iter().any(|rc| rc == k));
+                }
+            } else if !legacy && projected_columns.is_none() && !schema_columns.is_empty() {
                 row.retain(|k, _| schema_columns.iter().any(|sc| sc == k));
                 for sc in &schema_columns {
                     row.entry(sc.clone()).or_insert(JsonValue::Null);

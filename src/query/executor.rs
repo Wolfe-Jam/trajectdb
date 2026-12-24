@@ -41143,8 +41143,11 @@ fn execute_select_leaf_inner(
                 && (idx.fulltext.primary_doc_count() as u64) == corpus_rows_ft;
             for q in &all_hints.fulltext_queries {
                 if ft_is_complete {
-                    // Unbounded exact match from complete in-memory index, bounded by qctx.
-                    let hits = idx.fulltext.matching_docs_budgeted(q, Some(qctx))?;
+                    // Unbounded exact match from complete in-memory index; skip intermediate set
+                    // budget reservations during replicated apply to match v1.13.2 apply budgets.
+                    let ft_qctx =
+                        (!crate::cluster::apply_level::skip_eval_budget_active()).then_some(qctx);
+                    let hits = idx.fulltext.matching_docs_budgeted(q, ft_qctx)?;
                     // Charge the retained hit sets like the exact fallback does (`TRA-337`).
                     qctx.reserve_memory(hits.len().saturating_mul(64))?;
                     let mut sp_set = HashSet::with_capacity(hits.len());
@@ -127370,6 +127373,7 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
         }
     }
 
+    let legacy_lake = crate::cluster::apply_level::legacy_lake_reader_active();
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for c in raw_cols {
@@ -127377,7 +127381,12 @@ fn extract_external_projection(stmt: &SelectStmt) -> Option<Vec<String>> {
             continue;
         }
         let stripped = strip_external_col_alias(&c, stmt.from_alias.as_deref())?;
-        if seen.insert(stripped.clone()) {
+        let key = if legacy_lake {
+            stripped.to_ascii_lowercase()
+        } else {
+            stripped.clone()
+        };
+        if seen.insert(key) {
             out.push(stripped);
         }
     }
@@ -129645,6 +129654,236 @@ pub(crate) fn validate_fulltext_query_operands(kind: &str, query: &str) -> Resul
         .map_err(|msg| DbError::InvalidArgument(format!("{kind} query \"{query}\": {msg}")))
 }
 
+/// Validate that every `MATCHES` and literal `BM25_SCORE`/`BM25` query anywhere inside `stmt`
+/// (including nested subqueries, CTEs, DML filters, view bodies, and prepared templates) respects
+/// the fulltext operand-count and byte-length caps. Called by Multi-Raft shard leaders before
+/// committing replicated SQL at apply level 3+.
+pub(crate) fn pre_check_replicated_fulltext_query_caps(stmt: &Statement) -> Result<()> {
+    fn check_cap(kind: &str, query: &str) -> Result<()> {
+        crate::storage::fulltext::ParsedBm25Query::validate_query_caps(query)
+            .map_err(|msg| DbError::InvalidArgument(format!("{kind} query: {msg}")))
+    }
+
+    fn check_expr(expr: &Expr) -> Result<()> {
+        match expr {
+            Expr::Matches(q) => check_cap("MATCHES", q)?,
+            Expr::Function { name, args } => {
+                if name.eq_ignore_ascii_case("BM25_SCORE") || name.eq_ignore_ascii_case("BM25") {
+                    for arg in args.iter().take(2) {
+                        if let Expr::Literal(Literal::Str(q)) = arg {
+                            check_cap("BM25_SCORE", q)?;
+                        }
+                    }
+                }
+                for a in args {
+                    check_expr(a)?;
+                }
+            }
+            Expr::Lambda { body, .. }
+            | Expr::CountDistinct(body)
+            | Expr::UnaryNeg(body)
+            | Expr::Cast { expr: body, .. }
+            | Expr::Not(body)
+            | Expr::IsNull { expr: body, .. }
+            | Expr::InList { expr: body, .. }
+            | Expr::NotInList { expr: body, .. } => check_expr(body)?,
+            Expr::Window {
+                args,
+                partition_by_exprs,
+                order_by,
+                ..
+            } => {
+                for a in args {
+                    check_expr(a)?;
+                }
+                for p in partition_by_exprs {
+                    check_expr(p)?;
+                }
+                for ob in order_by {
+                    if let Some(ref oe) = ob.expr {
+                        check_expr(oe)?;
+                    }
+                }
+            }
+            Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+                check_expr(expr)?;
+                check_select(subquery)?;
+            }
+            Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => check_select(subquery)?,
+            Expr::Binary { left, right, .. } => {
+                check_expr(left)?;
+                check_expr(right)?;
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                check_expr(expr)?;
+                check_expr(low)?;
+                check_expr(high)?;
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    check_expr(op)?;
+                }
+                for (c, v) in branches {
+                    check_expr(c)?;
+                    check_expr(v)?;
+                }
+                if let Some(el) = else_expr {
+                    check_expr(el)?;
+                }
+            }
+            Expr::Literal(_)
+            | Expr::Ordinal(_)
+            | Expr::Column(_)
+            | Expr::JsonExtract { .. }
+            | Expr::SimilarTo { .. }
+            | Expr::Trajectory(_)
+            | Expr::QualifiedTrajectory(_) => {}
+        }
+        Ok(())
+    }
+
+    fn check_select(sel: &SelectStmt) -> Result<()> {
+        for cte in &sel.ctes {
+            check_select(&cte.query)?;
+        }
+        for item in &sel.projections {
+            if let SelectItem::Expr { expr, .. } = item {
+                check_expr(expr)?;
+            }
+        }
+        if let TableRef::Subquery(sub) = &sel.from {
+            check_select(sub)?;
+        }
+        for jc in &sel.joins {
+            if let TableRef::Subquery(sub) = &jc.table {
+                check_select(sub)?;
+            }
+            if let Some(ref on) = jc.on {
+                check_expr(on)?;
+            }
+        }
+        for aj in &sel.array_joins {
+            check_expr(&aj.expr)?;
+        }
+        if let Some(ref w) = sel.where_clause {
+            check_expr(w)?;
+        }
+        for ge in &sel.group_by_exprs {
+            check_expr(ge)?;
+        }
+        if let Some(ref h) = sel.having {
+            check_expr(h)?;
+        }
+        for ob in &sel.order_by {
+            if let Some(ref oe) = ob.expr {
+                check_expr(oe)?;
+            }
+        }
+        if let Some((_, ref lb_exprs)) = sel.limit_by {
+            for e in lb_exprs {
+                check_expr(e)?;
+            }
+        }
+        for (_, rhs) in &sel.set_ops {
+            check_select(rhs)?;
+        }
+        Ok(())
+    }
+
+    fn check_sql_text(sql: &str) -> Result<()> {
+        let parsed = crate::query::parser::parse_query(sql).or_else(|_| {
+            crate::query::parser::parse_query_with_dialect(
+                sql,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )
+        });
+        if let Ok(inner) = parsed {
+            pre_check_replicated_fulltext_query_caps(&inner)?;
+        }
+        Ok(())
+    }
+
+    match stmt {
+        Statement::Select(sel) => check_select(sel),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            pre_check_replicated_fulltext_query_caps(left)?;
+            pre_check_replicated_fulltext_query_caps(right)?;
+            for ob in order_by {
+                if let Some(ref oe) = ob.expr {
+                    check_expr(oe)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::InsertInto { values, .. } => {
+            for row in values {
+                for e in row {
+                    check_expr(e)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, e) in assignments {
+                check_expr(e)?;
+            }
+            if let Some(w) = where_clause {
+                check_expr(w)?;
+            }
+            Ok(())
+        }
+        Statement::DeleteFrom { where_clause, .. }
+        | Statement::PromoteDataset { where_clause, .. } => {
+            if let Some(w) = where_clause {
+                check_expr(w)?;
+            }
+            Ok(())
+        }
+        Statement::AlterTable { actions, .. } => {
+            for act in actions {
+                match act {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, e) in assignments {
+                            check_expr(e)?;
+                        }
+                        check_expr(where_clause)?;
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => check_expr(where_clause)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateClickHouseMv { select, .. } => check_select(select),
+        Statement::CreateView { query_sql, .. }
+        | Statement::CreateMaterializedView { query_sql, .. } => check_sql_text(query_sql),
+        Statement::PrepareStmt { sql_template, .. } => check_sql_text(sql_template),
+        Statement::HybridSearch { query, .. } => check_cap("HYBRID SEARCH", query),
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => pre_check_replicated_fulltext_query_caps(inner),
+        _ => Ok(()),
+    }
+}
+
 /// Exact lock-free streaming scan returning live `(TraceId, SpanId)` spans matching `query`
 /// over the pruned segment + memtable snapshot, honoring `qctx.check()` and `qctx.reserve_memory`.
 /// With `match_unlinked`, it also returns the IDs of matching text that names no stored span,
@@ -130080,6 +130319,10 @@ fn exact_bm25_full_corpus_topk_offlock(
     if parsed.is_empty() || top_k == 0 {
         return Ok(Vec::new());
     }
+    // Preserve v1.13.2 exact BM25 apply budgets (flat 64 bytes/match, no extra LWW/orphan/dangling
+    // match charge, single-pass scan for prefix queries) during replicated apply so committed DML
+    // never halts on node-local memory/timeout limits where earlier builds succeeded.
+    let legacy_bm25_apply = crate::cluster::apply_level::skip_eval_budget_active();
 
     let col_lower_opt: Option<String> = bm25_col
         .map(|c| c.rsplit('.').next().unwrap_or(c).to_ascii_lowercase());
@@ -130146,12 +130389,12 @@ fn exact_bm25_full_corpus_topk_offlock(
                 }
                 accumulate_span_bm25(&parsed, &mut acc, &sp, extra, &mut jpaths, true)
             };
-            if retained > 0 {
+            if !legacy_bm25_apply && retained > 0 {
                 qctx.reserve_memory(retained)?;
             }
         }
         parts.push(acc);
-    } else if !parsed.prefixes.is_empty() {
+    } else if !legacy_bm25_apply && !parsed.prefixes.is_empty() {
         // Two-pass streaming for prefix queries: Pass 1 gathers exact corpus DF/length statistics
         // while budgeting newly retained `prefix_dfs` keys without keeping per-span match records;
         // Pass 2 scores matching spans on the fly into a bounded top-K buffer.
@@ -130477,6 +130720,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                                 qctx.check()?;
                             }
                             crate::engine::hydrate_span_with_handle(&mut sp, mh_ref)?;
+                            let before = local_acc.matches.len();
                             let retained = if let Some(col_lower) = col_ref {
                                 let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                                 if hay.trim().is_empty() {
@@ -130512,7 +130756,11 @@ fn exact_bm25_full_corpus_topk_offlock(
                                     true,
                                 )
                             };
-                            if retained > 0 {
+                            if legacy_bm25_apply {
+                                if local_acc.matches.len() > before {
+                                    qctx.reserve_memory(64)?;
+                                }
+                            } else if retained > 0 {
                                 qctx.reserve_memory(retained)?;
                             }
                         }
@@ -130533,6 +130781,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                 qctx.check()?;
                 let mut sp = (**sp_arc).clone();
                 crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                let before = mem_acc.matches.len();
                 let retained = if let Some(ref col_lower) = col_lower_opt {
                     let hay = span_bm25_column_text(&sp, col_lower, span_exts);
                     if hay.trim().is_empty() {
@@ -130561,7 +130810,11 @@ fn exact_bm25_full_corpus_topk_offlock(
                     }
                     accumulate_span_bm25(&parsed, &mut mem_acc, &sp, extra, &mut jpaths, true)
                 };
-                if retained > 0 {
+                if legacy_bm25_apply {
+                    if mem_acc.matches.len() > before {
+                        qctx.reserve_memory(64)?;
+                    }
+                } else if retained > 0 {
                     qctx.reserve_memory(retained)?;
                 }
             }
@@ -130578,7 +130831,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                 let refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
                 let retained =
                     parsed.accumulate_document(&mut orphan_acc, *tid, *sid, &refs, jpaths, true);
-                if retained > 0 {
+                if !legacy_bm25_apply && retained > 0 {
                     qctx.reserve_memory(retained)?;
                 }
             }
@@ -130606,7 +130859,7 @@ fn exact_bm25_full_corpus_topk_offlock(
                         jpaths,
                         true,
                     );
-                    if retained > 0 {
+                    if !legacy_bm25_apply && retained > 0 {
                         qctx.reserve_memory(retained)?;
                     }
                 }
@@ -130720,7 +130973,7 @@ fn score_bm25_local_corpus(
             let extra = linked_map.get(&(tid, sid));
             accumulate_span_bm25(&parsed, &mut acc, sp, extra, &mut jpaths, true)
         };
-        if retained > 0 {
+        if !crate::cluster::apply_level::skip_eval_budget_active() && retained > 0 {
             qctx.reserve_memory(retained)?;
         }
     }
@@ -131383,6 +131636,8 @@ fn try_execute_cbo_hybrid_search(
                 // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
                 // (no artificial 16-cluster recall ceiling!).
                 let nprobe = 0usize;
+                let ivf_qctx =
+                    (!crate::cluster::apply_level::skip_eval_budget_active()).then_some(qctx);
                 let (mut hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
                     qvec,
                     leg_k,
@@ -131390,7 +131645,7 @@ fn try_execute_cbo_hybrid_search(
                     inline_tenant.as_deref(),
                     Some(&allowed_ids),
                     4,
-                    Some(qctx),
+                    ivf_qctx,
                 )?;
                 // Retry without `inline_tenant` when `.tivf` tenant tags mismatch or are empty!
                 let mut dropped_inline_tenant = false;
@@ -131402,7 +131657,7 @@ fn try_execute_cbo_hybrid_search(
                         None,
                         Some(&allowed_ids),
                         4,
-                        Some(qctx),
+                        ivf_qctx,
                     )?;
                     hits = retry_hits;
                     ivf_stats = retry_stats;
@@ -131792,6 +132047,8 @@ fn try_execute_cbo_hybrid_search(
                         // Pass `nprobe = 0` so `IvfVectorIndex` uses its built-in `sqrt(nlist)` auto-probe
                         // (no artificial 16-cluster recall ceiling!).
                         let nprobe = 0usize;
+                        let ivf_qctx = (!crate::cluster::apply_level::skip_eval_budget_active())
+                            .then_some(qctx);
                         let (mut ivf_hits, mut ivf_stats) = ivf.search_with_prefilter_stats_budgeted(
                             qvec,
                             m,
@@ -131799,7 +132056,7 @@ fn try_execute_cbo_hybrid_search(
                             inline_tenant.as_deref(),
                             None,
                             4,
-                            Some(qctx),
+                            ivf_qctx,
                         )?;
                         if ivf_hits.is_empty() && inline_tenant.is_some() {
                             let (retry_hits, retry_stats) = ivf
@@ -131810,7 +132067,7 @@ fn try_execute_cbo_hybrid_search(
                                     None,
                                     None,
                                     4,
-                                    Some(qctx),
+                                    ivf_qctx,
                                 )?;
                             ivf_hits = retry_hits;
                             ivf_stats = retry_stats;

@@ -1065,6 +1065,14 @@ impl<'a> QctxReservationGuard<'a> {
         qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
         bytes: usize,
     ) -> Result<Self> {
+        // Keep fetch batching active during replicated apply, but skip per-batch query memory
+        // reservations so node-local memory budgets never halt apply on entries accepted by
+        // earlier releases.
+        let qctx = if crate::cluster::apply_level::skip_eval_budget_active() {
+            None
+        } else {
+            qctx
+        };
         if let Some(ctx) = qctx {
             ctx.reserve_memory(bytes)?;
         }

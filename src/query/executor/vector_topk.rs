@@ -841,6 +841,7 @@ impl Snapshot {
         }
         let count = k.saturating_mul(4).max(64).min(ivf.len() as usize);
         qctx.reserve_memory(count.saturating_mul(128))?;
+        let ivf_qctx = (!crate::cluster::apply_level::skip_eval_budget_active()).then_some(qctx);
         let (hits, _) = ivf.search_with_prefilter_stats_budgeted(
             qvec,
             count,
@@ -848,7 +849,7 @@ impl Snapshot {
             None,
             None,
             4,
-            Some(qctx),
+            ivf_qctx,
         )?;
         if hits.len() < k {
             return Ok(None);
