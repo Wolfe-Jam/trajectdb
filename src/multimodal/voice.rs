@@ -1422,10 +1422,10 @@ pub fn analyze_voice_session(
 
     let p50_v2v_ms = percentile_sorted(&mut v2v, 0.50);
     let p95_v2v_ms = percentile_sorted(&mut v2v, 0.95);
-    let avg_vad_eou_ms = (vad_n > 0).then(|| vad_sum / (vad_n as f64));
-    let avg_stt_ms = (stt_n > 0).then(|| stt_sum / (stt_n as f64));
-    let avg_llm_ttft_ms = (llm_n > 0).then(|| llm_sum / (llm_n as f64));
-    let avg_tts_ttfb_ms = (tts_n > 0).then(|| tts_sum / (tts_n as f64));
+    let avg_vad_eou_ms = (vad_n > 0).then_some(vad_sum / (vad_n as f64));
+    let avg_stt_ms = (stt_n > 0).then_some(stt_sum / (stt_n as f64));
+    let avg_llm_ttft_ms = (llm_n > 0).then_some(llm_sum / (llm_n as f64));
+    let avg_tts_ttfb_ms = (tts_n > 0).then_some(tts_sum / (tts_n as f64));
 
     let components = [
         ("VAD_EOU", avg_vad_eou_ms),
@@ -1445,7 +1445,7 @@ pub fn analyze_voice_session(
     } else {
         (barge_in_count as f64) / (agent_turns as f64)
     };
-    let avg_asr_confidence = (asr_n > 0).then(|| asr_sum / (asr_n as f64));
+    let avg_asr_confidence = (asr_n > 0).then_some(asr_sum / (asr_n as f64));
     let mos_score = session.and_then(|s| s.mos_score);
     let packet_loss_pct = session.and_then(|s| known_finite_f64(s.packet_loss_pct));
 
