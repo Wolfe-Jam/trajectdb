@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,11 +61,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn pick_free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
 }
 
 fn http_request(
@@ -946,9 +941,12 @@ fn test_03_coordinator_and_multi_raft_cluster_ddl_broadcast_and_follower_replay(
         let d2 = TempDirGuard::new("mr_ddl_n2");
         let d3 = TempDirGuard::new("mr_ddl_n3");
 
-        let p1 = pick_free_port();
-        let p2 = pick_free_port();
-        let p3 = pick_free_port();
+        // Reserve 3 disjoint ports below the OS ephemeral range and hold each listener bound until
+        // immediately before its Multi-Raft node starts (keeping `l3` bound while `n3` is offline).
+        let mut reserved = crate::ports::reserve_bound_ports(3);
+        let (p3, l3) = reserved.pop().unwrap();
+        let (p2, l2) = reserved.pop().unwrap();
+        let (p1, l1) = reserved.pop().unwrap();
         let a1 = format!("127.0.0.1:{p1}");
         let a2 = format!("127.0.0.1:{p2}");
         let a3 = format!("127.0.0.1:{p3}");
@@ -968,7 +966,9 @@ fn test_03_coordinator_and_multi_raft_cluster_ddl_broadcast_and_follower_replay(
         c2.heartbeat_ms = 40;
         c2.election_timeout_ms = 200;
 
+        drop(l1);
         let n1 = MultiRaftClusterNode::spawn(c1).unwrap();
+        drop(l2);
         let n2 = MultiRaftClusterNode::spawn(c2).unwrap();
 
         // Start only n1 & n2 (quorum 2/3) while n3 is offline so n3 MUST replay all DDLs on join!
@@ -1103,6 +1103,7 @@ fn test_03_coordinator_and_multi_raft_cluster_ddl_broadcast_and_follower_replay(
         let mut c3 = MultiRaftNodeConfig::new(3, &a3, d3.path().join("raft"));
         c3.heartbeat_ms = 40;
         c3.election_timeout_ms = 200;
+        drop(l3);
         let n3 = MultiRaftClusterNode::spawn(c3).unwrap();
         n3.add_shard(
             0,

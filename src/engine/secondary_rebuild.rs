@@ -334,23 +334,24 @@ impl Sources {
             LsmNamespace::VoiceTurn,
         ] {
             linked.visit(ns, ctx, |payload| {
-                let (tid, sid, txt, attrs, embedding) = match ns {
+                let (tid, sid, txt, attrs, embedding, own_id) = match ns {
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(payload)?;
                         let sid = a
                             .span_id
                             .unwrap_or_else(|| synthetic_multimodal_span_id("media", &a.asset_id));
-                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
+                        (a.trace_id, sid, a.searchable_text(), a.attributes, None, true)
                     }
                     LsmNamespace::ComputerAction => {
                         let a = ComputerAction::decode_bin(payload)?;
                         let sid = a.span_id.unwrap_or_else(|| {
                             synthetic_multimodal_span_id("action", &a.action_id)
                         });
-                        (a.trace_id, sid, a.searchable_text(), a.attributes, None)
+                        (a.trace_id, sid, a.searchable_text(), a.attributes, None, true)
                     }
                     LsmNamespace::VoiceTurn => {
                         let a = VoiceTurn::decode_bin(payload)?;
+                        let own_id = a.span_id.is_none();
                         let sid = a
                             .span_id
                             .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &a.turn_id));
@@ -360,6 +361,7 @@ impl Sources {
                             a.searchable_text(),
                             a.attributes,
                             a.embedding,
+                            own_id,
                         )
                     }
                     _ => unreachable!(),
@@ -376,11 +378,12 @@ impl Sources {
                         tid,
                         sid,
                         emb,
+                        own_id,
                         &mut out.vector,
                         &mut out.vector_partitions,
                         &mut out.vector_partition_dims,
                         self.profile,
-                    )
+                    ) != crate::engine::MultimodalVectorInsert::Skipped
                 });
                 if !indexed_emb && self.auto_sketch && !txt.trim().is_empty() {
                     out.vector
