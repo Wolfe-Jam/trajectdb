@@ -12,27 +12,27 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Attribute overflow | 64 buckets | Additional paths share hashed buckets. | [storage/attr_store.rs:30](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L30) |
 | Stateless retry budget | 32 MiB | Backpressure can reject writes when the buffer fills. | [storage/stateless_ingest.rs:56](https://github.com/future-agi/trajectdb/blob/main/src/storage/stateless_ingest.rs#L56) |
 | Stateless async flush interval | 5,000 ms | Trigger a flush of buffered spans. Outages can delay publication. | [storage/stateless_ingest.rs:141](https://github.com/future-agi/trajectdb/blob/main/src/storage/stateless_ingest.rs#L141) |
-| In-memory index text per field | 2 KiB | Index a bounded text prefix. | [engine.rs:1334](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1334) |
-| In-memory index text per span | 4 KiB | Limit text passed to the hot indexes. | [engine.rs:1336](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1336) |
+| In-memory index text per field | 2 KiB | Index a bounded text prefix. | [engine.rs:1336](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1336) |
+| In-memory index text per span | 4 KiB | Limit text passed to the hot indexes. | [engine.rs:1338](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1338) |
 | Flattened keys per span | 4,096 keys | Further keys are omitted from the shredded index. | [storage/attr_store.rs:29](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L29) |
 | Dynamic paths | 2,048 paths | Additional paths go to overflow storage. | [storage/attr_store.rs:26](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L26) |
 | Object nesting | 16 levels | A deeper object is stored as a canonical string. | [storage/attr_store.rs:28](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L28) |
 | HTTP body on wire | 96 MiB | Oversized request rejected. | [server/http.rs:69](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs#L69) |
 | HTTP decoded body | 64 MiB | Decompression stops at the limit. | [server/http.rs:71](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs#L71) |
-| JSON ingest request | 10,000 spans | Split the batch before retry. | [server/routes.rs:6856](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L6856) |
+| JSON ingest request | 10,000 spans | Split the batch before retry. | [server/routes.rs:6850](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L6850) |
 | OTLP decoder | 1,000,000 spans | The decoder rejects an oversized request. | [ingest/otlp.rs:34](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs#L34) |
-| HTTP blob upload | 32 MiB | Decoded upload rejected. | [server/routes.rs:2946](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2946) |
-| HTTP image | 16,777,216 pixels | Resize before upload. | [server/routes.rs:2949](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2949) |
+| HTTP blob upload | 32 MiB | Decoded upload rejected. | [server/routes.rs:2940](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2940) |
+| HTTP image | 16,777,216 pixels | Resize before upload. | [server/routes.rs:2943](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2943) |
 | gRPC message | 32 MiB | Message rejected. | [server/grpc.rs:102](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L102) |
 | gRPC decoded data | 64 MiB | Reduce the uncompressed batch. | [server/grpc.rs:103](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L103) |
 | Flight result | 500,000 rows | Limit or partition the query. | [server/grpc.rs:105](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L105) |
 | Flight response | 64 MiB | Select fewer columns or rows. | [server/grpc.rs:106](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L106) |
 | Flight DoPut | 250,000 rows | Split input batches. | [server/grpc.rs:107](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L107) |
 | Flight DoPut | 32 MiB | Reduce the batch size. | [server/grpc.rs:108](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs#L108) |
-| Idempotency-Key cache | 16,384 entries | Old entries can be evicted during subsequent checks. | [engine.rs:2269](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L2269) |
-| Completed response retention | 600 s | A later retry can execute again. Restart clears the cache. | [engine.rs:2270](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L2270) |
-| Hot full-text index | 250,000 documents | An incomplete index can require a scan. | [engine.rs:1330](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1330) |
-| Automatic sketch index | 25,000 nodes | Automatic indexing stops. Explicit vectors have separate behavior. | [engine.rs:1325](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1325) |
+| Idempotency-Key cache | 16,384 entries | Old entries can be evicted during subsequent checks. | [engine.rs:2281](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L2281) |
+| Completed response retention | 600 s | A later retry can execute again. Restart clears the cache. | [engine.rs:2282](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L2282) |
+| Hot full-text index | 250,000 documents | An incomplete index can require a scan. | [engine.rs:1332](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1332) |
+| Automatic sketch index | 25,000 nodes | Automatic indexing stops. Explicit vectors have separate behavior. | [engine.rs:1327](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L1327) |
 | Explicit HNSW dimension partitions | 64 dimensions | Distinct non-default explicit vector dimensions indexed in HNSW; REST searches for skipped dimensions return HTTP 400. | [engine.rs:955](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L955) |
 | Explicit HNSW vector width | 65,536 dimensions | Maximum explicit vector width indexed in HNSW partitions; wider REST queries return HTTP 400. | [engine.rs:957](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L957) |
 | Materialized view seen spans | 65,536 entries | Spill to sorted storage, not a fixed deduplication window. | [storage/materialized_views.rs:64](https://github.com/future-agi/trajectdb/blob/main/src/storage/materialized_views.rs#L64) |

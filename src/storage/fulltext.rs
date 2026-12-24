@@ -55,6 +55,8 @@ pub struct FullTextIndex {
     /// `false` for indexes built with the Unicode + CJK bigram tokenizer (`TIZ4`/`TIZ5`); `true`
     /// when deserialized from legacy `TIDX`/`TIZ2`/`TIZ3` files so open triggers a rebuild.
     legacy_ascii_format: bool,
+    /// Number of full in-memory tombstone compactions performed on this index instance.
+    compaction_count: u64,
 }
 
 impl FullTextIndex {
@@ -68,6 +70,148 @@ impl FullTextIndex {
 
     pub fn doc_count(&self) -> usize {
         self.docs.len().saturating_sub(self.deleted_docs.len())
+    }
+
+    /// Total allocated document slots (live + tombstoned).
+    pub fn total_slot_count(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Number of tombstoned document slots awaiting compaction.
+    pub fn deleted_doc_count(&self) -> usize {
+        self.deleted_docs.len()
+    }
+
+    /// Number of full in-memory tombstone compactions executed on this index instance.
+    pub fn compaction_count(&self) -> u64 {
+        self.compaction_count
+    }
+
+    /// Bounded tombstone slot headroom allowed above `max_docs` before triggering an amortized
+    /// full-index compaction on insert. Prevents single-document updates/deletes at capacity
+    /// (`max_docs = 250_000`) from rebuilding the entire index on every mutation while keeping
+    /// total allocated slots tightly bounded (`<= max_docs + 15_625`).
+    #[inline]
+    pub fn slot_headroom(max_docs: usize) -> usize {
+        (max_docs / 16).min(16_384)
+    }
+
+    /// Returns `true` when live documents have reached `max_docs`.
+    pub fn is_at_capacity(&self, max_docs: usize) -> bool {
+        self.doc_count() >= max_docs
+    }
+
+    /// Compact tombstoned documents and dead postings in memory, remapping all live documents to
+    /// dense `0..live_count` IDs and returning the number of reclaimed tombstones.
+    pub fn compact_in_memory(&mut self) -> usize {
+        let reclaimed = self.deleted_docs.len();
+        if reclaimed == 0 {
+            return 0;
+        }
+        let live_cap = self.doc_count();
+        let mut remap: Vec<Option<u32>> = vec![None; self.docs.len()];
+        let mut new_docs = Vec::with_capacity(live_cap);
+        let mut new_doc_tenants = Vec::with_capacity(live_cap);
+        let mut new_primary_indexed = Vec::with_capacity(live_cap);
+        let mut new_doc_lengths = Vec::with_capacity(live_cap);
+        let mut new_doc_lookup = HashMap::with_capacity(live_cap);
+        let mut new_id_to_docs: HashMap<(TraceId, SpanId), Vec<u32>> =
+            HashMap::with_capacity(live_cap);
+        let mut new_primary_doc_count = 0usize;
+        let mut new_total_tokens = 0u64;
+
+        let old_docs = std::mem::take(&mut self.docs);
+        let old_tenants = std::mem::take(&mut self.doc_tenants);
+        let old_primary = std::mem::take(&mut self.primary_indexed);
+        let old_lengths = std::mem::take(&mut self.doc_lengths);
+
+        for (old_id, (((doc, tenant), is_primary), dlen)) in old_docs
+            .into_iter()
+            .zip(old_tenants)
+            .zip(old_primary)
+            .zip(old_lengths)
+            .enumerate()
+        {
+            if self.deleted_docs.contains(&(old_id as u32)) {
+                continue;
+            }
+            let new_id = new_docs.len() as u32;
+            remap[old_id] = Some(new_id);
+            let tid = doc.trace_id;
+            let sid = doc.span_id;
+            new_doc_lookup.insert((tenant.clone(), tid, sid), new_id);
+            new_id_to_docs.entry((tid, sid)).or_default().push(new_id);
+            new_docs.push(doc);
+            new_doc_tenants.push(tenant);
+            new_primary_indexed.push(is_primary);
+            new_doc_lengths.push(dlen);
+            if is_primary {
+                new_primary_doc_count += 1;
+            }
+            new_total_tokens = new_total_tokens.saturating_add(dlen as u64);
+        }
+
+        let mut new_postings: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+        for (term, list) in std::mem::take(&mut self.postings) {
+            let mut live_list: Vec<(u32, u32)> = Vec::new();
+            for (old_id, tf) in list {
+                if let Some(new_id) = remap.get(old_id as usize).and_then(|x| *x) {
+                    live_list.push((new_id, tf));
+                }
+            }
+            if !live_list.is_empty() {
+                live_list.shrink_to_fit();
+                new_postings.insert(term, live_list);
+            }
+        }
+
+        self.docs = new_docs;
+        self.doc_tenants = new_doc_tenants;
+        self.primary_indexed = new_primary_indexed;
+        self.primary_doc_count = new_primary_doc_count;
+        self.doc_lengths = new_doc_lengths;
+        self.doc_lookup = new_doc_lookup;
+        self.id_to_docs = new_id_to_docs;
+        self.deleted_docs.clear();
+        self.deleted_docs.shrink_to_fit();
+        self.total_tokens = new_total_tokens;
+        self.postings = new_postings;
+        self.compaction_count = self.compaction_count.saturating_add(1);
+        reclaimed
+    }
+
+    /// Reclaim tombstoned documents when dead slots reach a high fraction of allocated slots
+    /// (at least 1,024 dead slots and >= 50% tombstoned) or exceed an absolute cap (32,768 dead
+    /// slots), keeping in-memory footprint and posting scans flat under update-heavy workloads.
+    pub fn maybe_compact_tombstones(&mut self) -> usize {
+        const MIN_TOMBSTONES: usize = 1_024;
+        const MAX_TOMBSTONES: usize = 32_768;
+        let deleted = self.deleted_docs.len();
+        if deleted == 0 {
+            return 0;
+        }
+        if deleted >= MAX_TOMBSTONES
+            || (deleted >= MIN_TOMBSTONES && deleted.saturating_mul(2) >= self.docs.len())
+        {
+            self.compact_in_memory()
+        } else {
+            0
+        }
+    }
+
+    /// Ensure capacity remains for an additional document slot without thrashing on every single
+    /// update or delete at `max_docs`: returns `false` immediately when live `doc_count() >=
+    /// max_docs`, and only runs full in-memory compaction once total allocated slots reach
+    /// `max_docs + slot_headroom(max_docs)` (reclaiming a full batch of tombstones in one pass).
+    pub fn ensure_capacity_for_insert(&mut self, max_docs: usize) -> bool {
+        if self.doc_count() >= max_docs {
+            return false;
+        }
+        let slot_limit = max_docs.saturating_add(Self::slot_headroom(max_docs));
+        if self.docs.len() >= slot_limit && !self.deleted_docs.is_empty() {
+            self.compact_in_memory();
+        }
+        self.doc_count() < max_docs && self.docs.len() < slot_limit
     }
 
     /// Number of live primary span documents indexed via `index_document*`.
@@ -107,9 +251,17 @@ impl FullTextIndex {
         }
     }
 
-    /// O(1) logical tombstone removal of all documents matching `(trace_id, span_id)` across all
-    /// tenant scopes from BM25 search results without scanning postings. Compacted out on `save()`.
+    /// Logical tombstone removal of all documents matching `(trace_id, span_id)` across all
+    /// tenant scopes, followed by amortized in-memory compaction once dead slots accumulate.
     pub fn remove_document(&mut self, trace_id: TraceId, span_id: SpanId) -> bool {
+        let removed_any = self.remove_document_no_compact(trace_id, span_id);
+        if removed_any {
+            self.maybe_compact_tombstones();
+        }
+        removed_any
+    }
+
+    fn remove_document_no_compact(&mut self, trace_id: TraceId, span_id: SpanId) -> bool {
         let Some(doc_ids) = self.id_to_docs.remove(&(trace_id, span_id)) else {
             return false;
         };
@@ -143,14 +295,18 @@ impl FullTextIndex {
             .collect();
         let mut removed = 0usize;
         for (tid, sid) in matching {
-            if self.remove_document(tid, sid) {
+            if self.remove_document_no_compact(tid, sid) {
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            self.maybe_compact_tombstones();
         }
         removed
     }
 
-    /// O(1) logical tombstone removal of a single tenant-scoped `(tenant_scope, trace_id, span_id)`.
+    /// Logical tombstone removal of a single tenant-scoped `(tenant_scope, trace_id, span_id)`,
+    /// triggering amortized in-memory compaction once tombstones accumulate.
     pub fn remove_document_scoped(
         &mut self,
         tenant_scope: &str,
@@ -175,6 +331,7 @@ impl FullTextIndex {
             }
             let dl = self.doc_lengths.get(doc_id as usize).copied().unwrap_or(0) as u64;
             self.total_tokens = self.total_tokens.saturating_sub(dl);
+            self.maybe_compact_tombstones();
             true
         } else {
             false
@@ -1756,6 +1913,7 @@ impl FullTextIndex {
                 total_tokens,
                 postings,
                 legacy_ascii_format,
+                compaction_count: 0,
             })
         })();
         crate::crypto::aead::zeroize_bytes(&mut raw);
