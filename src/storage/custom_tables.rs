@@ -17927,6 +17927,15 @@ impl CustomTableStore {
         self.create_table_inner(schema, if_not_exists, true, false)
     }
 
+    /// Return `true` if a custom table matching `name` (case-insensitively) already exists in
+    /// `database`.
+    pub(crate) fn table_exists_in_database_ci(&self, name: &str, database: &str) -> Result<bool> {
+        Ok(self
+            .tables
+            .lookup(name, true)?
+            .is_some_and(|st| st.schema.database_name().eq_ignore_ascii_case(database)))
+    }
+
     /// Pre-check ownership rules for `CREATE TABLE [IF NOT EXISTS]` without mutating
     /// the catalog (used by Multi-Raft leaders before proposing `ExecuteDdl`).
     pub(crate) fn check_create_owner_precheck(

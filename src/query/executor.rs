@@ -5025,13 +5025,59 @@ fn enforce_statement_privileges(
     Ok(())
 }
 
-/// Pre-validate RBAC privileges and CREATE ownership conflicts before a Multi-Raft
+/// Return `true` if creating a custom table named `name` in `default` collides with an existing
+/// incremental materialized view. Matching an MV's own name (`by_name`) always collides
+/// (case-insensitively); matching only a `TO <target>` name (`by_target`) collides only when that
+/// custom table does not already exist in `default` (so `CREATE TABLE IF NOT EXISTS <target>` on
+/// an existing `TO <target>` custom table follows normal custom-table idempotency and ownership
+/// rules).
+fn has_default_incremental_mv_collision(db: &TrajectDb, name: &str) -> Result<bool> {
+    let (matches_name, matches_target) = db.mv_catalog().has_mv_name_or_target_ci(name)?;
+    if matches_name {
+        return Ok(true);
+    }
+    if matches_target {
+        return Ok(!db.custom_tables().table_exists_in_database_ci(name, "default")?);
+    }
+    Ok(false)
+}
+
+/// Pre-validate RBAC privileges and CREATE ownership/collision rules before a Multi-Raft
 /// leader proposes `ExecuteDdl` or a SQL `ApplyLocalHttpWrite` to the Raft log.
-pub(crate) fn pre_check_ddl_authorization(
+///
+/// Returns `Ok(true)` when a level-sensitive `CreateCustomTable` or `ExecutePrepared` check
+/// (directly or wrapped inside any `EXPLAIN` form) was evaluated so callers pin
+/// `pre_check_apply_level` against concurrent apply-level adoption.
+pub(crate) fn pre_check_ddl_authorization_at_level(
     db: &TrajectDb,
     stmt: &Statement,
     active_role: Option<&str>,
-) -> Result<()> {
+    apply_level: u32,
+    default_database: Option<&str>,
+) -> Result<bool> {
+    pre_check_ddl_authorization_at_level_inner(
+        db,
+        stmt,
+        active_role,
+        apply_level,
+        default_database,
+        0,
+    )
+}
+
+fn pre_check_ddl_authorization_at_level_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    apply_level: u32,
+    default_database: Option<&str>,
+    depth: usize,
+) -> Result<bool> {
+    if depth >= 8 {
+        return Err(DbError::InvalidArgument(
+            "EXPLAIN / EXECUTE statement nesting depth exceeded".into(),
+        ));
+    }
     enforce_statement_privileges(db, stmt, active_role)?;
     let caller = resolve_caller_identity(db, active_role)?;
     let requested_role = if caller.is_admin {
@@ -5045,13 +5091,65 @@ pub(crate) fn pre_check_ddl_authorization(
         caller.tenant_scope.as_deref()
     };
     match stmt {
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            return pre_check_ddl_authorization_at_level_inner(
+                db,
+                inner,
+                active_role,
+                apply_level,
+                default_database,
+                depth + 1,
+            );
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let prepared = match db.get_prepared_statement_with_dialect(active_role, name)? {
+                Some(entry) => Some(entry),
+                None if caller.is_superuser && active_role.is_some() => {
+                    db.get_prepared_statement_with_dialect(None, name)?
+                }
+                None => None,
+            };
+            let Some((template, stored_dialect)) = prepared else {
+                return Ok(true);
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let dialect = if apply_level
+                < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+            {
+                crate::query::lexer::SqlDialect::Standard
+            } else {
+                stored_dialect
+            };
+            if let Ok(inner_stmt) =
+                crate::query::parser::parse_query_in_database(&bound_sql, dialect, default_database)
+            {
+                let _ = pre_check_ddl_authorization_at_level_inner(
+                    db,
+                    &inner_stmt,
+                    active_role,
+                    apply_level,
+                    default_database,
+                    depth + 1,
+                )?;
+            }
+            return Ok(true);
+        }
         Statement::CreateCustomTable {
             database,
             name,
             if_not_exists,
             ..
         } => {
+            let effective_db = database.as_deref().or(default_database);
+            let db_name = effective_db.unwrap_or("default");
+            let table_lower = name.to_ascii_lowercase();
+            let enforce_default_collision = db_name.eq_ignore_ascii_case("default")
+                && apply_level >= crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
             let mut allow_shared_retry = false;
+            let mut role_allows_target = caller.is_admin;
+            let mut non_admin_role_name: Option<String> = None;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -5061,24 +5159,65 @@ pub(crate) fn pre_check_ddl_authorization(
                     && !role.is_superuser
                     && !role.can_admin
                 {
-                    let table_lower = name.to_ascii_lowercase();
                     if guard.eval_lsm.get_materialized_view(&table_lower)?.is_some() {
                         return Err(DbError::PermissionDenied(format!(
                             "permission denied: role '{}' cannot shadow materialized view '{}'",
                             role.role_name, name
                         )));
                     }
-                    allow_shared_retry = *if_not_exists && role.allows_table(&table_lower);
+                    role_allows_target = role.allows_table(&table_lower);
+                    allow_shared_retry = *if_not_exists && role_allows_target;
+                    non_admin_role_name = Some(role.role_name.clone());
+                }
+            }
+            if enforce_default_collision {
+                let (has_rel_table, has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        guard.eval_lsm.user_table_exists(&table_lower)?,
+                        guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                    )
+                };
+                if has_rel_table {
+                    if !role_allows_target {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: table '{name}' already exists"
+                        )));
+                    }
+                    if *if_not_exists {
+                        return Ok(true);
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "table '{name}' already exists"
+                    )));
+                }
+                let has_incremental_mv = has_default_incremental_mv_collision(db, name)?;
+                if has_stored_view || has_incremental_mv {
+                    if let Some(ref rname) = non_admin_role_name {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: role '{rname}' cannot shadow materialized view '{name}'"
+                        )));
+                    }
+                    if *if_not_exists {
+                        return Ok(true);
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot create table '{name}': name conflicts with an existing materialized view"
+                    )));
                 }
             }
             db.custom_tables().check_create_owner_precheck(
                 name,
-                database.as_deref(),
+                effective_db,
                 *if_not_exists,
                 requested_role,
                 requested_tenant,
                 allow_shared_retry,
             )?;
+            return Ok(true);
         }
         Statement::CreateTable { name, .. } => {
             db.custom_tables().check_create_owner_precheck(
@@ -5197,7 +5336,7 @@ pub(crate) fn pre_check_ddl_authorization(
         }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
 
 /// TRA-308 / TRA-238: leader-side check run before a Multi-Raft entry carrying `stmt` is
@@ -9418,6 +9557,8 @@ fn execute_statement_inner_body(
             }
             let caller = resolve_caller_identity(db, active_role)?;
             let mut allow_shared_retry = false;
+            let mut role_allows_target = caller.is_admin;
+            let mut non_admin_role_name: Option<String> = None;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -9435,7 +9576,53 @@ fn execute_statement_inner_body(
                         )));
                     }
                     // WRITE alone permits creation, but not reuse of a shared table.
-                    allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
+                    role_allows_target = role.allows_table(&table_lower);
+                    allow_shared_retry = if_not_exists && role_allows_target;
+                    non_admin_role_name = Some(role.role_name.clone());
+                }
+            }
+            if db_name.eq_ignore_ascii_case("default")
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                )
+            {
+                let table_lower = name.to_ascii_lowercase();
+                let (has_rel_table, has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        effective_table_exists_in(&guard, session_id, &table_lower)?,
+                        guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                    )
+                };
+                if has_rel_table {
+                    if !role_allows_target {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: table '{name}' already exists"
+                        )));
+                    }
+                    if if_not_exists {
+                        return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "table '{name}' already exists"
+                    )));
+                }
+                let has_incremental_mv = has_default_incremental_mv_collision(db, &name)?;
+                if has_stored_view || has_incremental_mv {
+                    if let Some(ref rname) = non_admin_role_name {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: role '{rname}' cannot shadow materialized view '{name}'"
+                        )));
+                    }
+                    if if_not_exists {
+                        return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot create table '{name}': name conflicts with an existing materialized view"
+                    )));
                 }
             }
             let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
@@ -147017,6 +147204,320 @@ mod tests {
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_create_table_if_not_exists_does_not_shadow_existing_relational_table_or_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_create_if_not_exists_rel_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'a')").unwrap();
+
+        // Positive control: original relational row is readable.
+        let before = db.query("SELECT id, v FROM orders").unwrap();
+        assert_eq!(
+            before.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+
+        // IF NOT EXISTS on an existing relational table must be a no-op, not create a shadowing custom table.
+        db.query("CREATE TABLE IF NOT EXISTS orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        assert!(
+            db.custom_tables().resolve_table_name("orders").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not create a custom table shadowing relational table 'orders'"
+        );
+        let after = db.query("SELECT id, v FROM orders").unwrap();
+        assert_eq!(
+            after.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]],
+            "existing relational rows must remain visible after CREATE TABLE IF NOT EXISTS"
+        );
+
+        // Without IF NOT EXISTS, creating a custom table with the same name must error and preserve rows.
+        let conflict =
+            db.query("CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id");
+        assert!(
+            conflict.is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing relational table must fail"
+        );
+        assert!(db.custom_tables().resolve_table_name("orders").is_none());
+        assert_eq!(
+            db.query("SELECT id, v FROM orders").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+
+        // Stored view collision: IF NOT EXISTS must be a no-op and plain CREATE must error.
+        db.query("CREATE VIEW orders_view AS SELECT id, v FROM orders")
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS orders_view (id INT, v TEXT)")
+            .unwrap();
+        assert!(
+            db.custom_tables()
+                .resolve_table_name("orders_view")
+                .is_none(),
+            "CREATE TABLE IF NOT EXISTS must not create a custom table shadowing view 'orders_view'"
+        );
+        assert_eq!(
+            db.query("SELECT id, v FROM orders_view").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+        let view_conflict =
+            db.query("CREATE TABLE orders_view (id Int64, v String) ENGINE = MergeTree ORDER BY id");
+        assert!(
+            view_conflict.is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing view must fail"
+        );
+
+        // ClickHouse incremental MV collision (including case-insensitive names):
+        // IF NOT EXISTS is a no-op and plain CREATE errors.
+        db.query(
+            "CREATE MATERIALIZED VIEW Spans_Inc_Mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS SPANS_INC_MV (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
+        assert!(
+            db.custom_tables().resolve_table_name("spans_inc_mv").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not shadow incremental MV 'Spans_Inc_Mv' regardless of case"
+        );
+        assert!(
+            db.query("CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (lowercase) must fail"
+        );
+        assert!(
+            db.query("CREATE TABLE SPANS_INC_MV (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (uppercase) must fail"
+        );
+
+        // `TO <target>` custom table already exists in `default`: a non-admin with table grant
+        // running `CREATE TABLE IF NOT EXISTS agg_tgt` must succeed (by_target-only match on an
+        // existing custom table is NOT an MV shadow conflict), while shadowing the MV's own name
+        // (even with different casing) must still be denied.
+        db.query(
+            "CREATE TABLE agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_to_agg_tgt TO agg_tgt AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "agg_writer".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["agg_tgt".to_string()].into_iter().collect(),
+            api_key: None,
+            created_ns: 0,
+        })
+        .unwrap();
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+        let agg_if_not_exists = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS AGG_TGT (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &agg_if_not_exists, Some("agg_writer"), l3, None)
+                .expect("non-admin leader pre-check for CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed"),
+            "CreateCustomTable pre-check must return true to pin pre_check_apply_level"
+        );
+        db.query_as_role(
+            "CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed");
+        db.query_as_role(
+            "CREATE TABLE IF NOT EXISTS AGG_TGT (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin case-variant CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed");
+        let agg_explain_analyze = crate::query::parser::parse_query(
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &agg_explain_analyze, Some("agg_writer"), l3, None)
+                .expect("non-admin EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS on granted TO target must succeed"),
+        );
+        db.query_as_role(
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS on existing TO target custom table must execute cleanly");
+        let shadow_mv_by_role = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS MV_TO_AGG_TGT (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                pre_check_ddl_authorization_at_level(&db, &shadow_mv_by_role, Some("agg_writer"), l3, None),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "non-admin pre-check must reject shadowing an incremental MV name regardless of case"
+        );
+        assert!(
+            matches!(
+                db.query_as_role(
+                    "CREATE TABLE IF NOT EXISTS MV_TO_AGG_TGT (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+                    Some("agg_writer"),
+                ),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "non-admin apply must reject shadowing an incremental MV name regardless of case"
+        );
+
+        // Leader pre-proposal check matches apply level 3, preserves level 1/2 compatibility, and
+        // honors explicit non-default database context.
+        let plain_custom_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &plain_custom_stmt, None, l3, None).is_err(),
+            "leader pre-check at level 3 must reject custom table collision with relational table"
+        );
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &plain_custom_stmt, None, l3 - 1, None)
+                .expect("leader pre-check at level 2 must keep rolling-upgrade compatibility"),
+        );
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &plain_custom_stmt, None, 1, None)
+                .expect("leader pre-check at level 1 must keep rolling-upgrade compatibility"),
+        );
+        let inc_mv_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &inc_mv_stmt, None, l3, None).is_err(),
+            "leader pre-check at level 3 must reject custom table collision with incremental MV (case-insensitive)"
+        );
+        assert!(
+            pre_check_ddl_authorization_at_level(&db, &inc_mv_stmt, None, l3, Some("analytics"))
+                .expect("leader pre-check with explicit non-default database must not collide with default-database incremental MV"),
+        );
+
+        // Level-1 and level-2 replicated apply preserve pre-level-3 rolling-upgrade semantics while
+        // level-3 replicated apply enforces the collision guard.
+        db.query("CREATE TABLE orders_l1 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("CREATE TABLE orders_l2 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders_l2 VALUES (7, 'keep')")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 501, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(l3);
+            db.query("CREATE TABLE IF NOT EXISTS orders_l2 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l2").is_none(),
+                "level-3 replicated apply must not create shadowing custom table"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 502, || {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(l3 - 1);
+            db.query("CREATE TABLE IF NOT EXISTS orders_l2 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l2").is_some(),
+                "level-2 replicated apply must preserve pre-level-3 behavior during rolling upgrades"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 503, || {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            db.query("CREATE TABLE IF NOT EXISTS orders_l1 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l1").is_some(),
+                "level-1 replicated apply must preserve pre-level-3 behavior during rolling upgrades"
+            );
+        });
+
+        // Prepared EXECUTE and every EXPLAIN form (EXPLAIN, EXPLAIN PLAN/PIPELINE/SYNTAX/AST,
+        // EXPLAIN ESTIMATE, EXPLAIN ANALYZE, nested EXPLAIN ANALYZE, EXPLAIN ANALYZE EXECUTE,
+        // and prepared EXPLAIN ANALYZE) must run the leader DDL collision check at level 3 and
+        // preserve level 1/2 compatibility while returning true to pin apply level.
+        db.query_as_role(
+            "PREPARE p_shadow_orders AS CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            Some("agg_writer"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "PREPARE p_explain_shadow_orders AS EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            Some("agg_writer"),
+        )
+        .unwrap();
+        let wrapped_sqls = [
+            "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXECUTE p_shadow_orders",
+            "EXECUTE p_explain_shadow_orders",
+            "EXPLAIN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN PLAN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN PIPELINE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN SYNTAX CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN AST CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ESTIMATE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN EXECUTE p_shadow_orders",
+            "EXPLAIN ESTIMATE EXECUTE p_shadow_orders",
+            "EXPLAIN ANALYZE EXECUTE p_shadow_orders",
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE EXECUTE p_shadow_orders",
+            "EXPLAIN ANALYZE EXECUTE p_explain_shadow_orders",
+        ];
+        for sql in wrapped_sqls {
+            let parsed = crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            let err = pre_check_ddl_authorization_at_level(&db, &parsed, Some("agg_writer"), l3, None)
+                .expect_err(&format!("leader pre-check at level 3 must reject `{sql}`"));
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied for `{sql}`, got {err:?}"
+            );
+            assert!(
+                pre_check_ddl_authorization_at_level(&db, &parsed, Some("agg_writer"), l3 - 1, None)
+                    .unwrap_or_else(|e| panic!("level 2 pre-check must accept `{sql}`: {e}")),
+                "level 2 pre-check for `{sql}` must return true to pin pre_check_apply_level"
+            );
+            assert!(
+                pre_check_ddl_authorization_at_level(&db, &parsed, Some("agg_writer"), 1, None)
+                    .unwrap_or_else(|e| panic!("level 1 pre-check must accept `{sql}`: {e}")),
+                "level 1 pre-check for `{sql}` must return true to pin pre_check_apply_level"
+            );
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 504, || {
+                let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(l3);
+                assert!(
+                    crate::cluster::multi_raft::is_recordable_apply_error_for_test(&err, false),
+                    "level-3 existing-table PermissionDenied refusal for `{sql}` must be recordable on followers"
+                );
+            });
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 505, || {
+                let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(l3 - 1);
+                assert!(
+                    !crate::cluster::multi_raft::is_recordable_apply_error_for_test(&err, false),
+                    "existing-table PermissionDenied refusal must NOT be allowlisted below level 3"
+                );
+            });
+        }
+
+        // EXPLAIN SELECT does not evaluate CreateCustomTable and returns Ok(false).
+        let explain_select = crate::query::parser::parse_query("EXPLAIN SELECT 1").unwrap();
+        assert!(
+            !pre_check_ddl_authorization_at_level(&db, &explain_select, None, l3, None).unwrap()
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

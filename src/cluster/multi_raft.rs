@@ -6312,6 +6312,9 @@ impl AppliedEntryError {
         }
         low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
             || low.contains("cannot shadow materialized view")
+            || (crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+            ) && is_exact_existing_table_create_denial_msg(&low))
             || low.contains("without exposing row-level security column")
             || low.contains("cross-tenant ")
             || low.contains("belongs to another tenant")
@@ -7256,6 +7259,51 @@ fn is_recorded_iceberg_purge_unsupported_error(
 /// (a statement or inverse that raised a query execution error) return `Ok(())`, so the
 /// failure is recorded as the entry's outcome and unauthorized, malformed or failing committed
 /// entries cannot permanently wedge the shard.
+/// Return `true` when `low` (already ASCII-lowercased) is the exact level-3
+/// `CreateCustomTable` existing-table collision refusal
+/// (`"permission denied: table '<name>' already exists"`).
+fn is_exact_existing_table_create_denial_msg(low: &str) -> bool {
+    const PREFIX: &str = "permission denied: table '";
+    const SUFFIX: &str = "' already exists";
+    low.strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_suffix(SUFFIX))
+        .is_some_and(|name| !name.is_empty() && !name.contains('\n') && !name.contains('\r'))
+}
+
+/// Return `true` when an HTTP 403 reply body from a SQL endpoint (`/api/v1/query` or
+/// ClickHouse `/`) is the exact level-3 `CreateCustomTable` existing-table collision refusal.
+fn is_exact_http_existing_table_create_denial(path: &str, body_str: &str) -> bool {
+    let norm_path = path.trim_end_matches('/');
+    if !norm_path.is_empty() && norm_path != "/api/v1/query" {
+        return false;
+    }
+    let extracted_low = if norm_path == "/api/v1/query" {
+        let Ok(val) = json::parse(body_str) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        if obj.len() != 1 {
+            return false;
+        }
+        let Some(err_str) = obj.get("error").and_then(JsonValue::as_str) else {
+            return false;
+        };
+        err_str.trim().to_ascii_lowercase()
+    } else {
+        let trimmed = body_str.trim().to_ascii_lowercase();
+        let Some(rest) = trimmed.strip_prefix("code: 497. db::exception: ") else {
+            return false;
+        };
+        rest.trim().to_string()
+    };
+    let inner = extracted_low
+        .strip_prefix("permission denied: ")
+        .unwrap_or(extracted_low.as_str());
+    is_exact_existing_table_create_denial_msg(inner)
+}
+
 fn classify_local_http_write_response(
     method: &str,
     path: &str,
@@ -7479,6 +7527,9 @@ fn classify_local_http_write_response(
                     || low.contains("read-only request: mutating http endpoints are not permitted")
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
+                    || (crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                    ) && is_exact_http_existing_table_create_denial(path, bs))
                     || low.contains("cross-tenant ")
                     || low.contains("belongs to another tenant"));
             let is_deterministic_404 = resp.status == 404
@@ -7624,7 +7675,9 @@ fn is_idempotent_ddl_replay_applied_stmt(
         | Statement::CreateMaterializedView { .. }
         | Statement::CreateClickHouseMv { .. }
         | Statement::CreateDictionary { .. }
-        | Statement::CreateDatabase { .. } => err_low.contains("already exists"),
+        | Statement::CreateDatabase { .. } => {
+            !matches!(err, DbError::PermissionDenied(_)) && err_low.contains("already exists")
+        }
         Statement::DropTable { name, .. } => {
             // A missing schema has no database to compare. Only absence in both
             // catalogs proves the post-condition; a different owner is not replay.
@@ -12794,11 +12847,27 @@ impl ShardRaftGroup {
     /// to the Raft log so unauthorized callers (e.g. read-only keys calling
     /// `DELETE /api/v1/traces/<id>`, `/api/v1/datasets`, `/api/v1/query`, or admin routes)
     /// are rejected immediately without entering consensus.
+    #[cfg(test)]
     fn pre_authorize_local_http_write(
         &self,
         req: &HttpRequest,
         principal: &crate::engine::AuthenticatedPrincipal,
     ) -> Result<()> {
+        let level = self.effective_apply_level_snapshot();
+        self.pre_authorize_local_http_write_at_level(req, principal, level)
+            .map(|_| ())
+    }
+
+    /// Like `pre_authorize_local_http_write`, evaluated at a caller-pinned `apply_level`.
+    /// Returns `Ok(true)` when a level-sensitive `CreateCustomTable` / `ExecutePrepared` DDL
+    /// check (directly or inside any `EXPLAIN` form) was evaluated so the caller pins
+    /// `pre_check_apply_level = Some(apply_level)` against concurrent level adoption.
+    fn pre_authorize_local_http_write_at_level(
+        &self,
+        req: &HttpRequest,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        apply_level: u32,
+    ) -> Result<bool> {
         let method = req.method.as_str();
         let path = req.path.trim_end_matches('/');
 
@@ -13080,7 +13149,7 @@ impl ShardRaftGroup {
                     )));
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Non-admin role REST endpoint RBAC gate (mirrors routes.rs).
@@ -13292,6 +13361,7 @@ impl ShardRaftGroup {
             } else {
                 None
             };
+            let mut checked_create_custom_table = false;
             let sql_to_parse = ch_prepared.as_deref().unwrap_or(trimmed_sql).trim();
             if !sql_to_parse.is_empty() {
                 let dialect = if is_clickhouse_sql
@@ -13320,11 +13390,14 @@ impl ShardRaftGroup {
                             ));
                         }
                     }
-                    crate::query::executor::pre_check_ddl_authorization(
-                        &self.db,
-                        &stmt,
-                        principal.resolved_role.as_deref(),
-                    )?;
+                    checked_create_custom_table =
+                        crate::query::executor::pre_check_ddl_authorization_at_level(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            apply_level,
+                            explicit_db.as_deref(),
+                        )?;
                     let principal_tenant = principal
                         .tenant_scopes
                         .iter()
@@ -13359,7 +13432,7 @@ impl ShardRaftGroup {
             if is_clickhouse_sql && method == "POST" && self.leader_ready_for_catalog_check()? {
                 crate::server::routes::precheck_clickhouse_http_insert_target(&self.db, req)?;
             }
-            return Ok(());
+            return Ok(checked_create_custom_table);
         }
 
         // MCP `trajectdb_query_sql` executes SQL through the local request handler; pre-check
@@ -13415,15 +13488,10 @@ impl ShardRaftGroup {
                 "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
             )
         {
-            let effective_level = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .effective_apply_level();
             self.pre_check_migration_dict_reads(
                 req,
                 principal.resolved_role.as_deref(),
-                effective_level,
+                apply_level,
             )?;
         }
 
@@ -13470,7 +13538,7 @@ impl ShardRaftGroup {
             ));
         }
 
-        Ok(())
+        Ok(false)
     }
 
     /// Wait up to `timeout` until this node is leader and has applied the no-op of its own term,
@@ -14614,11 +14682,15 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft ExecuteDdl"
                     )));
                 }
-                crate::query::executor::pre_check_ddl_authorization(
+                if crate::query::executor::pre_check_ddl_authorization_at_level(
                     &self.db,
                     &stmt,
                     caller_role.as_deref(),
-                )?;
+                    kms_level,
+                    None,
+                )? {
+                    pre_check_apply_level = Some(kms_level);
+                }
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
                 // below does not materialize (e.g. in `DELETE ... WHERE`, or `today()`) would give
@@ -14987,12 +15059,18 @@ impl ShardRaftGroup {
                         };
                     }
                 };
-                self.pre_authorize_local_http_write(&auth_req, &verified)?;
                 let effective_level = self
                     .runtime
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                     .effective_apply_level();
+                if self.pre_authorize_local_http_write_at_level(
+                    &auth_req,
+                    &verified,
+                    effective_level,
+                )? {
+                    pre_check_apply_level = Some(effective_level);
+                }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
                         &self.db,
@@ -56155,6 +56233,563 @@ mod tests {
         drop(follower);
         drop(db);
         drop(follower_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_authorize_local_http_write_at_level_pins_create_custom_table_and_honors_explicit_database()
+    {
+        let dir = temp_dir("http_create_custom_table_db_level");
+        let group = purge_test_group(&dir).unwrap();
+        group.db.query("CREATE DATABASE analytics").unwrap();
+        group
+            .db
+            .query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        group
+            .db
+            .query(
+                "CREATE MATERIALIZED VIEW Spans_Inc_Mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+            )
+            .unwrap();
+        group
+            .db
+            .create_role(crate::security::RoleDef {
+                role_name: "agg_writer".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: ["agg_tgt".to_string()].into_iter().collect(),
+                api_key: None,
+                created_ns: 0,
+            })
+            .unwrap();
+        group
+            .db
+            .query_as_role(
+                "PREPARE p_shadow_orders AS CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+                Some("agg_writer"),
+            )
+            .unwrap();
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        }
+        .into_principal();
+        let writer = ReplicatedPrincipal {
+            actor: "role:agg_writer".into(),
+            resolved_role: Some("agg_writer".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        }
+        .into_principal();
+
+        let create_sql =
+            b"CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model";
+        let req_default = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: create_sql.to_vec(),
+        };
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_default, &admin, l3)
+                .is_err(),
+            "level-3 HTTP pre-check must reject default-database custom table shadowing incremental MV"
+        );
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_default, &admin, l3 - 1)
+                .expect("level-2 HTTP pre-check keeps rolling-upgrade compatibility"),
+            "CreateCustomTable must return true so caller pins pre_check_apply_level against level 2->3 race"
+        );
+
+        // EXPLAIN / EXPLAIN ANALYZE / EXPLAIN ESTIMATE / EXECUTE forms on both ClickHouse `POST /`
+        // and REST `POST /api/v1/query` must be rejected at level 3 for non-admin writers without
+        // a grant on `orders`, and must pin `pre_check_apply_level` at level 1 and level 2.
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXECUTE p_shadow_orders",
+            "EXPLAIN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ESTIMATE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ANALYZE EXECUTE p_shadow_orders",
+        ] {
+            let ch_req = HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: sql.as_bytes().to_vec(),
+            };
+            let rest_body = format!(r#"{{"query":"{sql}"}}"#);
+            let rest_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: rest_body.into_bytes(),
+            };
+            for (label, req) in [("clickhouse", &ch_req), ("rest", &rest_req)] {
+                let err = group
+                    .pre_authorize_local_http_write_at_level(req, &writer, l3)
+                    .expect_err(&format!("level-3 {label} pre-check must reject `{sql}`"));
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "expected PermissionDenied on {label} for `{sql}`, got {err:?}"
+                );
+                assert!(
+                    group
+                        .pre_authorize_local_http_write_at_level(req, &writer, l3 - 1)
+                        .unwrap_or_else(|e| panic!("level-2 {label} pre-check failed for `{sql}`: {e}")),
+                    "level-2 {label} pre-check must return true to pin pre_check_apply_level for `{sql}`"
+                );
+                assert!(
+                    group
+                        .pre_authorize_local_http_write_at_level(req, &writer, 1)
+                        .unwrap_or_else(|e| panic!("level-1 {label} pre-check failed for `{sql}`: {e}")),
+                    "level-1 {label} pre-check must return true to pin pre_check_apply_level for `{sql}`"
+                );
+            }
+        }
+
+        let req_query_db = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "database=analytics".into(),
+            headers: HashMap::new(),
+            body: create_sql.to_vec(),
+        };
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_query_db, &admin, l3)
+                .expect("?database=analytics must not collide with default-database incremental MV")
+        );
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("x-clickhouse-database".into(), "analytics".into());
+        let req_header_db = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: hdrs,
+            body: create_sql.to_vec(),
+        };
+        assert!(
+            group
+                .pre_authorize_local_http_write_at_level(&req_header_db, &admin, l3)
+                .expect("x-clickhouse-database: analytics must not collide with default-database incremental MV")
+        );
+
+        // Non-DDL write returns Ok(false).
+        let non_ddl = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: b"[]".to_vec(),
+        };
+        assert!(
+            !group
+                .pre_authorize_local_http_write_at_level(&non_ddl, &admin, l3)
+                .unwrap()
+        );
+
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A real Multi-Raft follower applying committed level-3 entries carrying direct
+    /// `CREATE TABLE IF NOT EXISTS`, `EXECUTE p`, `EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS`,
+    /// and `EXPLAIN ANALYZE EXECUTE p` over `ExecuteDdl`, REST `POST /api/v1/query`, and
+    /// ClickHouse `POST /` records the exact level-3 refusal and keeps applying subsequent
+    /// committed entries without halting or shadowing the relational table.
+    #[test]
+    fn real_follower_applies_committed_explain_analyze_and_execute_create_table_refusals_at_level_3_without_halting()
+    {
+        let (dir, db, follower) =
+            apply_level_test_follower("follower_explain_analyze_create_l3");
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'keep')").unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "agg_writer".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["agg_tgt".to_string()].into_iter().collect(),
+            api_key: None,
+            created_ns: 0,
+        })
+        .unwrap();
+        db.query_as_role(
+            "PREPARE p_shadow_orders AS CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            Some("agg_writer"),
+        )
+        .unwrap();
+
+        let writer_principal = ReplicatedPrincipal {
+            actor: "role:agg_writer".into(),
+            resolved_role: Some("agg_writer".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+        let mk_ddl = |sql: &str| MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: sql.into(),
+            caller_role: Some("agg_writer".into()),
+        };
+        let mk_rest = |sql: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                format!(r#"{{"query":"{sql}"}}"#).as_bytes(),
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(writer_principal.clone()),
+        };
+        let mk_ch = |sql: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(sql.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(writer_principal.clone()),
+        };
+
+        let cmds = vec![
+            mk_ddl("CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"),
+            mk_ddl("EXECUTE p_shadow_orders"),
+            mk_ddl("EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"),
+            mk_ddl("EXPLAIN ANALYZE EXECUTE p_shadow_orders"),
+            mk_rest("CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"),
+            mk_rest("EXECUTE p_shadow_orders"),
+            mk_rest("EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"),
+            mk_rest("EXPLAIN ANALYZE EXECUTE p_shadow_orders"),
+            mk_ch("CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"),
+            mk_ch("EXECUTE p_shadow_orders"),
+            mk_ch("EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"),
+            mk_ch("EXPLAIN ANALYZE EXECUTE p_shadow_orders"),
+            MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "INSERT INTO orders VALUES (2, 'after')".into(),
+                caller_role: None,
+            },
+        ];
+        let total = cmds.len() as u64;
+        let entries = cmds
+            .into_iter()
+            .enumerate()
+            .map(|(i, cmd)| RaftLogEntry {
+                index: (i as u64) + 1,
+                term: 1,
+                command: cmd.to_log_bytes(l3),
+            })
+            .collect();
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: total,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+
+        follower
+            .apply_committed()
+            .expect("real follower must apply all level-3 CREATE/EXECUTE/EXPLAIN ANALYZE refusals without halting");
+        let st = follower.status().unwrap();
+        assert_eq!(st.last_applied, total);
+        assert!(st.last_apply_error.is_none(), "unexpected apply error: {:?}", st.last_apply_error);
+        assert!(!db.is_multi_raft_apply_halted());
+        {
+            let rt = follower.runtime.lock().unwrap();
+            for idx in 1..=4 {
+                assert!(
+                    matches!(
+                        rt.applied_errors.get(&idx),
+                        Some(AppliedEntryError::PermissionDenied(m))
+                            if m == "permission denied: table 'orders' already exists"
+                    ),
+                    "entry {idx} (ExecuteDdl) must record exact level-3 PermissionDenied refusal, got {:?}",
+                    rt.applied_errors.get(&idx)
+                );
+            }
+            for idx in 5..=12 {
+                let (status, body) = rt
+                    .applied_http_responses
+                    .get(&idx)
+                    .unwrap_or_else(|| panic!("entry {idx} (ApplyLocalHttpWrite) missing recorded HTTP response"));
+                let body_txt = String::from_utf8_lossy(body);
+                assert_eq!(*status, 403, "entry {idx} must record HTTP 403, body={body_txt}");
+                assert!(
+                    body_txt.to_ascii_lowercase().contains("table 'orders' already exists"),
+                    "entry {idx} HTTP 403 body must carry exact existing-table refusal, got {body_txt}"
+                );
+            }
+            assert!(
+                !rt.applied_errors.contains_key(&13),
+                "subsequent valid write at entry 13 must succeed without error"
+            );
+        }
+        assert!(
+            db.custom_tables().resolve_table_name("orders").is_none(),
+            "shadowing custom table must never be created at level 3"
+        );
+        let rows = db.query("SELECT id, v FROM orders ORDER BY id").unwrap().rows;
+        assert_eq!(
+            rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("keep".into())],
+                vec![JsonValue::Int(2), JsonValue::String("after".into())],
+            ],
+            "relational table rows and subsequent committed write must remain intact"
+        );
+
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A real follower preserves exact pre-level-3 behavior for committed level-1 and level-2
+    /// entries, does not allowlist the level-3 HTTP 403 refusal below level 3, and still halts
+    /// on unrelated RBAC 403 denials at level 3.
+    #[test]
+    fn real_follower_preserves_level_1_and_2_create_table_parity_and_halts_on_unrelated_rbac_403()
+    {
+        let (dir, db, follower) =
+            apply_level_test_follower("follower_create_table_l1_l2_and_rbac_halt");
+        db.query("CREATE TABLE orders_l1 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("CREATE TABLE orders_l2 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("CREATE TABLE orders_l3 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "agg_writer".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["agg_tgt".to_string()].into_iter().collect(),
+            api_key: None,
+            created_ns: 0,
+        })
+        .unwrap();
+        let writer_principal = ReplicatedPrincipal {
+            actor: "role:agg_writer".into(),
+            resolved_role: Some("agg_writer".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+
+        // Below level 3, synthetic HTTP 403 carrying the level-3 refusal must NOT be allowlisted.
+        let rest_403 = crate::server::routes::query_error_response(&DbError::PermissionDenied(
+            "permission denied: table 'orders_l3' already exists".into(),
+        ));
+        let ch_403 = HttpResponse::bytes(
+            403,
+            "text/plain; charset=utf-8",
+            b"Code: 497. DB::Exception: Permission denied: permission denied: table 'orders_l3' already exists\n".to_vec(),
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 601, || {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(l3 - 1);
+            assert!(
+                classify_local_http_write_response(
+                    "POST",
+                    "/api/v1/query",
+                    &rest_403,
+                    (true, false, false),
+                    false,
+                )
+                .is_err(),
+                "REST level-3 refusal must NOT be allowlisted at apply level 2"
+            );
+            assert!(
+                classify_local_http_write_response(
+                    "POST",
+                    "/",
+                    &ch_403,
+                    (true, false, false),
+                    false,
+                )
+                .is_err(),
+                "ClickHouse HTTP level-3 refusal must NOT be allowlisted at apply level 2"
+            );
+        });
+        // Unrelated RBAC 403, embedded substring in another message, and non-SQL endpoint 403
+        // must still be rejected even at level 3.
+        let unrelated_403 = crate::server::routes::query_error_response(&DbError::PermissionDenied(
+            "permission denied: role 'agg_writer' lacks WRITE on table 'orders_l3'".into(),
+        ));
+        let wrapped_403 = crate::server::routes::query_error_response(&DbError::PermissionDenied(
+            "role 'permission denied: table 'orders_l3' already exists' lacks WRITE".into(),
+        ));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 602, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(l3);
+            classify_local_http_write_response(
+                "POST",
+                "/api/v1/query",
+                &rest_403,
+                (true, false, false),
+                false,
+            )
+            .expect("REST level-3 existing-table refusal must be accepted on follower at level 3");
+            classify_local_http_write_response(
+                "POST",
+                "/",
+                &ch_403,
+                (true, false, false),
+                false,
+            )
+            .expect("ClickHouse HTTP level-3 existing-table refusal must be accepted on follower at level 3");
+            assert!(
+                classify_local_http_write_response(
+                    "POST",
+                    "/api/v1/query",
+                    &unrelated_403,
+                    (true, false, false),
+                    false,
+                )
+                .is_err(),
+                "unrelated RBAC 403 must still halt follower apply at level 3"
+            );
+            assert!(
+                classify_local_http_write_response(
+                    "POST",
+                    "/api/v1/query",
+                    &wrapped_403,
+                    (true, false, false),
+                    false,
+                )
+                .is_err(),
+                "embedded substring inside another RBAC 403 must NOT be allowlisted at level 3"
+            );
+            assert!(
+                classify_local_http_write_response(
+                    "POST",
+                    "/api/v1/spans",
+                    &rest_403,
+                    (true, false, false),
+                    false,
+                )
+                .is_err(),
+                "non-SQL endpoint 403 must NOT match SQL existing-table refusal at level 3"
+            );
+        });
+
+        // Real follower applies level-1 and level-2 EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS
+        // entries with exact pre-level-3 behavior (creates custom table), then halts on a
+        // level-3 unrelated RBAC 403 entry.
+        let cmd_l1 = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders_l1 (id INT, v TEXT)"}"#, 
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(writer_principal.clone()),
+        };
+        let cmd_l2 = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders_l2 (id INT, v TEXT)".into(),
+            caller_role: Some("agg_writer".into()),
+        };
+        let cmd_l3_rbac_halt = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"INSERT INTO orders_l3 VALUES (9, 'denied')"}"#, 
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(writer_principal),
+        };
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd_l1.to_log_bytes(1),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: cmd_l2.to_log_bytes(l3 - 1),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: cmd_l3_rbac_halt.to_log_bytes(l3),
+                },
+            ],
+            leader_commit: 3,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+
+        let halt_err = follower
+            .apply_committed()
+            .expect_err("unrelated RBAC 403 on entry 3 must halt follower apply");
+        assert!(
+            matches!(halt_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied halt on entry 3, got {halt_err:?}"
+        );
+        let st = follower.status().unwrap();
+        assert_eq!(
+            st.last_applied, 2,
+            "entries 1 (level 1) and 2 (level 2) must apply cleanly and entry 3 must halt"
+        );
+        assert!(db.is_multi_raft_apply_halted());
+        assert!(
+            db.custom_tables().resolve_table_name("orders_l1").is_some(),
+            "level-1 committed EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS must keep pre-level-3 behavior"
+        );
+        assert!(
+            db.custom_tables().resolve_table_name("orders_l2").is_some(),
+            "level-2 committed EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS must keep pre-level-3 behavior"
+        );
+
+        drop(follower);
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 
