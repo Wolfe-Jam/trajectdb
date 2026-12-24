@@ -457,7 +457,7 @@ impl TrajectDb {
                 }
             }
             db.indexer.fulltext_full.store(
-                rebuilt.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
+                rebuilt.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                 Ordering::Relaxed,
             );
             db.indexer.vector_full.store(

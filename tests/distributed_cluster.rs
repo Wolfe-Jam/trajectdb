@@ -1055,3 +1055,386 @@ fn test_coordinator_reference_tables_and_lake_sources_read_single_shard() {
     }
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+fn pick_trace_ids_per_shard(ring: &ConsistentHashRing, num_shards: u32, per_shard: usize) -> Vec<TraceId> {
+    let mut counts = vec![0usize; num_shards as usize];
+    let mut picked = Vec::with_capacity(num_shards as usize * per_shard);
+    let mut nonce: u128 = 0x1000_0000_0000_0001;
+    while counts.iter().any(|&c| c < per_shard) {
+        let hex = format!("{nonce:032x}");
+        let tid = TraceId::from_hex(&hex).expect("valid trace id hex");
+        if let Some(sh) = ring.route(&tid.to_hex()) {
+            let sid = sh.shard_id as usize;
+            if sid < counts.len() && counts[sid] < per_shard {
+                counts[sid] += 1;
+                picked.push(tid);
+            }
+        }
+        nonce += 1;
+    }
+    picked
+}
+
+fn http_req_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, String::from_utf8_lossy(&raw[split + 4..]).to_string())
+}
+
+fn first_int_val(v: &JsonValue) -> i64 {
+    let row = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .expect("expected at least one result row");
+    if let Some(obj) = row.as_object() {
+        obj.values()
+            .find_map(|c| c.as_i64().or_else(|| c.as_f64().map(|f| f as i64)))
+            .expect("expected integer value in row object")
+    } else if let Some(arr) = row.as_array() {
+        arr.first()
+            .and_then(|c| c.as_i64().or_else(|| c.as_f64().map(|f| f as i64)))
+            .expect("expected integer value in row array")
+    } else {
+        panic!("unexpected row shape: {row:?}");
+    }
+}
+
+#[test]
+fn test_coordinator_experiment_named_scatters_across_shards() {
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_coord_exp_named_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let sdir = base_dir.join(format!("shard_{sid}"));
+        let db = TrajectDb::open(DbConfig::new(&sdir)).expect("open shard db");
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let exp1_tids = pick_trace_ids_per_shard(&ring, 3, 3); // 9 traces (3 per shard)
+    let exp2_tids = pick_trace_ids_per_shard(&ring, 3, 1); // 3 traces (different hexes below)
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    let mut spans_json = Vec::new();
+    for (i, tid) in exp1_tids.iter().enumerate() {
+        let sp = Span {
+            trace_id: *tid,
+            span_id: SpanId::new_random(),
+            name: format!("exp1_span_{i}"),
+            experiment_id: "exp-1".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        spans_json.push(sp.to_json());
+    }
+    for (i, base_tid) in exp2_tids.iter().enumerate() {
+        // Distinct trace_id for exp-2 so it cannot overlap exp-1.
+        let mut bytes = base_tid.0;
+        bytes[0] ^= 0xff;
+        let tid2 = TraceId(bytes);
+        let sp = Span {
+            trace_id: tid2,
+            span_id: SpanId::new_random(),
+            name: format!("exp2_span_{i}"),
+            experiment_id: "exp-2".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        spans_json.push(sp.to_json());
+    }
+    let batch_body = JsonValue::Array(spans_json).to_canonical_string();
+    let (st, body) = http_req_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[],
+        batch_body.as_bytes(),
+    );
+    assert_eq!(st, 201, "span batch failed ({st}): {body}");
+
+    for (i, tid) in exp1_tids.iter().enumerate() {
+        let sc_body = format!(
+            r#"{{"score_id":"sc_exp1_{i}","trace_id":"{}","name":"accuracy","value_num":{}}}"#,
+            tid.to_hex(),
+            (i as f64) * 0.1
+        );
+        let (st, body) = http_req_headers(
+            &coord_addr,
+            "POST",
+            "/api/v1/scores",
+            &[],
+            sc_body.as_bytes(),
+        );
+        assert!((200..300).contains(&st), "score write failed ({st}): {body}");
+    }
+
+    let query_json = |sql: &str| -> JsonValue {
+        let payload = format!(r#"{{"query":{}}}"#, JsonValue::String(sql.to_string()).to_canonical_string());
+        let (st, body) = http_req_headers(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            payload.as_bytes(),
+        );
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body).expect("parse query json")
+    };
+
+    // 1. SELECT count(*) and SELECT trace_id FROM experiment('exp-1') must scatter across all 3 shards.
+    assert_eq!(
+        first_int_val(&query_json("SELECT count(*) FROM experiment('exp-1')")),
+        9,
+        "experiment('exp-1') must return all 9 traces across 3 shards"
+    );
+    let exp_rows = query_json("SELECT trace_id FROM experiment('exp-1') ORDER BY trace_id");
+    assert_eq!(
+        exp_rows.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(9),
+        "SELECT trace_id FROM experiment('exp-1') must return all 9 rows: {exp_rows:?}"
+    );
+
+    // 2. Non-aggregated JOIN (ShuffleExchange) over experiment('exp-1') JOIN scores must fetch all 3 shards.
+    let join_rows = query_json(
+        "SELECT e.trace_id, s.value_num FROM experiment('exp-1') e JOIN scores s ON e.trace_id = s.trace_id ORDER BY e.trace_id",
+    );
+    assert_eq!(
+        join_rows.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(9),
+        "experiment('exp-1') JOIN scores must return all 9 rows across 3 shards: {join_rows:?}"
+    );
+
+    // 3. Aggregated trace-colocated JOIN over experiment('exp-1') JOIN scores must also return 9.
+    assert_eq!(
+        first_int_val(&query_json(
+            "SELECT count(*) FROM experiment('exp-1') e JOIN scores s ON e.trace_id = s.trace_id"
+        )),
+        9,
+        "aggregated experiment('exp-1') JOIN scores must return 9 across 3 shards"
+    );
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_coordinator_non_default_db_generations_and_dataset_runs_scatter() {
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_coord_app_gen_dsr_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let sdir = base_dir.join(format!("shard_{sid}"));
+        let db = TrajectDb::open(DbConfig::new(&sdir)).expect("open shard db");
+        let h = spawn_server(db, "127.0.0.1:0", 4).expect("spawn shard http");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(128);
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+    }
+    let tids = pick_trace_ids_per_shard(&ring, 3, 4); // 12 traces (4 per shard)
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coordinator");
+    let coord_addr = coord.addr.clone();
+
+    let query_hdrs = |sql: &str, hdrs: &[(&str, &str)]| -> JsonValue {
+        let payload = format!(r#"{{"query":{}}}"#, JsonValue::String(sql.to_string()).to_canonical_string());
+        let (st, body) = http_req_headers(&coord_addr, "POST", "/api/v1/query", hdrs, payload.as_bytes());
+        assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {body}");
+        json::parse(&body).expect("parse query json")
+    };
+
+    // Seed 1 built-in generation & 1 built-in experiment to verify default-db reference routing stays 1x.
+    let (st_g, body_g) = http_req_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/rl/generations",
+        &[],
+        br#"{"generation_id":"gen-default-1","policy_version":"p1"}"#,
+    );
+    assert!((200..300).contains(&st_g), "POST generation failed ({st_g}): {body_g}");
+    let (st_e, body_e) = http_req_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/experiments",
+        &[],
+        br#"{"experiment_id":"exp-default-1","name":"exp-default","model_version":"v1"}"#,
+    );
+    assert!((200..300).contains(&st_e), "POST experiment failed ({st_e}): {body_e}");
+
+    assert_eq!(first_int_val(&query_hdrs("SELECT count(*) FROM generations", &[])), 1);
+    assert_eq!(first_int_val(&query_hdrs("SELECT count(*) FROM dataset_runs", &[])), 1);
+
+    // Create non-default database `app` with sharded custom tables `app.generations` and `app.dataset_runs`.
+    query_hdrs("CREATE DATABASE app", &[]);
+    query_hdrs(
+        "CREATE TABLE app.generations (trace_id String, label String) ENGINE = MergeTree ORDER BY trace_id",
+        &[],
+    );
+    query_hdrs(
+        "CREATE TABLE app.dataset_runs (trace_id String, score Float64) ENGINE = MergeTree ORDER BY trace_id",
+        &[],
+    );
+
+    let mut spans_json = Vec::new();
+    let mut gen_vals = Vec::new();
+    let mut dsr_vals = Vec::new();
+    for (i, tid) in tids.iter().enumerate() {
+        let sp = Span {
+            trace_id: *tid,
+            span_id: SpanId::new_random(),
+            name: format!("app_sp_{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        };
+        spans_json.push(sp.to_json());
+        gen_vals.push(format!("('{}', 'g_{i}')", tid.to_hex()));
+        dsr_vals.push(format!("('{}', {})", tid.to_hex(), (i as f64) + 0.5));
+    }
+    let batch_body = JsonValue::Array(spans_json).to_canonical_string();
+    let (st, body) = http_req_headers(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[],
+        batch_body.as_bytes(),
+    );
+    assert_eq!(st, 201, "span batch failed ({st}): {body}");
+    query_hdrs(
+        &format!("INSERT INTO app.generations (trace_id, label) VALUES {}", gen_vals.join(", ")),
+        &[],
+    );
+    query_hdrs(
+        &format!("INSERT INTO app.dataset_runs (trace_id, score) VALUES {}", dsr_vals.join(", ")),
+        &[],
+    );
+
+    // 1. Qualified SELECTs must scatter across all 3 shards (12 rows).
+    assert_eq!(
+        first_int_val(&query_hdrs("SELECT count(*) FROM app.generations", &[])),
+        12,
+        "SELECT count(*) FROM app.generations must return all 12 rows across 3 shards"
+    );
+    assert_eq!(
+        first_int_val(&query_hdrs("SELECT count(*) FROM app.dataset_runs", &[])),
+        12,
+        "SELECT count(*) FROM app.dataset_runs must return all 12 rows across 3 shards"
+    );
+
+    // 2. Unqualified SELECTs with X-ClickHouse-Database: app must scatter across all 3 shards (12 rows).
+    let app_hdrs = [("X-ClickHouse-Database", "app")];
+    assert_eq!(
+        first_int_val(&query_hdrs("SELECT count(*) FROM generations", &app_hdrs)),
+        12,
+        "X-ClickHouse-Database: app SELECT count(*) FROM generations must return 12 rows"
+    );
+    assert_eq!(
+        first_int_val(&query_hdrs("SELECT count(*) FROM dataset_runs", &app_hdrs)),
+        12,
+        "X-ClickHouse-Database: app SELECT count(*) FROM dataset_runs must return 12 rows"
+    );
+
+    // 3. ShuffleExchange JOINs over app.generations and app.dataset_runs must scan all 3 shards.
+    let g_join = query_hdrs(
+        "SELECT g.trace_id, s.name FROM app.generations g JOIN spans s ON g.trace_id = s.trace_id",
+        &[],
+    );
+    assert_eq!(
+        g_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "app.generations JOIN spans must return 12 rows across 3 shards: {g_join:?}"
+    );
+    let d_join = query_hdrs(
+        "SELECT d.trace_id, s.name FROM app.dataset_runs d JOIN spans s ON d.trace_id = s.trace_id",
+        &[],
+    );
+    assert_eq!(
+        d_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "app.dataset_runs JOIN spans must return 12 rows across 3 shards: {d_join:?}"
+    );
+    let app_join = query_hdrs(
+        "SELECT g.trace_id, d.score FROM generations g JOIN dataset_runs d ON g.trace_id = d.trace_id",
+        &app_hdrs,
+    );
+    assert_eq!(
+        app_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "X-ClickHouse-Database: app generations JOIN dataset_runs must return 12 rows: {app_join:?}"
+    );
+    // Cross-database JOIN under X-ClickHouse-Database: app with explicit default.experiments must
+    // scan app.generations from all 3 shards (12) and default.experiments from 1 shard (1) => 12 rows.
+    let cross_db_join = query_hdrs(
+        "SELECT g.trace_id, e.experiment_id FROM generations g JOIN default.experiments e ON 1 = 1",
+        &app_hdrs,
+    );
+    assert_eq!(
+        cross_db_join.get("rows").and_then(|r| r.as_array()).map(|a| a.len()),
+        Some(12),
+        "app generations JOIN default.experiments must return 12 (not 4 and not 36): {cross_db_join:?}"
+    );
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}
