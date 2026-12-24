@@ -536,6 +536,12 @@ impl Drop for ScopedRaftApplyIcebergTableUuid {
 /// cross-shard Iceberg REST `create_table` broadcast so every shard records the same `table-uuid`.
 pub(crate) const ICEBERG_TABLE_UUID_HEADER: &str = "x-trajectdb-iceberg-table-uuid";
 
+/// Internal coordinator-to-shard header stored inside `ApplyLocalHttpWrite` Raft log entries when
+/// broadcasting a level-3-sensitive Iceberg REST `commit_table` while any shard is below
+/// [`crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT`] or unreachable, ensuring every
+/// shard applies identical `v1.13.2` rules. Stripped from external client HTTP requests.
+pub(crate) const ICEBERG_LEGACY_COMMIT_HEADER: &str = "x-trajectdb-iceberg-legacy-commit";
+
 /// Strict RFC 4122 lowercase UUID v4 validator (`8-4-4-4-12` hex with version `4` and variant 1).
 pub(crate) fn is_valid_iceberg_table_uuid(s: &str) -> bool {
     let b = s.as_bytes();
@@ -564,6 +570,59 @@ pub(crate) fn is_iceberg_create_table_http_write(method: &str, path: &str) -> bo
         segs.as_slice(),
         ["v1", "namespaces", _, "tables"] | ["v1", "trajectdb", "namespaces", _, "tables"]
     )
+}
+
+pub(crate) fn is_iceberg_commit_table_http_write(method: &str, path: &str) -> bool {
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    matches!(
+        segs.as_slice(),
+        ["v1", "namespaces", _, "tables", _]
+            | ["v1", "trajectdb", "namespaces", _, "tables", _]
+    )
+}
+
+/// Returns `true` when an Iceberg REST `commit_table` payload contains an update whose effect
+/// differs between apply level 2 (`v1.13.2`) and apply level 3 (`LEVEL_ICEBERG_STAGED_COMMIT`):
+/// either a `remove-snapshots` action (which trims `snapshot-log` at level 3) or an `add-snapshot`
+/// whose snapshot ID is not named by any `set-snapshot-ref` update in the same request.
+pub(crate) fn iceberg_commit_needs_level3_parity(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Ok(val) = json::parse(text) else {
+        return false;
+    };
+    let Some(updates) = val.get("updates").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let mut ref_targeted: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for u in updates {
+        if u.get("action").and_then(|v| v.as_str()) == Some("set-snapshot-ref")
+            && let Some(sid) = u.get("snapshot-id").and_then(|v| v.as_i64())
+        {
+            ref_targeted.insert(sid);
+        }
+    }
+    for u in updates {
+        match u.get("action").and_then(|v| v.as_str()) {
+            Some("remove-snapshots") => return true,
+            Some("add-snapshot") => {
+                let sid = u
+                    .get("snapshot")
+                    .and_then(|s| s.get("snapshot-id"))
+                    .and_then(|v| v.as_i64());
+                if sid.is_none_or(|id| !ref_targeted.contains(&id)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_iceberg_drop_table_http_write(method: &str, path: &str) -> bool {
@@ -15584,15 +15643,18 @@ impl ShardRaftGroup {
                 }
                 *auth_token = None;
                 *query = clean_query;
+                let keep_iceberg_legacy_commit =
+                    is_iceberg_commit_table_http_write(method, path);
                 headers.retain(|k, _| {
+                    let low = k.to_ascii_lowercase();
                     !matches!(
-                        k.to_ascii_lowercase().as_str(),
+                        low.as_str(),
                         "authorization"
                             | "x-api-key"
                             | "x-clickhouse-key"
                             | "x-clickhouse-user"
                             | "x-trajectdb-coord-verified-admin"
-                    )
+                    ) && (keep_iceberg_legacy_commit || low != ICEBERG_LEGACY_COMMIT_HEADER)
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
                 if let Some(mat_body) = materialized_builtin_insert_body {
@@ -26241,6 +26303,12 @@ fn stmt_fulltext_query_caps_err(
     None
 }
 
+/// Collect the SQL statements carried by a replicated HTTP write for leader-side pre-checks
+/// (such as the level-3 512-operand / 65,536-byte fulltext query cap). This helper inspects
+/// `/api/v1/query`, ClickHouse `POST /`, `/mcp` (`trajectdb_query_sql`), and migration record /
+/// rollback payloads; it does not pre-check `POST /api/v1/iceberg/export` query strings or
+/// previously stored view definitions (views are checked on creation, and committed entries parse
+/// fulltext operands leniently during replicated apply).
 fn collect_replicated_http_write_sql_texts_with_params(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -79196,6 +79264,58 @@ mod routed_replication_tests {
             "refused level-3 long MATCHES writes must never append to the Raft log"
         );
 
+        // 4. BM25_SCORE(text, query) leader cap must inspect ONLY the query argument, never the
+        //    document text argument: 600-word literal text + short query is accepted, while a
+        //    513-word query argument (1-arg or 2-arg) is refused before Raft commit.
+        let long_text_600: String = (1..=600)
+            .map(|i| format!("docword{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ok_bm25_text = format!(
+            "DELETE FROM ft_targets WHERE BM25_SCORE('{long_text_600} refund', 'refund') > 1000.0"
+        );
+        let accepted = group_l3
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, ok_bm25_text, None), None)
+            .expect("level-3 leader must accept BM25_SCORE('<600-word text>', 'refund')");
+        assert!(accepted.is_ok(), "unexpected apply result: {accepted:?}");
+
+        let log_after_ok = group_l3.status().unwrap().log_len;
+        let bad_bm25_2arg = format!(
+            "DELETE FROM ft_targets WHERE BM25_SCORE('short text', '{query_513}') > 0.0"
+        );
+        let err_bm25_2arg = group_l3
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, bad_bm25_2arg, None), None)
+            .unwrap_err();
+        assert!(
+            err_bm25_2arg.to_string().contains("512"),
+            "2-arg BM25_SCORE with 513-word query must be refused: {err_bm25_2arg}"
+        );
+        let bad_bm25_1arg = format!(
+            "DELETE FROM ft_targets WHERE BM25_SCORE('{query_513}') > 0.0"
+        );
+        let err_bm25_1arg = group_l3
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, bad_bm25_1arg, None), None)
+            .unwrap_err();
+        assert!(
+            err_bm25_1arg.to_string().contains("512"),
+            "1-arg BM25_SCORE with 513-word query must be refused: {err_bm25_1arg}"
+        );
+        let bad_bm25_tuned = format!(
+            "DELETE FROM ft_targets WHERE BM25_SCORE('{query_513}', 1.5, 0.75) > 0.0"
+        );
+        let err_bm25_tuned = group_l3
+            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, bad_bm25_tuned, None), None)
+            .unwrap_err();
+        assert!(
+            err_bm25_tuned.to_string().contains("512"),
+            "tuned BM25_SCORE with 513-word query must be refused: {err_bm25_tuned}"
+        );
+        assert_eq!(
+            group_l3.status().unwrap().log_len,
+            log_after_ok,
+            "refused BM25_SCORE query-cap writes must never append to the Raft log"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -79471,13 +79591,24 @@ mod routed_replication_tests {
             "DELETE FROM ts_t WHERE id IN (SELECT x.id FROM iceberg('{uri}') AS OF TIMESTAMP 2500 x)"
         );
 
-        // Level 2: skips expired S2 and falls back to S1 (id=1), matching v1.13.2.
+        // Direct query outside replicated apply keeps NotFound for expired snapshot S2.
+        let direct_err = db
+            .query(&format!(
+                "SELECT x.id FROM iceberg('{uri}') AS OF TIMESTAMP 2500 x"
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(direct_err, DbError::NotFound(_)),
+            "direct AS OF TIMESTAMP query on expired snapshot must stay NotFound, got {direct_err:?}"
+        );
+
+        // Level 2 (follower path): skips expired S2 and falls back to S1 (id=1), matching v1.13.2.
         let e_l2 = RaftLogEntry {
             index: 10,
             term: 1,
             command: MultiRaftCmd::execute_ddl(1, sql.clone(), None).to_log_bytes(2),
         };
-        let out_l2 = group.apply_single_entry(&e_l2, true).unwrap();
+        let out_l2 = group.apply_single_entry(&e_l2, false).unwrap();
         assert!(out_l2.apply_error.is_none(), "level 2 error: {:?}", out_l2.apply_error);
         assert_eq!(
             db.query("SELECT id FROM ts_t ORDER BY id").unwrap().rows,
@@ -79489,20 +79620,31 @@ mod routed_replication_tests {
             "level 2 must resolve S1 when S2 is expired and delete id=1"
         );
 
-        // Level 3: refuses expired snapshot S2 with NotFound instead of silently reading S1.
+        // Level 3 (follower path `is_locally_proposed = false`): refuses expired snapshot S2 with
+        // deterministic InvalidArgument so the error is recorded WITHOUT halting the follower,
+        // and the subsequent replicated entry still applies cleanly.
         let e_l3 = RaftLogEntry {
             index: 11,
             term: 1,
             command: MultiRaftCmd::execute_ddl(1, sql, None).to_log_bytes(3),
         };
-        let out_l3 = group.apply_single_entry(&e_l3, true).unwrap();
-        let err_ts_l3 = out_l3.apply_error.map(|e| e.into_db_error().to_string());
+        let out_l3 = group.apply_single_entry(&e_l3, false).unwrap();
         assert!(
-            err_ts_l3.as_deref().is_some_and(|e| {
-                let low = e.to_ascii_lowercase();
-                low.contains("not found") || low.contains("no longer available") || low.contains("expired")
-            }),
-            "level 3 must fail on expired snapshot S2, got {err_ts_l3:?}"
+            matches!(out_l3.apply_error, Some(AppliedEntryError::InvalidArgument(ref msg)) if msg.contains("no longer available")),
+            "level 3 follower must record deterministic InvalidArgument on expired snapshot S2, got {:?}",
+            out_l3.apply_error
+        );
+        let e_next = RaftLogEntry {
+            index: 12,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "INSERT INTO ts_t (id) VALUES (777)".into(), None)
+                .to_log_bytes(3),
+        };
+        let out_next = group.apply_single_entry(&e_next, false).unwrap();
+        assert!(
+            out_next.apply_error.is_none(),
+            "next entry after level-3 expired timestamp error must still apply on follower: {:?}",
+            out_next.apply_error
         );
         assert_eq!(
             db.query("SELECT id FROM ts_t ORDER BY id").unwrap().rows,
@@ -79510,6 +79652,7 @@ mod routed_replication_tests {
                 vec![JsonValue::Int(2)],
                 vec![JsonValue::Int(3)],
                 vec![JsonValue::Int(99)],
+                vec![JsonValue::Int(777)],
             ]
         );
 
@@ -79585,30 +79728,47 @@ mod routed_replication_tests {
             }
         };
 
-        // Level-3 leader must inspect the target and refuse damaged gzip metadata BEFORE Raft commit.
-        let log_before = group_l3.status().unwrap().log_len;
-        let err_gz = group_l3
-            .propose_cmd_local(mk_export_cmd(&damaged_gz_dir), None)
-            .unwrap_err();
-        assert!(
-            matches!(err_gz, DbError::Corruption(_)) && err_gz.to_string().contains("gzip"),
-            "level-3 leader must refuse damaged gzip Iceberg metadata before Raft commit, got {err_gz:?}"
-        );
-        let err_uuid_gz = group_l3
-            .propose_cmd_local(mk_export_cmd(&damaged_uuid_gz_dir), None)
-            .unwrap_err();
-        assert!(
-            matches!(err_uuid_gz, DbError::Corruption(_))
-                && err_uuid_gz.to_string().contains("gzip"),
-            "level-3 leader must refuse damaged UUID gzip metadata before Raft commit, got {err_uuid_gz:?}"
-        );
-        assert_eq!(
-            group_l3.status().unwrap().log_len,
-            log_before,
-            "refused Iceberg export must not append to Raft log"
-        );
+        // Build valid gzip bytes as well to prove even valid gzip-only / newer-gzip targets are
+        // refused at EVERY apply level before entering the Raft log.
+        let v1_sample = fs::read(damaged_gz_dir.join("metadata").join("v1.metadata.json")).unwrap();
+        let mut gz_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz_encoder, &v1_sample).unwrap();
+        let valid_gz_bytes = gz_encoder.finish().unwrap();
 
-        // Also refuse a target table whose plain JSON metadata is corrupt.
+        let gzip_only_v1_dir = export_root.join("gzip_only_v1_tbl");
+        fs::create_dir_all(gzip_only_v1_dir.join("metadata")).unwrap();
+        fs::write(
+            gzip_only_v1_dir.join("metadata").join("v1.gz.metadata.json"),
+            &valid_gz_bytes,
+        )
+        .unwrap();
+
+        let gzip_only_uuid_dir = export_root.join("gzip_only_uuid_tbl");
+        fs::create_dir_all(gzip_only_uuid_dir.join("metadata")).unwrap();
+        fs::write(
+            gzip_only_uuid_dir
+                .join("metadata")
+                .join("00000-11111111-1111-4111-8111-111111111111.gz.metadata.json"),
+            &valid_gz_bytes,
+        )
+        .unwrap();
+
+        let newer_valid_gz_dir = export_root.join("newer_valid_gz_tbl");
+        crate::storage::iceberg::export_iceberg_v2_local(
+            &newer_valid_gz_dir,
+            "spans",
+            &["id".to_string()],
+            &[vec![JsonValue::Int(1)]],
+        )
+        .unwrap();
+        let _ = fs::remove_file(newer_valid_gz_dir.join("metadata").join("version-hint.text"));
+        fs::write(
+            newer_valid_gz_dir.join("metadata").join("v2.gz.metadata.json"),
+            &valid_gz_bytes,
+        )
+        .unwrap();
+
         let corrupt_json_dir = export_root.join("corrupt_json_tbl");
         fs::create_dir_all(corrupt_json_dir.join("metadata")).unwrap();
         fs::write(
@@ -79616,54 +79776,343 @@ mod routed_replication_tests {
             b"{broken-json",
         )
         .unwrap();
-        let err_json = group_l3
-            .propose_cmd_local(mk_export_cmd(&corrupt_json_dir), None)
-            .unwrap_err();
-        assert!(
-            matches!(err_json, DbError::Corruption(_) | DbError::Json(_)),
-            "leader must refuse corrupt plain Iceberg metadata before Raft commit, got {err_json:?}"
-        );
-        assert_eq!(group_l3.status().unwrap().log_len, log_before);
 
-        // 2. Level-2 leader ignores `.gz` suffix (v1.metadata.json wins numerically over
-        //    00002-...gz.metadata.json just like v1.13.2), so level-2 export target check passes.
         let (_db_l2, group_l2) = open_single_leader_at_level(
             &dir,
             "l2",
             2,
             DbConfig::new(dir.join("db_l2")),
         );
-        let ok_l2 = group_l2
-            .propose_cmd_local(mk_export_cmd(&damaged_gz_dir), None)
-            .unwrap();
-        assert!(ok_l2.is_ok(), "level-2 leader should allow valid v1.metadata.json target: {ok_l2:?}");
 
-        // 3. Level-3 leader accepts a clean new target directory AND a valid gzip metadata target.
-        let valid_gz_dir = export_root.join("valid_gz_tbl");
+        // Both level-3 AND level-2 leaders must refuse gzip-only tables, newer-gzip tables
+        // (damaged or valid), and corrupt plain metadata BEFORE appending to the Raft log.
+        for (label, grp) in [("level-3", &group_l3), ("level-2", &group_l2)] {
+            let log_before = grp.status().unwrap().log_len;
+            for (case_name, target_dir) in [
+                ("gzip-only v1", &gzip_only_v1_dir),
+                ("gzip-only uuid", &gzip_only_uuid_dir),
+                ("v1 + damaged v2.gz", &damaged_gz_dir),
+                ("v1 + valid v2.gz", &newer_valid_gz_dir),
+                ("uuid + damaged uuid.gz", &damaged_uuid_gz_dir),
+            ] {
+                let err = grp
+                    .propose_cmd_local(mk_export_cmd(target_dir), None)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("gzip"),
+                    "{label} leader must refuse {case_name} before Raft log, got {err:?}"
+                );
+            }
+            let err_json = grp
+                .propose_cmd_local(mk_export_cmd(&corrupt_json_dir), None)
+                .unwrap_err();
+            assert!(
+                matches!(err_json, DbError::Corruption(_) | DbError::Json(_)),
+                "{label} leader must refuse corrupt plain metadata before Raft log, got {err_json:?}"
+            );
+            assert_eq!(
+                grp.status().unwrap().log_len,
+                log_before,
+                "{label} refused Iceberg exports must not append to Raft log"
+            );
+        }
+
+        // An older gzip file superseded by a newer plain metadata file is allowed.
+        let older_gz_newer_plain_dir = export_root.join("older_gz_newer_plain_tbl");
         crate::storage::iceberg::export_iceberg_v2_local(
-            &valid_gz_dir,
+            &older_gz_newer_plain_dir,
             "spans",
             &["id".to_string()],
             &[vec![JsonValue::Int(1)]],
         )
         .unwrap();
-        let _ = fs::remove_file(valid_gz_dir.join("metadata").join("version-hint.text"));
-        let v1_bytes = fs::read(valid_gz_dir.join("metadata").join("v1.metadata.json")).unwrap();
-        let mut gz_encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut gz_encoder, &v1_bytes).unwrap();
-        let gz_bytes = gz_encoder.finish().unwrap();
-        fs::write(
-            valid_gz_dir.join("metadata").join("v2.gz.metadata.json"),
-            &gz_bytes,
+        crate::storage::iceberg::append_iceberg_v2_data_local(
+            &older_gz_newer_plain_dir,
+            "spans",
+            &["id".to_string()],
+            &[vec![JsonValue::Int(2)]],
         )
         .unwrap();
-        let ok_l3_gz = group_l3
-            .propose_cmd_local(mk_export_cmd(&valid_gz_dir), None)
+        fs::write(
+            older_gz_newer_plain_dir
+                .join("metadata")
+                .join("v1.gz.metadata.json"),
+            &valid_gz_bytes,
+        )
+        .unwrap();
+        let ok_newer_plain = group_l3
+            .propose_cmd_local(mk_export_cmd(&older_gz_newer_plain_dir), None)
             .unwrap();
-        assert!(ok_l3_gz.is_ok(), "level-3 leader should accept valid gzip metadata target: {ok_l3_gz:?}");
+        assert!(
+            ok_newer_plain.is_ok(),
+            "level-3 leader should allow export when plain v2 is newer than v1.gz: {ok_newer_plain:?}"
+        );
 
         drop(db_l3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_2_vs_3_iceberg_export_writer_uuid_metadata_listing() {
+        let dir = temp_dir("iceberg_export_uuid_listing_l2_l3");
+        let (db_l2, group_l2) = open_single_leader_at_level(
+            &dir,
+            "l2",
+            2,
+            DbConfig::new(dir.join("db_l2")),
+        );
+        let (db_l3, group_l3) = open_single_leader_at_level(
+            &dir,
+            "l3",
+            3,
+            DbConfig::new(dir.join("db_l3")),
+        );
+        let export_root = dir.join("lake_root");
+
+        let seed_uuid_only_table = |name: &str| -> PathBuf {
+            let tbl = export_root.join(name);
+            crate::storage::iceberg::export_iceberg_v2_local(
+                &tbl,
+                "spans",
+                &["id".to_string()],
+                &[vec![JsonValue::Int(10)]],
+            )
+            .unwrap();
+            let _ = fs::remove_file(tbl.join("metadata").join("version-hint.text"));
+            fs::rename(
+                tbl.join("metadata").join("v1.metadata.json"),
+                tbl.join("metadata")
+                    .join("00000-11111111-1111-4111-8111-111111111111.metadata.json"),
+            )
+            .unwrap();
+            tbl
+        };
+
+        let mk_export_cmd = |path: &Path| {
+            let mut body = BTreeMap::new();
+            body.insert("path".into(), JsonValue::String(path.to_string_lossy().into_owned()));
+            body.insert("table_name".into(), JsonValue::String("spans".into()));
+            body.insert("query".into(), JsonValue::String("SELECT 20 AS id".into()));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/iceberg/export".into(),
+                query: String::new(),
+                body_b64: base64_encode(JsonValue::Object(body).to_canonical_string().as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        // Level 2: ignores UUID metadata file when no hint and no v0/v1 (matches v1.13.2) and
+        // starts a new v1.metadata.json table with sequence 1 and 1 snapshot.
+        let dir_l2 = seed_uuid_only_table("uuid_tbl_l2");
+        let res_l2 = group_l2
+            .propose_cmd_local(mk_export_cmd(&dir_l2), None)
+            .unwrap();
+        assert!(res_l2.is_ok(), "level-2 export failed: {res_l2:?}");
+        let meta_l2 = json::parse(
+            &fs::read_to_string(dir_l2.join("metadata").join("v1.metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_l2.get("last-sequence-number").and_then(|v| v.as_i64()),
+            Some(1),
+            "level-2 replicated export must start a new table like v1.13.2"
+        );
+        assert_eq!(
+            meta_l2.get("snapshots").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1),
+            "level-2 new table must contain only the newly exported snapshot"
+        );
+
+        // Level 3: lists and appends onto 00000-<uuid>.metadata.json (sequence 2, 2 snapshots).
+        let dir_l3 = seed_uuid_only_table("uuid_tbl_l3");
+        let res_l3 = group_l3
+            .propose_cmd_local(mk_export_cmd(&dir_l3), None)
+            .unwrap();
+        assert!(res_l3.is_ok(), "level-3 export failed: {res_l3:?}");
+        assert!(
+            !dir_l3.join("metadata").join("v1.metadata.json").exists(),
+            "level-3 append onto seq-1 UUID metadata must advance to v2.metadata.json, not v1"
+        );
+        let meta_l3 = json::parse(
+            &fs::read_to_string(dir_l3.join("metadata").join("v2.metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_l3.get("last-sequence-number").and_then(|v| v.as_i64()),
+            Some(2),
+            "level-3 replicated export must append onto 00000-<uuid>.metadata.json"
+        );
+        assert_eq!(
+            meta_l3.get("snapshots").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2),
+            "level-3 appended table must preserve the prior snapshot"
+        );
+
+        // Pre-check follows the exact same rule: corrupt 00000-<uuid>.metadata.json (no hint, no
+        // v0/v1, no gzip) is refused on level-3 leader before Raft log, while level-2 leader
+        // allows starting a fresh v1.metadata.json table.
+        let corrupt_uuid_dir = export_root.join("corrupt_uuid_only");
+        fs::create_dir_all(corrupt_uuid_dir.join("metadata")).unwrap();
+        fs::write(
+            corrupt_uuid_dir
+                .join("metadata")
+                .join("00000-11111111-1111-4111-8111-111111111111.metadata.json"),
+            b"{corrupt-uuid-meta",
+        )
+        .unwrap();
+        let l3_log_before = group_l3.status().unwrap().log_len;
+        let err_l3 = group_l3
+            .propose_cmd_local(mk_export_cmd(&corrupt_uuid_dir), None)
+            .unwrap_err();
+        assert!(
+            matches!(err_l3, DbError::Corruption(_) | DbError::Json(_)),
+            "level-3 leader must refuse corrupt 00000-<uuid>.metadata.json: {err_l3:?}"
+        );
+        assert_eq!(group_l3.status().unwrap().log_len, l3_log_before);
+        let ok_l2_fresh = group_l2
+            .propose_cmd_local(mk_export_cmd(&corrupt_uuid_dir), None)
+            .unwrap();
+        assert!(
+            ok_l2_fresh.is_ok(),
+            "level-2 leader matches v1.13.2 writer and starts fresh v1.metadata.json: {ok_l2_fresh:?}"
+        );
+
+        drop(db_l2);
+        drop(db_l3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_iceberg_legacy_commit_header_matches_level_2_shard_on_replay() {
+        let dir = temp_dir("iceberg_legacy_hdr_replay_parity");
+        let (db_s0_l2, grp_s0_l2) = open_single_leader_at_level(
+            &dir,
+            "s0_l2",
+            2,
+            DbConfig::new(dir.join("db_s0")),
+        );
+        let (db_s1_l3, grp_s1_l3) = open_single_leader_at_level(
+            &dir,
+            "s1_l3",
+            3,
+            DbConfig::new(dir.join("db_s1")),
+        );
+        let shared_uuid = "22222222-2222-4222-8222-222222222222";
+        for db in [&db_s0_l2, &db_s1_l3] {
+            let (st, _) = db.iceberg_catalog().create_namespace("acme", BTreeMap::new());
+            assert_eq!(st, 200);
+            let (st2, _) = db.iceberg_catalog().create_table_from_spec_with_uuid(
+                "acme",
+                "t",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+                Some(shared_uuid),
+            );
+            assert_eq!(st2, 200);
+        }
+        let loc_s0 = db_s0_l2
+            .iceberg_catalog()
+            .load_table("acme", "t")
+            .1
+            .get("metadata")
+            .and_then(|m| m.get("location"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let loc_s1 = db_s1_l3
+            .iceberg_catalog()
+            .load_table("acme", "t")
+            .1
+            .get("metadata")
+            .and_then(|m| m.get("location"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let mk_commit_entry = |idx: u64, level: u32, loc: &str, body_tmpl: &str, with_legacy: bool| {
+            let body = body_tmpl.replace("{LOC}", loc).replace("{UUID}", shared_uuid);
+            let mut hdrs = BTreeMap::new();
+            if with_legacy {
+                hdrs.insert(ICEBERG_LEGACY_COMMIT_HEADER.to_string(), "1".to_string());
+            }
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/v1/namespaces/acme/tables/t".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: hdrs,
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            };
+            RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: cmd.to_log_bytes(level),
+            }
+        };
+
+        let s1_body = r#"{"requirements":[{"type":"assert-table-uuid","uuid":"{UUID}"}],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":801,"manifest-list":"{LOC}/metadata/s801.avro","summary":{"operation":"append"}}}]}"#;
+        let s2_body = r#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":802,"manifest-list":"{LOC}/metadata/s802.avro","summary":{"operation":"append"}}},{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":802}]}"#;
+        let rm_body = r#"{"requirements":[],"updates":[{"action":"remove-snapshots","snapshot-ids":[801]}]}"#;
+
+        for (idx, tmpl, with_legacy) in [
+            (10u64, s1_body, true),
+            (11u64, s2_body, false),
+            (12u64, rm_body, true),
+        ] {
+            let e0 = mk_commit_entry(idx, 2, &loc_s0, tmpl, false);
+            let e1 = mk_commit_entry(idx, 3, &loc_s1, tmpl, with_legacy);
+            let o0 = grp_s0_l2.apply_single_entry(&e0, false).unwrap();
+            let o1 = grp_s1_l3.apply_single_entry(&e1, false).unwrap();
+            assert!(o0.apply_error.is_none(), "s0 apply error: {:?}", o0.apply_error);
+            assert!(o1.apply_error.is_none(), "s1 apply error: {:?}", o1.apply_error);
+        }
+
+        let m0 = db_s0_l2.iceberg_catalog().load_table("acme", "t").1;
+        let m1 = db_s1_l3.iceberg_catalog().load_table("acme", "t").1;
+        let cur0 = m0
+            .get("metadata")
+            .and_then(|m| m.get("current-snapshot-id"))
+            .and_then(|v| v.as_i64());
+        let cur1 = m1
+            .get("metadata")
+            .and_then(|m| m.get("current-snapshot-id"))
+            .and_then(|v| v.as_i64());
+        let log0 = m0
+            .get("metadata")
+            .and_then(|m| m.get("snapshot-log"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len());
+        let log1 = m1
+            .get("metadata")
+            .and_then(|m| m.get("snapshot-log"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len());
+        assert_eq!(cur0, Some(802));
+        assert_eq!(
+            cur0, cur1,
+            "level-3 shard carrying legacy commit header must match level-2 current-snapshot-id"
+        );
+        assert_eq!(
+            log0,
+            Some(2),
+            "v1.13.2 keeps removed snapshot 801 in snapshot-log"
+        );
+        assert_eq!(
+            log0, log1,
+            "level-3 shard carrying legacy commit header must match level-2 snapshot-log"
+        );
+
+        drop(db_s0_l2);
+        drop(db_s1_l3);
         let _ = fs::remove_dir_all(&dir);
     }
 

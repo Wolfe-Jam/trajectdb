@@ -4871,6 +4871,7 @@ fn serve_single_coord_request(
     // external clients can never spoof or forward them.
     req.headers.remove("x-trajectdb-internal-dremel");
     req.headers.remove("x-trajectdb-cluster-token");
+    req.headers.remove(crate::cluster::multi_raft::ICEBERG_LEGACY_COMMIT_HEADER);
     conn.note_request(&req);
     let cors_origin = match state.origin_policy.validate_request(&req) {
         Err(mut reject_resp) => {
@@ -12533,6 +12534,76 @@ fn fanout_first_ok(
     HttpResponse::error_json(502, &last_err.unwrap_or_else(|| "shard fan-out failed".into()))
 }
 
+/// Returns `true` only when every shard in `shards` is reachable and reports an active apply
+/// level (Multi-Raft mode) or maximum supported apply level (HTTP shard mode) of at least
+/// `min_level`. Any unreachable shard or shard below `min_level` returns `false`.
+fn all_shards_support_apply_level(
+    state: &CoordinatorState,
+    shards: &[(u32, Vec<String>)],
+    min_level: u32,
+) -> bool {
+    if shards.is_empty() {
+        return false;
+    }
+    if let Some(router) = state.multi_raft_router.as_ref() {
+        for &(sid, _) in shards {
+            let level = router
+                .tracker()
+                .cached_leader(sid)
+                .and_then(|(ep, term)| {
+                    router
+                        .shard_status(sid, &ep.raft_addr)
+                        .ok()
+                        .filter(|st| {
+                            st.role == crate::cluster::raft::RaftRole::Leader
+                                && st.current_term >= term
+                        })
+                        .map(|st| st.apply_level)
+                })
+                .or_else(|| router.discover_leader(sid).map(|(_, st)| st.apply_level));
+            if level.is_none_or(|l| l < min_level) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for (_, eps) in shards {
+        let ordered = state.health.order_endpoints(eps);
+        let mut any_reachable = false;
+        for ep in &ordered {
+            if let Ok((200, resp_hdrs, _)) = http_call_pooled_with_headers(
+                state,
+                ep,
+                "GET",
+                "/health",
+                &[],
+                &[],
+                64 * 1024,
+                None,
+                true,
+                state.effective_client_tls(),
+            ) {
+                any_reachable = true;
+                let max_level = resp_hdrs.iter().find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("x-trajectdb-apply-level-max") {
+                        v.trim().parse::<u32>().ok()
+                    } else {
+                        None
+                    }
+                });
+                if max_level.is_none_or(|l| l < min_level) {
+                    return false;
+                }
+            }
+        }
+        if !any_reachable {
+            return false;
+        }
+    }
+    true
+}
+
 fn broadcast_write_all_shards(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -12567,6 +12638,28 @@ fn broadcast_write_all_shards(
     // to succeed across all shards). When `Idempotency-Key` is supplied, derive deterministically
     // so retries after partial shard failure assign the same UUID to remaining shards.
     let mut broadcast_hdrs: Vec<(String, String)> = fwd_hdrs.to_vec();
+    broadcast_hdrs.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_LEGACY_COMMIT_HEADER)
+    });
+    if crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path)
+        && crate::cluster::multi_raft::iceberg_commit_needs_level3_parity(&req.body)
+        && !all_shards_support_apply_level(
+            state,
+            &shards,
+            crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
+        )
+    {
+        broadcast_hdrs.push((
+            crate::cluster::multi_raft::ICEBERG_LEGACY_COMMIT_HEADER.to_string(),
+            "1".to_string(),
+        ));
+        if state.multi_raft_router.is_none()
+            && let Some(ref tok) = state.internal_peer_token
+        {
+            broadcast_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-cluster-token"));
+            broadcast_hdrs.push(("x-trajectdb-cluster-token".to_string(), tok.clone()));
+        }
+    }
     if crate::cluster::multi_raft::is_iceberg_create_table_http_write(&req.method, &req.path) {
         let table_uuid = fwd_hdrs
             .iter()
@@ -53106,6 +53199,217 @@ mod tests {
     }
 
     #[test]
+    fn test_iceberg_commit_mixed_apply_level_coordinator_parity_and_header_stripping() {
+        use crate::cluster::multi_raft::ICEBERG_LEGACY_COMMIT_HEADER;
+
+        let status_json = |shard: u32, node: u64, level: u32| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"LEADER","current_term":1,"protocol_version":3,"binary_version":"1.13.2","apply_level":{level},"supported_ops":["apply_local_http_write"],"committed":true,"index":1,"term":1,"leader_id":{node},"applied_index":1,"http_status":200,"http_body_b64":"e30=","ok":true}}"#
+            )
+        };
+
+        // 1. Mixed apply levels (shard 0 at level 2, shard 1 at level 3): coordinator MUST attach
+        //    `x-trajectdb-iceberg-legacy-commit: 1` for `remove-snapshots` and for `add-snapshot`
+        //    without `set-snapshot-ref`, and omit it for ordinary `add-snapshot` + `set-snapshot-ref`.
+        let (s0_addr, s0_seen) = spawn_recording_json_http(status_json(0, 1, 2));
+        let (s1_addr, s1_seen) = spawn_recording_json_http(status_json(1, 2, 3));
+        let mut replicas_mixed = HashMap::new();
+        replicas_mixed.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{s0_addr}"), s0_addr.clone())],
+        );
+        replicas_mixed.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{s1_addr}"), s1_addr.clone())],
+        );
+        let router_mixed =
+            Arc::new(ShardLeaderRouter::with_replicas(replicas_mixed, None, "localhost"));
+        let ring_mixed =
+            parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord_mixed = spawn_coordinator_with_config(
+            ring_mixed,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_mixed),
+        )
+        .unwrap();
+
+        let send_http = |addr: &str, path: &str, extra_hdr: Option<(&str, &str)>, body: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let extra = match extra_hdr {
+                Some((k, v)) => format!("{k}: {v}\r\n"),
+                None => String::new(),
+            };
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let last_propose = |seen: &Arc<Mutex<Vec<String>>>| -> String {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|r| r.contains("/propose"))
+                .cloned()
+                .expect("expected propose RPC")
+        };
+
+        let staged_body = r#"{"requirements":[{"type":"assert-table-uuid","uuid":"11111111-1111-4111-8111-111111111111"}],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":200,"manifest-list":"file:///tmp/m200.avro","summary":{"operation":"append"}}}]}"#;
+        let _ = send_http(&coord_mixed.addr, "/v1/namespaces/acme/tables/t", None, staged_body);
+        for (label, seen) in [("shard0", &s0_seen), ("shard1", &s1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                p.contains(ICEBERG_LEGACY_COMMIT_HEADER),
+                "{label} must receive {ICEBERG_LEGACY_COMMIT_HEADER} on mixed-level staged add-snapshot: {p}"
+            );
+        }
+
+        s0_seen.lock().unwrap().clear();
+        s1_seen.lock().unwrap().clear();
+        let remove_body = r#"{"requirements":[],"updates":[{"action":"remove-snapshots","snapshot-ids":[100]}]}"#;
+        let _ = send_http(&coord_mixed.addr, "/v1/namespaces/acme/tables/t", None, remove_body);
+        for (label, seen) in [("shard0", &s0_seen), ("shard1", &s1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                p.contains(ICEBERG_LEGACY_COMMIT_HEADER),
+                "{label} must receive {ICEBERG_LEGACY_COMMIT_HEADER} on mixed-level remove-snapshots: {p}"
+            );
+        }
+
+        s0_seen.lock().unwrap().clear();
+        s1_seen.lock().unwrap().clear();
+        let normal_body = r#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":201,"manifest-list":"file:///tmp/m201.avro","summary":{"operation":"append"}}},{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":201}]}"#;
+        let _ = send_http(&coord_mixed.addr, "/v1/namespaces/acme/tables/t", None, normal_body);
+        for (label, seen) in [("shard0", &s0_seen), ("shard1", &s1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                !p.contains(ICEBERG_LEGACY_COMMIT_HEADER),
+                "{label} must NOT receive legacy header when add-snapshot has set-snapshot-ref: {p}"
+            );
+        }
+
+        // 2. All shards at level 3: coordinator MUST omit the legacy header AND strip any
+        //    external client-supplied `X-TrajectDB-Iceberg-Legacy-Commit: 1`.
+        let (a0_addr, a0_seen) = spawn_recording_json_http(status_json(0, 1, 3));
+        let (a1_addr, a1_seen) = spawn_recording_json_http(status_json(1, 2, 3));
+        let mut replicas_l3 = HashMap::new();
+        replicas_l3.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{a0_addr}"), a0_addr.clone())],
+        );
+        replicas_l3.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{a1_addr}"), a1_addr.clone())],
+        );
+        let router_l3 = Arc::new(ShardLeaderRouter::with_replicas(replicas_l3, None, "localhost"));
+        let ring_l3 = parse_shard_spec(&format!("0=http://{a0_addr},1=http://{a1_addr}")).unwrap();
+        let coord_l3 = spawn_coordinator_with_config(
+            ring_l3,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_l3),
+        )
+        .unwrap();
+        let _ = send_http(
+            &coord_l3.addr,
+            "/v1/namespaces/acme/tables/t",
+            Some(("X-TrajectDB-Iceberg-Legacy-Commit", "1")),
+            staged_body,
+        );
+        for (label, seen) in [("shard0_l3", &a0_seen), ("shard1_l3", &a1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                !p.contains(ICEBERG_LEGACY_COMMIT_HEADER),
+                "{label} must NOT receive spoofed legacy header when all shards are level 3: {p}"
+            );
+        }
+
+        // 3. Unreachable shard (shard 1 dead port, shard 0 at level 3): coordinator MUST attach
+        //    the legacy header to reachable shard 0 so it never diverges from an older shard 1.
+        let (u0_addr, u0_seen) = spawn_recording_json_http(status_json(0, 1, 3));
+        let dead_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_l.local_addr().unwrap().to_string();
+        drop(dead_l);
+        let mut replicas_unreach = HashMap::new();
+        replicas_unreach.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{u0_addr}"), u0_addr.clone())],
+        );
+        replicas_unreach.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{dead_addr}"), dead_addr.clone())],
+        );
+        let router_unreach =
+            Arc::new(ShardLeaderRouter::with_replicas(replicas_unreach, None, "localhost"));
+        let ring_unreach =
+            parse_shard_spec(&format!("0=http://{u0_addr},1=http://{dead_addr}")).unwrap();
+        let coord_unreach = spawn_coordinator_with_config(
+            ring_unreach,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_unreach),
+        )
+        .unwrap();
+        let _ = send_http(&coord_unreach.addr, "/v1/namespaces/acme/tables/t", None, remove_body);
+        assert!(
+            last_propose(&u0_seen).contains(ICEBERG_LEGACY_COMMIT_HEADER),
+            "reachable level-3 shard must receive legacy header when another shard is unreachable"
+        );
+
+        // 4. Direct shard HTTP listener MUST strip external `X-TrajectDB-Iceberg-Legacy-Commit: 1`.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_coord_iceberg_l3_http_strip_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_http = crate::engine::TrajectDb::open(crate::DbConfig::new(dir.join("http_db"))).unwrap();
+        let srv_http = crate::server::http::spawn_server(db_http.clone(), "127.0.0.1:0", 2).unwrap();
+        let _ = send_http(&srv_http.addr, "/v1/namespaces", None, r#"{"namespace":["acme"]}"#);
+        let _ = send_http(
+            &srv_http.addr,
+            "/v1/namespaces/acme/tables",
+            None,
+            r#"{"name":"t","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#,
+        );
+        let (_, meta_tbl) = db_http.iceberg_catalog().load_table("acme", "t");
+        let tuuid = meta_tbl
+            .get("metadata")
+            .and_then(|m| m.get("table-uuid"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let tloc = meta_tbl
+            .get("metadata")
+            .and_then(|m| m.get("location"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let spoof_staged = format!(
+            r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{tuuid}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":701,"manifest-list":"{tloc}/metadata/s701.avro","summary":{{"operation":"append"}}}}}}]}}"#
+        );
+        let resp_spoof = send_http(
+            &srv_http.addr,
+            "/v1/namespaces/acme/tables/t",
+            Some(("X-TrajectDB-Iceberg-Legacy-Commit", "1")),
+            &spoof_staged,
+        );
+        assert!(resp_spoof.contains("200 OK"), "unexpected spoof resp: {resp_spoof}");
+        let (_, after_spoof) = db_http.iceberg_catalog().load_table("acme", "t");
+        assert_eq!(
+            after_spoof
+                .get("metadata")
+                .and_then(|m| m.get("current-snapshot-id"))
+                .and_then(|v| v.as_i64()),
+            None,
+            "shard HTTP listener must strip external X-TrajectDB-Iceberg-Legacy-Commit header (main stays unset, not 701)"
+        );
+        drop(srv_http);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_spans_clear_column_503_gate_refuses_mixed_apply_levels_for_ddl_and_migrations() {
         let status = |shard: u32, node: u64, level: u32| {
             format!(
@@ -55310,4 +55614,5 @@ mod route_fence_cutover_tests {
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
     }
+
 }

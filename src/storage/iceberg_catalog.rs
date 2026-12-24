@@ -342,7 +342,18 @@ pub(crate) fn resolve_snapshot_from_metadata_with_mode(
             }
             // Walk snapshot-log first (canonical main history timeline). Pick the last log entry
             // at or before `target_ts_ms` BEFORE checking `snapshots` so an expired snapshot in
-            // that window returns NotFound rather than silently falling back to an older snapshot.
+            // that window returns NotFound for direct queries (or deterministic InvalidArgument
+            // inside replicated Multi-Raft entries so followers record the error without halting)
+            // rather than silently falling back to an older snapshot.
+            let timestamp_refusal = |msg: String| {
+                if crate::cluster::apply_level::forwarded_apply_level().is_some()
+                    || crate::engine::in_replicated_apply()
+                {
+                    DbError::InvalidArgument(msg)
+                } else {
+                    DbError::NotFound(msg)
+                }
+            };
             if let Some(log) = metadata.get("snapshot-log").and_then(|v| v.as_array())
                 && !log.is_empty()
             {
@@ -360,7 +371,7 @@ pub(crate) fn resolve_snapshot_from_metadata_with_mode(
                     }
                 }
                 let Some((_, _, sid)) = best_entry else {
-                    return Err(DbError::NotFound(format!(
+                    return Err(timestamp_refusal(format!(
                         "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
                     )));
                 };
@@ -368,7 +379,7 @@ pub(crate) fn resolve_snapshot_from_metadata_with_mode(
                     .iter()
                     .find(|s| s.get("snapshot-id").and_then(|v| v.as_i64()) == Some(sid))
                     .ok_or_else(|| {
-                        DbError::NotFound(format!(
+                        timestamp_refusal(format!(
                             "Iceberg snapshot {sid} at or before timestamp {target_ts_ms} ms is no longer available"
                         ))
                     })?;
@@ -414,7 +425,7 @@ pub(crate) fn resolve_snapshot_from_metadata_with_mode(
                 }
             }
             let Some((_, _, snap)) = best else {
-                return Err(DbError::NotFound(format!(
+                return Err(timestamp_refusal(format!(
                     "no Iceberg snapshot exists at or before timestamp {target_ts_ms} ms"
                 )));
             };
@@ -3046,6 +3057,17 @@ impl IcebergRestCatalog {
         requirements: &[JsonValue],
         updates: &[JsonValue],
     ) -> (u16, JsonValue) {
+        self.commit_table_updates_with_mode(namespace, name, requirements, updates, false)
+    }
+
+    pub(crate) fn commit_table_updates_with_mode(
+        &self,
+        namespace: &str,
+        name: &str,
+        requirements: &[JsonValue],
+        updates: &[JsonValue],
+        force_legacy_commit: bool,
+    ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
         }
@@ -3075,9 +3097,10 @@ impl IcebergRestCatalog {
         };
 
         // 1. Validate ALL requirements atomically against existing table metadata.
-        let staged_commit_v3 = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
-            crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
-        );
+        let staged_commit_v3 = !force_legacy_commit
+            && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
+            );
         let mut req_ref_names: Vec<String> = Vec::new();
         let mut has_assert_table_uuid = false;
         for req in requirements {

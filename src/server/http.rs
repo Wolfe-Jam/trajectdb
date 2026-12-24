@@ -5141,6 +5141,15 @@ fn serve_single_http_request(
     // and on any unauthenticated external caller to `/api/v1/internal/dremel/query`.
     let is_internal_dremel_path =
         req.method == "POST" && req.path.trim_end_matches('/') == "/api/v1/internal/dremel/query";
+    let is_iceberg_commit_path =
+        crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path);
+    let iceberg_legacy_allowed = is_iceberg_commit_path
+        && policy.internal_peer_token.is_some()
+        && internal_dremel_peer_authenticated(&req, policy);
+    if !iceberg_legacy_allowed {
+        req.headers
+            .remove(crate::cluster::multi_raft::ICEBERG_LEGACY_COMMIT_HEADER);
+    }
     if !is_internal_dremel_path {
         req.headers.remove("x-trajectdb-internal-dremel");
         req.headers.remove("x-trajectdb-cluster-token");

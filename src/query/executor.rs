@@ -129681,10 +129681,15 @@ pub(crate) fn pre_check_replicated_fulltext_query_caps(stmt: &Statement) -> Resu
             Expr::Matches(q) => check_cap("MATCHES", q)?,
             Expr::Function { name, args } => {
                 if name.eq_ignore_ascii_case("BM25_SCORE") || name.eq_ignore_ascii_case("BM25") {
-                    for arg in args.iter().take(2) {
-                        if let Expr::Literal(Literal::Str(q)) = arg {
-                            check_cap("BM25_SCORE", q)?;
-                        }
+                    // The query is `args[1]` when it is a string (`(col_or_text, 'q', ..)`),
+                    // otherwise `args[0]` (`('q')`, `('q', k1, b)`), matching `eval_bm25_func`.
+                    let query_lit = match args.as_slice() {
+                        [_, Expr::Literal(Literal::Str(q)), ..]
+                        | [Expr::Literal(Literal::Str(q)), ..] => Some(q),
+                        _ => None,
+                    };
+                    if let Some(q) = query_lit {
+                        check_cap("BM25_SCORE", q)?;
                     }
                 }
                 for a in args {

@@ -41008,7 +41008,7 @@ impl TrajectDb {
         table_dir_or_prefix: &str,
         table_name: &str,
         use_object_store: bool,
-        allow_gzip_meta: bool,
+        list_uuid_meta: bool,
     ) -> Result<()> {
         if use_object_store {
             let store = {
@@ -41026,13 +41026,13 @@ impl TrajectDb {
                 &store,
                 table_dir_or_prefix,
                 table_name,
-                allow_gzip_meta,
+                list_uuid_meta,
             )
         } else {
             let validated_dir = self.validate_local_admin_path(table_dir_or_prefix, true)?;
             crate::storage::iceberg::pre_check_iceberg_v2_export_target_local(
                 validated_dir,
-                allow_gzip_meta,
+                list_uuid_meta,
             )
         }
     }
