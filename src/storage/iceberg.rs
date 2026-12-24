@@ -1500,47 +1500,59 @@ pub(crate) fn metadata_file_version(name: &str) -> Option<i64> {
     numeric.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
+fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() == 36 {
+        return b[8] == b'-'
+            && b[13] == b'-'
+            && b[18] == b'-'
+            && b[23] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
+    }
+    b.len() == 32 && b.iter().all(|c| c.is_ascii_hexdigit())
+}
+
 fn parse_uuid_metadata_version(name: &str) -> Option<i64> {
     let stem = name.strip_suffix(".metadata.json")?;
-    let (prefix, _) = stem.split_once('-')?;
+    let (prefix, rest) = stem.split_once('-')?;
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !is_uuid_like(rest) {
         return None;
     }
     prefix.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
-fn pick_latest_metadata_filename(names: impl IntoIterator<Item = String>) -> Option<String> {
-    let mut best_v_num: Option<(i64, String)> = None;
-    let mut best_uuid_num: Option<(i64, String)> = None;
+pub(crate) fn pick_latest_metadata_filename(
+    names: impl IntoIterator<Item = String>,
+) -> Option<String> {
+    let mut best_num: Option<(i64, bool, String)> = None;
     let mut best_lex: Option<String> = None;
 
     for fname in names {
         if fname.is_empty() || fname.starts_with('.') || !fname.ends_with(".metadata.json") {
             continue;
         }
-        if let Some(num) = metadata_file_version(&fname) {
-            if best_v_num
-                .as_ref()
-                .is_none_or(|(b, bname)| num > *b || (num == *b && fname > *bname))
-            {
-                best_v_num = Some((num, fname));
-            }
-        } else if let Some(num) = parse_uuid_metadata_version(&fname) {
-            if best_uuid_num
-                .as_ref()
-                .is_none_or(|(b, bname)| num > *b || (num == *b && fname > *bname))
-            {
-                best_uuid_num = Some((num, fname));
+        let parsed = metadata_file_version(&fname)
+            .map(|num| (num, true))
+            .or_else(|| parse_uuid_metadata_version(&fname).map(|num| (num, false)));
+        if let Some((num, is_v)) = parsed {
+            if best_num.as_ref().is_none_or(|(b_num, b_is_v, b_name)| {
+                num > *b_num
+                    || (num == *b_num
+                        && ((is_v && !*b_is_v) || (is_v == *b_is_v && fname > *b_name)))
+            }) {
+                best_num = Some((num, is_v, fname));
             }
         } else if best_lex.as_ref().is_none_or(|b| fname > *b) {
             best_lex = Some(fname);
         }
     }
 
-    best_v_num
-        .map(|(_, n)| n)
-        .or_else(|| best_uuid_num.map(|(_, n)| n))
-        .or(best_lex)
+    best_num.map(|(_, _, n)| n).or(best_lex)
 }
 
 fn list_local_latest_metadata_name(meta_dir: &Path) -> Result<Option<String>> {
@@ -4793,6 +4805,112 @@ mod tests {
             .filter_rows_for_tick("hourly-spans", &cols, vec![r1, r2])
             .unwrap();
         assert!(batch3.rows.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pick_latest_metadata_filename_unified_ordering_and_pure_uuid_guard() {
+        let names = vec![
+            "00000-11111111-2222-3333-4444-555555555555.metadata.json".to_string(),
+            "00009-ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb.metadata.json".to_string(),
+            "00010-00000000-1111-2222-3333-444444444444.metadata.json".to_string(),
+            "99999-ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb.metadata.json".to_string(),
+            "100000-00000000-1111-2222-3333-444444444444.metadata.json".to_string(),
+            // Pure UUID whose first 8 hex chars are all digits must NOT be misparsed as version 12345678.
+            "12345678-1111-2222-3333-444444444444.metadata.json".to_string(),
+            ".999999-11111111-2222-3333-4444-555555555555.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(names),
+            Some("100000-00000000-1111-2222-3333-444444444444.metadata.json".to_string())
+        );
+
+        // Numeric ordering spans vN and NNNNN-<uuid> cleanly in both directions.
+        let uuid_wins = vec![
+            "v1.metadata.json".to_string(),
+            "00002-11111111-2222-3333-4444-555555555555.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(uuid_wins),
+            Some("00002-11111111-2222-3333-4444-555555555555.metadata.json".to_string())
+        );
+
+        let v_wins = vec![
+            "00002-11111111-2222-3333-4444-555555555555.metadata.json".to_string(),
+            "v3.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(v_wins),
+            Some("v3.metadata.json".to_string())
+        );
+
+        // 00010 beats 00009 and 00000 even when UUID suffix is lexicographically smaller.
+        let ten_beats_nine = vec![
+            "00000-ffffffff-2222-3333-4444-555555555555.metadata.json".to_string(),
+            "00009-ffffffff-2222-3333-4444-555555555555.metadata.json".to_string(),
+            "00010-00000000-2222-3333-4444-555555555555.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(ten_beats_nine),
+            Some("00010-00000000-2222-3333-4444-555555555555.metadata.json".to_string())
+        );
+
+        // Pure UUID alone still falls back to lexicographic selection.
+        assert_eq!(
+            parse_uuid_metadata_version("12345678-1111-2222-3333-444444444444.metadata.json"),
+            None
+        );
+        assert_eq!(
+            pick_latest_metadata_filename(vec![
+                "12345678-1111-2222-3333-444444444444.metadata.json".to_string(),
+            ]),
+            Some("12345678-1111-2222-3333-444444444444.metadata.json".to_string())
+        );
+    }
+
+    #[test]
+    fn test_create_iceberg_v2_refuses_non_empty_metadata_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "iceberg_create_refuse_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let meta_dir = dir.join("metadata");
+        fs::create_dir_all(&meta_dir).unwrap();
+        let existing_name = "00000-11111111-2222-3333-4444-555555555555.metadata.json";
+        fs::write(meta_dir.join(existing_name), b"{}").unwrap();
+
+        let cols = vec!["id".to_string()];
+        let rows = vec![vec![JsonValue::Int(1)]];
+
+        let err = create_iceberg_v2_local(&dir, "events", &cols, &rows, false, false)
+            .expect_err("create_iceberg_v2_local must refuse non-empty metadata/ dir");
+        assert!(
+            matches!(err, DbError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+                && err.to_string().contains("Iceberg commit conflict"),
+            "expected AlreadyExists commit conflict, got {err:?}"
+        );
+        assert!(
+            !meta_dir.join("v1.metadata.json").exists(),
+            "refused create must not write v1.metadata.json"
+        );
+
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        store
+            .put(&format!("tbl/metadata/{existing_name}"), b"{}")
+            .unwrap();
+        let oerr = create_iceberg_v2_object_store(&store, "tbl", "events", &cols, &rows, false, false)
+            .expect_err("create_iceberg_v2_object_store must refuse non-empty metadata/ dir");
+        assert!(
+            matches!(oerr, DbError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+                && oerr.to_string().contains("Iceberg commit conflict"),
+            "expected AlreadyExists commit conflict, got {oerr:?}"
+        );
+        assert!(
+            !store.exists("tbl/metadata/v1.metadata.json").unwrap(),
+            "refused object-store create must not write v1.metadata.json"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

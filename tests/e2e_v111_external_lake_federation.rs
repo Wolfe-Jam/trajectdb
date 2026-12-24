@@ -2078,27 +2078,102 @@ fn test_lake_federated_join_hive_uint64_and_decimal_keys() {
     assert_eq!(dec_inner.rows.len(), 1);
     let lbl_idx = dec_inner.columns.iter().position(|c| c == "label").unwrap();
     assert_eq!(dec_inner.rows[0][lbl_idx], JsonValue::String("exact_42".into()));
+
+    // Case D: Hive boolean partition `active=true` / `active=false` joined against hot Bool(true/false).
+    let bool_hive_dir = root.join("hive_bool_tbl");
+    fs::create_dir_all(bool_hive_dir.join("active=true")).unwrap();
+    fs::create_dir_all(bool_hive_dir.join("active=false")).unwrap();
+    let bool_payload_schema = Arc::new(Schema::new(vec![Field::new("state", DataType::Utf8, false)]));
+    let b_true = RecordBatch::try_new(
+        Arc::clone(&bool_payload_schema),
+        vec![Arc::new(arrow_array::StringArray::from(vec!["enabled_row"]))],
+    )
+    .unwrap();
+    let b_false = RecordBatch::try_new(
+        Arc::clone(&bool_payload_schema),
+        vec![Arc::new(arrow_array::StringArray::from(vec!["disabled_row"]))],
+    )
+    .unwrap();
+    fs::write(
+        bool_hive_dir.join("active=true/part.parquet"),
+        write_arrow_parquet_bytes(Arc::clone(&bool_payload_schema), &b_true),
+    )
+    .unwrap();
+    fs::write(
+        bool_hive_dir.join("active=false/part.parquet"),
+        write_arrow_parquet_bytes(bool_payload_schema, &b_false),
+    )
+    .unwrap();
+
+    let bool_inner_true = exec
+        .federated_join_with_hot_rows(
+            &["active".to_string()],
+            &[vec![JsonValue::Bool(true)]],
+            &FederatedJoinSpec::inner_parquet(
+                bool_hive_dir.to_string_lossy().to_string(),
+                "active",
+                "active",
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        bool_inner_true.matched_hot_rows, 1,
+        "Hive boolean partition active=true must match hot Bool(true)"
+    );
+    let state_idx = bool_inner_true.columns.iter().position(|c| c == "state").unwrap();
+    assert_eq!(
+        bool_inner_true.rows[0][state_idx],
+        JsonValue::String("enabled_row".into())
+    );
+
+    let bool_left_false = exec
+        .federated_join_with_hot_rows(
+            &["active".to_string()],
+            &[vec![JsonValue::Bool(false)]],
+            &FederatedJoinSpec::left_parquet(
+                bool_hive_dir.to_string_lossy().to_string(),
+                "active",
+                "active",
+            ),
+        )
+        .unwrap();
+    assert_eq!(bool_left_false.matched_hot_rows, 1);
+    let state_idx_f = bool_left_false.columns.iter().position(|c| c == "state").unwrap();
+    assert_eq!(
+        bool_left_false.rows[0][state_idx_f],
+        JsonValue::String("disabled_row".into())
+    );
 }
 
 #[test]
 fn test_lake_parquet_and_iceberg_case_distinct_columns() {
+    use trajectdb::storage::iceberg_catalog::read_iceberg_table_to_rows;
+
     let tmp = TempDirGuard::new("case_distinct_cols");
     let root = tmp.path();
     let pq_path = root.join("mixed_case.parquet");
 
+    let mk_field = |id: i32, name: &str, dt: DataType| {
+        let mut meta = HashMap::new();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        Field::new(name, dt, false).with_metadata(meta)
+    };
     let schema = Arc::new(Schema::new(vec![
-        Field::new("ID", DataType::Int64, false),
-        Field::new("id", DataType::Int64, false),
+        mk_field(1, "ID", DataType::Int64),
+        mk_field(2, "id", DataType::Int64),
+        mk_field(3, "val", DataType::Utf8),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
             Arc::new(arrow_array::Int64Array::from(vec![1i64, 2, 3])),
             Arc::new(arrow_array::Int64Array::from(vec![10i64, 20, 30])),
+            Arc::new(arrow_array::StringArray::from(vec!["r1", "r2", "r3"])),
         ],
     )
     .unwrap();
-    fs::write(&pq_path, write_arrow_parquet_bytes(schema, &batch)).unwrap();
+    let pq_bytes = write_arrow_parquet_bytes(Arc::clone(&schema), &batch);
+    fs::write(&pq_path, &pq_bytes).unwrap();
 
     // Positive control: single-case column queried case-insensitively still resolves.
     let ctrl_path = root.join("single_case.parquet");
@@ -2124,17 +2199,17 @@ fn test_lake_parquet_and_iceberg_case_distinct_columns() {
         .unwrap();
     assert_eq!(ctrl_res.rows, vec![vec![JsonValue::Int(5)]]);
 
-    // 1. SELECT * must return distinct data for ID (1,2,3) and id (10,20,30).
+    // 1. SELECT * must return distinct data for ID (1,2,3), id (10,20,30), and val.
     let star = db
         .query(&format!("SELECT * FROM parquet('{pq_str}') ORDER BY ID"))
         .unwrap();
-    assert_eq!(star.columns, vec!["ID", "id"]);
+    assert_eq!(star.columns, vec!["ID", "id", "val"]);
     assert_eq!(
         star.rows,
         vec![
-            vec![JsonValue::Int(1), JsonValue::Int(10)],
-            vec![JsonValue::Int(2), JsonValue::Int(20)],
-            vec![JsonValue::Int(3), JsonValue::Int(30)],
+            vec![JsonValue::Int(1), JsonValue::Int(10), JsonValue::String("r1".into())],
+            vec![JsonValue::Int(2), JsonValue::Int(20), JsonValue::String("r2".into())],
+            vec![JsonValue::Int(3), JsonValue::Int(30), JsonValue::String("r3".into())],
         ]
     );
 
@@ -2164,16 +2239,175 @@ fn test_lake_parquet_and_iceberg_case_distinct_columns() {
         ]
     );
 
-    // 4. WHERE ID = 1 must filter on uppercase `ID` (matching row 1,10), not lowercase `id`.
+    // 4. WHERE ID = 1 and WHERE id = 20 target their exact case-distinct columns.
     let filter_upper = db
-        .query(&format!("SELECT * FROM parquet('{pq_str}') WHERE ID = 1"))
+        .query(&format!("SELECT ID, id FROM parquet('{pq_str}') WHERE ID = 1"))
         .unwrap();
     assert_eq!(filter_upper.rows, vec![vec![JsonValue::Int(1), JsonValue::Int(10)]]);
 
     let filter_lower = db
-        .query(&format!("SELECT * FROM parquet('{pq_str}') WHERE id = 20"))
+        .query(&format!("SELECT ID, id FROM parquet('{pq_str}') WHERE id = 20"))
         .unwrap();
     assert_eq!(filter_lower.rows, vec![vec![JsonValue::Int(2), JsonValue::Int(20)]]);
+
+    // 5. Compound predicate on BOTH `ID` and `id` with disjoint projection `["val"]`:
+    //    `ExternalPredicate::referenced_columns` must retain both `ID` and `id` cleanly!
+    let scanner = ExternalParquetScanner::new(ExternalAccessPolicy::with_local_root(root));
+    let compound_hit = scanner
+        .scan(
+            &pq_str,
+            &ExternalScanOptions::full()
+                .with_projection(["val"])
+                .with_predicate(ExternalPredicate::and(vec![
+                    ExternalPredicate::Eq("ID".into(), JsonValue::Int(1)),
+                    ExternalPredicate::Eq("id".into(), JsonValue::Int(10)),
+                ])),
+        )
+        .unwrap();
+    assert_eq!(compound_hit.columns, vec!["val"]);
+    assert_eq!(compound_hit.rows, vec![vec![JsonValue::String("r1".into())]]);
+
+    let compound_miss = scanner
+        .scan(
+            &pq_str,
+            &ExternalScanOptions::full()
+                .with_projection(["val"])
+                .with_predicate(ExternalPredicate::and(vec![
+                    ExternalPredicate::Eq("ID".into(), JsonValue::Int(1)),
+                    ExternalPredicate::Eq("id".into(), JsonValue::Int(20)),
+                ])),
+        )
+        .unwrap();
+    assert!(
+        compound_miss.rows.is_empty(),
+        "ID = 1 AND id = 20 must match 0 rows under disjoint projection ['val']"
+    );
+
+    let sql_compound = db
+        .query(&format!(
+            "SELECT val FROM parquet('{pq_str}') WHERE ID = 1 AND id = 10"
+        ))
+        .unwrap();
+    assert_eq!(sql_compound.rows, vec![vec![JsonValue::String("r1".into())]]);
+
+    // 6. Iceberg v2 equality deletes on case-distinct columns (`ID` vs `id`) across BOTH
+    //    `iceberg()` SQL and `read_iceberg_table_to_rows` with disjoint / opposite-case projection!
+    let itbl = root.join("ice_case_eq");
+    fs::create_dir_all(itbl.join("data")).unwrap();
+    fs::create_dir_all(itbl.join("metadata")).unwrap();
+    let idata = itbl.join("data/part-0.parquet");
+    fs::write(&idata, &pq_bytes).unwrap();
+
+    // Equality delete targeting field_id 1 (`ID` = 2), NOT `id` = 20.
+    let eq_schema = Arc::new(Schema::new(vec![mk_field(1, "ID", DataType::Int64)]));
+    let eq_batch = RecordBatch::try_new(
+        Arc::clone(&eq_schema),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![2i64]))],
+    )
+    .unwrap();
+    let eq_file = itbl.join("data/eq-del-ID.parquet");
+    let eq_bytes = write_arrow_parquet_bytes(eq_schema, &eq_batch);
+    fs::write(&eq_file, &eq_bytes).unwrap();
+
+    let mf_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"},{"name":"equality_ids","type":["null",{"type":"array","items":"int"}]}]}}]}"#;
+    let enc_mf = |seq: i64, content: i32, p: &Path, cnt: i64, eq_ids: Option<&[i32]>| {
+        let mut d = Vec::new();
+        lake_avro_int(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d);
+        lake_avro_long(seq, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_str(&format!("file://{}", p.display()), &mut d);
+        lake_avro_str("PARQUET", &mut d);
+        lake_avro_long(cnt, &mut d);
+        lake_avro_long(fs::metadata(p).unwrap().len() as i64, &mut d);
+        if let Some(ids) = eq_ids {
+            lake_avro_long(1, &mut d);
+            lake_avro_long(ids.len() as i64, &mut d);
+            for &id in ids {
+                lake_avro_int(id, &mut d);
+            }
+            lake_avro_long(0, &mut d);
+        } else {
+            lake_avro_long(0, &mut d);
+        }
+        d
+    };
+    let dmf = itbl.join("metadata/d0.avro");
+    fs::write(&dmf, lake_avro_ocf(mf_schema, &[enc_mf(1, 0, &idata, 3, None)])).unwrap();
+    let em = itbl.join("metadata/e0.avro");
+    fs::write(&em, lake_avro_ocf(mf_schema, &[enc_mf(2, 2, &eq_file, 1, Some(&[1]))])).unwrap();
+
+    let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let enc_ml = |p: &Path, content: i32, seq: i64| {
+        let mut d = Vec::new();
+        lake_avro_str(&format!("file://{}", p.display()), &mut d);
+        lake_avro_long(fs::metadata(p).unwrap().len() as i64, &mut d);
+        lake_avro_int(0, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_long(seq, &mut d);
+        d
+    };
+    let ml = itbl.join("metadata/snap-1.avro");
+    fs::write(&ml, lake_avro_ocf(ml_schema, &[enc_ml(&dmf, 0, 1), enc_ml(&em, 1, 2)])).unwrap();
+    let meta = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "ice-case-eq-del",
+  "location": "file://{}",
+  "last-sequence-number": 2,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"ID","required":true,"type":"long"}},
+    {{"id":2,"name":"id","required":true,"type":"long"}},
+    {{"id":3,"name":"val","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 1,
+  "snapshots": [{{"snapshot-id":1,"sequence-number":2,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        itbl.display(),
+        ml.display()
+    );
+    fs::write(itbl.join("metadata/v1.metadata.json"), meta).unwrap();
+
+    // `iceberg()` SQL projecting only `id` (opposite case of equality-delete key `ID`) must delete
+    // row (ID=2, id=20) and keep rows (10, 30)!
+    let ice_sql = db
+        .query(&format!(
+            "SELECT id FROM iceberg('{}') ORDER BY id",
+            itbl.display()
+        ))
+        .unwrap();
+    assert_eq!(
+        ice_sql.rows,
+        vec![vec![JsonValue::Int(10)], vec![JsonValue::Int(30)]]
+    );
+
+    // `read_iceberg_table_to_rows` projecting only `["id"]` must also load `ID` to apply equality
+    // deletes, delete (ID=2, id=20), AND strip `ID` so each returned row contains ONLY `"id"`!
+    let (cat_cols, cat_rows) = read_iceberg_table_to_rows(
+        itbl.to_str().unwrap(),
+        root,
+        None,
+        Some(&["id".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(cat_cols, vec!["id"]);
+    assert_eq!(cat_rows.len(), 2);
+    let mut got_ids: Vec<i64> = Vec::new();
+    for row in &cat_rows {
+        assert_eq!(
+            row.keys().cloned().collect::<Vec<_>>(),
+            vec!["id".to_string()],
+            "extra equality-delete column 'ID' must be stripped when only 'id' was projected"
+        );
+        got_ids.push(row.get("id").and_then(|v| v.as_i64()).unwrap());
+    }
+    got_ids.sort_unstable();
+    assert_eq!(got_ids, vec![10, 30]);
 }
 
 #[test]
@@ -2991,4 +3225,757 @@ fn test_lake_parquet_and_iceberg_map_and_tuple_roundtrip() {
         read_iceberg_table_to_rows(ice_tbl.to_str().unwrap(), root, None, None)
             .expect("read_iceberg_table_to_rows must support Map columns");
     assert_eq!(legacy_rows.len(), 2);
+
+    // 5. Large Map with null values must charge cell budget per entry in both scanners.
+    let map_budget_field = Field::new(
+        "m",
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(arrow_schema::Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                false,
+            )),
+            false,
+        ),
+        true,
+    );
+    let null_entries_schema = Arc::new(Schema::new(vec![map_budget_field]));
+    let n_null_entries = 256usize;
+    let mut mb = arrow_array::builder::MapBuilder::new(
+        None,
+        StringBuilder::new(),
+        StringBuilder::new(),
+    );
+    for i in 0..n_null_entries {
+        mb.keys().append_value(format!("k{i}"));
+        mb.values().append_null();
+    }
+    mb.append(true).unwrap();
+    let null_entries_batch =
+        RecordBatch::try_new(Arc::clone(&null_entries_schema), vec![Arc::new(mb.finish())])
+            .unwrap();
+    let null_entries_pq = root.join("null_map_entries.parquet");
+    let null_entries_bytes = write_arrow_parquet_bytes(null_entries_schema, &null_entries_batch);
+    fs::write(&null_entries_pq, &null_entries_bytes).unwrap();
+
+    let mut tight_policy = ExternalAccessPolicy::with_local_root(root);
+    tight_policy.max_cell_bytes = 64;
+    let tight_scanner = ExternalParquetScanner::new(tight_policy);
+    let budget_err = tight_scanner
+        .scan(null_entries_pq.to_str().unwrap(), &ExternalScanOptions::full())
+        .expect_err("256 Map entries must exceed 64-byte cell budget");
+    assert!(
+        matches!(budget_err, DbError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge, got {budget_err:?}"
+    );
+    let cat_budget_err = trajectdb::storage::iceberg_catalog::read_parquet_bytes_to_rows_bounded(
+        &null_entries_bytes,
+        None,
+        1024,
+        64,
+    )
+    .expect_err("iceberg_catalog Map decoder must also charge Map entries");
+    assert!(
+        matches!(cat_budget_err, DbError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge, got {cat_budget_err:?}"
+    );
+}
+
+#[test]
+fn test_lake_iceberg_single_file_pos_deletes_avro_bytes_and_spec_evolution() {
+    use trajectdb::storage::iceberg_catalog::{
+        read_iceberg_table_at_target_bounded, IcebergReadTarget,
+    };
+
+    let tmp = TempDirGuard::new("pos_del_avro_bytes");
+    let root = tmp.path();
+    let scanner = ExternalIcebergScanner::new(ExternalAccessPolicy::with_local_root(root));
+
+    let mk_field = |id: i32, name: &str, dt: DataType| {
+        let mut meta = HashMap::new();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        Field::new(name, dt, false).with_metadata(meta)
+    };
+    let data_schema = Arc::new(Schema::new(vec![
+        mk_field(1, "id", DataType::Int64),
+        mk_field(2, "day", DataType::Utf8),
+    ]));
+    let pos_schema = Arc::new(Schema::new(vec![
+        mk_field(2147483546, "file_path", DataType::Utf8),
+        mk_field(2147483545, "pos", DataType::Int64),
+    ]));
+
+    let write_data = |path: &Path, ids: &[i64], day: &str| {
+        let b = RecordBatch::try_new(
+            Arc::clone(&data_schema),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(ids.to_vec())),
+                Arc::new(arrow_array::StringArray::from(vec![day; ids.len()])),
+            ],
+        )
+        .unwrap();
+        fs::write(path, write_arrow_parquet_bytes(Arc::clone(&data_schema), &b)).unwrap();
+    };
+    let write_pos_del = |path: &Path, target_uri: &str, positions: &[i64]| {
+        let b = RecordBatch::try_new(
+            Arc::clone(&pos_schema),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec![target_uri; positions.len()])),
+                Arc::new(arrow_array::Int64Array::from(positions.to_vec())),
+            ],
+        )
+        .unwrap();
+        fs::write(path, write_arrow_parquet_bytes(Arc::clone(&pos_schema), &b)).unwrap();
+    };
+
+    // --- Case 1: Standard Iceberg v2 Avro "bytes" lower_bounds/upper_bounds (2147483546) ---
+    // Active partition `day=2026-12-01` has a position delete with Avro "bytes" bounds;
+    // Pruned partition `day=2026-12-02` has a position delete whose Parquet file does NOT exist,
+    // proving skipped deletes never touch disk!
+    let tbl1 = root.join("avro_bytes_bounds");
+    fs::create_dir_all(tbl1.join("data")).unwrap();
+    fs::create_dir_all(tbl1.join("metadata")).unwrap();
+    let d1 = tbl1.join("data/d1.parquet");
+    let d2 = tbl1.join("data/d2.parquet");
+    write_data(&d1, &[10, 20, 30], "2026-12-01");
+    write_data(&d2, &[40, 50], "2026-12-02");
+    let d1_uri = format!("file://{}", d1.display());
+    let d2_uri = format!("file://{}", d2.display());
+    let pd1 = tbl1.join("data/pd1.parquet");
+    write_pos_del(&pd1, &d1_uri, &[1]); // deletes id=20 from d1
+    let pd2_missing = tbl1.join("data/pd2_missing.parquet"); // intentionally NOT created!
+
+    let mf_bytes_schema = r#"{"type":"record","name":"manifest_entry","fields":[{"name":"status","type":"int"},{"name":"snapshot_id","type":["null","long"]},{"name":"sequence_number","type":["null","long"]},{"name":"data_file","type":{"type":"record","name":"r2","fields":[{"name":"content","type":"int"},{"name":"file_path","type":"string"},{"name":"file_format","type":"string"},{"name":"partition","type":{"type":"record","name":"r102","fields":[{"name":"day","type":["null","string"]}]}},{"name":"record_count","type":"long"},{"name":"file_size_in_bytes","type":"long"},{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]},{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k120_v121","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}]},{"name":"referenced_data_file","type":["null","string"]}]}}]}"#;
+    let enc_bounds_entry = |seq: i64,
+                            content: i32,
+                            file_uri: &str,
+                            sz: i64,
+                            day: Option<&str>,
+                            bounds_target: Option<&str>,
+                            ref_data_file: Option<&str>| {
+        let mut d = Vec::new();
+        lake_avro_int(1, &mut d); // status = ADDED
+        lake_avro_long(1, &mut d);
+        lake_avro_long(1, &mut d); // snapshot_id
+        lake_avro_long(1, &mut d);
+        lake_avro_long(seq, &mut d); // sequence_number
+        lake_avro_int(content, &mut d);
+        lake_avro_str(file_uri, &mut d);
+        lake_avro_str("PARQUET", &mut d);
+        if let Some(day_v) = day {
+            lake_avro_long(1, &mut d);
+            lake_avro_str(day_v, &mut d);
+        } else {
+            lake_avro_long(0, &mut d);
+        }
+        lake_avro_long(3, &mut d);
+        lake_avro_long(sz, &mut d);
+        // lower_bounds (Avro bytes!)
+        if let Some(t) = bounds_target {
+            lake_avro_long(1, &mut d);
+            lake_avro_long(1, &mut d);
+            lake_avro_int(2147483546, &mut d);
+            lake_avro_bytes(t.as_bytes(), &mut d);
+            lake_avro_long(0, &mut d);
+            // upper_bounds (Avro bytes!)
+            lake_avro_long(1, &mut d);
+            lake_avro_long(1, &mut d);
+            lake_avro_int(2147483546, &mut d);
+            lake_avro_bytes(t.as_bytes(), &mut d);
+            lake_avro_long(0, &mut d);
+        } else {
+            lake_avro_long(0, &mut d);
+            lake_avro_long(0, &mut d);
+        }
+        // referenced_data_file (Avro string)
+        if let Some(r) = ref_data_file {
+            lake_avro_long(1, &mut d);
+            lake_avro_str(r, &mut d);
+        } else {
+            lake_avro_long(0, &mut d);
+        }
+        d
+    };
+
+    let d1_sz = fs::metadata(&d1).unwrap().len() as i64;
+    let d2_sz = fs::metadata(&d2).unwrap().len() as i64;
+    let pd1_sz = fs::metadata(&pd1).unwrap().len() as i64;
+
+    let ml_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let enc_ml = |p: &Path, spec_id: i32, content: i32, seq: i64| {
+        let mut d = Vec::new();
+        lake_avro_str(&format!("file://{}", p.display()), &mut d);
+        lake_avro_long(fs::metadata(p).unwrap().len() as i64, &mut d);
+        lake_avro_int(spec_id, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_long(seq, &mut d);
+        d
+    };
+
+    // Snapshot 1: Avro "bytes" lower_bounds/upper_bounds (no referenced_data_file),
+    // with all-null partition struct on the delete entries so ONLY bounds decide skipping!
+    let data_mf1 = tbl1.join("metadata/d1.avro");
+    fs::write(
+        &data_mf1,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[
+                enc_bounds_entry(1, 0, &d1_uri, d1_sz, Some("2026-12-01"), None, None),
+                enc_bounds_entry(1, 0, &d2_uri, d2_sz, Some("2026-12-02"), None, None),
+            ],
+        ),
+    )
+    .unwrap();
+    let del_mf1 = tbl1.join("metadata/pd1.avro");
+    fs::write(
+        &del_mf1,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[
+                // Targets d1 via Avro "bytes" bounds, with all-null partition record!
+                enc_bounds_entry(
+                    2,
+                    1,
+                    &format!("file://{}", pd1.display()),
+                    pd1_sz,
+                    None,
+                    Some(&d1_uri),
+                    None,
+                ),
+                // Targets d2 via Avro "bytes" bounds, pointing to missing Parquet file!
+                enc_bounds_entry(
+                    2,
+                    1,
+                    &format!("file://{}", pd2_missing.display()),
+                    128,
+                    None,
+                    Some(&d2_uri),
+                    None,
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let ml1 = tbl1.join("metadata/ml1.avro");
+    fs::write(
+        &ml1,
+        lake_avro_ocf(ml_schema, &[enc_ml(&data_mf1, 0, 0, 1), enc_ml(&del_mf1, 0, 1, 2)]),
+    )
+    .unwrap();
+
+    // Snapshot 2: `referenced_data_file` Avro "string" (no bounds).
+    let del_mf2 = tbl1.join("metadata/pd2.avro");
+    fs::write(
+        &del_mf2,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[
+                enc_bounds_entry(
+                    2,
+                    1,
+                    &format!("file://{}", pd1.display()),
+                    pd1_sz,
+                    None,
+                    None,
+                    Some(&d1_uri),
+                ),
+                enc_bounds_entry(
+                    2,
+                    1,
+                    &format!("file://{}", pd2_missing.display()),
+                    128,
+                    None,
+                    None,
+                    Some(&d2_uri),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let ml2 = tbl1.join("metadata/ml2.avro");
+    fs::write(
+        &ml2,
+        lake_avro_ocf(ml_schema, &[enc_ml(&data_mf1, 0, 0, 1), enc_ml(&del_mf2, 0, 1, 2)]),
+    )
+    .unwrap();
+
+    // Snapshot 3: Spec evolution (data under spec_id=0, position delete under spec_id=1)
+    // targeting d1 via Avro "bytes" bounds.
+    let del_mf3 = tbl1.join("metadata/pd3.avro");
+    fs::write(
+        &del_mf3,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[enc_bounds_entry(
+                2,
+                1,
+                &format!("file://{}", pd1.display()),
+                pd1_sz,
+                Some("2026-12-99"),
+                Some(&d1_uri),
+                None,
+            )],
+        ),
+    )
+    .unwrap();
+    let ml3 = tbl1.join("metadata/ml3.avro");
+    fs::write(
+        &ml3,
+        lake_avro_ocf(ml_schema, &[enc_ml(&data_mf1, 0, 0, 1), enc_ml(&del_mf3, 1, 1, 2)]),
+    )
+    .unwrap();
+
+    let meta1 = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "pos-del-avro-bytes",
+  "location": "file://{}",
+  "last-sequence-number": 2,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"day","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 1,
+  "partition-specs": [
+    {{"spec-id":0,"fields":[{{"name":"day","transform":"identity","source-id":2,"field-id":1000}}]}},
+    {{"spec-id":1,"fields":[{{"name":"day","transform":"identity","source-id":2,"field-id":1001}}]}}
+  ],
+  "current-snapshot-id": 1,
+  "snapshots": [
+    {{"snapshot-id":1,"sequence-number":2,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}},
+    {{"snapshot-id":2,"sequence-number":2,"timestamp-ms":1750000001000,"manifest-list":"file://{}","schema-id":0}},
+    {{"snapshot-id":3,"sequence-number":2,"timestamp-ms":1750000002000,"manifest-list":"file://{}","schema-id":0}}
+  ]
+}}"#,
+        tbl1.display(),
+        ml1.display(),
+        ml2.display(),
+        ml3.display()
+    );
+    fs::write(tbl1.join("metadata/v1.metadata.json"), meta1).unwrap();
+
+    // 1a. Avro "bytes" bounds targeting active d1 MUST apply (id=20 deleted, zero resurrection!),
+    //     while Avro "bytes" bounds targeting pruned d2 MUST skip pd2_missing without I/O!
+    let res_active = scanner
+        .scan(
+            tbl1.to_str().unwrap(),
+            &ExternalTimeTravel::SnapshotId(1),
+            &ExternalScanOptions::full().with_predicate(ExternalPredicate::Eq(
+                "day".into(),
+                JsonValue::String("2026-12-01".into()),
+            )),
+        )
+        .expect("scan of day=2026-12-01 must skip pruned d2's missing delete file and apply d1's");
+    assert_eq!(res_active.stats.delete_files_applied, 1);
+    assert_eq!(res_active.stats.rows_deleted, 1);
+    assert_eq!(
+        res_active.rows,
+        vec![
+            vec![JsonValue::Int(10), JsonValue::String("2026-12-01".into())],
+            vec![JsonValue::Int(30), JsonValue::String("2026-12-01".into())],
+        ]
+    );
+
+    // 1b. Querying day=2026-12-02 when ONLY d1 has a delete file skips d1's Avro "bytes" delete
+    //     (`delete_files_applied == 0`)!
+    let del_only_d1 = tbl1.join("metadata/pd_only_d1.avro");
+    fs::write(
+        &del_only_d1,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[enc_bounds_entry(
+                2,
+                1,
+                &format!("file://{}", pd1.display()),
+                pd1_sz,
+                None,
+                Some(&d1_uri),
+                None,
+            )],
+        ),
+    )
+    .unwrap();
+    let ml_skip = tbl1.join("metadata/ml_skip.avro");
+    fs::write(
+        &ml_skip,
+        lake_avro_ocf(ml_schema, &[enc_ml(&data_mf1, 0, 0, 1), enc_ml(&del_only_d1, 0, 1, 2)]),
+    )
+    .unwrap();
+    let meta_skip = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "pos-del-avro-bytes",
+  "location": "file://{}",
+  "last-sequence-number": 2,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"day","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[{{"name":"day","transform":"identity","source-id":2,"field-id":1000}}]}}],
+  "current-snapshot-id": 4,
+  "snapshots": [{{"snapshot-id":4,"sequence-number":2,"timestamp-ms":1750000003000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        tbl1.display(),
+        ml_skip.display()
+    );
+    fs::write(tbl1.join("metadata/v2.metadata.json"), meta_skip).unwrap();
+    let res_skipped = scanner
+        .scan_latest(
+            tbl1.to_str().unwrap(),
+            &ExternalScanOptions::full().with_predicate(ExternalPredicate::Eq(
+                "day".into(),
+                JsonValue::String("2026-12-02".into()),
+            )),
+        )
+        .unwrap();
+    assert_eq!(res_skipped.rows.len(), 2);
+    assert_eq!(
+        res_skipped.stats.delete_files_applied, 0,
+        "Avro bytes lower/upper bounds targeting pruned d1 must be skipped when scanning d2"
+    );
+
+    // 2. `referenced_data_file` (Avro string) on Snapshot 2: applies d1 delete, skips d2 missing.
+    let res_ref = scanner
+        .scan(
+            tbl1.join("metadata/v1.metadata.json").to_str().unwrap(),
+            &ExternalTimeTravel::SnapshotId(2),
+            &ExternalScanOptions::full().with_predicate(ExternalPredicate::Eq(
+                "day".into(),
+                JsonValue::String("2026-12-01".into()),
+            )),
+        )
+        .expect("referenced_data_file must apply active delete and skip pruned delete");
+    assert_eq!(res_ref.stats.delete_files_applied, 1);
+    assert_eq!(res_ref.stats.rows_deleted, 1);
+    assert_eq!(res_ref.rows.len(), 2);
+
+    // 3. Cross-spec position delete (Snapshot 3: data spec_id=0, delete spec_id=1):
+    //    must NOT be partition-pruned across differing spec_ids!
+    let res_spec_evo = scanner
+        .scan(
+            tbl1.join("metadata/v1.metadata.json").to_str().unwrap(),
+            &ExternalTimeTravel::SnapshotId(3),
+            &ExternalScanOptions::full().with_predicate(ExternalPredicate::Eq(
+                "day".into(),
+                JsonValue::String("2026-12-01".into()),
+            )),
+        )
+        .expect("cross-spec position delete must still apply");
+    assert_eq!(res_spec_evo.stats.delete_files_applied, 1);
+    assert_eq!(res_spec_evo.stats.rows_deleted, 1);
+    assert_eq!(res_spec_evo.rows.len(), 2);
+
+    // 3b. Fallback spec_id (manifest omits `partition_spec_id`, data_file omits `spec_id`):
+    //     must NOT partition-prune position delete even when its partition tuple differs!
+    let ml_no_spec_schema = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},{"name":"content","type":"int"},{"name":"sequence_number","type":"long"}]}"#;
+    let enc_ml_no_spec = |p: &Path, content: i32, seq: i64| {
+        let mut d = Vec::new();
+        lake_avro_str(&format!("file://{}", p.display()), &mut d);
+        lake_avro_long(fs::metadata(p).unwrap().len() as i64, &mut d);
+        lake_avro_int(content, &mut d);
+        lake_avro_long(seq, &mut d);
+        d
+    };
+    let ml_fallback = tbl1.join("metadata/ml_fallback.avro");
+    fs::write(
+        &ml_fallback,
+        lake_avro_ocf(
+            ml_no_spec_schema,
+            &[
+                enc_ml_no_spec(&data_mf1, 0, 1),
+                enc_ml_no_spec(&del_mf3, 1, 2),
+            ],
+        ),
+    )
+    .unwrap();
+    let meta_fb = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "pos-del-fallback-spec",
+  "location": "file://{}",
+  "last-sequence-number": 2,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"day","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[{{"name":"day","transform":"identity","source-id":2,"field-id":1000}}]}}],
+  "current-snapshot-id": 5,
+  "snapshots": [{{"snapshot-id":5,"sequence-number":2,"timestamp-ms":1750000004000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        tbl1.display(),
+        ml_fallback.display()
+    );
+    let meta_fb_path = tbl1.join("metadata/fallback.metadata.json");
+    fs::write(&meta_fb_path, meta_fb).unwrap();
+    let res_fallback = scanner
+        .scan_latest(
+            meta_fb_path.to_str().unwrap(),
+            &ExternalScanOptions::full().with_predicate(ExternalPredicate::Eq(
+                "day".into(),
+                JsonValue::String("2026-12-01".into()),
+            )),
+        )
+        .expect("position delete with fallback spec_id must still apply");
+    assert_eq!(res_fallback.stats.delete_files_applied, 1);
+    assert_eq!(res_fallback.stats.rows_deleted, 1);
+    assert_eq!(res_fallback.rows.len(), 2);
+
+    // 4. Sibling `iceberg_catalog::read_iceberg_table_at_target_bounded` delete skipping:
+    //    Snapshot has data at seq=5 (only d1), an inapplicable old equality delete (seq=5 <= 5,
+    //    missing file), an inapplicable old position delete (seq=4 < 5, missing file), a
+    //    single-target position delete targeting non-active d2 (missing file), AND an active
+    //    single-target position delete targeting d1 via Avro "bytes" bounds!
+    let tbl_cat = root.join("cat_del_skip");
+    fs::create_dir_all(tbl_cat.join("data")).unwrap();
+    fs::create_dir_all(tbl_cat.join("metadata")).unwrap();
+    let cd1 = tbl_cat.join("data/d1.parquet");
+    write_data(&cd1, &[100, 200, 300], "2026-12-01");
+    let cd1_uri = format!("file://{}", cd1.display());
+    let cd1_sz = fs::metadata(&cd1).unwrap().len() as i64;
+    let cpd1 = tbl_cat.join("data/pd1.parquet");
+    write_pos_del(&cpd1, &cd1_uri, &[0]); // deletes id=100
+    let cpd1_sz = fs::metadata(&cpd1).unwrap().len() as i64;
+
+    let cd_mf = tbl_cat.join("metadata/cd.avro");
+    fs::write(
+        &cd_mf,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[enc_bounds_entry(5, 0, &cd1_uri, cd1_sz, Some("2026-12-01"), None, None)],
+        ),
+    )
+    .unwrap();
+    let missing_uri = format!("file://{}", tbl_cat.join("data/does_not_exist.parquet").display());
+    let other_data_uri = format!("file://{}", tbl_cat.join("data/pruned_other.parquet").display());
+    let cdel_mf = tbl_cat.join("metadata/cdel.avro");
+    fs::write(
+        &cdel_mf,
+        lake_avro_ocf(
+            mf_bytes_schema,
+            &[
+                // Old equality delete (seq 5 <= min_data_seq 5) -> MUST skip without opening!
+                enc_bounds_entry(5, 2, &missing_uri, 64, None, None, None),
+                // Old position delete (seq 4 < min_data_seq 5) -> MUST skip without opening!
+                enc_bounds_entry(4, 1, &missing_uri, 64, None, None, None),
+                // Single-target position delete for non-active file -> MUST skip without opening!
+                enc_bounds_entry(6, 1, &missing_uri, 64, None, Some(&other_data_uri), None),
+                // Active single-target position delete via Avro "bytes" bounds -> MUST apply!
+                enc_bounds_entry(
+                    6,
+                    1,
+                    &format!("file://{}", cpd1.display()),
+                    cpd1_sz,
+                    None,
+                    Some(&cd1_uri),
+                    None,
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let cml = tbl_cat.join("metadata/cml.avro");
+    fs::write(
+        &cml,
+        lake_avro_ocf(ml_schema, &[enc_ml(&cd_mf, 0, 0, 5), enc_ml(&cdel_mf, 0, 1, 6)]),
+    )
+    .unwrap();
+    let cmeta = format!(
+        r#"{{
+  "format-version": 2,
+  "table-uuid": "cat-del-skip",
+  "location": "file://{}",
+  "last-sequence-number": 6,
+  "current-schema-id": 0,
+  "schemas": [{{"type":"struct","schema-id":0,"fields":[
+    {{"id":1,"name":"id","required":true,"type":"long"}},
+    {{"id":2,"name":"day","required":true,"type":"string"}}
+  ]}}],
+  "default-spec-id": 0,
+  "partition-specs": [{{"spec-id":0,"fields":[]}}],
+  "current-snapshot-id": 1,
+  "snapshots": [{{"snapshot-id":1,"sequence-number":6,"timestamp-ms":1750000000000,"manifest-list":"file://{}","schema-id":0}}]
+}}"#,
+        tbl_cat.display(),
+        cml.display()
+    );
+    fs::write(tbl_cat.join("metadata/v1.metadata.json"), cmeta).unwrap();
+
+    let (_, cat_rows) = read_iceberg_table_at_target_bounded(
+        tbl_cat.to_str().unwrap(),
+        root,
+        None,
+        None,
+        &IcebergReadTarget::Current,
+        16 * 1024 * 1024,
+        1024,
+        16 * 1024 * 1024,
+        64,
+    )
+    .expect("read_iceberg_table_at_target_bounded must skip inapplicable deletes and apply active Avro-bytes delete");
+    let ids: Vec<i64> = cat_rows
+        .iter()
+        .map(|r| r.get("id").and_then(|v| v.as_i64()).unwrap())
+        .collect();
+    assert_eq!(ids, vec![200, 300]);
+}
+
+#[test]
+fn test_lake_iceberg_multi_file_uuid_metadata_ordering_parity() {
+    use trajectdb::storage::iceberg_catalog::read_iceberg_table_to_rows;
+
+    let tmp = TempDirGuard::new("multi_uuid_meta_order");
+    let root = tmp.path();
+    let tbl = root.join("versioned");
+    let cols = vec!["id".to_string()];
+
+    // Create 4 snapshots cleanly via export_iceberg_v2_local, then rename them to
+    // 00000-<uuid>, 00009-<uuid>, 00010-<uuid>, and 100000-<uuid> (where lexicographic
+    // sorting would wrongly pick 00010 or 00009 over 100000!).
+    let r1 = export_iceberg_v2_local(&tbl, "versioned", &cols, &[vec![JsonValue::Int(1)]]).unwrap();
+    let r2 = export_iceberg_v2_local(&tbl, "versioned", &cols, &[vec![JsonValue::Int(2)]]).unwrap();
+    let r3 = export_iceberg_v2_local(&tbl, "versioned", &cols, &[vec![JsonValue::Int(3)]]).unwrap();
+    let r4 = export_iceberg_v2_local(&tbl, "versioned", &cols, &[vec![JsonValue::Int(4)]]).unwrap();
+    assert_eq!(r4.sequence_number, 4);
+
+    let meta_dir = tbl.join("metadata");
+    fs::rename(
+        &r1.metadata_path,
+        meta_dir.join("00000-ffffffff-2222-3333-4444-555555555555.metadata.json"),
+    )
+    .unwrap();
+    fs::rename(
+        &r2.metadata_path,
+        meta_dir.join("00009-ffffffff-2222-3333-4444-555555555555.metadata.json"),
+    )
+    .unwrap();
+    fs::rename(
+        &r3.metadata_path,
+        meta_dir.join("00010-ffffffff-2222-3333-4444-555555555555.metadata.json"),
+    )
+    .unwrap();
+    fs::rename(
+        &r4.metadata_path,
+        meta_dir.join("100000-00000000-2222-3333-4444-555555555555.metadata.json"),
+    )
+    .unwrap();
+    fs::remove_file(meta_dir.join("version-hint.text")).unwrap();
+
+    // Both readers MUST select 100000-<uuid> (all 4 rows), NOT 00010-<uuid> (3 rows)!
+    let scanner = ExternalIcebergScanner::new(ExternalAccessPolicy::with_local_root(root));
+    let scan_res = scanner
+        .scan_latest(tbl.to_str().unwrap(), &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(scan_res.rows.len(), 4, "ExternalIcebergScanner must pick 100000-<uuid>");
+
+    let (_, cat_rows) = read_iceberg_table_to_rows(tbl.to_str().unwrap(), root, None, None).unwrap();
+    assert_eq!(cat_rows.len(), 4, "iceberg_catalog reader must pick 100000-<uuid>");
+
+    // Appending via writer MUST build on 100000-<uuid> (sequence 5, metadata version 100001)!
+    let r5 = export_iceberg_v2_local(&tbl, "versioned", &cols, &[vec![JsonValue::Int(5)]]).unwrap();
+    assert_eq!(r5.sequence_number, 5);
+    assert!(
+        r5.metadata_path.ends_with("v100001.metadata.json"),
+        "expected v100001.metadata.json, got {}",
+        r5.metadata_path
+    );
+    let after = scanner
+        .scan_latest(tbl.to_str().unwrap(), &ExternalScanOptions::full())
+        .unwrap();
+    assert_eq!(after.rows.len(), 5);
+}
+
+#[test]
+fn test_lake_tuple_element_object_apply_level_2_vs_3_determinism() {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_MAX, LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT};
+
+    assert_eq!(LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT, 3);
+    const { assert!(APPLY_LEVEL_MAX >= 3) };
+
+    let tmp = TempDirGuard::new("tuple_elem_apply_lvl");
+    let root = tmp.path();
+    let db = TrajectDb::open(
+        DbConfig::new(root.join("db"))
+            .with_external_access_policy(ExternalAccessPolicy::with_local_root(root)),
+    )
+    .unwrap();
+
+    db.query("CREATE TABLE src_t (id Int64, p Tuple(Int64, String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO src_t VALUES (1, (7, 'x'))").unwrap();
+    let mut exported = Vec::new();
+    for chunk in db
+        .stream_query_to_parquet_zstd_as_role("SELECT id, p FROM src_t ORDER BY id", None)
+        .unwrap()
+    {
+        exported.extend_from_slice(&chunk.unwrap());
+    }
+    let pq_path = root.join("tup_obj.parquet");
+    fs::write(&pq_path, &exported).unwrap();
+
+    db.query(
+        "CREATE TABLE dst_t (lvl Int64, e1 Nullable(Int64), e2 String, named Nullable(Int64)) ENGINE = MergeTree ORDER BY lvl",
+    )
+    .unwrap();
+
+    let pq = pq_path.display();
+    let select_pq = format!(
+        "SELECT tupleElement(p, 1), tupleElement(p, 2, 'fb'), tupleElement(p, '_1') FROM parquet('{pq}')"
+    );
+    let insert_sql = |lvl: i64| {
+        format!(
+            "INSERT INTO dst_t VALUES ({lvl}, tupleElement(map('_1', 7, '_2', 'x'), 1), tupleElement(map('_1', 7, '_2', 'x'), 2, 'fb'), tupleElement(map('_1', 7, '_2', 'x'), '_1'))"
+        )
+    };
+
+    // Direct query outside replicated apply resolves _1 and _2 on both Parquet Struct objects and maps.
+    let direct_pq = db.query(&select_pq).unwrap().rows;
+    assert_eq!(
+        direct_pq,
+        vec![vec![JsonValue::Int(7), JsonValue::String("x".into()), JsonValue::Int(7)]]
+    );
+    db.query(&insert_sql(0)).unwrap();
+
+    // Simulated level-2 replicated apply (v1.13.2 rolling-upgrade window): integer index on Object
+    // MUST return default_v (NULL / 'fb'), while named string key '_1' still resolves to 7!
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let l2_pq = db.query(&select_pq).unwrap().rows;
+        assert_eq!(
+            l2_pq,
+            vec![vec![JsonValue::Null, JsonValue::String("fb".into()), JsonValue::Int(7)]]
+        );
+        db.query(&insert_sql(2)).unwrap();
+    }
+
+    // Simulated level-3 replicated apply: integer index on Object resolves _1 and _2!
+    {
+        let _lvl3 = ApplyLevelScope::enter(3);
+        let l3_pq = db.query(&select_pq).unwrap().rows;
+        assert_eq!(
+            l3_pq,
+            vec![vec![JsonValue::Int(7), JsonValue::String("x".into()), JsonValue::Int(7)]]
+        );
+        db.query(&insert_sql(3)).unwrap();
+    }
+
+    let rows = db
+        .query("SELECT lvl, e1, e2, named FROM dst_t ORDER BY lvl")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![JsonValue::Int(0), JsonValue::Int(7), JsonValue::String("x".into()), JsonValue::Int(7)],
+            vec![JsonValue::Int(2), JsonValue::Null, JsonValue::String("fb".into()), JsonValue::Int(7)],
+            vec![JsonValue::Int(3), JsonValue::Int(7), JsonValue::String("x".into()), JsonValue::Int(7)],
+        ]
+    );
 }

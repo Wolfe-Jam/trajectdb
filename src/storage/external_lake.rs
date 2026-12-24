@@ -61,7 +61,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
-use crate::codec::base64::base64_encode;
+use crate::codec::base64::{base64_decode_bounded, base64_encode};
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::KeyRing;
 use crate::crypto::crc32c::crc32c;
@@ -1369,7 +1369,7 @@ impl ExternalPredicate {
             | Self::In(c, _)
             | Self::IsNull(c)
             | Self::IsNotNull(c) => {
-                if !out.iter().any(|existing| existing.eq_ignore_ascii_case(c)) {
+                if !out.iter().any(|existing| existing == c) {
                     out.push(c.clone());
                 }
             }
@@ -3257,6 +3257,7 @@ pub fn arrow_cell_to_json(
             }
             for i in 0..entries.len() {
                 if entries.is_null(i) {
+                    charge(cell_bytes_acc, 1)?;
                     continue;
                 }
                 let key_val = arrow_cell_to_json(
@@ -5815,7 +5816,7 @@ impl ExternalIcebergScanner {
         let ml_ocf = decode_avro_ocf(&ml_bytes, avro_cap)?;
 
         let mut data_manifests: Vec<(String, i64, i32)> = Vec::new();
-        let mut delete_manifests: Vec<(String, i64, i32)> = Vec::new();
+        let mut delete_manifests: Vec<(String, i64, i32, bool)> = Vec::new();
         let max_manifests = self.policy.max_files_per_scan.max(1).saturating_mul(4);
 
         for rec in &ml_ocf.records {
@@ -5824,11 +5825,12 @@ impl ExternalIcebergScanner {
                 .get("sequence_number")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let manifest_spec_id = rec
+            let raw_manifest_spec_id = rec
                 .get("partition_spec_id")
                 .and_then(|v| v.as_i64())
-                .map(|x| x as i32)
-                .unwrap_or(default_spec_id);
+                .map(|x| x as i32);
+            let manifest_spec_explicit = raw_manifest_spec_id.is_some();
+            let manifest_spec_id = raw_manifest_spec_id.unwrap_or(default_spec_id);
             if let Some(mpath) = rec
                 .get("manifest_path")
                 .and_then(|v| v.as_str())
@@ -5842,7 +5844,12 @@ impl ExternalIcebergScanner {
                 if content == ICEBERG_MANIFEST_CONTENT_DATA {
                     data_manifests.push((mpath.to_string(), manifest_seq, manifest_spec_id));
                 } else if content == ICEBERG_MANIFEST_CONTENT_DELETES {
-                    delete_manifests.push((mpath.to_string(), manifest_seq, manifest_spec_id));
+                    delete_manifests.push((
+                        mpath.to_string(),
+                        manifest_seq,
+                        manifest_spec_id,
+                        manifest_spec_explicit,
+                    ));
                 }
             }
         }
@@ -5988,7 +5995,7 @@ impl ExternalIcebergScanner {
         let mut cell_bytes_acc = 0usize;
         let max_delete_files = self.policy.max_files_per_scan.max(1).saturating_mul(4);
 
-        for (dm_uri, manifest_seq, manifest_spec_id) in &delete_manifests {
+        for (dm_uri, manifest_seq, manifest_spec_id, manifest_spec_explicit) in &delete_manifests {
             let mf_bytes = domain.read_artifact_bytes(dm_uri, &self.policy, &bytes_counter)?;
             let mf_ocf = decode_avro_ocf(&mf_bytes, avro_cap)?;
             for entry in &mf_ocf.records {
@@ -6009,12 +6016,14 @@ impl ExternalIcebergScanner {
                     .get("sequence_number")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(*manifest_seq);
-                let del_spec_id = del_file
+                let explicit_entry_spec_id = del_file
                     .get("spec_id")
                     .or_else(|| entry.get("partition_spec_id"))
                     .and_then(|v| v.as_i64())
-                    .map(|x| x as i32)
-                    .unwrap_or(*manifest_spec_id);
+                    .map(|x| x as i32);
+                let del_spec_id = explicit_entry_spec_id.unwrap_or(*manifest_spec_id);
+                let del_spec_from_fallback =
+                    explicit_entry_spec_id.is_none() && !*manifest_spec_explicit;
                 let del_partition_tuple = extract_canonical_partition_tuple(del_file);
                 let is_unpartitioned = partition_specs
                     .get(&del_spec_id)
@@ -6033,21 +6042,36 @@ impl ExternalIcebergScanner {
                         continue;
                     }
                 } else {
+                    let del_partition_unscoped = is_unpartitioned
+                        || del_partition_tuple.is_empty()
+                        || del_partition_tuple
+                            .iter()
+                            .all(|(_, v)| matches!(v, CanonicalScalarKey::Null));
+                    let any_active_diff_spec = active_data_files
+                        .iter()
+                        .any(|df| df.partition_spec_id != del_spec_id);
+                    let can_partition_prune_pos_delete =
+                        !del_partition_unscoped && !del_spec_from_fallback && !any_active_diff_spec;
+
                     let applies_any = active_data_files.iter().any(|df| {
                         df.data_sequence_number <= delete_seq
-                            && (is_unpartitioned
-                                || del_partition_tuple.is_empty()
+                            && (!can_partition_prune_pos_delete
                                 || (df.partition_spec_id == del_spec_id
                                     && df.partition_tuple == del_partition_tuple))
                     });
                     if !applies_any {
                         continue;
                     }
-                    if let Some(single_target) = extract_single_pos_delete_target_path(del_file) {
-                        let norm = norm_path_cache
-                            .entry(single_target)
-                            .or_insert_with_key(|k| domain.canonical_delete_match_key(k));
-                        if !active_norm_set.contains(norm.as_str()) {
+                    if let Some(target_candidates) =
+                        extract_single_pos_delete_target_paths(del_file)
+                    {
+                        let matches_active = target_candidates.into_iter().any(|cand| {
+                            let norm = norm_path_cache
+                                .entry(cand)
+                                .or_insert_with_key(|k| domain.canonical_delete_match_key(k));
+                            active_norm_set.contains(norm.as_str())
+                        });
+                        if !matches_active {
                             continue;
                         }
                     }
@@ -6977,14 +7001,6 @@ fn read_iceberg_delete_parquet(
     Ok((cols, rows))
 }
 
-fn parse_metadata_version_num(fname: &str) -> Option<i64> {
-    fname
-        .strip_prefix('v')?
-        .strip_suffix(".metadata.json")?
-        .parse::<i64>()
-        .ok()
-}
-
 fn resolve_local_iceberg_meta_path(
     target: &Path,
     allowed_root: &Path,
@@ -7026,26 +7042,19 @@ fn resolve_local_iceberg_meta_path(
         return Ok((target.to_path_buf(), safe));
     }
 
-    let mut best_num: Option<(i64, PathBuf)> = None;
-    let mut best_lex: Option<(String, PathBuf)> = None;
+    let mut candidates: HashMap<String, PathBuf> = HashMap::new();
     for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
         let entry = entry.map_err(DbError::Io)?;
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if !fname.ends_with(".metadata.json") {
+        if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
             continue;
         }
         let (cand, _) = validate_local_target_under_root(&entry.path(), allowed_root)?;
-        if let Some(num) = parse_metadata_version_num(&fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, cand));
-            }
-        } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
-            best_lex = Some((fname, cand));
-        }
+        candidates.insert(fname, cand);
     }
-    if let Some(p) = best_num
-        .map(|(_, p)| p)
-        .or_else(|| best_lex.map(|(_, p)| p))
+    if let Some(best_name) =
+        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+        && let Some(p) = candidates.remove(&best_name)
     {
         return Ok((target.to_path_buf(), p));
     }
@@ -7120,8 +7129,7 @@ fn resolve_remote_iceberg_meta_key(
         )));
     }
     let bucket_strip = format!("{bucket}/");
-    let mut best_num: Option<(i64, String)> = None;
-    let mut best_lex: Option<String> = None;
+    let mut candidates: HashMap<String, String> = HashMap::new();
 
     for sk in keys {
         if !sk.ends_with(".metadata.json") {
@@ -7140,19 +7148,16 @@ fn resolve_remote_iceberg_meta_key(
         let Some(fname) = logical.strip_prefix(&meta_dir_prefix) else {
             continue;
         };
-        if fname.is_empty() || fname.contains('/') {
+        if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
             continue;
         }
-        if let Some(num) = parse_metadata_version_num(fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, logical));
-            }
-        } else if best_lex.as_ref().is_none_or(|b| logical > *b) {
-            best_lex = Some(logical);
-        }
+        candidates.insert(fname.to_string(), logical);
     }
 
-    if let Some(meta_logical) = best_num.map(|(_, k)| k).or(best_lex) {
+    if let Some(best_name) =
+        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+        && let Some(meta_logical) = candidates.remove(&best_name)
+    {
         return Ok((trimmed, meta_logical));
     }
     Err(DbError::NotFound(format!(
@@ -7176,10 +7181,19 @@ fn extract_canonical_partition_tuple(df: &JsonValue) -> Vec<(String, CanonicalSc
         .collect()
 }
 
-/// If a position-delete manifest entry carries identical UTF-8 `lower_bounds` and `upper_bounds`
-/// for the `file_path` field (`2147483546`), return that single target path so deletes targeting
-/// only pruned data files can be skipped before opening the delete Parquet file.
-fn extract_single_pos_delete_target_path(del_file: &JsonValue) -> Option<String> {
+/// If a position-delete manifest entry targets a single data file — either via Iceberg v2's
+/// `referenced_data_file` Avro `"string"` field or via identical `lower_bounds` and
+/// `upper_bounds` for `file_path` (`2147483546`, which `decode_avro_datum` decodes from Avro
+/// `"bytes"` as base64) — return candidate target paths so deletes targeting only pruned data
+/// files can be skipped before opening the delete Parquet file without skipping active deletes.
+pub(crate) fn extract_single_pos_delete_target_paths(del_file: &JsonValue) -> Option<Vec<String>> {
+    if let Some(ref_path) = del_file
+        .get("referenced_data_file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(vec![ref_path.to_string()]);
+    }
     fn bound_str(bounds: &JsonValue, field_id: i64) -> Option<&str> {
         if let Some(arr) = bounds.as_array() {
             for entry in arr {
@@ -7192,13 +7206,28 @@ fn extract_single_pos_delete_target_path(del_file: &JsonValue) -> Option<String>
         }
         None
     }
-    let lo = bound_str(del_file.get("lower_bounds")?, i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID))?;
-    let hi = bound_str(del_file.get("upper_bounds")?, i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID))?;
-    if !lo.is_empty() && lo == hi {
-        Some(lo.to_string())
-    } else {
-        None
+    let lo = bound_str(
+        del_file.get("lower_bounds")?,
+        i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID),
+    )?;
+    let hi = bound_str(
+        del_file.get("upper_bounds")?,
+        i64::from(ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID),
+    )?;
+    if lo.is_empty() || lo != hi {
+        return None;
     }
+    let mut candidates = Vec::with_capacity(2);
+    if let Ok(raw_bytes) = base64_decode_bounded(lo, 64 * 1024)
+        && let Ok(decoded) = String::from_utf8(raw_bytes)
+        && !decoded.is_empty()
+    {
+        candidates.push(decoded);
+    }
+    if !candidates.iter().any(|c| c == lo) {
+        candidates.push(lo.to_string());
+    }
+    Some(candidates)
 }
 
 /// RT4-P0-14 & RT4-P0-11: Parse Iceberg `partition-specs` from `metadata.json` so partition

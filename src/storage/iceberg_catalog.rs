@@ -6535,6 +6535,7 @@ fn arrow_cell_to_json(
             }
             for i in 0..entries.len() {
                 if entries.is_null(i) {
+                    charge(cell_bytes_acc, 1)?;
                     continue;
                 }
                 let key_val = arrow_cell_to_json(
@@ -7704,11 +7705,6 @@ enum IcebergSource {
     },
 }
 
-fn parse_metadata_version_num(fname: &str) -> Option<i64> {
-    let rest = fname.strip_prefix('v')?.strip_suffix(".metadata.json")?;
-    rest.parse::<i64>().ok()
-}
-
 fn resolve_local_iceberg_metadata_path(
     target: &Path,
     allowed_local_dir: &Path,
@@ -7750,27 +7746,20 @@ fn resolve_local_iceberg_metadata_path(
         return Ok((target.to_path_buf(), candidate));
     }
 
-    // Fallback: pick highest `v{N}.metadata.json` in `metadata/`.
-    let mut best_num: Option<(i64, PathBuf)> = None;
-    let mut best_lex: Option<(String, PathBuf)> = None;
+    // Fallback: pick latest metadata file in `metadata/` using shared writer/reader ordering.
+    let mut candidates: HashMap<String, PathBuf> = HashMap::new();
     for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
         let entry = entry.map_err(DbError::Io)?;
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if !fname.ends_with(".metadata.json") {
+        if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
             continue;
         }
         let candidate = validate_local_external_path(&entry.path(), allowed_local_dir)?;
-        if let Some(num) = parse_metadata_version_num(&fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, candidate));
-            }
-        } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
-            best_lex = Some((fname, candidate));
-        }
+        candidates.insert(fname, candidate);
     }
-    if let Some(p) = best_num
-        .map(|(_, p)| p)
-        .or_else(|| best_lex.map(|(_, p)| p))
+    if let Some(best_name) =
+        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+        && let Some(p) = candidates.remove(&best_name)
     {
         return Ok((target.to_path_buf(), p));
     }
@@ -7860,22 +7849,25 @@ fn resolve_remote_iceberg_metadata_key(
     }
     let meta_prefix = format!("{trimmed}/metadata/");
     let keys = store.list(&meta_prefix)?;
-    let mut best_num: Option<(i64, String)> = None;
-    let mut best_lex: Option<String> = None;
+    let trimmed_meta_prefix = meta_prefix.trim_start_matches('/');
+    let mut candidates: HashMap<String, String> = HashMap::new();
     for k in keys {
         if !k.ends_with(".metadata.json") {
             continue;
         }
-        let fname = k.rsplit('/').next().unwrap_or(&k);
-        if let Some(num) = parse_metadata_version_num(fname) {
-            if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
-                best_num = Some((num, k));
-            }
-        } else if best_lex.as_ref().is_none_or(|b| k > *b) {
-            best_lex = Some(k);
+        let clean = k.trim_start_matches('/');
+        let Some(fname) = clean.strip_prefix(trimmed_meta_prefix) else {
+            continue;
+        };
+        if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
+            continue;
         }
+        candidates.insert(fname.to_string(), k);
     }
-    if let Some(meta_key) = best_num.map(|(_, k)| k).or(best_lex) {
+    if let Some(best_name) =
+        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+        && let Some(meta_key) = candidates.remove(&best_name)
+    {
         return Ok((trimmed.to_string(), meta_key));
     }
     Err(DbError::NotFound(format!(
@@ -8680,6 +8672,20 @@ pub fn read_iceberg_table_at_target_bounded(
             {
                 continue;
             }
+            if content == 1
+                && let Some(target_candidates) =
+                    crate::storage::external_lake::extract_single_pos_delete_target_paths(del_file)
+            {
+                let matches_active = target_candidates.into_iter().any(|cand| {
+                    let norm = norm_path_cache
+                        .entry(cand)
+                        .or_insert_with_key(|k| source.canonical_delete_match_key(k));
+                    data_norm_set.contains(norm.as_str())
+                });
+                if !matches_active {
+                    continue;
+                }
+            }
             if pos_deletes.len().saturating_add(eq_deletes.len()) >= max_delete_files {
                 return Err(DbError::PayloadTooLarge(format!(
                     "Iceberg snapshot exceeds {max_delete_files} active delete file limit"
@@ -8853,7 +8859,7 @@ pub fn read_iceberg_table_at_target_bounded(
             let mut added_extra = false;
             for ed in &applicable_eq {
                 for kc in &ed.key_columns {
-                    if !merged.iter().any(|c| c.eq_ignore_ascii_case(kc)) {
+                    if !merged.iter().any(|c| c == kc) {
                         merged.push(kc.clone());
                         added_extra = true;
                     }
@@ -8932,10 +8938,8 @@ pub fn read_iceberg_table_at_target_bounded(
                     continue;
                 }
             }
-            if extra_eq_proj.is_some()
-                && let Some(proj) = projected_columns
-            {
-                row.retain(|k, _| proj.iter().any(|p| p.eq_ignore_ascii_case(k)));
+            if extra_eq_proj.is_some() {
+                row.retain(|k, _| result_columns.iter().any(|rc| rc == k));
             } else if projected_columns.is_none() && !schema_columns.is_empty() {
                 row.retain(|k, _| schema_columns.iter().any(|sc| sc == k));
                 for sc in &schema_columns {

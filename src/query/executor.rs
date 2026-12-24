@@ -56419,7 +56419,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         map.get(k).cloned().unwrap_or(default_v)
                     }
                     (JsonValue::Object(map), _) => {
-                        if let Some(pos) = idx_pos {
+                        if crate::cluster::apply_level::legacy_tuple_element_object_active() {
+                            default_v
+                        } else if let Some(pos) = idx_pos {
                             let key = format!("_{pos}");
                             map.get(&key).cloned().unwrap_or(default_v)
                         } else {
@@ -135790,7 +135792,11 @@ mod tests {
         {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_worker_flags(true, true);
-            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+                assert_worker_flags(false, true);
+            }
+            let _lvl_max = ApplyLevelScope::enter(crate::cluster::apply_level::APPLY_LEVEL_MAX);
             assert_worker_flags(false, false);
         }
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {

@@ -192,7 +192,7 @@ fn query_shifted(db: &TrajectDb, table: &str, id: i64) -> String {
 /// across a full restart.
 #[test]
 fn e2e_all_voters_upgraded_cluster_adopts_apply_level_2_and_persists_across_restart() {
-    assert_eq!(APPLY_LEVEL_MAX, 2);
+    assert_eq!(APPLY_LEVEL_MAX, 3);
     let dir = make_temp_dir("all_upgraded");
     let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
 

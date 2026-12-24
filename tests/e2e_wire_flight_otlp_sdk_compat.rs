@@ -1080,7 +1080,7 @@ fn verify_grafana_native_hello_block(bytes: &[u8]) {
 
 #[test]
 fn clickhouse_http_json_each_row_preserves_uint64_max() {
-    assert_eq!(APPLY_LEVEL_MAX, 2, "APPLY_LEVEL_MAX must remain 2");
+    const { assert!(APPLY_LEVEL_MAX >= 2, "APPLY_LEVEL_MAX must be at least 2") };
     let dir = TempDir::new("ch_u64_max");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
     db.query("CREATE TABLE u64_items (id Int64, big UInt64) ENGINE = MergeTree() ORDER BY id")
