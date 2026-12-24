@@ -5108,7 +5108,7 @@ pub(crate) fn pre_check_migration_custom_table_collisions(
     ) -> Result<()> {
         if depth >= 8 {
             return Err(DbError::InvalidArgument(
-                "EXPLAIN / EXECUTE statement nesting depth exceeded".into(),
+                "EXPLAIN / EXECUTE statement nesting depth limit exceeded".into(),
             ));
         }
         match stmt {
@@ -5339,7 +5339,7 @@ fn pre_check_ddl_authorization_at_level_inner(
 ) -> Result<DdlPreCheckOutcome> {
     if depth >= 8 {
         return Err(DbError::InvalidArgument(
-            "EXPLAIN / EXECUTE statement nesting depth exceeded".into(),
+            "EXPLAIN / EXECUTE statement nesting depth limit exceeded".into(),
         ));
     }
     enforce_statement_privileges(db, stmt, active_role)?;
