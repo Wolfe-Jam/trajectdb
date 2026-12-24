@@ -6296,6 +6296,9 @@ impl AppliedEntryError {
     /// collision or cross-tenant scope violations derived from the replicated principal).
     /// Excludes local replica faults (locked KMS KeyRing, read-only replica, missing/diverged RBAC
     /// roles or grants) so a follower with diverged RBAC state NEVER silently skips a committed write.
+    /// The one exception is the exact level-3 `CreateCustomTable` existing-table collision refusal
+    /// (`"permission denied: table '<name>' already exists"`), which depends on the replicated
+    /// table catalog and role grants rather than a transient replica fault.
     fn is_deterministic_ownership_or_privilege_conflict(err: &DbError) -> bool {
         if Self::is_transient_local_state_error(err) {
             return false;
@@ -7246,19 +7249,6 @@ fn is_recorded_iceberg_purge_unsupported_error(
         )
 }
 
-/// Classify an `ApplyLocalHttpWrite` response at Raft state-machine apply time.
-///
-/// Returns `Err(...)` (halting apply without advancing `applied_index`) for any server-side 5xx
-/// other than a migration statement failure ([`is_recorded_migration_statement_error`]) or a
-/// deterministic level-2 Iceberg remote-purge 501
-/// ([`is_recorded_iceberg_purge_unsupported_error`]), HTTP 429 (`ResourceExhausted`), node-local
-/// `X-TrajectDB-Error-Class` header, local replica fault (locked KMS KeyRing / read-only replica),
-/// or non-deterministic follower 403/404.
-/// Deterministic auth/ownership 403s, deterministic client 400/404s, deterministic level-2
-/// Iceberg remote-purge 501s, and a migration record or rollback 5xx tagged `deterministic_client`
-/// (a statement or inverse that raised a query execution error) return `Ok(())`, so the
-/// failure is recorded as the entry's outcome and unauthorized, malformed or failing committed
-/// entries cannot permanently wedge the shard.
 /// Return `true` when `low` (already ASCII-lowercased) is the exact level-3
 /// `CreateCustomTable` existing-table collision refusal
 /// (`"permission denied: table '<name>' already exists"`).
@@ -7304,6 +7294,19 @@ fn is_exact_http_existing_table_create_denial(path: &str, body_str: &str) -> boo
     is_exact_existing_table_create_denial_msg(inner)
 }
 
+/// Classify an `ApplyLocalHttpWrite` response at Raft state-machine apply time.
+///
+/// Returns `Err(...)` (halting apply without advancing `applied_index`) for any server-side 5xx
+/// other than a migration statement failure ([`is_recorded_migration_statement_error`]) or a
+/// deterministic level-2 Iceberg remote-purge 501
+/// ([`is_recorded_iceberg_purge_unsupported_error`]), HTTP 429 (`ResourceExhausted`), node-local
+/// `X-TrajectDB-Error-Class` header, local replica fault (locked KMS KeyRing / read-only replica),
+/// or non-deterministic follower 403/404.
+/// Deterministic auth/ownership 403s, deterministic client 400/404s, deterministic level-2
+/// Iceberg remote-purge 501s, and a migration record or rollback 5xx tagged `deterministic_client`
+/// (a statement or inverse that raised a query execution error) return `Ok(())`, so the
+/// failure is recorded as the entry's outcome and unauthorized, malformed or failing committed
+/// entries cannot permanently wedge the shard.
 fn classify_local_http_write_response(
     method: &str,
     path: &str,
@@ -7501,9 +7504,12 @@ fn classify_local_http_write_response(
         if !is_locally_proposed {
             // Only treat a follower 403 as deterministic when it follows directly from the
             // replicated principal flags (`can_write` / `is_admin` / `is_superuser` / read-only
-            // request / cross-tenant scope). NEVER allowlist local RBAC role/grant denials: if a
-            // leader-authorized write hits an RBAC 403 on a follower, the follower's RBAC catalog
-            // diverged and apply MUST halt rather than silently skipping committed writes.
+            // request / cross-tenant scope). NEVER allowlist general local RBAC role/grant
+            // denials: if a leader-authorized write hits an RBAC 403 on a follower, the
+            // follower's RBAC catalog diverged and apply MUST halt rather than silently skipping
+            // committed writes. The one exception is the exact level-3 `CreateCustomTable`
+            // existing-table collision refusal (`is_exact_http_existing_table_create_denial`),
+            // which follows from the replicated table catalog and role grants.
             let is_deterministic_403 = resp.status == 403
                 && !low.contains("unknown role")
                 && !low.contains("unknown caller_role")
@@ -8007,6 +8013,7 @@ impl Drop for ProposerHttpIdempGuard<'_> {
     }
 }
 
+#[derive(Debug)]
 enum LocalProposeResult {
     Appended {
         index: u64,
@@ -11492,8 +11499,23 @@ impl ShardRaftGroup {
         }
     }
 
+    /// Return `true` when `raw_command` decodes to an entry whose [`catalog_effect`] is
+    /// [`CatalogEffect::Changes`], or cannot be decoded cleanly. Ending an apply pass immediately
+    /// after such an entry persists `applied_index.state` before any subsequent entry runs so a
+    /// crash can never replay an earlier DDL against catalog state created by a later DDL.
+    fn entry_may_change_catalog(&self, raw_command: &[u8]) -> bool {
+        let _supported_levels = self.supported_apply_level_scope();
+        match MultiRaftCmd::decode_log_entry(raw_command) {
+            Ok((cmd, _)) => catalog_effect(&cmd) == CatalogEffect::Changes,
+            Err(_) => true,
+        }
+    }
+
     /// Apply all committed Raft log entries `(persisted_applied_index + 1 ..= commit_index)`
-    /// in exact log index order to the local `TrajectDb`.
+    /// in exact log index order to the local `TrajectDb`, draining in one or more passes. Whenever
+    /// an entry may change the catalog ([`CatalogEffect::Changes`]), the pass ends right after
+    /// that entry so `applied_index.state` is durably persisted before the next entry runs, and
+    /// the next pass starts immediately without sleeping.
     ///
     /// Replay guards:
     /// - Earlier entries that succeed before a mid-batch error are persisted before returning `Err`.
@@ -11505,12 +11527,25 @@ impl ShardRaftGroup {
     ///   position within multi-action `ALTER TABLE`) so branch-dependent early returns never shift
     ///   ordinals across crash-recovery replay.
     pub fn apply_committed(&self) -> Result<usize> {
+        let mut total = 0usize;
+        loop {
+            let (applied, more_pending) = self.apply_committed_pass()?;
+            total += applied;
+            if !more_pending {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Execute a single apply pass up to `commit_index` or immediately after the first
+    /// schema-changing entry, returning `(applied_spans, more_pending)`.
+    fn apply_committed_pass(&self) -> Result<(usize, bool)> {
         let apply_guard = self
             .apply_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
-        let (entries, cur_term, leader_id, locally_proposed) = {
+        let (mut entries, cur_term, leader_id, locally_proposed) = {
             let rt = self
                 .runtime
                 .lock()
@@ -11540,7 +11575,20 @@ impl ShardRaftGroup {
 
         if entries.is_empty() {
             self.note_caught_up_if_current();
-            return Ok(0);
+            return Ok((0, false));
+        }
+
+        // End this pass right after the first entry that may change the schema so `applied_index`
+        // is persisted before the next entry runs, and `apply_results.begin_pass` only marks the
+        // entries actually attempted in this pass.
+        let mut more_pending = false;
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| self.entry_may_change_catalog(&e.command))
+            && pos + 1 < entries.len()
+        {
+            entries.truncate(pos + 1);
+            more_pending = true;
         }
 
         // The apply results check does not hash an entry that an earlier pass may already have
@@ -11879,44 +11927,48 @@ impl ShardRaftGroup {
             rt.last_apply_error = None;
         }
         set_db_shard_apply_halted(&self.db, self.shard_id, false);
-        self.note_caught_up_if_current();
+        if !more_pending {
+            self.note_caught_up_if_current();
+        }
 
         // Release `apply_lock` BEFORE launching background snapshot compaction so Multi-Raft
         // writes NEVER block while hydrating/Zstd-compressing snapshot chunks on disk!
         drop(apply_guard);
 
-        // Auto-compact into a point-in-time snapshot in the background if log exceeds entry OR byte cap!
-        // A stored snapshot in a format upgraded followers refuse is also replaced as soon as an
-        // entry past it has applied (a new leader's no-op is enough), even with auto-compaction
-        // off: otherwise a follower that needs a snapshot could never catch up.
-        const SNAPSHOT_LOG_BYTES_CAP: usize = 128 * 1024 * 1024;
-        let should_compact = !self.shutdown.load(Ordering::Relaxed)
-            && self
-                .runtime
-                .lock()
-                .map(|rt| {
-                    if rt.persisted_applied_index <= rt.node.snapshot_index {
-                        return false;
-                    }
-                    let over_threshold = self.snapshot_threshold > 0 && {
-                        let log_bytes: usize =
-                            rt.node.log.iter().map(|e| e.command.len()).sum();
-                        rt.node.log.len() >= self.snapshot_threshold
-                            || log_bytes >= SNAPSHOT_LOG_BYTES_CAP
-                    };
-                    over_threshold
-                        || stored_snapshot_hold_reason(
-                            rt.node.snapshot_index,
-                            &rt.node.snapshot_data,
-                        )
-                        .is_some()
-                })
-                .unwrap_or(false);
-        if should_compact {
-            self.spawn_background_compaction();
+        if !more_pending {
+            // Auto-compact into a point-in-time snapshot in the background if log exceeds entry OR byte cap!
+            // A stored snapshot in a format upgraded followers refuse is also replaced as soon as an
+            // entry past it has applied (a new leader's no-op is enough), even with auto-compaction
+            // off: otherwise a follower that needs a snapshot could never catch up.
+            const SNAPSHOT_LOG_BYTES_CAP: usize = 128 * 1024 * 1024;
+            let should_compact = !self.shutdown.load(Ordering::Relaxed)
+                && self
+                    .runtime
+                    .lock()
+                    .map(|rt| {
+                        if rt.persisted_applied_index <= rt.node.snapshot_index {
+                            return false;
+                        }
+                        let over_threshold = self.snapshot_threshold > 0 && {
+                            let log_bytes: usize =
+                                rt.node.log.iter().map(|e| e.command.len()).sum();
+                            rt.node.log.len() >= self.snapshot_threshold
+                                || log_bytes >= SNAPSHOT_LOG_BYTES_CAP
+                        };
+                        over_threshold
+                            || stored_snapshot_hold_reason(
+                                rt.node.snapshot_index,
+                                &rt.node.snapshot_data,
+                            )
+                            .is_some()
+                    })
+                    .unwrap_or(false);
+            if should_compact {
+                self.spawn_background_compaction();
+            }
         }
 
-        Ok(total_spans_applied)
+        Ok((total_spans_applied, more_pending))
     }
 
     /// Start a background snapshot compaction unless one is already running.
@@ -12859,15 +12911,15 @@ impl ShardRaftGroup {
     }
 
     /// Like `pre_authorize_local_http_write`, evaluated at a caller-pinned `apply_level`.
-    /// Returns `Ok(true)` when a level-sensitive `CreateCustomTable` / `ExecutePrepared` DDL
-    /// check (directly or inside any `EXPLAIN` form) was evaluated so the caller pins
-    /// `pre_check_apply_level = Some(apply_level)` against concurrent level adoption.
+    /// Returns [`crate::query::executor::DdlPreCheckOutcome`] so callers pin
+    /// `pre_check_apply_level = Some(apply_level)` against concurrent adoption and short-circuit
+    /// authorized `CREATE TABLE IF NOT EXISTS` collisions below level 3 without writing a log entry.
     fn pre_authorize_local_http_write_at_level(
         &self,
         req: &HttpRequest,
         principal: &crate::engine::AuthenticatedPrincipal,
         apply_level: u32,
-    ) -> Result<bool> {
+    ) -> Result<crate::query::executor::DdlPreCheckOutcome> {
         let method = req.method.as_str();
         let path = req.path.trim_end_matches('/');
 
@@ -13149,7 +13201,7 @@ impl ShardRaftGroup {
                     )));
                 }
             }
-            return Ok(false);
+            return Ok(crate::query::executor::DdlPreCheckOutcome::Proceed);
         }
 
         // Non-admin role REST endpoint RBAC gate (mirrors routes.rs).
@@ -13361,7 +13413,7 @@ impl ShardRaftGroup {
             } else {
                 None
             };
-            let mut checked_create_custom_table = false;
+            let mut ddl_outcome = crate::query::executor::DdlPreCheckOutcome::Proceed;
             let sql_to_parse = ch_prepared.as_deref().unwrap_or(trimmed_sql).trim();
             if !sql_to_parse.is_empty() {
                 let dialect = if is_clickhouse_sql
@@ -13390,7 +13442,7 @@ impl ShardRaftGroup {
                             ));
                         }
                     }
-                    checked_create_custom_table =
+                    ddl_outcome =
                         crate::query::executor::pre_check_ddl_authorization_at_level(
                             &self.db,
                             &stmt,
@@ -13432,7 +13484,7 @@ impl ShardRaftGroup {
             if is_clickhouse_sql && method == "POST" && self.leader_ready_for_catalog_check()? {
                 crate::server::routes::precheck_clickhouse_http_insert_target(&self.db, req)?;
             }
-            return Ok(checked_create_custom_table);
+            return Ok(ddl_outcome);
         }
 
         // MCP `trajectdb_query_sql` executes SQL through the local request handler; pre-check
@@ -13466,6 +13518,19 @@ impl ShardRaftGroup {
                     {
                         let require_no_row_policies = self.apply_level()
                             < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+                        if let crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp {
+                            table_name,
+                        } = crate::query::executor::pre_check_ddl_authorization_at_level(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            apply_level,
+                            None,
+                        )? {
+                            return Err(DbError::InvalidArgument(format!(
+                                "table '{table_name}' already exists"
+                            )));
+                        }
                         crate::query::executor::pre_check_statement_dict_reads_with_dialect(
                             &self.db,
                             &stmt,
@@ -13538,7 +13603,60 @@ impl ShardRaftGroup {
             ));
         }
 
-        Ok(false)
+        Ok(crate::query::executor::DdlPreCheckOutcome::Proceed)
+    }
+
+    /// Build a leader-local OK [`LocalProposeResult::Replayed`] receipt for an authorized
+    /// `CREATE TABLE IF NOT EXISTS` collision below [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]
+    /// without appending any entry to the Raft log. Returns `NotLeader` if leadership was lost.
+    fn existing_relation_noop_receipt(
+        &self,
+        http_response: Option<(u16, Vec<u8>)>,
+    ) -> Result<LocalProposeResult> {
+        let rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if rt.node.role != RaftRole::Leader {
+            return Ok(LocalProposeResult::NotLeader(NotLeader {
+                shard_id: self.shard_id,
+                leader_id: rt.node.leader_id,
+                leader_hint: self.leader_addr_hint(rt.node.leader_id),
+                current_term: rt.node.current_term,
+            }));
+        }
+        if rt.persisted_applied_index < rt.last_catalog_change_index {
+            return Err(if rt.apply_halted {
+                self.leader_apply_halted_refusal(&rt)
+            } else {
+                DbError::ResourceExhausted(format!(
+                    "shard {}: the leader has not yet applied an earlier schema change                      (log index {}); retry the write",
+                    self.shard_id, rt.last_catalog_change_index
+                ))
+            });
+        }
+        let (http_status, http_body_b64) = match http_response {
+            Some((status, body)) => (
+                Some(status),
+                Some(crate::codec::base64::base64_encode(&body)),
+            ),
+            None => (None, None),
+        };
+        Ok(LocalProposeResult::Replayed(ProposeReceipt {
+            shard_id: self.shard_id,
+            index: rt.persisted_applied_index,
+            term: rt.node.current_term,
+            leader_id: self.node_id,
+            fencing_token: FencingToken {
+                term: rt.node.current_term,
+                leader_id: self.node_id,
+                commit_index: rt.persisted_applied_index,
+            },
+            applied_spans: 0,
+            http_status,
+            http_body_b64,
+            idempotency_replayed: false,
+        }))
     }
 
     /// Wait up to `timeout` until this node is leader and has applied the no-op of its own term,
@@ -14682,14 +14800,20 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft ExecuteDdl"
                     )));
                 }
-                if crate::query::executor::pre_check_ddl_authorization_at_level(
+                match crate::query::executor::pre_check_ddl_authorization_at_level(
                     &self.db,
                     &stmt,
                     caller_role.as_deref(),
                     kms_level,
                     None,
                 )? {
-                    pre_check_apply_level = Some(kms_level);
+                    crate::query::executor::DdlPreCheckOutcome::Proceed => {}
+                    crate::query::executor::DdlPreCheckOutcome::ProceedPinned => {
+                        pre_check_apply_level = Some(kms_level);
+                    }
+                    crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp { .. } => {
+                        return self.existing_relation_noop_receipt(None);
+                    }
                 }
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
@@ -15064,12 +15188,56 @@ impl ShardRaftGroup {
                     .lock()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                     .effective_apply_level();
-                if self.pre_authorize_local_http_write_at_level(
+                match self.pre_authorize_local_http_write_at_level(
                     &auth_req,
                     &verified,
                     effective_level,
                 )? {
-                    pre_check_apply_level = Some(effective_level);
+                    crate::query::executor::DdlPreCheckOutcome::Proceed => {}
+                    crate::query::executor::DdlPreCheckOutcome::ProceedPinned => {
+                        pre_check_apply_level = Some(effective_level);
+                    }
+                    crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp {
+                        table_name,
+                    } => {
+                        let norm_path = auth_req.path.trim_end_matches('/');
+                        let resp_body = if norm_path == "/api/v1/query" {
+                            crate::query::executor::ok_create_table_noop_json(&table_name)
+                                .into_bytes()
+                        } else {
+                            let fmt = crate::server::routes::parse_query_param(
+                                &auth_req.query,
+                                "default_format",
+                            )
+                            .unwrap_or_default();
+                            match fmt.to_ascii_lowercase().as_str() {
+                                "json" => {
+                                    let status = JsonValue::String(format!(
+                                        "CREATE TABLE {table_name}"
+                                    ))
+                                    .to_canonical_string();
+                                    format!(
+                                        r#"{{"meta":[{{"name":"status","type":"String"}},{{"name":"affected","type":"Int64"}}],"data":[{{"status":{status},"affected":0}}],"rows":1}}"#
+                                    )
+                                    .into_bytes()
+                                }
+                                "jsoneachrow" => {
+                                    let status = JsonValue::String(format!(
+                                        "CREATE TABLE {table_name}"
+                                    ))
+                                    .to_canonical_string();
+                                    format!("{{\"affected\":0,\"status\":{status}}}\n")
+                                        .into_bytes()
+                                }
+                                "tabseparatedwithnames" => {
+                                    format!("status\taffected\nCREATE TABLE {table_name}\t0\n")
+                                        .into_bytes()
+                                }
+                                _ => format!("CREATE TABLE {table_name}\t0\n").into_bytes(),
+                            }
+                        };
+                        return self.existing_relation_noop_receipt(Some((200, resp_body)));
+                    }
                 }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
@@ -56249,7 +56417,7 @@ mod tests {
         group
             .db
             .query(
-                "CREATE MATERIALIZED VIEW Spans_Inc_Mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+                "CREATE MATERIALIZED VIEW spans_inc_mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
             )
             .unwrap();
         group
@@ -56304,27 +56472,21 @@ mod tests {
             body: create_sql.to_vec(),
         };
         let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
-        assert!(
-            group
-                .pre_authorize_local_http_write_at_level(&req_default, &admin, l3)
-                .is_err(),
-            "level-3 HTTP pre-check must reject default-database custom table shadowing incremental MV"
-        );
-        assert!(
-            group
-                .pre_authorize_local_http_write_at_level(&req_default, &admin, l3 - 1)
-                .expect("level-2 HTTP pre-check keeps rolling-upgrade compatibility"),
-            "CreateCustomTable must return true so caller pins pre_check_apply_level against level 2->3 race"
-        );
+        for lvl in [1, l3 - 1, l3] {
+            assert!(
+                group
+                    .pre_authorize_local_http_write_at_level(&req_default, &admin, lvl)
+                    .is_err(),
+                "level-{lvl} HTTP pre-check must reject default-database custom table shadowing incremental MV"
+            );
+        }
 
-        // EXPLAIN / EXPLAIN ANALYZE / EXPLAIN ESTIMATE / EXECUTE forms on both ClickHouse `POST /`
-        // and REST `POST /api/v1/query` must be rejected at level 3 for non-admin writers without
-        // a grant on `orders`, and must pin `pre_check_apply_level` at level 1 and level 2.
+        // Executing forms (`CREATE TABLE`, `EXECUTE`, `EXPLAIN ANALYZE`) on both ClickHouse
+        // `POST /` and REST `POST /api/v1/query` must be rejected at EVERY apply level (1, 2, 3)
+        // for non-admin writers without a grant on `orders`.
         for sql in [
             "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
             "EXECUTE p_shadow_orders",
-            "EXPLAIN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
-            "EXPLAIN ESTIMATE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
             "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
             "EXPLAIN ANALYZE EXECUTE p_shadow_orders",
         ] {
@@ -56344,26 +56506,35 @@ mod tests {
                 body: rest_body.into_bytes(),
             };
             for (label, req) in [("clickhouse", &ch_req), ("rest", &rest_req)] {
-                let err = group
-                    .pre_authorize_local_http_write_at_level(req, &writer, l3)
-                    .expect_err(&format!("level-3 {label} pre-check must reject `{sql}`"));
-                assert!(
-                    matches!(err, DbError::PermissionDenied(_)),
-                    "expected PermissionDenied on {label} for `{sql}`, got {err:?}"
-                );
-                assert!(
-                    group
-                        .pre_authorize_local_http_write_at_level(req, &writer, l3 - 1)
-                        .unwrap_or_else(|e| panic!("level-2 {label} pre-check failed for `{sql}`: {e}")),
-                    "level-2 {label} pre-check must return true to pin pre_check_apply_level for `{sql}`"
-                );
-                assert!(
-                    group
-                        .pre_authorize_local_http_write_at_level(req, &writer, 1)
-                        .unwrap_or_else(|e| panic!("level-1 {label} pre-check failed for `{sql}`: {e}")),
-                    "level-1 {label} pre-check must return true to pin pre_check_apply_level for `{sql}`"
-                );
+                for lvl in [1, l3 - 1, l3] {
+                    let err = group
+                        .pre_authorize_local_http_write_at_level(req, &writer, lvl)
+                        .expect_err(&format!("level-{lvl} {label} pre-check must reject `{sql}`"));
+                    assert!(
+                        matches!(err, DbError::PermissionDenied(_)),
+                        "expected PermissionDenied on {label} at level {lvl} for `{sql}`, got {err:?}"
+                    );
+                }
             }
+        }
+        // Plain read-only EXPLAIN / EXPLAIN ESTIMATE show a plan and are not refused by the leader.
+        for sql in [
+            "EXPLAIN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ESTIMATE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+        ] {
+            let rest_req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!(r#"{{"query":"{sql}"}}"#).into_bytes(),
+            };
+            assert_eq!(
+                group
+                    .pre_authorize_local_http_write_at_level(&rest_req, &writer, l3)
+                    .unwrap_or_else(|e| panic!("read-only `{sql}` must not be refused: {e}")),
+                crate::query::executor::DdlPreCheckOutcome::Proceed,
+            );
         }
 
         let req_query_db = HttpRequest {
@@ -56373,10 +56544,11 @@ mod tests {
             headers: HashMap::new(),
             body: create_sql.to_vec(),
         };
-        assert!(
+        assert_eq!(
             group
                 .pre_authorize_local_http_write_at_level(&req_query_db, &admin, l3)
-                .expect("?database=analytics must not collide with default-database incremental MV")
+                .expect("?database=analytics must not collide with default-database incremental MV"),
+            crate::query::executor::DdlPreCheckOutcome::ProceedPinned,
         );
 
         let mut hdrs = HashMap::new();
@@ -56388,13 +56560,14 @@ mod tests {
             headers: hdrs,
             body: create_sql.to_vec(),
         };
-        assert!(
+        assert_eq!(
             group
                 .pre_authorize_local_http_write_at_level(&req_header_db, &admin, l3)
-                .expect("x-clickhouse-database: analytics must not collide with default-database incremental MV")
+                .expect("x-clickhouse-database: analytics must not collide with default-database incremental MV"),
+            crate::query::executor::DdlPreCheckOutcome::ProceedPinned,
         );
 
-        // Non-DDL write returns Ok(false).
+        // Non-DDL write returns Proceed.
         let non_ddl = HttpRequest {
             method: "POST".into(),
             path: "/api/v1/spans".into(),
@@ -56402,14 +56575,328 @@ mod tests {
             headers: HashMap::new(),
             body: b"[]".to_vec(),
         };
-        assert!(
-            !group
+        assert_eq!(
+            group
                 .pre_authorize_local_http_write_at_level(&non_ddl, &admin, l3)
-                .unwrap()
+                .unwrap(),
+            crate::query::executor::DdlPreCheckOutcome::Proceed,
         );
 
         drop(group);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Below apply level 3 (levels 1 and 2, e.g. during a rolling upgrade), the leader still
+    /// runs the collision check before anything is written to the Raft log: `IF NOT EXISTS`
+    /// answers OK directly without appending a log entry, plain `CREATE TABLE` returns an error
+    /// without appending, and relational rows stay visible without shadowing.
+    #[test]
+    fn leader_enforces_create_table_collision_at_levels_1_and_2_without_logging_noop() {
+        let token = "l12-create-collision-admin-tok";
+        let (dir, db, leader) = elected_leader_with_admin_key("leader_create_collision_l12", token);
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'keep')")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_keep ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let last_log = || leader.runtime.lock().unwrap().node.last_log_index();
+
+        for lvl in [1u32, 2u32] {
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.active_apply_level = lvl;
+                rt.last_catalog_change_index = rt.persisted_applied_index;
+            }
+            let log_before = last_log();
+
+            // 1. ExecuteDdl with IF NOT EXISTS -> OK no-op without writing a Raft log entry.
+            let res = leader
+                .propose_cmd_local_within(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)".into(),
+                        None,
+                    ),
+                    None,
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                    &mut false,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                matches!(res, LocalProposeResult::Replayed(_)),
+                "level {lvl} ExecuteDdl IF NOT EXISTS must return Replayed no-op receipt, got {res:?}"
+            );
+            assert_eq!(
+                last_log(),
+                log_before,
+                "level {lvl} ExecuteDdl IF NOT EXISTS must NOT append to Raft log"
+            );
+
+            // 2. REST POST /api/v1/query with IF NOT EXISTS -> HTTP 200 OK without Raft entry.
+            let rest_cmd = admin_http_post(
+                token,
+                "/api/v1/query",
+                r#"{"query":"CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"}"#,
+            );
+            let rest_res = leader
+                .propose_cmd_local_within(
+                    rest_cmd,
+                    None,
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                    &mut false,
+                    false,
+                )
+                .unwrap();
+            let LocalProposeResult::Replayed(rest_receipt) = rest_res else {
+                panic!("level {lvl} REST IF NOT EXISTS must return Replayed no-op receipt");
+            };
+            assert_eq!(rest_receipt.http_status, Some(200));
+            let rest_body = String::from_utf8(
+                crate::codec::base64::base64_decode(
+                    rest_receipt.http_body_b64.as_deref().unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(rest_body.contains("CREATE TABLE orders"), "{rest_body}");
+            assert_eq!(
+                last_log(),
+                log_before,
+                "level {lvl} REST IF NOT EXISTS must NOT append to Raft log"
+            );
+
+            // 3. ClickHouse POST / with IF NOT EXISTS on existing MV -> HTTP 200 OK without Raft entry.
+            let ch_cmd = admin_http_post(
+                token,
+                "/",
+                "CREATE TABLE IF NOT EXISTS mv_keep (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+            );
+            let ch_res = leader
+                .propose_cmd_local_within(
+                    ch_cmd,
+                    None,
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                    &mut false,
+                    false,
+                )
+                .unwrap();
+            let LocalProposeResult::Replayed(ch_receipt) = ch_res else {
+                panic!("level {lvl} ClickHouse IF NOT EXISTS must return Replayed no-op receipt");
+            };
+            assert_eq!(ch_receipt.http_status, Some(200));
+            assert_eq!(
+                last_log(),
+                log_before,
+                "level {lvl} ClickHouse IF NOT EXISTS must NOT append to Raft log"
+            );
+
+            // 4. Plain CREATE TABLE (without IF NOT EXISTS) -> error without appending.
+            let plain_err = leader.propose_cmd_local_within(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id".into(),
+                    None,
+                ),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            );
+            assert!(
+                matches!(plain_err, Err(DbError::InvalidArgument(_))),
+                "level {lvl} plain CREATE TABLE collision must return InvalidArgument, got {plain_err:?}"
+            );
+            assert_eq!(last_log(), log_before);
+
+            // 5. EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS below level 3 -> clear error without appending.
+            let ea_err = leader.propose_cmd_local_within(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)".into(),
+                    None,
+                ),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                &mut false,
+                false,
+            );
+            assert!(
+                matches!(ea_err, Err(DbError::InvalidArgument(_))),
+                "level {lvl} EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS must fail cleanly, got {ea_err:?}"
+            );
+            assert_eq!(last_log(), log_before);
+
+            // Relational rows remain intact and unshadowed.
+            assert!(db.custom_tables().resolve_table_name("orders").is_none());
+            assert_eq!(
+                db.query("SELECT id, v FROM orders").unwrap().rows,
+                vec![vec![JsonValue::Int(1), JsonValue::String("keep".into())]]
+            );
+        }
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ending an apply pass immediately after every schema-changing entry persists
+    /// `applied_index.state` before the next entry runs and starts the next pass at once.
+    /// Applying `CREATE relational t`, `DROP t`, `CREATE custom t` in one committed batch,
+    /// rewinding `applied_index` after any step, and replaying leaves the exact same catalog as a
+    /// clean peer.
+    #[test]
+    fn schema_change_ends_apply_pass_and_crash_replay_matches_peer_catalog() {
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+        let entries_sql = [
+            "CREATE TABLE t_seq (id INT PRIMARY KEY, v TEXT)",
+            "DROP TABLE t_seq",
+            "CREATE TABLE t_seq (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO t_seq VALUES (42, 'custom_row')",
+        ];
+        let commit_batch = |group: &ShardRaftGroup| -> Vec<u64> {
+            let indices: Vec<u64> = (1..=(entries_sql.len() as u64)).collect();
+            let entries: Vec<RaftLogEntry> = entries_sql
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| {
+                    let cmd = MultiRaftCmd::execute_ddl(1, (*sql).to_string(), None);
+                    RaftLogEntry {
+                        index: (i as u64) + 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(l3),
+                    }
+                })
+                .collect();
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: entries_sql.len() as u64,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            indices
+        };
+        let catalog_snapshot = |db: &TrajectDb| {
+            let mut rel: Vec<String> = db
+                .list_user_table_schemas()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
+            rel.sort();
+            let mut custom: Vec<String> = db
+                .custom_tables()
+                .list_tables()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            custom.sort();
+            let rows = db.query("SELECT id, v FROM t_seq").unwrap().rows;
+            (rel, custom, rows)
+        };
+
+        // 1. Clean reference peer: single `apply_committed()` drains all 4 entries immediately.
+        let (clean_dir, clean_db, clean_peer) = apply_level_test_follower("schema_pass_clean");
+        let clean_idxs = commit_batch(&clean_peer);
+        clean_peer.apply_committed().unwrap();
+        assert_eq!(
+            clean_peer.runtime.lock().unwrap().persisted_applied_index,
+            *clean_idxs.last().unwrap(),
+            "apply_committed must drain all passes immediately without waiting"
+        );
+        let expected_catalog = catalog_snapshot(&clean_db);
+        assert_eq!(
+            expected_catalog,
+            (
+                vec![],
+                vec!["t_seq".to_string()],
+                vec![vec![JsonValue::Int(42), JsonValue::String("custom_row".into())]],
+            )
+        );
+
+        // 2. Pass-stepping peer: verify each schema-changing entry ends its pass and persists
+        //    `applied_index.state` before the next entry runs.
+        let (step_dir, step_db, step_peer) = apply_level_test_follower("schema_pass_steps");
+        let step_idxs = commit_batch(&step_peer);
+        for (i, &expected_idx) in step_idxs.iter().enumerate() {
+            let (_, more) = step_peer.apply_committed_pass().unwrap();
+            let expect_more = i + 1 < step_idxs.len();
+            assert_eq!(
+                more, expect_more,
+                "pass {i} more_pending mismatch for `{}`",
+                entries_sql[i]
+            );
+            assert_eq!(
+                step_peer.runtime.lock().unwrap().persisted_applied_index,
+                expected_idx,
+                "pass {i} must stop and persist applied_index right after schema-changing entry"
+            );
+            let on_disk = load_applied_index(&step_peer.persist_dir.join("applied_index.state")).unwrap();
+            assert_eq!(
+                on_disk, expected_idx,
+                "applied_index.state on disk must match pass {i} watermark before next entry runs"
+            );
+        }
+        assert_eq!(catalog_snapshot(&step_db), expected_catalog);
+
+        // 3. Crash-and-rewind replay after EACH schema-changing pass (simulating a crash right
+        //    after DB mutation before `applied_index.state` was written): rewind applied position
+        //    back before that pass, replay via `apply_committed()`, and compare the full catalog.
+        for crash_step in 0..3usize {
+            let (cdir, cdb, cpeer) =
+                apply_level_test_follower(&format!("schema_pass_rewind_{crash_step}"));
+            let idxs = commit_batch(&cpeer);
+            let prev_watermark = if crash_step == 0 {
+                idxs[0] - 1
+            } else {
+                idxs[crash_step - 1]
+            };
+            for _ in 0..=crash_step {
+                let _ = cpeer.apply_committed_pass().unwrap();
+            }
+            // Rewind applied_index back to `prev_watermark` (before `crash_step`'s pass).
+            persist_applied_index(&cpeer.persist_dir.join("applied_index.state"), prev_watermark)
+                .unwrap();
+            {
+                let mut rt = cpeer.runtime.lock().unwrap();
+                rt.persisted_applied_index = prev_watermark;
+                rt.node.last_applied = prev_watermark;
+            }
+            cpeer.apply_committed().unwrap();
+            assert_eq!(
+                catalog_snapshot(&cdb),
+                expected_catalog,
+                "crash-rewind replay from schema step {crash_step} must match clean peer catalog"
+            );
+            drop(cpeer);
+            drop(cdb);
+            let _ = fs::remove_dir_all(&cdir);
+        }
+
+        drop(step_peer);
+        drop(step_db);
+        let _ = fs::remove_dir_all(&step_dir);
+        drop(clean_peer);
+        drop(clean_db);
+        let _ = fs::remove_dir_all(&clean_dir);
     }
 
     /// A real Multi-Raft follower applying committed level-3 entries carrying direct

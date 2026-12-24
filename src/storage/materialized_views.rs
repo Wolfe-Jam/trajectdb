@@ -7306,21 +7306,22 @@ impl MaterializedViewCatalog {
         }))
     }
 
-    /// Check case-insensitively whether `name` matches a registered incremental materialized view
-    /// name (`by_name`) or a `TO <target_table>` target name (`by_target`).
-    pub fn has_mv_name_or_target_ci(&self, name: &str) -> Result<(bool, bool)> {
+    /// Check whether `name` matches a registered incremental materialized view's own name
+    /// (`by_name`, never a `TO <target_table>` target), looking up the exact name first and then
+    /// its ASCII lowercase form to match read resolution.
+    pub fn has_mv_by_name(&self, name: &str) -> Result<bool> {
         if self.mv_count.load(AtomicOrdering::Acquire) == 0 || is_reserved_table_name(name) {
-            return Ok((false, false));
+            return Ok(false);
         }
         let idx = self
             .defs_index_cache
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let matches_name = idx.by_name.contains_key(name)
-            || idx.by_name.keys().any(|k| k.eq_ignore_ascii_case(name));
-        let matches_target = idx.by_target.contains_key(name)
-            || idx.by_target.keys().any(|k| k.eq_ignore_ascii_case(name));
-        Ok((matches_name, matches_target))
+        if idx.by_name.contains_key(name) {
+            return Ok(true);
+        }
+        let low = name.to_ascii_lowercase();
+        Ok(low != name && idx.by_name.contains_key(&low))
     }
 
     /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.
