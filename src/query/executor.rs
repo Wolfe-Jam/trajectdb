@@ -48071,7 +48071,7 @@ fn execute_select_leaf_inner(
                 let mut best: Option<&JsonValue> = None;
                 for row in &v_res.rows {
                     let v = &row[ci];
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(v) {
                         continue;
                     }
                     best = match best {

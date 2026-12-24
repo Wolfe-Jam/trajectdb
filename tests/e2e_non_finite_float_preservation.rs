@@ -1660,6 +1660,22 @@ fn state_and_merge_all_four_minmax_arg_forms_with_nan_single_node_l3_and_l2() {
         assert_eq!(global_l2[0][3], JsonValue::String("ten".into()));
     }
 
+    // View fast-path MIN/MAX must also skip NaN at level 3 and preserve legacy NaN at level 2.
+    db.query("CREATE VIEW v_sm_nan AS SELECT g, x FROM t_sm_nan").unwrap();
+    assert_eq!(
+        db.query("SELECT max(x) FROM v_sm_nan").unwrap().rows,
+        vec![vec![JsonValue::Float(99.0)]]
+    );
+    assert_eq!(
+        db.query("SELECT min(x) FROM v_sm_nan").unwrap().rows,
+        vec![vec![JsonValue::Float(10.0)]]
+    );
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let v_l2 = db.query("SELECT max(x) FROM v_sm_nan").unwrap().rows;
+        assert!(matches!(v_l2[0][0], JsonValue::Float(f) if f.is_nan()));
+    }
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
