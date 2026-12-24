@@ -1090,6 +1090,10 @@ impl SubscriptSource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
+    /// 1-based SELECT-list column position written directly as a positive integer literal
+    /// in `ORDER BY`, `GROUP BY`, or `LIMIT BY` (distinct from a constant expression that
+    /// folds or merges to an integer).
+    Ordinal(usize),
     Column(String),
     JsonExtract {
         column: String,

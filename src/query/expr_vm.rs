@@ -607,6 +607,7 @@ impl<'a> Compiler<'a> {
             Expr::JsonExtract { .. }
             | Expr::Lambda { .. }
             | Expr::CountDistinct(_)
+            | Expr::Ordinal(_)
             | Expr::Window { .. }
             | Expr::InSubquery { .. }
             | Expr::NotInSubquery { .. }

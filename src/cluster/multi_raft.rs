@@ -13657,10 +13657,8 @@ impl ShardRaftGroup {
                         .filter(|s| !s.is_empty());
                     let mut best: Option<String> = None;
                     let mut best_priority = usize::MAX;
-                    for p in guard.all_policies_effective()? {
-                        if p.role_name.eq_ignore_ascii_case(rn)
-                            && (p.table_name == "spans" || p.table_name == "*")
-                        {
+                    for p in guard.policies_for_role_effective(rn)? {
+                        if p.table_name == "spans" || p.table_name == "*" {
                             let col_low = p.filter_column.trim().to_ascii_lowercase();
                             let prio = match col_low.as_str() {
                                 "tenant_id" => 0,

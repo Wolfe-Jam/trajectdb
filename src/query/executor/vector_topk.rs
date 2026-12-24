@@ -75,6 +75,7 @@ pub(super) struct Snapshot {
     key_ring: Option<crate::crypto::aead::KeyRing>,
     eval_lsm_snap: Option<crate::storage::eval_lsm::EvalLsmLinkedSnapshot>,
     ivf: Option<Arc<IvfVectorIndex>>,
+    has_other_vector_widths: bool,
 }
 
 #[derive(Clone)]
@@ -691,6 +692,13 @@ impl Snapshot {
         } else {
             None
         };
+        let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
+            guard.config.disable_inmem_secondary_indexes
+                || guard.indexes.read().ok().is_some_and(|idx| {
+                    idx.vector_partitions.keys().any(|&d| d != qv.len())
+                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+                })
+        });
         Ok(Self {
             segments,
             mem,
@@ -700,6 +708,7 @@ impl Snapshot {
             key_ring,
             eval_lsm_snap,
             ivf,
+            has_other_vector_widths,
         })
     }
 
@@ -999,17 +1008,28 @@ impl Snapshot {
             })?;
         }
         let need_row = !policies.is_empty() || stmt.where_clause.is_some();
+        let visible_matched_width = std::cell::Cell::new(0usize);
+        let visible_mismatched_rows = std::cell::Cell::new(0usize);
+        let visible_mismatched_widths =
+            std::cell::RefCell::new(std::collections::BTreeSet::<usize>::new());
+        let record_width_stats = std::cell::Cell::new(true);
         // One visited row: `None` when it is not live, fails RLS or WHERE, or is skipped before
         // the filter; otherwise its finite BM25 score (`RRF` only) and its vector distance.
         let mut eval_row = |pos: Position, sp: &mut Span| -> Result<RowLegs> {
             if !live(pos, &*sp) {
                 return Ok(None);
             }
+            let emb_len = sp
+                .embedding
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .map(<[f32]>::len);
+            let width_mismatch = emb_len.is_some_and(|len| len != qvec.len());
             let dist = sp
                 .embedding
                 .as_deref()
                 .and_then(|e| exact_vector_distance(e, qvec, metric));
-            if parsed.is_none() && dist.is_none() && !nulls_first {
+            if parsed.is_none() && dist.is_none() && !nulls_first && !width_mismatch {
                 return Ok(None);
             }
             let bytes = if need_row || parsed.is_some() {
@@ -1034,6 +1054,22 @@ impl Snapshot {
             };
             if let Some(error) = ctx.take_eval_error() {
                 return Err(error);
+            }
+            if pass
+                && record_width_stats.get()
+                && let Some(len) = emb_len
+            {
+                if len == qvec.len() {
+                    visible_matched_width.set(visible_matched_width.get().saturating_add(1));
+                } else {
+                    visible_mismatched_rows
+                        .set(visible_mismatched_rows.get().saturating_add(1));
+                    visible_mismatched_widths.borrow_mut().insert(len);
+                }
+            }
+            if parsed.is_none() && dist.is_none() && !nulls_first {
+                qctx.release_memory(bytes);
+                return Ok(None);
             }
             let mut score = None;
             if pass && let (Some(p), Some(corpus), Some(doc)) = (&parsed, &stats, &mut scratch) {
@@ -1071,7 +1107,21 @@ impl Snapshot {
                 }
                 Ok(())
             })?;
+            if visible_matched_width.get() == 0 && !visible_mismatched_widths.borrow().is_empty() {
+                let dims_list: Vec<String> = visible_mismatched_widths
+                    .borrow()
+                    .iter()
+                    .map(usize::to_string)
+                    .collect();
+                qctx.release_memory(fusion.charged());
+                return Err(DbError::InvalidArgument(format!(
+                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                    qvec.len(),
+                    dims_list.join(", ")
+                )));
+            }
             if fusion.needs_count() {
+                record_width_stats.set(false);
                 fusion.start_count(qctx)?;
                 self.visit(Some(&hints), None, qctx, |pos, mut sp| {
                     let id = (sp.trace_id, sp.span_id);
@@ -1080,10 +1130,15 @@ impl Snapshot {
                     }
                     Ok(())
                 })?;
+                record_width_stats.set(true);
             }
             windowed = fusion.finish(qctx).map(|ranked| (ranked, first));
             if windowed.is_some() {
                 qctx.exec_stats.note_rrf_window_answer();
+            } else {
+                visible_matched_width.set(0);
+                visible_mismatched_rows.set(0);
+                visible_mismatched_widths.borrow_mut().clear();
             }
         }
         let (ranked, scanned) = if let Some(found) = windowed {
@@ -1100,7 +1155,8 @@ impl Snapshot {
             let mut lexical = BinaryHeap::new();
             let mut vectors_charged = 0usize;
             let mut lexical_charged = 0usize;
-            let mut restrict = if !nulls_first
+            let mut restrict = if !self.has_other_vector_widths
+                && !nulls_first
                 && stmt.where_clause.is_none()
                 && policies.is_empty()
                 && stmt.order_by.len() == 1
@@ -1165,6 +1221,9 @@ impl Snapshot {
                 qctx.release_memory(vectors_charged);
                 vectors_charged = 0;
                 vectors.clear();
+                visible_matched_width.set(0);
+                visible_mismatched_rows.set(0);
+                visible_mismatched_widths.borrow_mut().clear();
                 restrict = None;
             };
             let mut ranked = Vec::new();
@@ -1212,6 +1271,42 @@ impl Snapshot {
                 );
             }
             (ranked, scanned)
+        };
+        let matched_w = visible_matched_width.get();
+        let mismatched_w = visible_mismatched_rows.get();
+        let mismatched_dims = visible_mismatched_widths.into_inner();
+        if matched_w == 0 && !mismatched_dims.is_empty() {
+            let dims_list: Vec<String> = mismatched_dims.iter().map(usize::to_string).collect();
+            return Err(DbError::InvalidArgument(format!(
+                "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                qvec.len(),
+                dims_list.join(", ")
+            )));
+        }
+        let extra_json = if matched_w > 0 && mismatched_w > 0 {
+            let total_with_vec = matched_w.saturating_add(mismatched_w);
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert(
+                "vector_leg_matched_rows".into(),
+                JsonValue::Int(matched_w as i64),
+            );
+            meta.insert(
+                "vector_leg_total_rows".into(),
+                JsonValue::Int(total_with_vec as i64),
+            );
+            meta.insert(
+                "vector_leg_mismatched_rows".into(),
+                JsonValue::Int(mismatched_w as i64),
+            );
+            meta.insert(
+                "vector_leg_coverage".into(),
+                JsonValue::String(format!(
+                    "vector leg covered {matched_w} of {total_with_vec} rows"
+                )),
+            );
+            Some(JsonValue::Object(meta))
+        } else {
+            None
         };
         let mut output = Vec::new();
         let mut rrf = HashMap::new();
@@ -1263,7 +1358,7 @@ impl Snapshot {
             segments_scanned: scanned,
             segments_pruned: self.segments.len().saturating_sub(scanned),
             text_output: None,
-            extra_json: None,
+            extra_json,
         })
     }
 }
@@ -1678,5 +1773,353 @@ mod rrf_window_tests {
             count_err.to_string().contains("max_query_memory_bytes"),
             "{count_err}"
         );
+    }
+
+    #[test]
+    fn vector_width_mismatch_and_non_128_media_embeddings() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::multimodal::{MediaTrack, VoiceSpeaker, VoiceTurn};
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_vecwidth_repro_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // Ingest 3 spans with 4D embeddings and searchable text.
+        for i in 0..3usize {
+            let mut emb = vec![0.0f32; 4];
+            emb[i] = 1.0;
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("vec_span_{i}");
+            sp.output_text = format!("alpha beta doc {i}");
+            sp.embedding = Some(emb);
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000_000;
+            sp.end_ns = sp.start_ns + 500_000;
+            db.ingest_span(sp).unwrap();
+        }
+
+        // Positive control 1: matching 4D vector ranking returns rows.
+        let ok_rank = db
+            .query("SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 2")
+            .expect("matching width ranking must succeed");
+        assert_eq!(ok_rank.rows.len(), 2);
+
+        // Positive control 2: scalar cosineDistance without ranking preserves documented NULL.
+        let scalar = db
+            .query("SELECT cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) FROM spans LIMIT 1")
+            .expect("scalar cosineDistance must still return NULL on mismatched lengths");
+        assert_eq!(scalar.rows.len(), 1);
+        assert_eq!(scalar.rows[0][0], JsonValue::Null);
+
+        // Wrong-width vector-only ranking must return an explicit error (not silent empty set).
+        let err_vec = db.query(
+            "SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 2",
+        );
+        assert!(
+            err_vec.is_err(),
+            "wrong-width vector-only ORDER BY must return an error, got {err_vec:?}"
+        );
+        assert!(err_vec.unwrap_err().to_string().contains("4"));
+
+        // Wrong-width RRF ranking must return an explicit error (not silent lexical-only ranking).
+        let err_rrf = db.query(
+            "SELECT name FROM spans ORDER BY RRF(BM25('alpha'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) DESC LIMIT 2",
+        );
+        assert!(
+            err_rrf.is_err(),
+            "wrong-width RRF ORDER BY must return an error, got {err_rrf:?}"
+        );
+
+        // Mixed-width store: add one 8D span and verify 4D query succeeds and reports coverage.
+        let mut sp8 = Span::default();
+        sp8.trace_id = TraceId::new_random();
+        sp8.span_id = SpanId::new_random();
+        sp8.name = "vec_span_8d".into();
+        sp8.output_text = "alpha beta doc 8d".into();
+        sp8.embedding = Some(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        sp8.start_ns = 1_700_000_000_010_000_000;
+        sp8.end_ns = sp8.start_ns + 500_000;
+        db.ingest_span(sp8).unwrap();
+
+        let mixed = db
+            .query("SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 2")
+            .expect("mixed-width ranking must succeed when matching rows exist");
+        assert_eq!(mixed.rows.len(), 2);
+        let cov = mixed
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("vector_leg_coverage"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cov.contains("3 of 4"),
+            "mixed-width query must report per-leg coverage, got {cov:?}"
+        );
+
+        // Non-128D media chunk & unlinked voice turn embeddings across tenants with tenant filter.
+        let tid_a = TraceId::new_random();
+        let tid_b = TraceId::new_random();
+        let mut attrs_a = BTreeMap::new();
+        attrs_a.insert("tenant_id".into(), JsonValue::String("tenant_a".into()));
+        let mut attrs_b = BTreeMap::new();
+        attrs_b.insert("tenant_id".into(), JsonValue::String("tenant_b".into()));
+
+        db.create_media_track(MediaTrack {
+            track_id: "trk_a_512".into(),
+            trace_id: tid_a,
+            session_id: "s_a".into(),
+            user_id: "u_a".into(),
+            track_name: "cam_a".into(),
+            modality: "AUDIO".into(),
+            codec: "pcm16".into(),
+            sample_rate_hz: Some(16_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: attrs_a.clone(),
+        })
+        .unwrap();
+        db.create_media_track(MediaTrack {
+            track_id: "trk_b_512".into(),
+            trace_id: tid_b,
+            session_id: "s_b".into(),
+            user_id: "u_b".into(),
+            track_name: "cam_b".into(),
+            modality: "AUDIO".into(),
+            codec: "pcm16".into(),
+            sample_rate_hz: Some(16_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: attrs_b.clone(),
+        })
+        .unwrap();
+
+        let mut emb_a_512 = vec![0.0f32; 512];
+        emb_a_512[7] = 1.0;
+        let mut emb_b_512 = vec![0.0f32; 512];
+        emb_b_512[13] = 1.0;
+        let mut emb_v_768 = vec![0.0f32; 768];
+        emb_v_768[19] = 1.0;
+
+        db.append_media_chunk("trk_a_512", 0, 1000, &[0u8; 32], Some("chunk a"), Some(&emb_a_512))
+            .unwrap();
+        db.append_media_chunk("trk_b_512", 0, 1000, &[0u8; 32], Some("chunk b"), Some(&emb_b_512))
+            .unwrap();
+
+        let mut vt = VoiceTurn {
+            turn_id: "vt_a_768".into(),
+            session_id: "s_a".into(),
+            trace_id: tid_a,
+            span_id: None,
+            user_id: "u_a".into(),
+            speaker: VoiceSpeaker::User,
+            embedding: Some(emb_v_768.clone()),
+            ..VoiceTurn::default()
+        };
+        vt.attributes = attrs_a.clone();
+        db.put_voice_turn(vt).unwrap();
+
+        let hits_a = db
+            .search_vector_index(&emb_a_512, 1, 16, Some("tenant_a"), false)
+            .unwrap()
+            .unwrap()
+            .hits;
+        assert_eq!(hits_a.len(), 1, "tenant_a must find its own 512D media chunk");
+        assert_eq!(hits_a[0].trace_id, tid_a);
+
+        let hits_cross = db
+            .search_vector_index(&emb_a_512, 5, 16, Some("tenant_b"), false)
+            .unwrap()
+            .unwrap()
+            .hits;
+        assert!(
+            hits_cross.iter().all(|h| h.trace_id != tid_a),
+            "tenant_b must never see tenant_a media chunk"
+        );
+
+        let hits_v = db
+            .search_vector_index(&emb_v_768, 1, 16, Some("tenant_a"), false)
+            .unwrap()
+            .unwrap()
+            .hits;
+        assert_eq!(hits_v.len(), 1, "tenant_a must find its own 768D voice turn");
+        assert_eq!(hits_v[0].trace_id, tid_a);
+
+        // Verify persistence across flush + reopen.
+        db.flush().unwrap();
+        drop(db);
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let hits_a2 = db2
+            .search_vector_index(&emb_a_512, 1, 16, Some("tenant_a"), false)
+            .unwrap()
+            .unwrap()
+            .hits;
+        assert_eq!(hits_a2.len(), 1, "512D media chunk must survive restart");
+        let hits_v2 = db2
+            .search_vector_index(&emb_v_768, 1, 16, Some("tenant_a"), false)
+            .unwrap()
+            .unwrap()
+            .hits;
+        assert_eq!(hits_v2.len(), 1, "768D voice turn must survive restart");
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windowed_rrf_errors_when_lexical_hits_lack_embeddings_and_mixed_store_reports_coverage_with_ivf() {
+        use crate::engine::{DbConfig, TrajectDb};
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rrf_win_ivf_cov_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Insert 20 spans matching BM25 "needle" with NO embedding, plus 20 spans with 4D
+        // embeddings that do NOT match "needle".
+        for i in 0..20usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("lex_only_{i}");
+            sp.output_text = format!("needle document number {i}");
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            db.ingest_span(sp).unwrap();
+        }
+        for i in 0..20usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("vec4_{i}");
+            sp.output_text = format!("unrelated text {i}");
+            sp.start_ns = 1_700_000_000_100_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            sp.embedding = Some(vec![1.0, (i as f32) * 0.05, 0.0, 0.0]);
+            db.ingest_span(sp).unwrap();
+        }
+
+        // Force windowed RRF with a tight memory budget (full_legs_may_exceed_budget = true).
+        let sql_wrong_rrf =
+            "SELECT name FROM spans ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) DESC LIMIT 2";
+        let stmt = match crate::query::parser::parse_query(sql_wrong_rrf).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("RRF query must plan on vector_topk");
+        let qctx = QueryExecutionContext::new(None, 24 * 1024, None);
+        let snap = {
+            let guard = db.inner.read().unwrap();
+            Snapshot::capture(&guard, &spec, &qctx).unwrap()
+        };
+        assert!(
+            full_legs_may_exceed_budget(snap.stored_rows(), &qctx),
+            "test must force windowed RRF path"
+        );
+        let mut eval_ctx = EvalContext::default();
+        let err_rrf = snap.query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx, Instant::now());
+        assert!(
+            matches!(err_rrf, Err(DbError::InvalidArgument(ref msg)) if msg.contains("dimension 8") && msg.contains("[4]")),
+            "windowed RRF with wrong width must return InvalidArgument listing [4], got {err_rrf:?}"
+        );
+
+        // Add 20 spans with 8D embeddings, flush, and build IVF on 8D so `restrict` / index-first
+        // would fire; mixed-width store must still report `vector_leg_coverage` in `extra_json`.
+        let mut ivf_items = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("vec8_{i}");
+            sp.output_text = format!("needle eight dim {i}");
+            sp.start_ns = 1_700_000_000_200_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            let emb = vec![1.0, (i as f32) * 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            ivf_items.push(IvfVectorItem {
+                trace_id: sp.trace_id,
+                span_id: sp.span_id,
+                vector: emb.clone(),
+                tenant_id: String::new(),
+            });
+            sp.embedding = Some(emb);
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+        let _ = db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                nlist: 4,
+                ..IvfBuildConfig::default()
+            },
+        );
+
+        // 1. Vector-only SQL query via vector_topk (where IVF restrict would otherwise run).
+        let mixed_vec = db
+            .query("SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+            .unwrap();
+        assert_eq!(mixed_vec.rows.len(), 5);
+        let cov = mixed_vec
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("vector_leg_coverage"))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            cov,
+            Some("vector leg covered 20 of 40 rows"),
+            "mixed-width store with IVF must still populate vector_leg_coverage, got {:?}",
+            mixed_vec.extra_json
+        );
+
+        // 2. Hybrid RRF SQL query via CBO / vector_topk must also populate vector_leg_coverage.
+        let mixed_rrf = db
+            .query("SELECT name FROM spans ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) DESC LIMIT 5")
+            .unwrap();
+        assert_eq!(mixed_rrf.rows.len(), 5);
+        let cov_rrf = mixed_rrf
+            .extra_json
+            .as_ref()
+            .and_then(|j| j.get("vector_leg_coverage"))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            cov_rrf,
+            Some("vector leg covered 20 of 40 rows"),
+            "mixed-width RRF query must populate vector_leg_coverage, got {:?}",
+            mixed_rrf.extra_json
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

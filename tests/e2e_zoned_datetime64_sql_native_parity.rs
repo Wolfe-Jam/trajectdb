@@ -464,10 +464,10 @@ fn test_zoned_datetime64_sql_and_native_tcp_insert_parity() {
         ]
     );
 
-    // 3. Equality predicate with zoned toDateTime64 returns BOTH rows.
+    // 3. Equality predicate with UTC toDateTime64 returns BOTH rows; non-UTC zone arg is rejected.
     let (_, eq_rows) = ch.select(
         "SELECT id, src FROM tz_parity \
-         WHERE ny = toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York') \
+         WHERE ny = toDateTime64('2026-12-18 12:34:56.789', 3, 'UTC') \
          ORDER BY id",
     );
     assert_eq!(
@@ -476,6 +476,14 @@ fn test_zoned_datetime64_sql_and_native_tcp_insert_parity() {
             vec![WireVal::I32(1), WireVal::Str("sql".into())],
             vec![WireVal::I32(2), WireVal::Str("native".into())],
         ]
+    );
+    assert!(
+        db.query(
+            "SELECT id FROM tz_parity \
+             WHERE ny = toDateTime64('2026-12-18 12:34:56.789', 3, 'America/New_York')"
+        )
+        .is_err(),
+        "non-UTC timezone argument to toDateTime64 must return an error"
     );
 
     // 4. Declared zone metadata is preserved by toTypeName.

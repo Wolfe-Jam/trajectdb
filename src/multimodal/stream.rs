@@ -352,6 +352,58 @@ pub fn decode_pcm16_delta_dtx(encoded: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decode a single ITU-T G.711 mu-law byte into signed 16-bit linear PCM.
+#[inline]
+pub fn decode_mulaw_sample(u: u8) -> i16 {
+    let u = !u;
+    let sign = (u & 0x80) != 0;
+    let exponent = ((u >> 4) & 0x07) as u32;
+    let mantissa = (u & 0x0F) as i32;
+    let sample = (((mantissa << 3) + 0x84) << exponent) - 0x84;
+    if sign {
+        (-sample) as i16
+    } else {
+        sample as i16
+    }
+}
+
+/// Decode a buffer of ITU-T G.711 mu-law bytes (1 byte/sample) into signed 16-bit LE PCM.
+pub fn decode_mulaw_to_pcm16(mulaw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(mulaw.len().saturating_mul(2));
+    for &b in mulaw {
+        out.extend_from_slice(&decode_mulaw_sample(b).to_le_bytes());
+    }
+    out
+}
+
+/// Decode a single ITU-T G.711 A-law byte into signed 16-bit linear PCM.
+#[inline]
+pub fn decode_alaw_sample(a: u8) -> i16 {
+    let a = a ^ 0x55;
+    let sign = (a & 0x80) != 0;
+    let exponent = ((a >> 4) & 0x07) as u32;
+    let mantissa = (a & 0x0F) as i32;
+    let sample = if exponent == 0 {
+        (mantissa << 4) + 8
+    } else {
+        ((mantissa << 4) + 0x108) << (exponent - 1)
+    };
+    if sign {
+        sample as i16
+    } else {
+        (-sample) as i16
+    }
+}
+
+/// Decode a buffer of ITU-T G.711 A-law bytes (1 byte/sample) into signed 16-bit LE PCM.
+pub fn decode_alaw_to_pcm16(alaw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(alaw.len().saturating_mul(2));
+    for &b in alaw {
+        out.extend_from_slice(&decode_alaw_sample(b).to_le_bytes());
+    }
+    out
+}
+
 /// Wrap raw PCM16 little-endian bytes in a standard playable 44-byte RIFF/WAVE header (`.wav`).
 pub fn encode_wav_pcm16(pcm_le: &[u8], sample_rate_hz: u32, channels: u16) -> Vec<u8> {
     let ch = channels.max(1);
@@ -1019,5 +1071,212 @@ mod tests {
         );
         let restored = decode_frame_xor_lz4(&delta, &keyframe).unwrap();
         assert_eq!(restored, frame2);
+    }
+
+    #[test]
+    fn audio_wav_slice_handles_mulaw_rejects_opus_and_preserves_fractional_ms_pcm16() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_audio_wav_repro_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+
+        let mk_audio_track = |id: &str, codec: &str, sr: u32, ch: u16| MediaTrack {
+            track_id: id.into(),
+            trace_id: tid,
+            session_id: "s1".into(),
+            user_id: "u1".into(),
+            track_name: id.into(),
+            modality: "AUDIO".into(),
+            codec: codec.into(),
+            sample_rate_hz: Some(sr),
+            channels: Some(ch),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        };
+
+        // Positive control: whole-ms 16 kHz mono PCM16 slices cleanly.
+        db.create_media_track(mk_audio_track("trk_pcm_ok", "pcm16", 16_000, 1))
+            .unwrap();
+        let pcm_ok: Vec<u8> = (0..1600i16)
+            .flat_map(|i| (i.wrapping_mul(17)).to_le_bytes())
+            .collect();
+        db.append_media_chunk("trk_pcm_ok", 0, 100, &pcm_ok, None, None)
+            .unwrap();
+        let wav_ok = db.slice_media_track_wav("trk_pcm_ok", 0, 100).unwrap();
+        assert_eq!(&wav_ok[..4], b"RIFF");
+        assert_eq!(&wav_ok[44..], pcm_ok.as_slice());
+
+        // 1. 8 kHz mu-law (1 byte per sample): 500ms silence (0xFF) + 500ms non-zero code (0x80).
+        // Slicing [500, 1000) ms must return 4,000 decoded PCM16 samples (8,000 bytes + 44 header),
+        // NOT empty bytes or raw mu-law bytes.
+        db.create_media_track(mk_audio_track("trk_mulaw", "mulaw", 8_000, 1))
+            .unwrap();
+        let mut mulaw_bytes = vec![0xFFu8; 4_000];
+        mulaw_bytes.extend(std::iter::repeat_n(0x80u8, 4_000));
+        db.append_media_chunk("trk_mulaw", 0, 1000, &mulaw_bytes, None, None)
+            .unwrap();
+        let wav_mulaw = db
+            .slice_media_track_wav("trk_mulaw", 500, 1000)
+            .expect("8 kHz mu-law WAV slice must decode cleanly");
+        assert_eq!(&wav_mulaw[..4], b"RIFF");
+        assert_eq!(
+            wav_mulaw.len(),
+            44 + 8_000,
+            "500ms of 8 kHz mono mu-law must decode to 4000 PCM16 samples (8000 bytes)"
+        );
+        // ITU-T G.711 mu-law 0x80 decodes to +32124 (0x7D7C), not raw 0x8080.
+        let first_sample = i16::from_le_bytes([wav_mulaw[44], wav_mulaw[45]]);
+        assert_eq!(first_sample, 32124);
+
+        // 2. Opus track must refuse WAV export instead of wrapping compressed bytes in a PCM header.
+        db.create_media_track(mk_audio_track("trk_opus", "opus", 48_000, 1))
+            .unwrap();
+        db.append_media_chunk("trk_opus", 0, 1000, b"R1R1", None, None)
+            .unwrap();
+        let err_opus = db.slice_media_track_wav("trk_opus", 0, 1000);
+        assert!(
+            matches!(err_opus, Err(DbError::InvalidArgument(_))),
+            "opus WAV slice must return InvalidArgument error, got {err_opus:?}"
+        );
+
+        // 3. Fractional-ms PCM16 chunk (1,024 samples at 24 kHz = 42.666ms) with end_ms=0 must
+        // preserve all 1,024 samples (2,048 bytes) on full-track WAV export.
+        db.create_media_track(mk_audio_track("trk_24k_frac", "pcm16", 24_000, 1))
+            .unwrap();
+        let pcm_1024: Vec<u8> = (0..1024i16)
+            .flat_map(|i| (i.wrapping_mul(29)).to_le_bytes())
+            .collect();
+        db.append_media_chunk("trk_24k_frac", 0, 0, &pcm_1024, None, None)
+            .unwrap();
+        let wav_frac = db.slice_media_track_wav("trk_24k_frac", 0, 1000).unwrap();
+        assert_eq!(
+            wav_frac[44..].len(),
+            pcm_1024.len(),
+            "1024-sample 24 kHz chunk must not lose trailing fractional-ms samples"
+        );
+        assert_eq!(&wav_frac[44..], pcm_1024.as_slice());
+
+        // 4. Matrix test across sample rates, channels, and fractional-ms chunk sizes:
+        // full-track WAV export must match input PCM16 bytes bit-for-bit.
+        for &sr in &[8_000u32, 16_000, 24_000, 44_100, 48_000] {
+            for &ch in &[1u16, 2, 4, 8] {
+                for &frames in &[160usize, 441, 882, 960, 1024, 1152] {
+                    let trk_id = format!("trk_{sr}_{ch}_{frames}");
+                    db.create_media_track(mk_audio_track(&trk_id, "pcm16", sr, ch))
+                        .unwrap();
+                    let sample_count = frames * (ch as usize);
+                    let pcm: Vec<u8> = (0..sample_count)
+                        .flat_map(|i| (((i * 37) % 30_000) as i16).to_le_bytes())
+                        .collect();
+                    db.append_media_chunk(&trk_id, 0, 0, &pcm, None, None)
+                        .unwrap();
+                    let wav = db
+                        .slice_media_track_wav(&trk_id, 0, u64::MAX)
+                        .unwrap();
+                    assert_eq!(
+                        &wav[44..],
+                        pcm.as_slice(),
+                        "bit-exact mismatch for sr={sr}, ch={ch}, frames={frames}"
+                    );
+                }
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_alaw_to_pcm16_matches_itu_g711_and_slices_wav() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        // ITU-T G.711 A-law known codewords:
+        // 0xD5 -> quietest positive (+8), 0x55 -> quietest negative (-8)
+        // 0xAA -> peak positive (+32256), 0x2A -> peak negative (-32256)
+        assert_eq!(decode_alaw_sample(0xD5), 8);
+        assert_eq!(decode_alaw_sample(0x55), -8);
+        assert_eq!(decode_alaw_sample(0xAA), 32256);
+        assert_eq!(decode_alaw_sample(0x2A), -32256);
+        // Exact sign symmetry across all 256 codewords (bit 7 flips sign).
+        for code in 0u8..=255 {
+            assert_eq!(
+                decode_alaw_sample(code),
+                -decode_alaw_sample(code ^ 0x80),
+                "A-law sign symmetry broken for codeword 0x{code:02X}"
+            );
+        }
+        let encoded = [0xD5u8, 0x55, 0xAA, 0x2A];
+        let pcm = decode_alaw_to_pcm16(&encoded);
+        assert_eq!(pcm.len(), encoded.len() * 2);
+        let samples: Vec<i16> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        assert_eq!(samples, vec![8, -8, 32256, -32256]);
+
+        // End-to-end A-law track WAV slicing at 8 kHz mono.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_audio_alaw_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+        db.create_media_track(MediaTrack {
+            track_id: "trk_alaw".into(),
+            trace_id: tid,
+            session_id: "s1".into(),
+            user_id: "u1".into(),
+            track_name: "trk_alaw".into(),
+            modality: "AUDIO".into(),
+            codec: "alaw".into(),
+            sample_rate_hz: Some(8_000),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        })
+        .unwrap();
+        let mut alaw_bytes = vec![0xD5u8; 4_000];
+        alaw_bytes.extend(std::iter::repeat_n(0xAAu8, 4_000));
+        db.append_media_chunk("trk_alaw", 0, 1000, &alaw_bytes, None, None)
+            .unwrap();
+        let wav = db.slice_media_track_wav("trk_alaw", 500, 1000).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(wav.len(), 44 + 8_000);
+        assert_eq!(i16::from_le_bytes([wav[44], wav[45]]), 32256);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

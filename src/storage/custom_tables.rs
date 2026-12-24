@@ -9105,6 +9105,17 @@ fn contains_ieee_float_col(ty: &CustomColType) -> bool {
 }
 
 #[inline]
+fn is_decimal_col(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            is_decimal_col(inner)
+        }
+        CustomColType::Decimal { .. } => true,
+        _ => false,
+    }
+}
+
+#[inline]
 fn order_by_col_may_coerce_ieee_float(ty: &CustomColType) -> bool {
     match ty {
         CustomColType::Nullable(inner)
@@ -9319,6 +9330,105 @@ fn coerce_f64_with_specials(val: &JsonValue) -> JsonValue {
         }
     }
     coerce_f64(val)
+}
+
+fn validate_enum_value_for_type(
+    col_name: &str,
+    ty: &CustomColType,
+    val: &JsonValue,
+) -> Result<()> {
+    match ty {
+        CustomColType::Nullable(inner) => {
+            if matches!(val, JsonValue::Null) {
+                Ok(())
+            } else {
+                validate_enum_value_for_type(col_name, inner, val)
+            }
+        }
+        CustomColType::LowCardinality(inner) => validate_enum_value_for_type(col_name, inner, val),
+        CustomColType::Array(inner) => {
+            if let JsonValue::Array(items) = val {
+                for item in items {
+                    validate_enum_value_for_type(col_name, inner, item)?;
+                }
+            }
+            Ok(())
+        }
+        CustomColType::Tuple(elems) => {
+            if let JsonValue::Array(items) = val {
+                for (et, item) in elems.iter().zip(items.iter()) {
+                    validate_enum_value_for_type(col_name, et, item)?;
+                }
+            }
+            Ok(())
+        }
+        CustomColType::Map(kty, vty) => {
+            if let JsonValue::Object(map) = val {
+                for (k, item) in map {
+                    validate_enum_value_for_type(col_name, kty, &JsonValue::String(k.clone()))?;
+                    validate_enum_value_for_type(col_name, vty, item)?;
+                }
+            }
+            Ok(())
+        }
+        CustomColType::Enum8(entries) => {
+            if matches!(val, JsonValue::Null) {
+                return Ok(());
+            }
+            let valid = match val {
+                JsonValue::Int(i) => i8::try_from(*i)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::UInt(u) => i8::try_from(*u)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::String(s) => {
+                    entries.iter().any(|(k, _)| k == s)
+                        || s.trim()
+                            .parse::<i8>()
+                            .ok()
+                            .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' Enum8 does not declare value '{}'",
+                    val.to_canonical_string()
+                )));
+            }
+            Ok(())
+        }
+        CustomColType::Enum16(entries) => {
+            if matches!(val, JsonValue::Null) {
+                return Ok(());
+            }
+            let valid = match val {
+                JsonValue::Int(i) => i16::try_from(*i)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::UInt(u) => i16::try_from(*u)
+                    .ok()
+                    .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c)),
+                JsonValue::String(s) => {
+                    entries.iter().any(|(k, _)| k == s)
+                        || s.trim()
+                            .parse::<i16>()
+                            .ok()
+                            .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(DbError::InvalidArgument(format!(
+                    "column '{col_name}' Enum16 does not declare value '{}'",
+                    val.to_canonical_string()
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn coerce_enum_i8(val: &JsonValue, entries: &[(String, i8)]) -> JsonValue {
@@ -15555,7 +15665,7 @@ fn validate_ttl_where_expr_ast(
                 validate_ttl_where_expr_ast(e, schema, bound_params, out_cols)?;
             }
         }
-        Expr::Window { .. } => {
+        Expr::Ordinal(_) | Expr::Window { .. } => {
             return Err(DbError::InvalidArgument(
                 "TTL DELETE WHERE clause does not support window functions".into(),
             ));
@@ -40870,6 +40980,7 @@ fn normalize_mutated_row(
             let changed = original.get(&col.name) != Some(existing);
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
+                validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
             }
             let normalized_temporal;
             let effective = if strict_temporal && changed {
@@ -60224,6 +60335,19 @@ impl<'a> CtBlockView<'a> {
                 .iter()
                 .find(|c| c.col_id == col_id)
                 .is_some_and(|c| contains_ieee_float_col(&c.col_type))
+        {
+            return Ok(None);
+        }
+        // Decline fast typed columnar views when a Decimal column block is stored in a string/JSON
+        // encoding (for example, >15-digit Decimal text preserved losslessly as JsonValue::String),
+        // so join, window, filter, and aggregate fast paths expecting Float64 views fall back to
+        // the exact row path instead of reading NULL from `f64_at`.
+        if raw_block_may_hold_string_values(raw)
+            && schema
+                .columns
+                .iter()
+                .find(|c| c.col_id == col_id)
+                .is_some_and(|c| is_decimal_col(&c.col_type))
         {
             return Ok(None);
         }
@@ -132588,6 +132712,7 @@ fn coerce_custom_rows_for_schema(
             if let Some(existing) = row.get(&col.name) {
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
+                    validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
                 }
                 let normalized_temporal;
                 let effective = if check_temporal_values {
