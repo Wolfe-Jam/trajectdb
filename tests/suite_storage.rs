@@ -28,6 +28,8 @@ mod e2e_merkle_lww_reclaim;
 mod e2e_merkle_pack_rotation_fault;
 #[path = "e2e_gc_retired_segments_delete_errors.rs"]
 mod e2e_gc_retired_segments_delete_errors;
+#[path = "e2e_gcs_conditional_create_keepalive.rs"]
+mod e2e_gcs_conditional_create_keepalive;
 #[path = "e2e_non_finite_float_preservation.rs"]
 mod e2e_non_finite_float_preservation;
 #[path = "e2e_object_store_timed_publisher.rs"]

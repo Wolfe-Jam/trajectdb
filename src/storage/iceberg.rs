@@ -3577,10 +3577,31 @@ fn commit_conflict(path: &str) -> DbError {
 // Snapshot files are immutable, including the data files staged before metadata.
 // A racing writer must not overwrite a winner even if snapshot IDs collide.
 fn create_object(store: &Arc<dyn ObjectStore>, key: &str, bytes: &[u8]) -> Result<()> {
-    if !store.put_if_none_match(key, bytes)? {
-        return Err(commit_conflict(key));
+    match store.put_if_none_match(key, bytes) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let local = store
+                .uri_root()?
+                .is_some_and(|root| root.starts_with("file://"));
+            if !local
+                && store.get_bounded(key, bytes.len() as u64).as_deref().ok() == Some(bytes)
+            {
+                return Ok(());
+            }
+            Err(commit_conflict(key))
+        }
+        Err(error) => {
+            let local = store
+                .uri_root()?
+                .is_some_and(|root| root.starts_with("file://"));
+            if !local
+                && store.get_bounded(key, bytes.len() as u64).as_deref().ok() == Some(bytes)
+            {
+                return Ok(());
+            }
+            Err(error)
+        }
     }
-    Ok(())
 }
 
 fn create_local(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -3627,7 +3648,19 @@ fn commit_object_snapshot<K: AsRef<str>, B: AsRef<[u8]>>(
     }
     match store.put_if_none_match(key, bytes) {
         Ok(true) => {}
-        Ok(false) => return Err(commit_conflict(key)),
+        Ok(false) => {
+            // A lost response that triggered an upstream precondition error can
+            // hide our own conditional upload. Only accept our exact bytes on
+            // remote object stores; never accept a different writer's bytes.
+            let local = store
+                .uri_root()?
+                .is_some_and(|root| root.starts_with("file://"));
+            if local
+                || store.get_bounded(key, bytes.len() as u64).as_deref().ok() != Some(bytes)
+            {
+                return Err(commit_conflict(key));
+            }
+        }
         Err(error) => {
             // A lost response can hide a successful conditional upload. Only
             // accept our own exact bytes. A local filesystem sync error must

@@ -1002,6 +1002,28 @@ impl GcsHttpInner {
         body: &[u8],
         bearer: Option<&str>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+        self.request_once_at_with_resend(
+            ep,
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            bearer,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_once_at_with_resend(
+        &self,
+        ep: &ParsedEndpoint,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        bearer: Option<&str>,
+        allow_pooled_resend: bool,
+    ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
         self.request_once_at_opts(
             ep,
             method,
@@ -1009,6 +1031,7 @@ impl GcsHttpInner {
             extra_headers,
             body,
             bearer,
+            allow_pooled_resend,
             false,
             None,
             None,
@@ -1025,6 +1048,7 @@ impl GcsHttpInner {
         extra_headers: &[(&str, &str)],
         body: &[u8],
         bearer: Option<&str>,
+        allow_pooled_resend: bool,
         force_fresh_conn: bool,
         cancel_flag: Option<&AtomicBool>,
         abandon_pool_if: Option<&AtomicBool>,
@@ -1106,10 +1130,13 @@ impl GcsHttpInner {
                     }
                     return Ok((resp.status, resp.headers, resp.body));
                 }
-                Err(StreamAttemptError::BeforeResponseBytes(_)) => {
+                Err(StreamAttemptError::BeforeResponseBytes(e)) => {
                     drop(pooled);
                     if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
                         return Err(DbError::Storage("cancelled hedged GCS request".into()));
+                    }
+                    if !allow_pooled_resend {
+                        return Err(e);
                     }
                 }
                 Err(StreamAttemptError::AfterResponseBytes(e)) => {
@@ -1209,6 +1236,7 @@ impl GcsHttpInner {
                 extra_headers,
                 body,
                 bearer.as_deref(),
+                allow_retry,
                 force_fresh_conn,
                 cancel_flag,
                 abandon_pool_if,
@@ -1229,6 +1257,7 @@ impl GcsHttpInner {
                         extra_headers,
                         body,
                         new_bearer.as_deref(),
+                        allow_retry,
                         force_fresh_conn,
                         cancel_flag,
                         abandon_pool_if,
@@ -1402,13 +1431,14 @@ impl GcsHttpInner {
                 ("Content-Type", "application/octet-stream"),
                 ("Content-Range", "bytes */0"),
             ];
-            let (st, _, resp) = self.request_once_at(
+            let (st, _, resp) = self.request_once_at_with_resend(
                 &upload_ep,
                 "PUT",
                 &upload_target,
                 &hdrs,
                 &[],
                 bearer.as_deref(),
+                !if_generation_match_zero,
             )?;
             if if_generation_match_zero && st == 412 {
                 return Ok(false);
@@ -1440,13 +1470,14 @@ impl GcsHttpInner {
 
             while attempt < MAX_CHUNK_ATTEMPTS {
                 attempt += 1;
-                match self.request_once_at(
+                match self.request_once_at_with_resend(
                     &upload_ep,
                     "PUT",
                     &upload_target,
                     &hdrs,
                     chunk,
                     bearer.as_deref(),
+                    !(if_generation_match_zero && is_final),
                 ) {
                     Ok((401, _, _)) if self.can_refresh_token() && attempt < MAX_CHUNK_ATTEMPTS => {
                         self.clear_token_cache();
