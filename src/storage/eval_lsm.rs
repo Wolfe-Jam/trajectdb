@@ -9122,7 +9122,7 @@ pub(crate) fn check_new_memory_fits(
             "memory record raw size ({raw_size} bytes) exceeds maximum SST block size ({MAX_SST_BLOCK_RAW_BYTES} bytes)"
         )));
     }
-    if raw_size > limit {
+    if raw_size.saturating_add(5) > limit {
         let lz4_size = match content {
             Some((_, content_lz4)) => lz4::compress(&raw_blk).len().saturating_add(content_lz4),
             None => lz4::compress(&raw_blk).len(),
@@ -16784,6 +16784,38 @@ mod tests {
         }
         drop(reopened);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_new_memory_fits_accounts_for_lz4_frame_header() {
+        let limit = MAX_NEW_MEMORY_BLOCK_BYTES;
+        let base = make_test_memory("mem_hdr_edge".into(), String::new(), 1_000);
+        let empty_raw_len = memory_raw_block_len(&base);
+        // Aim for raw_size == limit - 2 (in (limit - 5, limit]): incompressible payload + 5-byte
+        // LZ4 frame header exceeds `limit`, so `check_new_memory_fits` must refuse it.
+        let target_content_len = limit.saturating_sub(empty_raw_len).saturating_sub(4);
+        let mut mem = make_test_memory(
+            "mem_hdr_edge".into(),
+            seeded_base64_random(0x55AA_33CC_77EE_1199, target_content_len),
+            1_000,
+        );
+        let actual_raw = memory_raw_block_len(&mem);
+        // Fine-tune content length so actual_raw lands squarely in (limit - 5, limit].
+        if actual_raw > limit {
+            mem.content.truncate(mem.content.len() - (actual_raw - (limit - 2)));
+        } else if actual_raw <= limit - 5 {
+            let extra = (limit - 2) - actual_raw;
+            mem.content
+                .push_str(&seeded_base64_random(0x1357_9BDF_2468_ACE0, extra));
+        }
+        let tuned_raw = memory_raw_block_len(&mem);
+        assert!(
+            tuned_raw > limit - 5 && tuned_raw <= limit,
+            "expected tuned_raw in (limit - 5, limit], got {tuned_raw} vs limit {limit}"
+        );
+        let err = check_new_memory_fits(&mem, None)
+            .expect_err("incompressible memory in (limit - 5, limit] must fail due to 5-byte LZ4 frame header");
+        assert!(matches!(err, DbError::PayloadTooLarge(_)), "got {err:?}");
     }
 }
 

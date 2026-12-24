@@ -855,3 +855,140 @@ fn edge_push_oversized_content_blob() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn multi_raft_propose_refuses_supersedes_pushing_fitting_memory_over_limit() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use trajectdb::cluster::apply_level::{
+        APPLY_LEVEL_MAX, APPLY_LEVEL_STATE_FILE, encode_apply_level_state,
+    };
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup,
+    };
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::aead::TAE_MAX_ENVELOPE_OVERHEAD;
+    use trajectdb::error::DbError;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_raft_supersedes_growth_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+    let limit = (64 * 1024 * 1024) - TAE_MAX_ENVELOPE_OVERHEAD;
+    let ts = now_unix_nanos();
+
+    // Seed a stored memory that fits just under `limit` (a ~120-byte `superseded_by` +
+    // `valid_until_ns` rewrite pushes its incompressible LZ4 block past `limit`).
+    let mut fit_mem = make_mem_record(
+        "mem_near_limit",
+        seeded_base64_random_text(0x0F1E_2D3C_4B5A_6978, limit - 400),
+        ts,
+    );
+    // Tune content length so `put_memory` accepts `fit_mem` while staying within ~80 bytes of `limit`.
+    let encoded_len = fit_mem.encode_bin().len();
+    let approx_raw = encoded_len + "7:mem_near_limit".len() + 20;
+    if approx_raw + 50 < limit {
+        let add = (limit - 50) - approx_raw;
+        fit_mem
+            .content
+            .push_str(&seeded_base64_random_text(0x9876_5432_10FE_DCBA, add));
+    }
+    db.put_memory(fit_mem.clone())
+        .expect("seeded near-limit memory must fit before superseding");
+
+    // Also seed an already-oversized 70 MiB stored memory via WAL replication (superseding it with
+    // a small memory must still be allowed on Multi-Raft propose!).
+    let big_mem = make_mem_record(
+        "mem_already_oversized",
+        seeded_base64_random_text(0xABCD_EF01_2345_6789, 70 * 1024 * 1024),
+        ts + 1,
+    );
+    db.apply_replicated_wal_entries(vec![WalEntry {
+        lsn: db.wal_last_lsn() + 1,
+        record_type: WalRecordType::Memory,
+        payload: big_mem.encode_bin(),
+    }])
+    .unwrap();
+
+    let raft_dir = dir.join("raft");
+    let shard_dir = raft_dir.join("multi_raft").join("shard_0");
+    fs::create_dir_all(&shard_dir).unwrap();
+    fs::write(
+        shard_dir.join(APPLY_LEVEL_STATE_FILE),
+        encode_apply_level_state(APPLY_LEVEL_MAX),
+    )
+    .unwrap();
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        &raft_dir,
+        db.clone(),
+    ))
+    .unwrap();
+    let _ = group.trigger_election().unwrap();
+    let admin_principal = ReplicatedPrincipal {
+        actor: "admin".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: Vec::new(),
+        unscoped_single_tenant: false,
+        auth_method: "api_key".into(),
+    };
+    let make_http_cmd = |path: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: path.into(),
+        query: String::new(),
+        body_b64: base64_encode(body),
+        headers: BTreeMap::new(),
+        auth_token: None,
+        principal: Some(admin_principal.clone()),
+    };
+
+    let long_new_id = format!("mem_sup_{}", "z".repeat(256));
+    let log_before = group.status().unwrap().log_len;
+
+    // 1. REST POST /api/v1/memories superseding `mem_near_limit` -> refused with PayloadTooLarge before Raft log.
+    let rest_body = format!(
+        r#"{{"memory_id":"{long_new_id}","user_id":"u1","content":"small","supersedes":"mem_near_limit"}}"#
+    );
+    let err_rest = group
+        .propose_cmd_local(make_http_cmd("/api/v1/memories", rest_body.as_bytes()), None)
+        .expect_err("REST supersedes pushing fitting memory over limit must fail on propose");
+    assert!(matches!(err_rest, DbError::PayloadTooLarge(_)), "got {err_rest:?}");
+    assert_eq!(group.status().unwrap().log_len, log_before);
+
+    // 2. MCP POST /mcp trajectdb_store_memory superseding `mem_near_limit` -> refused with PayloadTooLarge before Raft log.
+    let mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_store_memory","arguments":{{"memory_id":"{long_new_id}","user_id":"u1","content":"small","supersedes":"mem_near_limit"}}}}}}"#
+    );
+    let err_mcp = group
+        .propose_cmd_local(make_http_cmd("/mcp", mcp_body.as_bytes()), None)
+        .expect_err("MCP supersedes pushing fitting memory over limit must fail on propose");
+    assert!(matches!(err_mcp, DbError::PayloadTooLarge(_)), "got {err_mcp:?}");
+    assert_eq!(group.status().unwrap().log_len, log_before);
+
+    // 3. Superseding an already-oversized stored memory (`mem_already_oversized`) with a small memory succeeds!
+    let ok_body = br#"{"memory_id":"mem_small_repl","user_id":"u1","content":"small","supersedes":"mem_already_oversized"}"#;
+    let (idx, term, notify) = group
+        .propose_cmd_local(make_http_cmd("/api/v1/memories", ok_body), None)
+        .expect("superseding already-oversized stored memory must succeed on propose")
+        .expect("leader present");
+    group
+        .wait_for_commit(idx, term, notify, Duration::from_secs(5))
+        .unwrap();
+    group.apply_committed().unwrap();
+
+    drop(group);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

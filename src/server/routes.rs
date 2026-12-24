@@ -23266,7 +23266,9 @@ fn verify_edge_sync_blob_refs(
                         } else {
                             (None, None)
                         }
-                    } else if let Some(&len) = refs.verified_blob_lens.get(&h) {
+                    } else if refs.verified_utf8_blobs.contains(&h)
+                        && let Some(&len) = refs.verified_blob_lens.get(&h)
+                    {
                         (Some(len), None)
                     } else if let Some(t) = refs.get_text(&h, false)? {
                         (Some(t.len()), Some(t))
@@ -24110,6 +24112,101 @@ fn edge_sync_empty_memory_raw_block_len(item: &JsonValue) -> usize {
 /// index limit. When `resolve_blobs` is true and a memory references `content_blob`, resolves
 /// blob sizes through `EdgeSyncBlobRefs` (with read budgets enabled) using the node's stored-chunk
 /// closures; any read/budget error or missing blob passes so normal apply handling reports it.
+/// Pre-check memory size limits on a Multi-Raft shard leader for `POST /api/v1/memories` and
+/// `POST /mcp` (`tools/call` -> `trajectdb_store_memory`) before appending to the Raft log.
+///
+/// Refuses oversized new memories and `supersedes` rewrites that push an already-fitting stored
+/// memory over the SST block/index limit with `DbError::PayloadTooLarge` directly. Any parse
+/// failure or unauthorized cross-tenant `supersedes` target passes so normal apply/RBAC handles it.
+pub(crate) fn pre_check_replicated_memory_write_sizes(
+    db: &TrajectDb,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if !method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let norm_path = path.trim_end_matches('/');
+    if norm_path != "/api/v1/memories" && norm_path != "/mcp" {
+        return Ok(());
+    }
+    let Some(val) = std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok()) else {
+        return Ok(());
+    };
+    let payload = if norm_path == "/api/v1/memories" {
+        &val
+    } else {
+        if val.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+            return Ok(());
+        }
+        let Some(params) = val.get("params") else {
+            return Ok(());
+        };
+        if params.get("name").and_then(|v| v.as_str()) != Some("trajectdb_store_memory") {
+            return Ok(());
+        }
+        let Some(args) = params.get("arguments") else {
+            return Ok(());
+        };
+        args
+    };
+    let Ok(mut mem) = MemoryRecord::from_json(payload) else {
+        return Ok(());
+    };
+    let preds = if principal.is_superuser {
+        Vec::new()
+    } else {
+        match resolve_ingest_rls_predicates(db, principal, "memories") {
+            Ok(p) => p,
+            Err(_) => return Ok(()),
+        }
+    };
+    if !principal.is_superuser {
+        if validate_and_stamp_memory_rls(principal, std::slice::from_mut(&mut mem)).is_err() {
+            return Ok(());
+        }
+        if validate_and_stamp_attrs_rls(
+            &mut mem.attributes,
+            Some(&mut mem.user_id),
+            Some(&mut mem.agent_name),
+            &preds,
+            "memories",
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
+    }
+    crate::storage::eval_lsm::check_new_memory_fits(&mem, None)?;
+    if let Some(old_id) = payload.get("supersedes").and_then(|x| x.as_str()) {
+        let old_opt = {
+            let Ok(guard) = db.inner.read() else {
+                return Ok(());
+            };
+            guard.eval_lsm.get_memory(old_id).ok().flatten()
+        };
+        if let Some(mut old) = old_opt {
+            if !principal.is_superuser
+                && !preds.is_empty()
+                && !memory_matches_principal_rls(&old, principal, &preds)
+            {
+                return Ok(());
+            }
+            let new_recorded_ns = crate::model::ids::now_unix_nanos().max(old.recorded_ns + 1);
+            crate::storage::eval_lsm::check_superseded_memory_fits(
+                &mut old,
+                mem.valid_from_ns,
+                &mem.memory_id,
+                new_recorded_ns,
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pre_check_replicated_edge_sync_memory_sizes(
     db: &TrajectDb,
     body: &[u8],
@@ -36301,5 +36398,76 @@ mod route_fence_http_tests {
         assert_eq!(msgs[100].content, "turn-content-0100");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_rejects_oversized_memory_sharing_stored_merkle_node_blob() {
+        // Seeded base64 incompressible 70 MiB blob shared by an already-stored Merkle node AND a
+        // newly pushed memory `content_blob`. Coordinator passes a presence-only `stored_blob_len`
+        // probe returning `Ok(Some(0))`; `verify_edge_sync_blob_refs` must NOT trust that 0 length
+        // and must refuse the oversized memory with HTTP 413.
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        let target_len = 70 * 1024 * 1024;
+        let mut big_bytes = Vec::with_capacity(target_len);
+        while big_bytes.len() < target_len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let mut x = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            for _ in 0..10 {
+                if big_bytes.len() == target_len {
+                    break;
+                }
+                big_bytes.push(ALPHABET[(x & 63) as usize]);
+                x >>= 6;
+            }
+        }
+        let blob_hash = Hash256(crate::crypto::blake3::hash(&big_bytes));
+        let role = "user";
+        let node_hash = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            role,
+            &big_bytes,
+        ));
+        let chunk_size = 3_500 * 1024;
+        let mut stored_map: std::collections::HashMap<Hash256, Vec<u8>> =
+            std::collections::HashMap::new();
+        let mut parts = Vec::new();
+        for part in big_bytes.chunks(chunk_size) {
+            let ph = Hash256(crate::crypto::blake3::hash(part));
+            parts.push(ph);
+            stored_map.insert(ph, part.to_vec());
+        }
+        let recipe = encode_edge_blob_recipe(blob_hash, &parts).expect("recipe");
+        stored_map.insert(edge_blob_recipe_key(blob_hash), recipe);
+        let node_meta =
+            encode_edge_merkle_node_meta(node_hash, None, blob_hash, role).expect("node meta");
+        stored_map.insert(edge_merkle_node_key(node_hash), node_meta);
+
+        let body = format!(
+            r#"{{"mode":"push","merkle_nodes":[{{"hash":"{}","role":"{}","content_blob":"{}"}}],"memories":[{{"memory_id":"mem_coord_shared_70m","user_id":"u1","content_blob":"{}"}}]}}"#,
+            node_hash.to_hex(),
+            role,
+            blob_hash.to_hex(),
+            blob_hash.to_hex()
+        );
+        let mut val = json::parse(&body).expect("parse push json");
+        let read_stored = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+            Ok(stored_map.get(h).cloned())
+        };
+        // Coordinator presence-only probe returns `Ok(Some(0))` when present.
+        let probe_stored_exists = |h: &Hash256| -> EdgeSyncResult<Option<usize>> {
+            Ok(stored_map.contains_key(h).then_some(0))
+        };
+        let err = resolve_edge_sync_push_for_coordinator(
+            &mut val,
+            &read_stored,
+            Some(&probe_stored_exists),
+        )
+        .err()
+        .expect("coordinator must reject oversized memory sharing a stored Merkle node blob");
+        assert_eq!(err.0, 413, "expected HTTP 413, got {err:?}");
     }
 }

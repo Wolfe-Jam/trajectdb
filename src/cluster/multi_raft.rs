@@ -15149,6 +15149,13 @@ impl ShardRaftGroup {
                     )?;
                     pre_check_apply_level = Some(edge_level);
                 }
+                crate::server::routes::pre_check_replicated_memory_write_sizes(
+                    &self.db,
+                    method,
+                    path,
+                    &auth_req.body,
+                    &verified,
+                )?;
                 if method.eq_ignore_ascii_case("POST") && path == "/api/v1/compaction/record" {
                     crate::server::routes::pre_check_replicated_compaction_record(
                         &self.db,
