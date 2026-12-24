@@ -23958,7 +23958,7 @@ impl TrajectDb {
                     if need_hydrate_for_where {
                         let mut tmp = (*sp).clone();
                         let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
-                            .map_err(&map_del_hydration_err)?;
+                            .map_err(map_del_hydration_err)?;
                         crate::query::executor::eval_where_on_span_with_ctx_checked(
                             wc,
                             &tmp,
@@ -24146,7 +24146,7 @@ impl TrajectDb {
                             if let Some(wc) = where_clause {
                                 let hydrated = if need_hydrate_for_where {
                                     hydrate_span_with_handle(&mut sp, &mh)
-                                        .map_err(&map_del_hydration_err)?
+                                        .map_err(map_del_hydration_err)?
                                 } else {
                                     0
                                 };
