@@ -10325,6 +10325,9 @@ fn execute_statement_inner_body(
             }
             let mut affected = 0usize;
             for (action_idx, action) in actions.into_iter().enumerate() {
+                crate::cluster::multi_raft::set_raft_apply_action_index(
+                    (action_idx + 1) as u32,
+                );
                 let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
                 // After action 0 commits, clear the regex deadline in both the thread hook
                 // and `ctx.extras` so a later action is never aborted as a retryable timeout.
@@ -93855,6 +93858,15 @@ fn compute_ctseg_left_join_key_counts(
     }
 
     // Resolve an identifier (qualified or unqualified) unambiguously to `(is_right, col_name, type_kind, is_nullable)`.
+    let legacy_lj_null =
+        crate::cluster::apply_level::legacy_left_join_lc_nullable_count_active();
+    let col_is_nullable = |ct: &CustomColType| {
+        if legacy_lj_null {
+            matches!(ct, CustomColType::Nullable(_))
+        } else {
+            ct.is_nullable()
+        }
+    };
     let resolve_lr_col = |raw: &str| -> Option<(bool, String, u8, bool)> {
         if let Some((al, bare)) = raw.split_once('.') {
             let al_low = al.to_ascii_lowercase();
@@ -93870,7 +93882,7 @@ fn compute_ctseg_left_join_key_counts(
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(bare))?;
             let kind = vj_col_type_kind(&col.col_type)?;
-            let nullable = matches!(col.col_type, CustomColType::Nullable(_));
+            let nullable = col_is_nullable(&col.col_type);
             return Some((is_right, col.name.clone(), kind, nullable));
         }
         let in_l = left_schema
@@ -93886,13 +93898,13 @@ fn compute_ctseg_left_join_key_counts(
                 false,
                 c.name.clone(),
                 vj_col_type_kind(&c.col_type)?,
-                matches!(c.col_type, CustomColType::Nullable(_)),
+                col_is_nullable(&c.col_type),
             )),
             (None, Some(c)) => Some((
                 true,
                 c.name.clone(),
                 vj_col_type_kind(&c.col_type)?,
-                matches!(c.col_type, CustomColType::Nullable(_)),
+                col_is_nullable(&c.col_type),
             )),
             _ => None,
         }

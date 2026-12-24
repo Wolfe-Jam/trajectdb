@@ -88,7 +88,7 @@ impl Sources {
                 self.index_newest_first(&mut out, sp, &mut seen_ids);
             }
             for seg in self.segments.iter().rev().filter(|s| !s.is_cold_remote()) {
-                if out.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS {
+                if !out.fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS) {
                     out.complete = false;
                     if out.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES {
                         break;
@@ -305,7 +305,7 @@ impl Sources {
                 source = src;
             }
             if !explicit
-                && out.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS
+                && !out.fulltext.ensure_capacity_for_insert(MAX_INMEM_FULLTEXT_DOCS)
                 && (!self.auto_sketch || out.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES)
             {
                 out.complete = false;
