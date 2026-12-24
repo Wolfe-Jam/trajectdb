@@ -6477,12 +6477,14 @@ impl TrajectDb {
                         WalRecordType::GdprPurgeTrace => decode_gdpr_wal_payload(&e.payload)
                             .ok()
                             .flatten()
+                            .filter(|purge| !purge.branch_only)
                             .map(|purge| TraceId::parse_lossless(purge.target).0)
                             .filter(|tid| !tid.is_zero())
                             .map(LaterErase::Trace),
                         WalRecordType::GdprPurgeUser => decode_gdpr_wal_payload(&e.payload)
                             .ok()
                             .flatten()
+                            .filter(|purge| !purge.branch_only)
                             .map(|purge| LaterErase::User(purge.target)),
                         WalRecordType::SpanDelete => SpanDelete::decode(e, &[])
                             .ok()
@@ -6782,15 +6784,23 @@ impl TrajectDb {
             for entry in &wal_entries {
                 tape_cut_covered |= match entry.record_type {
                     WalRecordType::GdprPurgeUser => match decode_gdpr_wal_payload(&entry.payload)? {
-                        Some(purge) => columnar.tape_cut_covered_by_user_purge(purge.target, entry.lsn),
+                        Some(purge) => {
+                            if purge.branch_only {
+                                return Err(DbError::Corruption(
+                                    "branch-only erase marker is invalid on GdprPurgeUser WAL record"
+                                        .into(),
+                                ));
+                            }
+                            columnar.tape_cut_covered_by_user_purge(purge.target, entry.lsn)
+                        }
                         None => false,
                     },
                     WalRecordType::GdprPurgeTrace => match decode_gdpr_wal_payload(&entry.payload)? {
-                        Some(purge) => {
+                        Some(purge) if !purge.branch_only => {
                             let (tid, _) = TraceId::parse_lossless(purge.target);
                             !tid.is_zero() && columnar.tape_cut_covered_by_trace_purge(tid, entry.lsn)
                         }
-                        None => false,
+                        _ => false,
                     },
                     WalRecordType::SpanDelete => match SpanDelete::decode_tape_target(&entry.payload)? {
                         Some(TapeSpanDelete::User(uid)) => {
@@ -6829,19 +6839,27 @@ impl TrajectDb {
             for entry in archived {
                 match entry.record_type {
                     WalRecordType::GdprPurgeUser => {
-                        let target = decode_gdpr_wal_payload(&entry.payload)?
-                            .ok_or_else(|| DbError::Corruption("invalid archived purge record".into()))?
-                            .target;
+                        let purge = decode_gdpr_wal_payload(&entry.payload)?
+                            .ok_or_else(|| DbError::Corruption("invalid archived purge record".into()))?;
+                        if purge.branch_only {
+                            return Err(DbError::Corruption(
+                                "branch-only erase marker is invalid on GdprPurgeUser WAL record"
+                                    .into(),
+                            ));
+                        }
+                        let target = purge.target;
                         if archive_covers_tape_cut {
                             tape_cut_covered |= columnar.tape_cut_covered_by_user_purge(target, entry.lsn);
                         }
                         tape_purges_dirty |= columnar.note_tape_user_purge(target, entry.lsn);
                     }
                     WalRecordType::GdprPurgeTrace => {
-                        let target = decode_gdpr_wal_payload(&entry.payload)?
-                            .ok_or_else(|| DbError::Corruption("invalid archived purge record".into()))?
-                            .target;
-                        let (tid, _) = TraceId::parse_lossless(target);
+                        let purge = decode_gdpr_wal_payload(&entry.payload)?
+                            .ok_or_else(|| DbError::Corruption("invalid archived purge record".into()))?;
+                        if purge.branch_only {
+                            continue;
+                        }
+                        let (tid, _) = TraceId::parse_lossless(purge.target);
                         if archive_covers_tape_cut {
                             tape_cut_covered |= columnar.tape_cut_covered_by_trace_purge(tid, entry.lsn);
                         }
@@ -30645,95 +30663,95 @@ impl TrajectDb {
                                 }
                             }
                             applied += 1;
-                            continue;
-                        }
-                        let include_trace_linked = purge.include_trace_linked
-                            && purge.plan.is_some()
-                            && purge.floor != Some(0)
-                            && !tid.is_zero();
-                        let target = if include_trace_linked {
-                            PurgeTarget::trace(tid)?
                         } else {
-                            PurgeTarget::legacy_trace(tid)
-                        };
-                        let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
-                        replicated_ivf_excluded_traces.insert(tid);
-                        record_ivf_exclusions_durable(
-                            &db.config.data_dir,
-                            &HashSet::new(),
-                            &replicated_ivf_excluded_traces,
-                            db.config.resolved_key_ring().as_ref(),
-                        )?;
-                        self.begin_span_erasure(&db, |sp| Ok(sp.trace_id == tid))?;
-                        let local_branch_markers = if purge.floor != Some(0) && !tid.is_zero() {
-                            remap_branch_overlay_markers_to_local(
-                                &self.branches,
-                                &purge.branch_overlay_markers,
-                                false,
-                            )?
-                        } else {
-                            Vec::new()
-                        };
-                        let wal_lsn = purge.append_on_follower(
-                            &mut db,
-                            &entry,
-                            &target,
-                            &ext_tombstones,
-                            &local_branch_markers,
-                        )?;
-                        db.wal.sync_pending()?;
-                        db.columnar.record_tape_trace_purge(tid, wal_lsn)?;
-                        if !ext_tombstones.is_empty() {
-                            let inner = &mut *db;
-                            merkle_purge::queue_extended_blobs_for_keys(
-                                &inner.eval_lsm,
-                                &mut inner.merkle,
-                                &ext_tombstones,
-                                None,
+                            let include_trace_linked = purge.include_trace_linked
+                                && purge.plan.is_some()
+                                && purge.floor != Some(0)
+                                && !tid.is_zero();
+                            let target = if include_trace_linked {
+                                PurgeTarget::trace(tid)?
+                            } else {
+                                PurgeTarget::legacy_trace(tid)
+                            };
+                            let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
+                            replicated_ivf_excluded_traces.insert(tid);
+                            record_ivf_exclusions_durable(
+                                &db.config.data_dir,
+                                &HashSet::new(),
+                                &replicated_ivf_excluded_traces,
+                                db.config.resolved_key_ring().as_ref(),
                             )?;
-                        }
-                        let ver = purge.floor.unwrap_or_else(now_unix_nanos);
-                        self.purge_payloads(
-                            &mut db,
-                            MerklePurgeTarget::Trace(tid),
-                            ver,
-                            include_trace_linked,
-                            None,
-                        )?;
-                        if !local_branch_markers.is_empty()
-                            && purge.floor != Some(0)
-                            && !tid.is_zero()
-                            && self.branches.has_any_overlays()
-                        {
-                            for marker in &local_branch_markers {
-                                if !marker.scope.allows_any() {
-                                    continue;
-                                }
-                                let allowed = marker.scope.as_allowed_tenants();
-                                let _ = self.branches.purge_trace_overlays_with_options(
-                                    &tid,
-                                    allowed.as_deref(),
+                            self.begin_span_erasure(&db, |sp| Ok(sp.trace_id == tid))?;
+                            let local_branch_markers = if purge.floor != Some(0) && !tid.is_zero() {
+                                remap_branch_overlay_markers_to_local(
+                                    &self.branches,
+                                    &purge.branch_overlay_markers,
+                                    false,
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            let wal_lsn = purge.append_on_follower(
+                                &mut db,
+                                &entry,
+                                &target,
+                                &ext_tombstones,
+                                &local_branch_markers,
+                            )?;
+                            db.wal.sync_pending()?;
+                            db.columnar.record_tape_trace_purge(tid, wal_lsn)?;
+                            if !ext_tombstones.is_empty() {
+                                let inner = &mut *db;
+                                merkle_purge::queue_extended_blobs_for_keys(
+                                    &inner.eval_lsm,
+                                    &mut inner.merkle,
+                                    &ext_tombstones,
                                     None,
-                                    Some(marker.catalog_seq),
-                                    true,
                                 )?;
                             }
+                            let ver = purge.floor.unwrap_or_else(now_unix_nanos);
+                            self.purge_payloads(
+                                &mut db,
+                                MerklePurgeTarget::Trace(tid),
+                                ver,
+                                include_trace_linked,
+                                None,
+                            )?;
+                            if !local_branch_markers.is_empty()
+                                && purge.floor != Some(0)
+                                && !tid.is_zero()
+                                && self.branches.has_any_overlays()
+                            {
+                                for marker in &local_branch_markers {
+                                    if !marker.scope.allows_any() {
+                                        continue;
+                                    }
+                                    let allowed = marker.scope.as_allowed_tenants();
+                                    let _ = self.branches.purge_trace_overlays_with_options(
+                                        &tid,
+                                        allowed.as_deref(),
+                                        None,
+                                        Some(marker.catalog_seq),
+                                        true,
+                                    )?;
+                                }
+                            }
+                            let mut tset = HashSet::new();
+                            tset.insert(tid);
+                            db.span_memtable
+                                .retain_active_for_traces(&tset, |s| s.trace_id != tid);
+                            db.columnar.purge_trace_during_replay_at_lsn(tid, wal_lsn)?;
+                            let had_ext = !ext_tombstones.is_empty();
+                            if had_ext {
+                                db.eval_lsm.apply_purge(ext_tombstones)?;
+                            }
+                            purge.replay(&mut db.eval_lsm, &target, None, false)?;
+                            if had_ext {
+                                db.eval_lsm.flush()?;
+                            }
+                            deleted_scores = true;
+                            applied += 1;
                         }
-                        let mut tset = HashSet::new();
-                        tset.insert(tid);
-                        db.span_memtable
-                            .retain_active_for_traces(&tset, |s| s.trace_id != tid);
-                        db.columnar.purge_trace_during_replay_at_lsn(tid, wal_lsn)?;
-                        let had_ext = !ext_tombstones.is_empty();
-                        if had_ext {
-                            db.eval_lsm.apply_purge(ext_tombstones)?;
-                        }
-                        purge.replay(&mut db.eval_lsm, &target, None, false)?;
-                        if had_ext {
-                            db.eval_lsm.flush()?;
-                        }
-                        deleted_scores = true;
-                        applied += 1;
                     }
                 }
                 WalRecordType::DatasetSnapshot => {
@@ -79044,11 +79062,18 @@ mod tests {
 
         // Check WAL-shipping follower applying the branch-only WAL records!
         {
+            let expected_last_lsn = replicated_entries.last().map(|e| e.lsn).unwrap();
             let follower = TrajectDb::open(DbConfig::new(&follower_dir)).unwrap();
             seed_roles(&follower);
-            follower
-                .apply_replicated_wal_entries(replicated_entries)
+            let applied_first = follower
+                .apply_replicated_wal_entries(replicated_entries.clone())
                 .unwrap();
+            assert_eq!(applied_first, replicated_entries.len());
+            assert_eq!(
+                follower.last_replicated_lsn(),
+                expected_last_lsn,
+                "branch-only GdprPurgeTrace must advance follower last_replicated_lsn"
+            );
             assert_eq!(
                 follower.get_trace_spans(&tid_foreign_main).unwrap().len(),
                 1,
@@ -79070,6 +79095,35 @@ mod tests {
                     .unwrap()
                     .overlay_spans
                     .is_empty()
+            );
+            // Write a post-purge branch row on follower, then re-apply the exact same WAL page:
+            // must be a 0-entry no-op preserving the newly written branch row!
+            follower
+                .query_as_role(
+                    &format!(
+                        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'b_follower_post', 'tenant_b')",
+                        tid_branch_only.to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ),
+                    Some("admin_b"),
+                )
+                .unwrap();
+            let applied_second = follower
+                .apply_replicated_wal_entries(replicated_entries)
+                .unwrap();
+            assert_eq!(
+                applied_second, 0,
+                "re-applying already-processed branch-only WAL entries must be a 0-entry no-op"
+            );
+            assert_eq!(
+                follower
+                    .branches
+                    .get_branch("alt", "project_id=tenant_b")
+                    .unwrap()
+                    .overlay_spans
+                    .len(),
+                1,
+                "re-polling branch-only WAL page must preserve post-purge follower branch rows"
             );
         }
 
@@ -79133,6 +79187,131 @@ mod tests {
             assert_eq!(
                 reopened.get_trace_spans(&tid_foreign_main).unwrap().len(),
                 1
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archived_branch_only_trace_purge_skips_tape_ledger_and_wal_purged_identity() {
+        let now = now_unix_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tdb_archived_branch_only_tape_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let db_dir = root.join("db");
+        let tid_foreign = TraceId::new_random();
+        let foreign_span = Span {
+            trace_id: tid_foreign,
+            span_id: SpanId::new_random(),
+            name: "a_main_tape".into(),
+            user_id: "alice".into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: BTreeMap::from([(
+                "project_id".into(),
+                JsonValue::String("tenant_a".into()),
+            )]),
+            ..Span::default()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            for (role, proj) in [("admin_a", "tenant_a"), ("admin_b", "tenant_b")] {
+                db.create_role(crate::security::RoleDef {
+                    role_name: role.into(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: true,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: None,
+                    created_ns: now,
+                })
+                .unwrap();
+                db.create_policy(crate::security::RlsPolicy {
+                    policy_name: format!("p_{role}"),
+                    table_name: "spans".into(),
+                    role_name: role.into(),
+                    filter_column: "project_id".into(),
+                    filter_value: proj.into(),
+                    created_ns: now,
+                })
+                .unwrap();
+            }
+            db.ingest_spans(vec![foreign_span.clone()]).unwrap();
+            db.query_as_role("CREATE BRANCH alt", Some("admin_b"))
+                .unwrap();
+            db.query_as_role(
+                &format!(
+                    "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'b_br_tape', 'tenant_b')",
+                    tid_foreign.to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+                Some("admin_b"),
+            )
+            .unwrap();
+
+            // Tenant B runs scoped PURGE TRACE on Tenant A's main trace -> writes branch-only WAL record.
+            let res = db
+                .query_as_role(
+                    &format!("PURGE TRACE '{}'", tid_foreign.to_hex()),
+                    Some("admin_b"),
+                )
+                .unwrap();
+            assert_eq!(res.rows[0][1], JsonValue::Int(0));
+
+            // 1. wal_purged_identity must NOT treat the branch-only WAL record as a main purge!
+            {
+                let inner = db.inner.read().unwrap();
+                let mut cache = None;
+                let purged = inner
+                    .wal_purged_identity(&foreign_span, 0, &mut cache)
+                    .unwrap();
+                assert!(
+                    purged.is_none(),
+                    "branch-only GdprPurgeTrace must not mark main span as wal_purged_identity: {purged:?}"
+                );
+            }
+
+            // 2. Archive WAL via flush so the branch-only GdprPurgeTrace moves into wal_archive/.
+            db.flush().unwrap();
+            let archived_branch_only = db
+                .inner
+                .read()
+                .unwrap()
+                .wal
+                .archived_gdpr_purges(|e| e.record_type == WalRecordType::GdprPurgeTrace)
+                .unwrap();
+            assert!(
+                archived_branch_only.iter().any(|e| {
+                    decode_gdpr_wal_payload(&e.payload)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.branch_only && TraceId::parse_lossless(p.target).0 == tid_foreign)
+                }),
+                "precondition: wal_archive must hold the archived branch-only GdprPurgeTrace record"
+            );
+            // Remove tape backfill marker + tape purge ledger so the next open runs full
+            // wal_archive backfill from scratch!
+            let marker_path = db.inner.read().unwrap().columnar.tape_span_delete_backfill_marker_path();
+            let _ = fs::remove_file(&marker_path);
+            let _ = fs::remove_file(db_dir.join("segments").join("tape_purges.ledger"));
+        }
+
+        // Reopen triggers `needs_tape_archive_backfill` over `wal_archive/`: the archived
+        // branch-only GdprPurgeTrace must NOT record `tid_foreign` in the tape purge ledger!
+        {
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            let inner = reopened.inner.read().unwrap();
+            assert!(
+                !inner.columnar.has_tape_trace_purge(tid_foreign),
+                "archived branch-only GdprPurgeTrace must never add tid_foreign to the tape purge ledger"
+            );
+            assert_eq!(
+                reopened.get_trace_spans(&tid_foreign).unwrap().len(),
+                1,
+                "Tenant A's main span must remain intact after archive backfill"
             );
         }
         let _ = fs::remove_dir_all(&root);
