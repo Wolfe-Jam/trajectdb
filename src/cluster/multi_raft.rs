@@ -74595,6 +74595,41 @@ mod routed_replication_tests {
         ));
         assert_eq!(st_res, 200, "level-2 create reserves explicit schema field IDs: {body_res}");
 
+        // Level 2 through leader: 70 KiB field defaults succeed on both /v1/... and /v1/trajectdb/...
+        // and store identically across leader and all followers.
+        let big_default = "d".repeat(70 * 1024);
+        for (tbl, path, field_key) in [
+            ("b1", "/v1/namespaces/acme/tables", "initial-default"),
+            ("b2", "/v1/trajectdb/namespaces/acme/tables", "write-default"),
+        ] {
+            let big_body = format!(
+                r#"{{"name":"{tbl}","schema":{{"type":"struct","fields":[{{"id":1,"name":"v","type":"string","{field_key}":"{big_default}"}}]}}}}"#
+            );
+            let (st_big, body_big) =
+                apply_proposed(mk_write("POST", path, "", big_body.as_bytes()));
+            assert_eq!(st_big, 200, "level-2 {path} create {tbl} failed: {body_big}");
+            for (label, g) in [("leader", &leader), ("f1", &f1), ("f2", &f2)] {
+                let (s, v) = g.db.iceberg_catalog().load_table("acme", tbl);
+                assert_eq!(s, 200, "{label} missing {tbl}: {v:?}");
+                assert_eq!(
+                    v.get("metadata")
+                        .unwrap()
+                        .get("schemas")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()[0]
+                        .get("fields")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()[0]
+                        .get(field_key)
+                        .unwrap(),
+                    &JsonValue::String(big_default.clone()),
+                    "{label} mismatch for {tbl} {field_key}"
+                );
+            }
+        }
+
         // Level 2 remote-location purge returns 501 tagged deterministic_client and MUST NOT
         // halt Multi-Raft apply on leader or followers; subsequent writes keep applying.
         let (st_s3, body_s3) = apply_proposed(mk_write(
@@ -75550,6 +75585,250 @@ mod routed_replication_tests {
 
         drop(leader);
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iceberg_defaults_and_statistics_apply_like_v1_13_2() {
+        let dir = temp_dir("iceberg_defaults_stats_v1_13_2");
+        let group = ShardRaftGroup::open(super::tests::apply_level_override_config(
+            &dir.join("n1"),
+            1,
+            2,
+            None,
+            None,
+        ))
+        .unwrap();
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let mut next_idx = 1u64;
+        let mut apply_follower = |apply_level: u32,
+                                  method: &str,
+                                  path: &str,
+                                  body: &[u8]|
+         -> (u16, String) {
+            let idx = next_idx;
+            next_idx += 1;
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            };
+            let entry = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: cmd.to_log_bytes(apply_level),
+            };
+            let out = group.apply_single_entry(&entry, false).unwrap();
+            assert!(
+                out.apply_error.is_none(),
+                "level-{apply_level} {method} {path} returned unexpected apply_error: {:?}",
+                out.apply_error
+            );
+            let (st, b) = out.http_response.expect("http response");
+            (st, String::from_utf8_lossy(&b).into_owned())
+        };
+
+        assert_eq!(
+            apply_follower(2, "POST", "/v1/namespaces", br#"{"namespace":["acme"]}"#).0,
+            200
+        );
+
+        let big_default = "x".repeat(70 * 1024);
+        let five_k_nulls = JsonValue::Array(vec![JsonValue::Null; 5_000]);
+        let arr40 =
+            crate::codec::json::parse(&format!("{}{}", "[".repeat(40), "]".repeat(40))).unwrap();
+        let arr124_one =
+            crate::codec::json::parse(&format!("{}1{}", "[".repeat(124), "]".repeat(124))).unwrap();
+        let big_stats = "s".repeat(300 * 1024);
+        let seventeen_k_nulls = JsonValue::Array(vec![JsonValue::Null; 17_000]);
+        let arr122_one =
+            crate::codec::json::parse(&format!("{}1{}", "[".repeat(122), "]".repeat(122))).unwrap();
+
+        let five_k_nulls_s = five_k_nulls.to_canonical_string();
+        let arr40_s = arr40.to_canonical_string();
+        let arr124_one_s = arr124_one.to_canonical_string();
+        let seventeen_k_nulls_s = seventeen_k_nulls.to_canonical_string();
+        let arr122_one_s = arr122_one.to_canonical_string();
+
+        for apply_level in [1u32, 2u32, 3u32] {
+            let tbl_d = format!("d_l{apply_level}");
+            let tbl_s = format!("s_l{apply_level}");
+
+            let create_d = format!(
+                r#"{{"name":"{tbl_d}","schema":{{"type":"struct","fields":[
+                    {{"id":1,"name":"c1","type":"string","initial-default":"{big_default}"}},
+                    {{"id":2,"name":"c2","type":"string","write-default":{five_k_nulls_s}}},
+                    {{"id":3,"name":"c3","type":"string","initial-default":{arr40_s}}},
+                    {{"id":4,"name":"c4","type":"string","write-default":{arr124_one_s}}}
+                ]}}}}"#
+            );
+            let create_s = format!(
+                r#"{{"name":"{tbl_s}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}}]}}}}"#
+            );
+
+            let (st_d, body_d) = apply_follower(
+                apply_level,
+                "POST",
+                "/v1/namespaces/acme/tables",
+                create_d.as_bytes(),
+            );
+            assert_eq!(st_d, 200, "level-{apply_level} create {tbl_d}: {body_d}");
+
+            let (st_s, body_s) = apply_follower(
+                apply_level,
+                "POST",
+                "/v1/namespaces/acme/tables",
+                create_s.as_bytes(),
+            );
+            assert_eq!(st_s, 200, "level-{apply_level} create {tbl_s}: {body_s}");
+
+            let s_path = format!("/v1/namespaces/acme/tables/{tbl_s}");
+            let d_path = format!("/v1/namespaces/acme/tables/{tbl_d}");
+
+            let commits_s = [
+                (
+                    "set-statistics-1",
+                    format!(
+                        r#"{{"updates":[{{"action":"set-statistics","statistics":{{"snapshot-id":1,"blob":"{big_stats}"}}}}]}}"#
+                    ),
+                ),
+                (
+                    "set-statistics-2",
+                    format!(
+                        r#"{{"updates":[{{"action":"set-statistics","statistics":{{"snapshot-id":2,"blob":{arr40_s}}}}}]}}"#
+                    ),
+                ),
+                (
+                    "set-partition-statistics-1",
+                    format!(
+                        r#"{{"updates":[{{"action":"set-partition-statistics","statistics":{{"snapshot-id":1,"blob":{seventeen_k_nulls_s}}}}}]}}"#
+                    ),
+                ),
+                (
+                    "add-schema",
+                    format!(
+                        r#"{{"updates":[{{"action":"add-schema","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long","required":true}},{{"id":2,"name":"deep","type":"string","write-default":{arr122_one_s}}}]}}}}]}}"#
+                    ),
+                ),
+            ];
+
+            let expected_commit_status = if apply_level == 1 { 400 } else { 200 };
+            for (label, payload) in &commits_s {
+                let (st, body) =
+                    apply_follower(apply_level, "POST", &s_path, payload.as_bytes());
+                assert_eq!(
+                    st, expected_commit_status,
+                    "level-{apply_level} {label} on {tbl_s}: {body}"
+                );
+            }
+
+            let set_props = r#"{"updates":[{"action":"set-properties","updates":{"owner":"ops"}}]}"#;
+            let (st_prop, body_prop) =
+                apply_follower(apply_level, "POST", &d_path, set_props.as_bytes());
+            assert_eq!(
+                st_prop, expected_commit_status,
+                "level-{apply_level} set-properties on {tbl_d}: {body_prop}"
+            );
+
+            let (st_ld, val_d) = group.db.iceberg_catalog().load_table("acme", &tbl_d);
+            assert_eq!(st_ld, 200);
+            let d_meta = val_d.get("metadata").unwrap();
+            let d_fields = d_meta.get("schemas").unwrap().as_array().unwrap()[0]
+                .get("fields")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            if apply_level == 1 {
+                for f in d_fields {
+                    assert!(
+                        f.get("initial-default").is_none() && f.get("write-default").is_none(),
+                        "level-1 create must drop defaults like v1.13.2: {f:?}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    d_fields[0].get("initial-default").unwrap(),
+                    &JsonValue::String(big_default.clone())
+                );
+                assert_eq!(d_fields[1].get("write-default").unwrap(), &five_k_nulls);
+                assert_eq!(d_fields[2].get("initial-default").unwrap(), &arr40);
+                assert_eq!(d_fields[3].get("write-default").unwrap(), &arr124_one);
+                assert_eq!(
+                    d_meta.get("properties").unwrap().get("owner").unwrap(),
+                    &JsonValue::String("ops".into())
+                );
+
+                let (st_ls, val_s) = group.db.iceberg_catalog().load_table("acme", &tbl_s);
+                assert_eq!(st_ls, 200);
+                let s_meta = val_s.get("metadata").unwrap();
+                let s_stats = s_meta.get("statistics").unwrap().as_array().unwrap();
+                let s_pstats = s_meta
+                    .get("partition-statistics")
+                    .unwrap()
+                    .as_array()
+                    .unwrap();
+                let s_schemas = s_meta.get("schemas").unwrap().as_array().unwrap();
+                assert_eq!(
+                    s_stats[0].get("blob").unwrap(),
+                    &JsonValue::String(big_stats.clone())
+                );
+                assert_eq!(s_stats[1].get("blob").unwrap(), &arr40);
+                assert_eq!(s_pstats[0].get("blob").unwrap(), &seventeen_k_nulls);
+                assert_eq!(
+                    s_schemas[1].get("fields").unwrap().as_array().unwrap()[1]
+                        .get("write-default")
+                        .unwrap(),
+                    &arr122_one
+                );
+            }
+
+            let (st_del, body_del) = apply_follower(apply_level, "DELETE", &d_path, b"");
+            assert_eq!(st_del, 204, "level-{apply_level} DELETE {tbl_d}: {body_del}");
+            assert_eq!(group.db.iceberg_catalog().load_table("acme", &tbl_d).0, 404);
+        }
+
+        // Verify the follower's catalog_state.json reopens cleanly with the full deep schemas/statistics.
+        let cat_dir = group.db.iceberg_catalog().catalog_dir().to_path_buf();
+        let reopened = crate::storage::iceberg_catalog::IcebergRestCatalog::open(&cat_dir, "")
+            .expect("follower catalog_state.json must reopen cleanly at full request depth");
+        for apply_level in [2u32, 3u32] {
+            let tbl_s = format!("s_l{apply_level}");
+            let (st, val_s) = reopened.load_table("acme", &tbl_s);
+            assert_eq!(st, 200);
+            assert_eq!(
+                val_s
+                    .get("metadata")
+                    .unwrap()
+                    .get("schemas")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[1]
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[1]
+                    .get("write-default")
+                    .unwrap(),
+                &arr122_one
+            );
+        }
+
+        drop(group);
         let _ = fs::remove_dir_all(&dir);
     }
 
