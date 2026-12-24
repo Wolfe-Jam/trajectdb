@@ -16211,10 +16211,15 @@ fn handle_vectors_search(
         Ok(Some(outcome)) => {
             let crate::engine::VectorSearchOutcome {
                 mut hits,
-                stats,
+                mut stats,
                 index,
                 degraded_reason,
             } = outcome;
+            if !(principal_is_unscoped_admin(db, principal).unwrap_or(false)
+                && db.role_sees_scan_counters(principal.resolved_role.as_deref()))
+            {
+                stats = crate::storage::ivf_vector::IvfSearchStats::default();
+            }
             if let Some(ref ex) = exclude_migrated {
                 hits.retain(|h| !ex.should_exclude_trace_key(&h.trace_id.to_hex()));
                 hits.truncate(k);

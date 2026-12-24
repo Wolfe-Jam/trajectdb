@@ -121,9 +121,13 @@ fn linked_visibility_and_catalog_pruning() -> Result<()> {
         let cat = reader("SELECT attr_key FROM attribute_catalog")?;
         if !remote && !versioned {
             // A trace spans both projects, but only the tenant's segment
-            // is needed for a non-versioned catalog.
-            assert_eq!(cat.segments_scanned, 1);
-            assert_eq!(cat.segments_pruned, 1);
+            // is needed for a non-versioned catalog. Scoped replies zero scan
+            // counters; verify physical pruning through query_log.
+            assert_eq!(cat.segments_scanned, 0);
+            assert_eq!(cat.segments_pruned, 0);
+            let logged = db.recent_queries(1)?;
+            assert_eq!(logged[0].segments_scanned, 1);
+            assert_eq!(logged[0].segments_pruned, 1);
         }
         let own = autocomplete(&db, "ll");
         assert_eq!(own.status, 200);
@@ -261,8 +265,11 @@ fn broad_catalog_checks_updates_outside_the_policy_segment() -> Result<()> {
             Some("tenant_reader"),
         )?;
         assert_eq!(cat.rows, vec![vec![JsonValue::Int(4096)]]);
-        assert_eq!(cat.segments_scanned, 2);
-        assert_eq!(cat.segments_pruned, 1);
+        assert_eq!(cat.segments_scanned, 0);
+        assert_eq!(cat.segments_pruned, 0);
+        let logged = db.recent_queries(1)?;
+        assert_eq!(logged[0].segments_scanned, 2);
+        assert_eq!(logged[0].segments_pruned, 1);
     }
     Ok(())
 }
@@ -393,6 +400,10 @@ fn stateless_lookup_does_not_open_unrelated_objects() -> Result<()> {
         let result = db.query_as_role(&format!("SELECT * FROM {table}"), Some("tenant_reader"))?;
         assert!(result.rows.is_empty(), "{table}");
         assert_eq!(result.segments_scanned, 0, "{table}");
+        assert_eq!(result.segments_pruned, 0, "{table}");
+        let logged = db.recent_queries(1)?;
+        assert_eq!(logged[0].segments_scanned, 0, "{table}");
+        assert_eq!(logged[0].segments_pruned, 0, "{table}");
     }
     assert!(store.take_reads().is_empty());
     Ok(())
@@ -977,6 +988,524 @@ fn tenant_owner_can_read_own_aggregated_snapshot_mv_while_other_tenants_fail_clo
         .query_as_role("SELECT model, cnt FROM my_admin_models", Some("tenant_b"))
         .expect_err("non-owner tenant_b must be denied reading tenant_a_admin aggregated snapshot MV");
     assert!(matches!(err_b_admin, DbError::PermissionDenied(_)), "got {err_b_admin:?}");
+
+    Ok(())
+}
+
+
+#[test]
+fn replies_hide_scan_counters() -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+
+    let acme_tid = TraceId([0xa1; 16]);
+    let globex_tid = TraceId([0xb2; 16]);
+    let absent_tid = TraceId([0xcc; 16]);
+
+    let mut sp_acme = span(acme_tid, 1, "acme");
+    sp_acme.user_id = "acme@acme.test".into();
+    sp_acme.cost_usd = 1.0;
+    sp_acme.output_text = "acme output".into();
+
+    let mut sp_globex = span(globex_tid, 2, "globex");
+    sp_globex.user_id = "alice@globex.com".into();
+    sp_globex.cost_usd = 9.0;
+    sp_globex.output_text = "zebra quartz".into();
+
+    db.ingest_spans(vec![sp_acme, sp_globex])?;
+    db.flush()?;
+    db.put_scores(vec![score(globex_tid, None, "globex_score")])?;
+
+    roles(&db)?;
+    for sql in [
+        "CREATE ROLE plain_reader API_KEY 'test_plain_reader'",
+        "GRANT SELECT ON * TO plain_reader",
+        "CREATE ROLE scores_only API_KEY 'test_scores_only'",
+        "GRANT SELECT ON scores TO scores_only",
+    ] {
+        db.query_as_role(sql, Some("owner_su"))?;
+    }
+    db.create_role(RoleDef {
+        role_name: "ops".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_ops".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+
+    let post_query = |api_key: &str, sql: &str| -> Result<JsonValue> {
+        let mut body = std::collections::BTreeMap::new();
+        body.insert("query".into(), JsonValue::String(sql.into()));
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), api_key.into())]),
+                body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+            },
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "query failed for key={api_key} sql={sql}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        json::parse(&String::from_utf8_lossy(&resp.body))
+    };
+
+    let json_counter = |v: &JsonValue, key: &str| -> i64 {
+        v.get(key)
+            .and_then(JsonValue::as_i64)
+            .unwrap_or_else(|| panic!("missing integer field {key} in {v:?}"))
+    };
+
+    let first_count = |v: &JsonValue| -> i64 {
+        v.get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(JsonValue::as_object)
+            .and_then(|obj| obj.values().next())
+            .and_then(JsonValue::as_i64)
+            .unwrap_or_else(|| panic!("missing count cell in {v:?}"))
+    };
+
+    let user_present = "SELECT count(*) FROM spans WHERE user_id = 'alice@globex.com'";
+    let user_absent = "SELECT count(*) FROM spans WHERE user_id = 'nobody@x.test'";
+    let cost_below = "SELECT count(*) FROM spans WHERE cost_usd > 8";
+    let cost_above = "SELECT count(*) FROM spans WHERE cost_usd > 10";
+    let text_present = "SELECT count(*) FROM spans WHERE output_text LIKE '%zebra quartz%'";
+    let text_absent = "SELECT count(*) FROM spans WHERE output_text LIKE '%never stored%'";
+
+    // Scoped tenant_reader sees 0/0 in replies (first run and cached repeat), while query_log keeps real counts.
+    for (label, sql_a, sql_b) in [
+        ("user_id", user_present, user_absent),
+        ("cost_usd", cost_below, cost_above),
+        ("output_text", text_present, text_absent),
+    ] {
+        let r_a = post_query("test_reader", sql_a)?;
+        assert_eq!(first_count(&r_a), 0, "{label} present row count");
+        assert_eq!(json_counter(&r_a, "segments_scanned"), 0, "{label} present scanned");
+        assert_eq!(json_counter(&r_a, "segments_pruned"), 0, "{label} present pruned");
+        let log_a = db.recent_queries(1)?;
+        assert_eq!(log_a[0].segments_scanned, 1, "{label} present query_log scanned");
+
+        let r_a_repeat = post_query("test_reader", sql_a)?;
+        assert_eq!(json_counter(&r_a_repeat, "segments_scanned"), 0, "{label} present repeat scanned");
+        assert_eq!(json_counter(&r_a_repeat, "segments_pruned"), 0, "{label} present repeat pruned");
+
+        let r_b = post_query("test_reader", sql_b)?;
+        assert_eq!(first_count(&r_b), 0, "{label} absent row count");
+        assert_eq!(json_counter(&r_b, "segments_scanned"), 0, "{label} absent scanned");
+        assert_eq!(json_counter(&r_b, "segments_pruned"), 0, "{label} absent pruned");
+        let log_b = db.recent_queries(1)?;
+        assert_eq!(log_b[0].segments_scanned, 0, "{label} absent query_log scanned");
+
+        let r_b_repeat = post_query("test_reader", sql_b)?;
+        assert_eq!(json_counter(&r_b_repeat, "segments_scanned"), 0, "{label} absent repeat scanned");
+        assert_eq!(json_counter(&r_b_repeat, "segments_pruned"), 0, "{label} absent repeat pruned");
+    }
+
+    // Non-admin scores_only role (no row policy, granted only scores) also receives 0/0 in replies.
+    let scores_present = format!(
+        "SELECT name FROM scores WHERE trace_id = '{}'",
+        globex_tid.to_hex()
+    );
+    let scores_absent = format!(
+        "SELECT name FROM scores WHERE trace_id = '{}'",
+        absent_tid.to_hex()
+    );
+    for (label, sql, expected_log_scanned) in [
+        ("scores_only present", scores_present.as_str(), 1usize),
+        ("scores_only absent", scores_absent.as_str(), 0usize),
+    ] {
+        let r1 = post_query("test_scores_only", sql)?;
+        assert_eq!(json_counter(&r1, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r1, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+
+        let r2 = post_query("test_scores_only", sql)?;
+        assert_eq!(json_counter(&r2, "segments_scanned"), 0, "{label} repeat scanned");
+        assert_eq!(json_counter(&r2, "segments_pruned"), 0, "{label} repeat pruned");
+    }
+
+    // Non-admin plain_reader (no row policy, SELECT ON *) also receives 0/0 in replies.
+    for (label, sql, expected_log_scanned) in [
+        ("plain_reader present", user_present, 1usize),
+        ("plain_reader absent", user_absent, 0usize),
+    ] {
+        let r1 = post_query("test_plain_reader", sql)?;
+        assert_eq!(json_counter(&r1, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r1, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+
+        let r2 = post_query("test_plain_reader", sql)?;
+        assert_eq!(json_counter(&r2, "segments_scanned"), 0, "{label} repeat scanned");
+        assert_eq!(json_counter(&r2, "segments_pruned"), 0, "{label} repeat pruned");
+    }
+
+    // Positive controls: superuser (`owner_su`) and unscoped admin (`ops`) retain real counters.
+    for (label, key) in [("owner_su", "test_owner"), ("ops", "test_ops")] {
+        let r_present = post_query(key, user_present)?;
+        assert_eq!(json_counter(&r_present, "segments_scanned"), 1, "{label} present scanned");
+        let r_absent = post_query(key, user_absent)?;
+        assert_eq!(json_counter(&r_absent, "segments_scanned"), 0, "{label} absent scanned");
+    }
+
+    // MCP `trajectdb_query_sql` returns 0/0 for tenant_reader.
+    for (label, sql) in [("mcp present", user_present), ("mcp absent", user_absent)] {
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("query".into(), JsonValue::String(sql.into()));
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
+        params.insert("arguments".into(), JsonValue::Object(args));
+        let mut rpc = std::collections::BTreeMap::new();
+        rpc.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+        rpc.insert("id".into(), JsonValue::Int(1));
+        rpc.insert("method".into(), JsonValue::String("tools/call".into()));
+        rpc.insert("params".into(), JsonValue::Object(params));
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "test_reader".into())]),
+                body: JsonValue::Object(rpc).to_canonical_string().into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "{label}");
+        let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
+        let text = parsed
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(JsonValue::as_str)
+            .expect("MCP content text");
+        let payload = json::parse(text)?;
+        assert_eq!(json_counter(&payload, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&payload, "segments_pruned"), 0, "{label} pruned");
+    }
+
+    // TDBR binary frame (`Accept: application/x-trajectdb-bin`) encodes 0/0 for tenant_reader.
+    let parse_tdbr_counters = |body: &[u8]| -> (u64, u64) {
+        assert!(body.len() >= 29, "TDBR frame too short: {}", body.len());
+        assert_eq!(&body[0..4], b"TDBR", "expected TDBR magic");
+        let scanned = u64::from_le_bytes(body[13..21].try_into().unwrap());
+        let pruned = u64::from_le_bytes(body[21..29].try_into().unwrap());
+        (scanned, pruned)
+    };
+    for (label, sql) in [("tdbr present", user_present), ("tdbr absent", user_absent)] {
+        let mut body = std::collections::BTreeMap::new();
+        body.insert("query".into(), JsonValue::String(sql.into()));
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                headers: HashMap::from([
+                    ("x-api-key".into(), "test_reader".into()),
+                    ("accept".into(), "application/x-trajectdb-bin".into()),
+                ]),
+                body: JsonValue::Object(body).to_canonical_string().into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "{label}");
+        assert_eq!(parse_tdbr_counters(&resp.body), (0, 0), "{label}");
+    }
+
+    // ClickHouse HTTP `FORMAT Pretty` renders `segments scanned=0, pruned=0` for tenant_reader.
+    for (label, sql) in [("pretty present", user_present), ("pretty absent", user_absent)] {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "test_reader".into())]),
+                body: format!("{sql} FORMAT Pretty").into_bytes(),
+            },
+        );
+        assert_eq!(resp.status, 200, "{label}");
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("segments scanned=0, pruned=0"),
+            "{label} expected zeroed counters in Pretty output, got: {body}"
+        );
+    }
+
+    // Live view query returns 0/0 for tenant_reader while query_log keeps real counts.
+    db.query_as_role(
+        "CREATE VIEW live_spans AS SELECT user_id, project_id FROM spans",
+        Some("owner_su"),
+    )?;
+    db.query_as_role("GRANT SELECT ON live_spans TO tenant_reader", Some("owner_su"))?;
+    let view_present = "SELECT count(*) FROM live_spans WHERE user_id = 'alice@globex.com'";
+    let view_absent = "SELECT count(*) FROM live_spans WHERE user_id = 'nobody@x.test'";
+    for (label, sql, expected_log_scanned) in [
+        ("live view present", view_present, 1usize),
+        ("live view absent", view_absent, 0usize),
+    ] {
+        let r = post_query("test_reader", sql)?;
+        assert_eq!(first_count(&r), 0, "{label} row count");
+        assert_eq!(json_counter(&r, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+    }
+
+    // Prepared statement EXECUTE returns 0/0; outer query_log entry holds 0 and inner entry holds the real count.
+    db.query_as_role(
+        "PREPARE p_user_count AS SELECT count(*) FROM spans WHERE user_id = $1",
+        Some("tenant_reader"),
+    )?;
+    for (label, param, expected_inner_scanned) in [
+        ("execute present", "alice@globex.com", 1usize),
+        ("execute absent", "nobody@x.test", 0usize),
+    ] {
+        let res = db.query_as_role(
+            &format!("EXECUTE p_user_count('{param}')"),
+            Some("tenant_reader"),
+        )?;
+        assert_eq!(res.rows, vec![vec![JsonValue::Int(0)]], "{label} count");
+        assert_eq!(res.segments_scanned, 0, "{label} scanned");
+        assert_eq!(res.segments_pruned, 0, "{label} pruned");
+        let log = db.recent_queries(2)?;
+        assert_eq!(log.len(), 2, "{label} expected two query_log rows for EXECUTE");
+        assert_eq!(log[0].segments_scanned, 0, "{label} outer EXECUTE log scanned");
+        assert_eq!(log[1].segments_scanned, expected_inner_scanned, "{label} inner EXECUTE log scanned");
+    }
+
+    // Custom table with its own row policy and flushed mixed segment returns 0/0 for tenant_reader.
+    db.query_as_role(
+        "CREATE TABLE scoped_events (project_id String, user_id String) ENGINE = MergeTree ORDER BY (project_id, user_id)",
+        Some("owner_su"),
+    )?;
+    db.query_as_role(
+        "INSERT INTO scoped_events VALUES ('acme', 'acme@acme.test'), ('globex', 'alice@globex.com')",
+        Some("owner_su"),
+    )?;
+    db.custom_tables().flush_table("scoped_events")?;
+    db.query_as_role("GRANT SELECT ON scoped_events TO tenant_reader", Some("owner_su"))?;
+    db.query_as_role(
+        "CREATE POLICY scoped_events_pol ON scoped_events FOR tenant_reader USING (project_id = 'acme')",
+        Some("owner_su"),
+    )?;
+    let ct_present = "SELECT count(*) FROM scoped_events WHERE user_id = 'alice@globex.com'";
+    let ct_absent = "SELECT count(*) FROM scoped_events WHERE user_id = 'nobody@x.test'";
+    for (label, sql, expected_log_scanned) in [
+        ("custom table present", ct_present, 1usize),
+        ("custom table absent", ct_absent, 0usize),
+    ] {
+        let r = post_query("test_reader", sql)?;
+        assert_eq!(first_count(&r), 0, "{label} count");
+        assert_eq!(json_counter(&r, "segments_scanned"), 0, "{label} scanned");
+        assert_eq!(json_counter(&r, "segments_pruned"), 0, "{label} pruned");
+        let log = db.recent_queries(1)?;
+        assert_eq!(log[0].segments_scanned, expected_log_scanned, "{label} query_log scanned");
+    }
+    let ct_su_present = post_query("test_owner", ct_present)?;
+    assert_eq!(json_counter(&ct_su_present, "segments_scanned"), 1);
+    let ct_su_absent = post_query("test_owner", ct_absent)?;
+    assert_eq!(json_counter(&ct_su_absent, "segments_scanned"), 0);
+
+    Ok(())
+}
+
+#[test]
+fn scoped_admin_explain_is_redacted() -> Result<()> {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+
+    let mut sp_acme = span(TraceId([0xc1; 16]), 1, "acme");
+    sp_acme.user_id = "acme@acme.test".into();
+    let mut sp_globex = span(TraceId([0xd2; 16]), 2, "globex");
+    sp_globex.user_id = "alice@globex.com".into();
+    db.ingest_spans(vec![sp_acme, sp_globex])?;
+    db.flush()?;
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'test_owner'")?;
+    db.create_role(RoleDef {
+        role_name: "scoped_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_scoped_admin".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+    db.query_as_role(
+        "CREATE POLICY scoped_admin_spans ON spans FOR scoped_admin USING (project_id = 'acme')",
+        Some("owner_su"),
+    )?;
+    db.create_role(RoleDef {
+        role_name: "unscoped_ops".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_unscoped_ops".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+
+    let present = "SELECT count(*) FROM spans WHERE user_id = 'alice@globex.com'";
+    let absent = "SELECT count(*) FROM spans WHERE user_id = 'nobody@x.test'";
+
+    // EXPLAIN and EXPLAIN ANALYZE redact segment counts for policy-bound can_admin.
+    for (label, sql) in [("present", present), ("absent", absent)] {
+        let exp = db.query_as_role(&format!("EXPLAIN {sql}"), Some("scoped_admin"))?;
+        let exp_txt = exp.text_output.as_deref().unwrap_or("");
+        assert!(exp_txt.contains("redacted"), "EXPLAIN {label} should redact counts: {exp_txt}");
+        assert!(!exp_txt.contains("scanned=1"), "EXPLAIN {label} must not show scanned=1: {exp_txt}");
+        assert!(!exp_txt.contains("scanned=0"), "EXPLAIN {label} must not show scanned=0: {exp_txt}");
+
+        let exp_an = db.query_as_role(&format!("EXPLAIN ANALYZE {sql}"), Some("scoped_admin"))?;
+        let exp_an_txt = exp_an.text_output.as_deref().unwrap_or("");
+        assert!(
+            exp_an_txt.contains("segments_scanned=redacted, segments_pruned=redacted"),
+            "EXPLAIN ANALYZE {label} should redact counts: {exp_an_txt}"
+        );
+        assert_eq!(exp_an.segments_scanned, 0, "EXPLAIN ANALYZE {label} result scanned");
+        assert_eq!(exp_an.segments_pruned, 0, "EXPLAIN ANALYZE {label} result pruned");
+    }
+
+    // EXPLAIN ESTIMATE on spans returns only the policy-visible row count (1, not 2).
+    let est = db.query_as_role("EXPLAIN ESTIMATE SELECT * FROM spans", Some("scoped_admin"))?;
+    assert_eq!(est.rows.len(), 1);
+    assert_eq!(est.rows[0][3], JsonValue::Int(1), "scoped_admin EXPLAIN ESTIMATE rows: {:?}", est.rows);
+
+    // A can_admin role with a row policy on another table also receives zeroed/redacted counters on spans.
+    db.query_as_role(
+        "CREATE TABLE other_tbl (project_id String) ENGINE = MergeTree ORDER BY project_id",
+        Some("owner_su"),
+    )?;
+    db.create_role(RoleDef {
+        role_name: "other_tbl_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("test_other_tbl_admin".into()),
+        created_ns: now_unix_nanos(),
+    })?;
+    db.query_as_role(
+        "CREATE POLICY other_tbl_pol ON other_tbl FOR other_tbl_admin USING (project_id = 'acme')",
+        Some("owner_su"),
+    )?;
+    let other_sel = db.query_as_role(present, Some("other_tbl_admin"))?;
+    assert_eq!(other_sel.segments_scanned, 0);
+    assert_eq!(other_sel.segments_pruned, 0);
+    let other_exp = db.query_as_role(&format!("EXPLAIN {present}"), Some("other_tbl_admin"))?;
+    assert!(
+        other_exp.text_output.as_deref().unwrap_or("").contains("redacted"),
+        "can_admin with policy on another table should see redacted EXPLAIN"
+    );
+
+    // Positive control: unscoped can_admin (`unscoped_ops`) retains full EXPLAIN counts and estimate.
+    let ops_exp_p = db.query_as_role(&format!("EXPLAIN {present}"), Some("unscoped_ops"))?;
+    assert!(ops_exp_p.text_output.as_deref().unwrap_or("").contains("scanned=1"));
+    let ops_exp_a = db.query_as_role(&format!("EXPLAIN {absent}"), Some("unscoped_ops"))?;
+    assert!(ops_exp_a.text_output.as_deref().unwrap_or("").contains("scanned=0"));
+    let ops_est = db.query_as_role("EXPLAIN ESTIMATE SELECT * FROM spans", Some("unscoped_ops"))?;
+    assert_eq!(ops_est.rows[0][3], JsonValue::Int(2));
+
+    Ok(())
+}
+
+#[test]
+fn replicated_apply_dml_and_mv_match_at_levels_1_and_2() -> Result<()> {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    for level in [1u32, 2u32] {
+        let dir = Dir::default();
+        let db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+
+        let mut sp_acme = span(TraceId([0xe1; 16]), 1, "acme");
+        sp_acme.user_id = "acme@acme.test".into();
+        let mut sp_globex = span(TraceId([0xf2; 16]), 2, "globex");
+        sp_globex.user_id = "alice@globex.com".into();
+        db.ingest_spans(vec![sp_acme, sp_globex])?;
+        db.flush()?;
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'test_owner'")?;
+        for sql in [
+            "CREATE ROLE tenant_writer WRITE API_KEY 'test_writer'",
+            "GRANT SELECT ON * TO tenant_writer",
+            "GRANT WRITE ON * TO tenant_writer",
+            "CREATE POLICY tw_spans ON spans FOR tenant_writer USING (project_id = 'acme')",
+        ] {
+            db.query_as_role(sql, Some("owner_su"))?;
+        }
+        db.query_as_role(
+            "CREATE TABLE copied_spans (project_id String, user_id String) ENGINE = MergeTree ORDER BY (project_id, user_id)",
+            Some("tenant_writer"),
+        )?;
+        db.query_as_role(
+            "CREATE POLICY tw_copied ON copied_spans FOR tenant_writer USING (project_id = 'acme')",
+            Some("owner_su"),
+        )?;
+        db.query_as_role(
+            "INSERT INTO copied_spans VALUES ('acme', 'acme@acme.test'), ('acme', 'keep@acme.test'), ('globex', 'alice@globex.com')",
+            Some("owner_su"),
+        )?;
+
+        let _scope = ApplyLevelScope::enter(level);
+        db.query_as_role_replicated_apply(
+            "DELETE FROM copied_spans WHERE user_id IN (SELECT user_id FROM spans)",
+            Some("tenant_writer"),
+        )?;
+        db.query_as_role_replicated_apply(
+            "CREATE MATERIALIZED VIEW copied_mv AS SELECT project_id, user_id FROM spans",
+            Some("tenant_writer"),
+        )?;
+        drop(_scope);
+
+        let remaining = db
+            .query_as_role(
+                "SELECT project_id, user_id FROM copied_spans ORDER BY project_id, user_id",
+                Some("owner_su"),
+            )?
+            .rows;
+        assert_eq!(
+            remaining,
+            vec![
+                vec![JsonValue::String("acme".into()), JsonValue::String("keep@acme.test".into())],
+                vec![JsonValue::String("globex".into()), JsonValue::String("alice@globex.com".into())],
+            ],
+            "apply level {level} replicated DELETE ... WHERE IN (SELECT) rows"
+        );
+
+        let mv_rows = db
+            .query_as_role(
+                "SELECT project_id, user_id FROM copied_mv ORDER BY project_id, user_id",
+                Some("owner_su"),
+            )?
+            .rows;
+        assert_eq!(
+            mv_rows,
+            vec![vec![
+                JsonValue::String("acme".into()),
+                JsonValue::String("acme@acme.test".into()),
+            ]],
+            "apply level {level} replicated CREATE MATERIALIZED VIEW rows"
+        );
+    }
 
     Ok(())
 }
