@@ -1479,3 +1479,411 @@ fn test_custom_table_vectorized_row_number_topk_parity() {
         );
     }
 }
+
+fn open_no_cache_db(tag: &str) -> (TempDirGuard, TrajectDb) {
+    let dir = make_temp_dir(tag);
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+    (dir, db)
+}
+
+fn run_left_join_parity_case(
+    db: &TrajectDb,
+    label: &str,
+    fast_sql: &str,
+    cte_sql: &str,
+    expect_fast: bool,
+) -> Vec<Vec<JsonValue>> {
+    let before = vectorized_perf_path_hits();
+    let actual = db.query(fast_sql).unwrap_or_else(|e| panic!("{label}: fast_sql failed: {e}"));
+    let after = vectorized_perf_path_hits();
+    let expected = db.query(cte_sql).unwrap_or_else(|e| panic!("{label}: cte_sql failed: {e}"));
+    if expect_fast {
+        assert_eq!(
+            after.ct_left_join_agg_hits,
+            before.ct_left_join_agg_hits + 1,
+            "{label}: expected LEFT JOIN aggregate fast path hit"
+        );
+    } else {
+        assert_eq!(
+            after.ct_left_join_agg_hits,
+            before.ct_left_join_agg_hits,
+            "{label}: expected LEFT JOIN aggregate fast path fallback"
+        );
+    }
+    assert_rows_parity(&actual.rows, &expected.rows, 1e-9, label);
+    actual.rows
+}
+
+fn setup_left_join_numeric_tables(db: &TrajectDb) {
+    db.query("CREATE TABLE l (id Int64, v1 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, v2 Float64, f2 Float32, d2 Decimal(10, 2), flag Bool) \
+         ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query("INSERT INTO l VALUES (1, 60.0), (2, 70.0), (3, 80.0)")
+        .unwrap();
+    db.query(
+        "INSERT INTO r VALUES (1, 100.0, 100.0, 100.00, true), (2, 200.0, 200.0, 200.00, false)",
+    )
+    .unwrap();
+}
+
+#[test]
+fn left_join_float_where_int() {
+    let (_dir, db) = open_no_cache_db("lj_float_where_int");
+    setup_left_join_numeric_tables(&db);
+
+    let cases: &[(&str, &str, i64, f64)] = &[
+        ("r_v2_gt_50", "r.v2 > 50", 2, 130.0),
+        ("50_lt_r_v2", "50 < r.v2", 2, 130.0),
+        ("r_v2_gt_quoted_50", "r.v2 > '50'", 2, 130.0),
+        ("r_v2_gt_neg1", "r.v2 > -1", 2, 130.0),
+        ("r_f2_gt_50", "r.f2 > 50", 2, 130.0),
+        ("r_d2_gt_50", "r.d2 > 50", 2, 130.0),
+        ("r_v2_eq_100", "r.v2 = 100", 1, 60.0),
+        ("not_r_v2_gt_150", "NOT (r.v2 > 150)", 1, 60.0),
+        ("r_v2_gt_150_or_null", "r.v2 > 150 OR r.id IS NULL", 2, 150.0),
+        ("l_v1_gt_quoted_65", "l.v1 > '65'", 2, 150.0),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        for &(name, pred, exp_n, exp_s) in cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n, SUM(l.v1) AS s \
+                 FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+                 SELECT COUNT(*) AS n, SUM(l.v1) AS s \
+                 FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_rows_parity(
+                &rows,
+                &[vec![JsonValue::Int(exp_n), JsonValue::Float(exp_s)]],
+                1e-9,
+                &format!("{phase}_{name}_expected"),
+            );
+        }
+    }
+}
+
+#[test]
+fn left_join_float_on_int() {
+    let (_dir, db) = open_no_cache_db("lj_float_on_int");
+    setup_left_join_numeric_tables(&db);
+
+    let cases: &[(&str, &str, i64, f64)] = &[
+        ("on_l_v1_gt_50", "l.v1 > 50", 2, 210.0),
+        ("on_l_v1_gt_65", "l.v1 > 65", 1, 210.0),
+        ("on_r_v2_gt_quoted_150", "r.v2 > '150'", 1, 210.0),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        for &(name, extra_on, exp_n, exp_s) in cases {
+            let fast_sql = format!(
+                "SELECT COUNT(r.v2) AS n, SUM(l.v1) AS s \
+                 FROM l AS l LEFT JOIN r AS r ON l.id = r.id AND {extra_on}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+                 SELECT COUNT(r.v2) AS n, SUM(l.v1) AS s \
+                 FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND {extra_on}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_rows_parity(
+                &rows,
+                &[vec![JsonValue::Int(exp_n), JsonValue::Float(exp_s)]],
+                1e-9,
+                &format!("{phase}_{name}_expected"),
+            );
+        }
+    }
+}
+
+#[test]
+fn left_join_float_grouped() {
+    let (_dir, db) = open_no_cache_db("lj_float_grouped");
+    setup_left_join_numeric_tables(&db);
+
+    let fast_sql = "SELECT l.id, COUNT(*) AS n \
+                    FROM l AS l LEFT JOIN r AS r ON l.id = r.id \
+                    WHERE r.v2 > 50 GROUP BY l.id ORDER BY l.id";
+    let cte_sql = "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+                   SELECT l.id, COUNT(*) AS n \
+                   FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id \
+                   WHERE r.v2 > 50 GROUP BY l.id ORDER BY l.id";
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        let rows = run_left_join_parity_case(&db, &format!("{phase}_grouped"), fast_sql, cte_sql, true);
+        assert_eq!(
+            rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(1)],
+                vec![JsonValue::Int(2), JsonValue::Int(1)],
+            ],
+            "{phase}_grouped_expected"
+        );
+    }
+}
+
+#[test]
+fn left_join_literal_edges() {
+    let (_dir, db) = open_no_cache_db("lj_literal_edges");
+    db.query("CREATE TABLE l (id Int64, v1 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, v2 Float64, flag Bool) ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query("INSERT INTO l VALUES (1, 60.0), (2, 70.0), (3, 80.0)")
+        .unwrap();
+    db.query(
+        "INSERT INTO r VALUES (1, 9007199254740992.0, true), (2, 'NaN', false)",
+    )
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        // Exact float vs int64 above 2^53 (must not convert literal 2^53+1 to f64).
+        let rows_2p53 = run_left_join_parity_case(
+            &db,
+            &format!("{phase}_float_lt_2p53_plus_1"),
+            "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id \
+             WHERE r.v2 < 9007199254740993",
+            "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+             SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id \
+             WHERE r.v2 < 9007199254740993",
+            true,
+        );
+        assert_rows_parity(
+            &rows_2p53,
+            &[vec![JsonValue::Int(1), JsonValue::Float(60.0)]],
+            1e-9,
+            &format!("{phase}_float_lt_2p53_plus_1_expected"),
+        );
+
+        // NaN compared against integer literal: `!=` is true (matches NaN and 2^53), `>` is false for NaN.
+        let rows_nan_neq = run_left_join_parity_case(
+            &db,
+            &format!("{phase}_nan_neq_int"),
+            "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id \
+             WHERE r.v2 != 50",
+            "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+             SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id \
+             WHERE r.v2 != 50",
+            true,
+        );
+        assert_rows_parity(
+            &rows_nan_neq,
+            &[vec![JsonValue::Int(2), JsonValue::Float(130.0)]],
+            1e-9,
+            &format!("{phase}_nan_neq_int_expected"),
+        );
+
+        let rows_nan_gt = run_left_join_parity_case(
+            &db,
+            &format!("{phase}_nan_gt_int"),
+            "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id \
+             WHERE r.v2 > 50",
+            "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+             SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id \
+             WHERE r.v2 > 50",
+            true,
+        );
+        assert_rows_parity(
+            &rows_nan_gt,
+            &[vec![JsonValue::Int(1), JsonValue::Float(60.0)]],
+            1e-9,
+            &format!("{phase}_nan_gt_int_expected"),
+        );
+
+        // Bool column compared with text literal falls back to row path.
+        let rows_bool_str = run_left_join_parity_case(
+            &db,
+            &format!("{phase}_bool_eq_str"),
+            "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id \
+             WHERE r.flag = 'true'",
+            "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r) \
+             SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id \
+             WHERE r.flag = 'true'",
+            false,
+        );
+        assert_rows_parity(
+            &rows_bool_str,
+            &[vec![JsonValue::Int(1), JsonValue::Float(60.0)]],
+            1e-9,
+            &format!("{phase}_bool_eq_str_expected"),
+        );
+    }
+}
+
+#[test]
+fn left_join_wide_decimal() {
+    let (_dir, db) = open_no_cache_db("lj_wide_decimal");
+    db.query("CREATE TABLE l (id Int64, v1 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("CREATE TABLE r_int (id Int64, d Decimal(38, 2)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("CREATE TABLE r_txt (id Int64, d Decimal(38, 2)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("CREATE TABLE l_txt (id Int64, d Decimal(38, 2)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("CREATE TABLE r_v (id Int64, v2 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+
+    db.query("INSERT INTO l VALUES (1, 60.0)").unwrap();
+    db.query("INSERT INTO r_int VALUES (1, 9007199254740993)").unwrap();
+    db.query("INSERT INTO r_txt VALUES (1, '12345678901234567.25')")
+        .unwrap();
+    db.query("INSERT INTO l_txt VALUES (1, '12345678901234567.25')")
+        .unwrap();
+    db.query("INSERT INTO r_v VALUES (1, 100.0)").unwrap();
+
+    for tbl in ["l", "r_int", "r_txt", "l_txt", "r_v"] {
+        db.custom_tables().flush_table(tbl).unwrap();
+    }
+
+    // Whole Decimal > 2^53 stored as Int64 block stays on fast path and compares without f64 loss.
+    let rows_int = run_left_join_parity_case(
+        &db,
+        "wide_decimal_int64_block",
+        "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r_int AS r ON l.id = r.id \
+         WHERE r.d > 9007199254740992",
+        "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r_int) \
+         SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id \
+         WHERE r.d > 9007199254740992",
+        true,
+    );
+    assert_rows_parity(
+        &rows_int,
+        &[vec![JsonValue::Int(1), JsonValue::Float(60.0)]],
+        1e-9,
+        "wide_decimal_int64_block_expected",
+    );
+
+    // Text-stored wide Decimal on right table falls back cleanly for both integer and float literals.
+    for (lbl, pred) in [
+        ("wide_decimal_right_text_gt_int", "r.d > 50"),
+        ("wide_decimal_right_text_gt_float", "r.d > 50.5"),
+    ] {
+        let fast_sql = format!(
+            "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r_txt AS r ON l.id = r.id WHERE {pred}"
+        );
+        let cte_sql = format!(
+            "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r_txt) \
+             SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+        );
+        let rows = run_left_join_parity_case(&db, lbl, &fast_sql, &cte_sql, false);
+        assert_rows_parity(
+            &rows,
+            &[vec![JsonValue::Int(1), JsonValue::Float(60.0)]],
+            1e-9,
+            &format!("{lbl}_expected"),
+        );
+    }
+
+    // Text-stored wide Decimal on left table in ON clause falls back cleanly.
+    let rows_left_txt = run_left_join_parity_case(
+        &db,
+        "wide_decimal_left_text_on_gt_int",
+        "SELECT COUNT(r.v2) AS n FROM l_txt AS l LEFT JOIN r_v AS r ON l.id = r.id AND l.d > 50",
+        "WITH lx AS (SELECT * FROM l_txt), lr AS (SELECT * FROM r_v) \
+         SELECT COUNT(r.v2) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND l.d > 50",
+        false,
+    );
+    assert_eq!(rows_left_txt, vec![vec![JsonValue::Int(1)]]);
+}
+
+#[test]
+fn left_join_all_null_number() {
+    let (_dir, db) = open_no_cache_db("lj_all_null_num");
+    db.query("CREATE TABLE l (id Int64, v1 Float64, ni Nullable(Int64)) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, nf Nullable(Float64), ni Nullable(Int64))          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query("INSERT INTO l VALUES (1, 60.0, NULL), (2, 70.0, NULL)")
+        .unwrap();
+    db.query("INSERT INTO r VALUES (1, NULL, NULL), (2, NULL, NULL)")
+        .unwrap();
+
+    // Memtable all-NULL Nullable(Float64) and Nullable(Int64) stay on the fast path.
+    let rows_mem_f = run_left_join_parity_case(
+        &db,
+        "memtable_all_null_float_where_int",
+        "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id          WHERE r.nf > 50",
+        "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)          SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id          WHERE r.nf > 50",
+        true,
+    );
+    assert_eq!(rows_mem_f, vec![vec![JsonValue::Int(0), JsonValue::Null]]);
+
+    db.custom_tables().flush_table("l").unwrap();
+    db.custom_tables().flush_table("r").unwrap();
+
+    // Flushed all-NULL Nullable(Int64) is encoded as an all-NULL string block on both right
+    // (`DictStr`/`PlainStr`) and left (`DictStr`/`Bytes`); the text guard keeps it on the fast path.
+    let rows_flushed_ri = run_left_join_parity_case(
+        &db,
+        "flushed_all_null_right_int_where_int",
+        "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id          WHERE r.ni > 50",
+        "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)          SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id          WHERE r.ni > 50",
+        true,
+    );
+    assert_eq!(rows_flushed_ri, vec![vec![JsonValue::Int(0), JsonValue::Null]]);
+
+    let rows_flushed_li = run_left_join_parity_case(
+        &db,
+        "flushed_all_null_left_int_on_int",
+        "SELECT COUNT(r.id) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r          ON l.id = r.id AND l.ni > 50",
+        "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)          SELECT COUNT(r.id) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r          ON l.id = r.id AND l.ni > 50",
+        true,
+    );
+    assert_eq!(
+        rows_flushed_li,
+        vec![vec![JsonValue::Int(0), JsonValue::Float(130.0)]]
+    );
+
+    // Flushed all-NULL Nullable(Float64) is declined upstream by `CtBlockView::parse_cached`
+    // (IEEE float string-block coercion guard) and still returns exact 0/NULL parity.
+    let rows_flushed_f = run_left_join_parity_case(
+        &db,
+        "flushed_all_null_float_where_int",
+        "SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM l AS l LEFT JOIN r AS r ON l.id = r.id          WHERE r.nf > 50",
+        "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)          SELECT COUNT(*) AS n, SUM(l.v1) AS s FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id          WHERE r.nf > 50",
+        false,
+    );
+    assert_eq!(rows_flushed_f, vec![vec![JsonValue::Int(0), JsonValue::Null]]);
+}
