@@ -3863,14 +3863,13 @@ fn resolve_rls_predicates_for_table(
         let Ok(guard) = db.inner.read() else {
             return Err((500, "database lock poisoned".into()));
         };
-        let all_pols = guard
-            .all_policies_effective()
+        let role_pols = guard
+            .policies_for_role_effective(role_name)
             .map_err(|e| (e.http_status(), e.to_string()))?;
-        for p in &all_pols {
-            if p.role_name.eq_ignore_ascii_case(role_name)
-                && (p.table_name == "*"
-                    || p.table_name.eq_ignore_ascii_case(table_name)
-                    || matches!(p.table_name.as_str(), "spans" | "observations" | "traces"))
+        for p in &role_pols {
+            if p.table_name == "*"
+                || p.table_name.eq_ignore_ascii_case(table_name)
+                || matches!(p.table_name.as_str(), "spans" | "observations" | "traces")
             {
                 let col = p.filter_column.trim().to_ascii_lowercase();
                 let val = p.filter_value.trim().to_string();
@@ -3879,7 +3878,9 @@ fn resolve_rls_predicates_for_table(
                 }
             }
         }
-        all_pols.is_empty()
+        !guard
+            .has_any_policy_effective()
+            .map_err(|e| (e.http_status(), e.to_string()))?
     };
     if preds.is_empty() {
         for (col, val) in extract_principal_rls_predicates(principal) {
@@ -7421,7 +7422,7 @@ fn principal_media_rls_scoped(
     };
     // The same policy set the SQL scan reads: stored policies and session-only ones.
     let policies = guard
-        .all_policies_effective()
+        .policies_for_role_effective(role_name)
         .map_err(|e| (e.http_status(), e.to_string()))?;
     Ok(policies
         .iter()

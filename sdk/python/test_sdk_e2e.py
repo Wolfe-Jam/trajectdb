@@ -391,7 +391,7 @@ def main() -> None:
         special_ids = {"room:1": b"R1R1", "cam/1": b"C1C1", "a+b": b"ABAB"}
         for track_id, payload in special_ids.items():
             created = client.create_media_track(
-                {"track_id": track_id, "modality": "AUDIO", "codec": "opus"}
+                {"track_id": track_id, "modality": "AUDIO", "codec": "pcm16"}
             )
             assert created["track_id"] == track_id, created
             chunk = client.append_media_chunk(track_id, 0, 1000, payload)
@@ -400,10 +400,27 @@ def main() -> None:
             wav = client.slice_audio_wav(track_id, 0, 1000)
             assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE", track_id
             assert wav[44:] == payload, (track_id, wav[44:])
+        # Compressed codecs without WAV decoding must refuse WAV export instead of returning noise.
+        client.create_media_track(
+            {"track_id": "opus_reject", "modality": "AUDIO", "codec": "opus"}
+        )
+        client.append_media_chunk("opus_reject", 0, 1000, b"OggS")
+        try:
+            client.slice_audio_wav("opus_reject", 0, 1000)
+        except Exception as exc:
+            err_msg = str(exc)
+            assert "400" in err_msg or "WAV export" in err_msg, (
+                f"unexpected error for opus WAV slice: {exc!r}"
+            )
+        else:
+            raise AssertionError(
+                "opus WAV slice must fail instead of returning compressed bytes"
+            )
         listed = client.query("SELECT track_id FROM media_tracks ORDER BY track_id")
         assert [r["track_id"] for r in listed["rows"]] == [
             "a+b",
             "cam/1",
+            "opus_reject",
             "py_audio_trk",
             "room:1",
         ], listed

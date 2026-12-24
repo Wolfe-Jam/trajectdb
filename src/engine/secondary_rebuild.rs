@@ -371,11 +371,18 @@ impl Sources {
                     }
                     out.fulltext.append_to_document(tid, sid, &[&txt], &paths);
                 }
-                if let Some(emb) = embedding {
-                    if emb.len() == self.dim {
-                        out.vector.insert(tid, sid, &emb);
-                    }
-                } else if self.auto_sketch && !txt.trim().is_empty() {
+                let indexed_emb = embedding.as_deref().is_some_and(|emb| {
+                    crate::engine::insert_multimodal_vector_for_dim(
+                        tid,
+                        sid,
+                        emb,
+                        &mut out.vector,
+                        &mut out.vector_partitions,
+                        &mut out.vector_partition_dims,
+                        self.profile,
+                    )
+                });
+                if !indexed_emb && self.auto_sketch && !txt.trim().is_empty() {
                     out.vector
                         .insert(tid, sid, &embed_text_sketch(&txt, self.dim));
                 }
@@ -406,6 +413,9 @@ impl Sources {
                         &chunk,
                         &mut out.fulltext,
                         &mut out.vector,
+                        &mut out.vector_partitions,
+                        &mut out.vector_partition_dims,
+                        self.profile,
                         self.auto_sketch,
                     );
                 }

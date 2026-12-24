@@ -1244,8 +1244,11 @@ pub struct CoordinatorState {
     quorum_lease_valid: AtomicBool,
     draining: Arc<AtomicBool>,
     api_key_hashes: Vec<[u8; 32]>,
+    api_key_hash_set: HashSet<[u8; 32]>,
     admin_api_key_hashes: Vec<[u8; 32]>,
+    admin_api_key_hash_set: HashSet<[u8; 32]>,
     api_key_policies: Vec<CoordinatorApiKeyPolicy>,
+    api_key_policy_index: HashMap<[u8; 32], usize>,
     oidc_enabled: bool,
     /// See [`CoordinatorConfig::oidc_verifier`].
     oidc_verifier: Option<Arc<crate::security::OidcVerifier>>,
@@ -2127,23 +2130,23 @@ impl CoordinatorState {
             // startup, so a late OIDC configuration never leaves an open admin path.
             return !oidc_active || self.request_has_verified_oidc_admin(req);
         }
-        let target_set = if !self.admin_api_key_hashes.is_empty() {
-            &self.admin_api_key_hashes
-        } else {
+        if self.admin_api_key_hash_set.is_empty() {
             // If api_keys were configured with ZERO admin keys, fail closed for admin ops!
             return false;
-        };
+        }
         let Some(token) = Self::coord_admin_supplied_token(req) else {
             return false;
         };
         let h = blake3::hash(token.as_bytes());
-        target_set.iter().any(|allowed| {
-            let mut diff = 0u8;
-            for (a, b) in allowed.iter().zip(h.iter()) {
-                diff |= a ^ b;
-            }
-            diff == 0
-        })
+        self.admin_api_key_hash_set
+            .get(&h)
+            .is_some_and(|allowed| {
+                let mut diff = 0u8;
+                for (a, b) in allowed.iter().zip(h.iter()) {
+                    diff |= a ^ b;
+                }
+                diff == 0
+            })
     }
 
     /// The admin credential exactly as [`Self::check_coord_admin_auth`] reads it on a coordinator
@@ -2229,10 +2232,15 @@ impl CoordinatorState {
             return false;
         };
         let h = blake3::hash(token.as_bytes());
-        if self.api_key_policies.iter().any(|p| p.matches_hash(&h)) {
+        if self
+            .api_key_policy_index
+            .get(&h)
+            .and_then(|&idx| self.api_key_policies.get(idx))
+            .is_some_and(|p| p.matches_hash(&h))
+        {
             return true;
         }
-        self.api_key_hashes.iter().any(|allowed| {
+        self.api_key_hash_set.get(&h).is_some_and(|allowed| {
             // Constant-time byte comparison
             let mut diff = 0u8;
             for (a, b) in allowed.iter().zip(h.iter()) {
@@ -2306,7 +2314,7 @@ impl CoordinatorState {
         if !crate::security::OidcVerifier::looks_like_jwt(token) {
             // A coordinator configured with admin API keys only still accepts those keys.
             let h = blake3::hash(token.as_bytes());
-            let admin_key = self.admin_api_key_hashes.iter().any(|allowed| {
+            let admin_key = self.admin_api_key_hash_set.get(&h).is_some_and(|allowed| {
                 let mut diff = 0u8;
                 for (a, b) in allowed.iter().zip(h.iter()) {
                     diff |= a ^ b;
@@ -2359,10 +2367,15 @@ impl CoordinatorState {
             return Err((401, "unauthorized: valid API key required".into()));
         };
         let h = blake3::hash(token.as_bytes());
-        if let Some(pol) = self.api_key_policies.iter().find(|p| p.matches_hash(&h)) {
+        if let Some(pol) = self
+            .api_key_policy_index
+            .get(&h)
+            .and_then(|&idx| self.api_key_policies.get(idx))
+            .filter(|p| p.matches_hash(&h))
+        {
             return Ok(Some(pol));
         }
-        let legacy_ok = self.api_key_hashes.iter().any(|allowed| {
+        let legacy_ok = self.api_key_hash_set.get(&h).is_some_and(|allowed| {
             let mut diff = 0u8;
             for (a, b) in allowed.iter().zip(h.iter()) {
                 diff |= a ^ b;
@@ -3639,8 +3652,17 @@ pub fn spawn_coordinator_with_config(
         synced_catalog_epoch: AtomicU64::new(0),
         quorum_lease_valid: AtomicBool::new(true),
         draining: draining.clone(),
+        api_key_hash_set: cfg.api_key_hashes.iter().copied().collect(),
         api_key_hashes: cfg.api_key_hashes,
+        admin_api_key_hash_set: cfg.admin_api_key_hashes.iter().copied().collect(),
         admin_api_key_hashes: cfg.admin_api_key_hashes,
+        api_key_policy_index: {
+            let mut idx = HashMap::with_capacity(cfg.api_key_policies.len());
+            for (i, p) in cfg.api_key_policies.iter().enumerate() {
+                idx.entry(p.key_hash).or_insert(i);
+            }
+            idx
+        },
         api_key_policies: cfg.api_key_policies,
         oidc_enabled: cfg.oidc_enabled,
         oidc_verifier: cfg.oidc_verifier,

@@ -891,6 +891,11 @@ impl<V: StoreRecord> KeyedRecordStore<V> {
         self.mem.iter().chain(frozen)
     }
 
+    /// Mutable iterator over currently active (non-frozen) in-memory records.
+    pub fn hot_values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.mem.values_mut()
+    }
+
     pub fn runs(&self) -> &[Arc<RunHandle>] {
         &self.runs
     }

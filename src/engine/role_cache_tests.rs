@@ -570,3 +570,223 @@ fn signed_tokens_first_use_and_onboarding_through_bearer_auth() {
     assert_eq!(db.wal_last_lsn(), lsn);
     assert_eq!(BUILDS.get(), 0);
 }
+
+#[test]
+fn tenant_query_policy_lookup_scales_independently_of_tenant_count() {
+    let dir = Directory::new();
+    let mut cfg = dir.config();
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Seed a few spans for tenant_0 and tenant_1.
+    for t in 0..2usize {
+        for s in 0..5u64 {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("op_{t}_{s}");
+            sp.start_ns = 1_700_000_000_000_000_000 + s * 1_000_000;
+            sp.end_ns = sp.start_ns + 500_000;
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String(format!("org-{t}")));
+            db.ingest_span(sp).unwrap();
+        }
+    }
+
+    // Create 10 initial roles + policies via public API so auth_cache knows tenant_role_0.
+    for i in 0..10usize {
+        let r = RoleDef {
+            role_name: format!("tenant_role_{i}"),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: None,
+            created_ns: 1,
+        };
+        let p = RlsPolicy {
+            policy_name: format!("pol_{i}"),
+            role_name: format!("tenant_role_{i}"),
+            table_name: "spans".into(),
+            filter_column: "project_id".into(),
+            filter_value: format!("org-{i}"),
+            created_ns: 1,
+        };
+        db.create_role(r).unwrap();
+        db.create_policy(p).unwrap();
+    }
+    db.set_role(Some("tenant_role_0".into())).unwrap();
+
+    // Positive control: tenant_role_0 sees only its 5 spans (not tenant_1's).
+    let res = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(res.rows[0][0].as_i64(), Some(5));
+    let pt = db
+        .query("SELECT name FROM spans WHERE name = 'op_0_0'")
+        .unwrap();
+    assert_eq!(pt.rows.len(), 1);
+    let cross = db
+        .query("SELECT name FROM spans WHERE name = 'op_1_0'")
+        .unwrap();
+    assert_eq!(cross.rows.len(), 0);
+
+    // Measure median uncached query latency at 10 policies.
+    let measure_median_us = || -> u128 {
+        let mut times = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let t0 = Instant::now();
+            let r = db.query("SELECT COUNT(*) FROM spans").unwrap();
+            assert_eq!(r.rows[0][0].as_i64(), Some(5));
+            times.push(t0.elapsed().as_micros());
+        }
+        times.sort_unstable();
+        times[times.len() / 2]
+    };
+    let med_10 = measure_median_us().max(1);
+
+    // Bulk load 5,000 additional tenant policies directly into eval_lsm.
+    {
+        let mut inner = db.inner.write().unwrap();
+        for i in 10..5010usize {
+            let p = RlsPolicy {
+                policy_name: format!("pol_{i}"),
+                role_name: format!("tenant_role_{i}"),
+                table_name: "spans".into(),
+                filter_column: "project_id".into(),
+                filter_value: format!("org-{i}"),
+                created_ns: 1,
+            };
+            inner.eval_lsm.put_policy(&p).unwrap();
+        }
+    }
+
+    let med_5010 = measure_median_us();
+    assert_eq!(db.stats().unwrap().query_cache_hits, 0);
+
+    // Verify dropping a policy takes effect immediately on the next query.
+    db.set_role(None).unwrap();
+    db.drop_policy("pol_0").unwrap();
+    db.set_role(Some("tenant_role_0".into())).unwrap();
+    // With pol_0 dropped, tenant_role_0 no longer has an RLS filter on spans (sees all 10 spans).
+    let after_drop = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    assert_eq!(after_drop.rows[0][0].as_i64(), Some(10));
+    db.set_role(None).unwrap();
+
+    // With an O(1) per-role policy index, 5,010 policies must not cause a linear slowdown.
+    assert!(
+        med_5010 <= med_10.saturating_mul(2).saturating_add(150),
+        "tenant query latency grew linearly with policy count: med_10={med_10}us, med_5010={med_5010}us"
+    );
+}
+
+#[test]
+fn policy_index_performs_zero_policy_decodes_per_tenant_query() {
+    let dir = Directory::new();
+    let mut cfg = dir.config();
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.create_role(RoleDef {
+        role_name: "tenant_a".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["spans".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_a".into(),
+        role_name: "tenant_a".into(),
+        table_name: "spans".into(),
+        filter_column: "project_id".into(),
+        filter_value: "org-a".into(),
+        created_ns: 1,
+    })
+    .unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        for i in 0..2000usize {
+            inner
+                .eval_lsm
+                .put_policy(&RlsPolicy {
+                    policy_name: format!("extra_pol_{i}"),
+                    role_name: format!("other_role_{i}"),
+                    table_name: "spans".into(),
+                    filter_column: "project_id".into(),
+                    filter_value: format!("org-{i}"),
+                    created_ns: 1,
+                })
+                .unwrap();
+        }
+    }
+    db.set_role(Some("tenant_a".into())).unwrap();
+    // Warm the lazy per-role policy index once.
+    let _ = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    let before = crate::storage::eval_lsm::eval_lsm_policy_decode_count();
+    for _ in 0..25 {
+        let _ = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    }
+    let after = crate::storage::eval_lsm::eval_lsm_policy_decode_count();
+    db.set_role(None).unwrap();
+    assert_eq!(
+        after - before,
+        0,
+        "warm per-role policy index must perform zero policy decodes across repeated queries"
+    );
+}
+
+#[test]
+fn policy_index_tombstone_blocks_older_version_write() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let make_pol = |ver: u64| RlsPolicy {
+        policy_name: "pol_lww".into(),
+        role_name: "role_lww".into(),
+        table_name: "spans".into(),
+        filter_column: "project_id".into(),
+        filter_value: "org-lww".into(),
+        created_ns: ver,
+    };
+
+    // 1. In-memory warm index: write v=100, delete v=200, then apply an older v=150 write.
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.eval_lsm.put_policy(&make_pol(100)).unwrap();
+        // Warm the lazy per-role policy index.
+        assert_eq!(inner.eval_lsm.policies_for_role("role_lww").unwrap().len(), 1);
+        assert!(inner.eval_lsm.has_any_policy().unwrap());
+
+        inner.eval_lsm.delete_policy("pol_lww", 200).unwrap();
+        assert!(inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty());
+        assert!(!inner.eval_lsm.has_policy_for_role("role_lww").unwrap());
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        // Older out-of-order write after tombstone must not resurrect the policy.
+        inner.eval_lsm.put_policy(&make_pol(150)).unwrap();
+        assert!(
+            inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty(),
+            "older write after tombstone must not resurrect policy in memtable"
+        );
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        // 2. Flush tombstone to SST, reload lazy index, and send another older write v=175.
+        inner.eval_lsm.flush().unwrap();
+        inner.eval_lsm.invalidate_inventory_cache();
+        assert!(inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty());
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        inner.eval_lsm.put_policy(&make_pol(175)).unwrap();
+        assert!(
+            inner.eval_lsm.policies_for_role("role_lww").unwrap().is_empty(),
+            "older write after flushed SST tombstone must not resurrect policy"
+        );
+        assert!(!inner.eval_lsm.has_any_policy().unwrap());
+
+        // Positive control: a strictly newer write v=300 restores the policy cleanly.
+        inner.eval_lsm.put_policy(&make_pol(300)).unwrap();
+        assert_eq!(inner.eval_lsm.policies_for_role("role_lww").unwrap().len(), 1);
+        assert!(inner.eval_lsm.has_policy_for_role("role_lww").unwrap());
+        assert!(inner.eval_lsm.has_any_policy().unwrap());
+    }
+}

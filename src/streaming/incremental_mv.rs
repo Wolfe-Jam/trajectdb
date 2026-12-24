@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cluster::ddsketch::DdSketch;
@@ -42,6 +43,14 @@ pub const MAX_WHERE_FILTERS: usize = 64;
 pub const MAX_DIM_VALUE_BYTES: usize = 4 * 1024;
 /// Hard decode guardrails against malformed snapshot files.
 pub const MAX_SNAPSHOT_VIEWS: usize = 4_096;
+/// Maximum rollup views allowed per tenant.
+pub const MAX_VIEWS_PER_TENANT: usize = MAX_SNAPSHOT_VIEWS;
+/// Hard decode guardrail on total views across all tenants in one snapshot file.
+const MAX_SNAPSHOT_TOTAL_VIEWS: usize = 262_144;
+/// Default memory byte budget per rollup view for active group state (256 MiB).
+pub const DEFAULT_MAX_GROUP_BYTES_PER_VIEW: usize = 256 * 1024 * 1024;
+/// Aggregate memory byte budget per tenant across all active rollup views (512 MiB).
+pub const MAX_GROUP_BYTES_PER_TENANT: usize = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_BUCKETS_PER_VIEW: usize = 1_000_000;
 const MAX_SNAPSHOT_GROUPS_PER_BUCKET: usize = 2_000_000;
 const MAX_SNAPSHOT_METRICS_PER_VIEW: usize = 128;
@@ -568,6 +577,21 @@ impl RollupViewDef {
                 self.group_by_fields.len()
             )));
         }
+        let mut seen_dims = HashSet::with_capacity(self.group_by_fields.len());
+        for field in &self.group_by_fields {
+            let trimmed = field.trim();
+            if trimmed.is_empty() {
+                return Err(DbError::InvalidArgument(
+                    "rollup view group_by_fields cannot contain an empty field name".into(),
+                ));
+            }
+            let compiled = DimField::compile(trimmed);
+            if !seen_dims.insert(compiled) {
+                return Err(DbError::InvalidArgument(format!(
+                    "rollup view group_by_fields contains duplicate field '{trimmed}'"
+                )));
+            }
+        }
         if self.where_filters.len() > MAX_WHERE_FILTERS {
             return Err(DbError::InvalidArgument(format!(
                 "rollup view where_filters count ({}) exceeds cap {MAX_WHERE_FILTERS}",
@@ -679,7 +703,7 @@ impl RollupViewDef {
 // Pre-Compiled Zero-Allocation Field Extractors
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum DimField {
     Model,
     Provider,
@@ -1554,6 +1578,71 @@ pub struct AccelerationMatch {
 struct RollupGroupEntry {
     dims: Vec<String>,
     metrics: Vec<MetricState>,
+    approx_bytes: usize,
+}
+
+#[inline]
+fn estimate_group_entry_bytes_from_parts(
+    key_len: usize,
+    dim_count: usize,
+    metric_count: usize,
+    hll_metric_count: usize,
+) -> usize {
+    let dims_str_bytes = key_len.saturating_sub(dim_count.saturating_mul(4));
+    let dims_meta_bytes = dim_count.saturating_mul(std::mem::size_of::<String>());
+    let metrics_bytes = metric_count
+        .saturating_mul(std::mem::size_of::<MetricState>())
+        .saturating_add(hll_metric_count.saturating_mul(2048));
+    // HashMap bucket + RollupGroupEntry struct + shared Arc<[u8]> key + dims + metrics.
+    96usize
+        .saturating_add(key_len)
+        .saturating_add(dims_str_bytes)
+        .saturating_add(dims_meta_bytes)
+        .saturating_add(metrics_bytes)
+}
+
+#[inline]
+fn estimate_group_entry_bytes(key_len: usize, dims: &[String], metrics: &[MetricState]) -> usize {
+    let hll_count = metrics
+        .iter()
+        .filter(|m| matches!(m, MetricState::UniqHll(_)))
+        .count();
+    estimate_group_entry_bytes_from_parts(key_len, dims.len(), metrics.len(), hll_count)
+}
+
+#[inline]
+fn try_reserve_tenant_bytes(counter: &AtomicUsize, add: usize, limit: usize) -> bool {
+    if add == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(add) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn release_tenant_bytes(counter: &AtomicUsize, sub: usize) {
+    if sub == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(sub);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1567,7 +1656,7 @@ struct RollupSeenRecord {
     /// / `OmittedLevel2`, persisted in the 18-byte run-record extension; `None` at level 1).
     pricing_hash: Option<u64>,
     bucket_start_ns: u64,
-    group_key: Box<[u8]>,
+    group_key: Arc<[u8]>,
     contribs: Vec<Option<f64>>,
     /// The latest bucket of this version and of every version it replaced. A merge reclaims
     /// the record only once this bucket is before `retained_from`, so a late replay of a
@@ -1586,7 +1675,7 @@ impl RollupSeenRecord {
             cost_provenance: crate::model::span::CostProvenance::Legacy,
             pricing_hash: None,
             bucket_start_ns,
-            group_key: Box::new([]),
+            group_key: Arc::from([] as [u8; 0]),
             contribs: Vec::new(),
             reclaim_bucket_ns: bucket_start_ns,
         }
@@ -1605,10 +1694,18 @@ impl RollupSeenRecord {
             cost_provenance,
             pricing_hash,
             bucket_start_ns,
-            group_key: Box::new([]),
+            group_key: Arc::from([] as [u8; 0]),
             contribs: Vec::new(),
             reclaim_bucket_ns: bucket_start_ns,
         }
+    }
+
+    /// Approximate resident heap size of this record's variable-length fields plus fixed body.
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.group_key.len())
+            .saturating_add(self.contribs.len().saturating_mul(std::mem::size_of::<Option<f64>>()))
     }
 
     /// Whether this record carries metadata (`pricing_hash` or non-`Legacy` provenance on an
@@ -1644,7 +1741,7 @@ impl RollupSeenRecord {
         let version = read_u64_le(data, pos)?;
         let is_deleted = read_u8(data, pos)? != 0;
         let bucket_start_ns = read_u64_le(data, pos)?;
-        let group_key: Box<[u8]> = read_len_bytes(data, pos)?.into();
+        let group_key: Arc<[u8]> = read_len_bytes(data, pos)?.into();
         let n = read_u32_le(data, pos)? as usize;
         if n > MAX_SNAPSHOT_METRICS_PER_VIEW {
             return Err(DbError::Corruption(format!(
@@ -1740,14 +1837,17 @@ fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
 #[derive(Debug, Default)]
 struct ViewMutableState {
     /// Ordered by `bucket_start_ns` for O(log B + matching_buckets) time-range pruning.
-    buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     active_groups: usize,
+    active_group_bytes: usize,
     ingested_spans: u64,
     cardinality_overflow_drops: u64,
     /// Per-span LWW records for exact update and tombstone retraction. No record is dropped
     /// to bound memory: a save moves large sets of hot records to on-disk runs, and only
     /// records of buckets before `retained_from_bucket_ns` are reclaimed, during a full merge.
     seen: KeyedRecordStore<RollupSeenRecord>,
+    /// Approximate resident bytes held in `seen`'s hot in-memory map (LWW keys + record payloads).
+    hot_seen_bytes: usize,
     /// Names this view's record runs (`rv<id>.<seq>.rrun`). Assigned at the first spill.
     records_id: Option<u64>,
     /// Set when a record run cannot be read. Reads fail until the view is recreated, because
@@ -1783,16 +1883,80 @@ struct ViewMutableState {
     agg_pages: Option<AggregatePages>,
 }
 
+impl ViewMutableState {
+    fn insert_seen(&mut self, lk: Vec<u8>, rec: RollupSeenRecord) {
+        let new_bytes = rec.approx_bytes();
+        if let Some(prev) = self.seen.get(&lk) {
+            let old_bytes = prev.approx_bytes();
+            self.hot_seen_bytes = self
+                .hot_seen_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        } else {
+            self.hot_seen_bytes = self
+                .hot_seen_bytes
+                .saturating_add(lk.len().saturating_add(32))
+                .saturating_add(new_bytes);
+        }
+        self.seen.insert(lk, rec);
+    }
+
+    fn recompute_hot_seen_bytes(&mut self) {
+        self.hot_seen_bytes = self
+            .seen
+            .hot_iter()
+            .map(|(k, v)| k.len().saturating_add(32).saturating_add(v.approx_bytes()))
+            .sum();
+    }
+
+    /// Release `group_key` and `contribs` buffers from hot records belonging to buckets before
+    /// `retained_from_bucket_ns`. Evicted buckets can never be retracted from `buckets`, while
+    /// keeping the lightweight version/tombstone header preserves exact LWW replay protection.
+    fn clear_evicted_seen_payloads(&mut self, retained_from_bucket_ns: u64) {
+        let empty_key: Arc<[u8]> = Arc::from([] as [u8; 0]);
+        let mut freed = 0usize;
+        for rec in self.seen.hot_values_mut() {
+            if rec.bucket_start_ns < retained_from_bucket_ns
+                && (!rec.group_key.is_empty() || !rec.contribs.is_empty())
+            {
+                let before = rec.approx_bytes();
+                rec.group_key = Arc::clone(&empty_key);
+                rec.contribs.clear();
+                rec.contribs.shrink_to_fit();
+                freed = freed.saturating_add(before.saturating_sub(rec.approx_bytes()));
+            }
+        }
+        self.hot_seen_bytes = self.hot_seen_bytes.saturating_sub(freed);
+    }
+}
+
 struct CompiledRollupView {
     def: RollupViewDef,
     dim_extractors: Vec<DimField>,
     filters: Vec<CompiledFilter>,
     metrics: Vec<CompiledMetric>,
+    hll_metric_count: usize,
+    max_group_bytes: usize,
+    tenant_group_bytes: Arc<AtomicUsize>,
     state: RwLock<ViewMutableState>,
 }
 
+impl Drop for CompiledRollupView {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.write() {
+            let bytes = std::mem::take(&mut st.active_group_bytes);
+            release_tenant_bytes(&self.tenant_group_bytes, bytes);
+        }
+    }
+}
+
 impl CompiledRollupView {
+    #[cfg(test)]
     fn new(def: RollupViewDef) -> Self {
+        Self::new_with_budget(def, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn new_with_budget(def: RollupViewDef, tenant_group_bytes: Arc<AtomicUsize>) -> Self {
         let dim_extractors = def
             .group_by_fields
             .iter()
@@ -1803,13 +1967,29 @@ impl CompiledRollupView {
             .iter()
             .map(CompiledFilter::compile)
             .collect();
-        let metrics = def.metrics.iter().map(CompiledMetric::compile).collect();
+        let metrics: Vec<CompiledMetric> = def.metrics.iter().map(CompiledMetric::compile).collect();
+        let hll_metric_count = metrics
+            .iter()
+            .filter(|m| matches!(m, CompiledMetric::UniqHll(_)))
+            .count();
         Self {
             def,
             dim_extractors,
             filters,
             metrics,
+            hll_metric_count,
+            max_group_bytes: DEFAULT_MAX_GROUP_BYTES_PER_VIEW,
+            tenant_group_bytes,
             state: RwLock::new(ViewMutableState::default()),
+        }
+    }
+
+    fn clear_buckets_and_release_budget(&self) {
+        if let Ok(mut st) = self.state.write() {
+            st.buckets.clear();
+            st.active_groups = 0;
+            let bytes = std::mem::take(&mut st.active_group_bytes);
+            release_tenant_bytes(&self.tenant_group_bytes, bytes);
         }
     }
 
@@ -2102,8 +2282,11 @@ impl CompiledRollupView {
                 if remove_group {
                     let mut remove_bucket = false;
                     if let Some(bmap) = st.buckets.get_mut(&prev.bucket_start_ns) {
-                        if bmap.remove(prev.group_key.as_ref()).is_some() {
+                        if let Some(removed) = bmap.remove(prev.group_key.as_ref()) {
                             st.active_groups = st.active_groups.saturating_sub(1);
+                            st.active_group_bytes =
+                                st.active_group_bytes.saturating_sub(removed.approx_bytes);
+                            release_tenant_bytes(&self.tenant_group_bytes, removed.approx_bytes);
                         }
                         if bmap.is_empty() {
                             remove_bucket = true;
@@ -2156,7 +2339,7 @@ impl CompiledRollupView {
 
         if in_del {
             if let Some(lk) = lww_key {
-                st.seen.insert(
+                st.insert_seen(
                     lk,
                     RollupSeenRecord::without_contribution(in_ver, true, marker_bucket),
                 );
@@ -2176,7 +2359,7 @@ impl CompiledRollupView {
                                 | crate::model::span::CostProvenance::OmittedLevel2
                         ));
                 if record_filtered && let Some(lk) = lww_key {
-                    st.seen.insert(
+                    st.insert_seen(
                         lk,
                         RollupSeenRecord::without_contribution_with_cost_meta(
                             in_ver,
@@ -2201,6 +2384,9 @@ impl CompiledRollupView {
         self.encode_group_key(span, key_scratch);
 
         if let Some(bucket_map) = st.buckets.get_mut(&bucket_start_ns)
+            && let Some(shared_key) = bucket_map
+                .get_key_value(key_scratch.as_slice())
+                .map(|(k, _)| Arc::clone(k))
             && let Some(entry) = bucket_map.get_mut(key_scratch.as_slice())
         {
             let mut contribs = Vec::with_capacity(self.metrics.len());
@@ -2208,7 +2394,7 @@ impl CompiledRollupView {
                 contribs.push(acc.update_returning_contrib(cm, span));
             }
             if let Some(lk) = lww_key {
-                st.seen.insert(
+                st.insert_seen(
                     lk,
                     RollupSeenRecord {
                         version: in_ver,
@@ -2216,7 +2402,7 @@ impl CompiledRollupView {
                         cost_provenance: span.cost_provenance,
                         pricing_hash,
                         bucket_start_ns,
-                        group_key: key_scratch.as_slice().into(),
+                        group_key: shared_key,
                         contribs,
                         reclaim_bucket_ns: marker_bucket,
                     },
@@ -2227,9 +2413,24 @@ impl CompiledRollupView {
             return;
         }
 
+        let new_entry_bytes = estimate_group_entry_bytes_from_parts(
+            key_scratch.len(),
+            self.dim_extractors.len(),
+            self.metrics.len(),
+            self.hll_metric_count,
+        );
+
         // New `(time_bucket, group_key)` — enforce bounded rolling retention by evicting
-        // oldest time buckets before counting an overflow drop (`TRA-279`).
-        while st.active_groups >= self.def.max_groups_per_view && st.buckets.len() > 1 {
+        // oldest time buckets before counting an overflow drop.
+        while (st.active_groups >= self.def.max_groups_per_view
+            || st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes
+            || self
+                .tenant_group_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(new_entry_bytes)
+                > MAX_GROUP_BYTES_PER_TENANT)
+            && st.buckets.len() > 1
+        {
             let Some((&oldest_ts, _)) = st.buckets.first_key_value() else {
                 break;
             };
@@ -2241,13 +2442,20 @@ impl CompiledRollupView {
             if let Some((_, evicted_map)) = st.buckets.pop_first() {
                 st.agg_generation = st.agg_generation.wrapping_add(1);
                 st.active_groups = st.active_groups.saturating_sub(evicted_map.len());
+                let evicted_bytes: usize = evicted_map.values().map(|e| e.approx_bytes).sum();
+                st.active_group_bytes = st.active_group_bytes.saturating_sub(evicted_bytes);
+                release_tenant_bytes(&self.tenant_group_bytes, evicted_bytes);
                 let new_rf = oldest_ts.saturating_add(self.def.time_bucket_ns);
-                st.retained_from_bucket_ns = Some(
-                    st.retained_from_bucket_ns
-                        .map_or(new_rf, |cur| cur.max(new_rf)),
-                );
-                // Records of the evicted bucket stay until a full run merge reclaims them:
-                // dropping a newer in-memory record here could expose an older run record.
+                let updated_rf = st
+                    .retained_from_bucket_ns
+                    .map_or(new_rf, |cur| cur.max(new_rf));
+                st.retained_from_bucket_ns = Some(updated_rf);
+                // Records of the evicted bucket keep their LWW version metadata until a full run
+                // merge reclaims them, but their large `group_key` and `contribs` payloads can no
+                // longer be retracted from an evicted bucket and are cleared to bound hot memory.
+                if st.hot_seen_bytes >= 1024 * 1024 {
+                    st.clear_evicted_seen_payloads(updated_rf);
+                }
             }
             if oldest_ts == bucket_start_ns {
                 // Late key targeted the oldest bucket while full with multiple buckets:
@@ -2256,8 +2464,15 @@ impl CompiledRollupView {
                 return;
             }
         }
-        if st.active_groups >= self.def.max_groups_per_view {
-            // Single bucket alone exhausted `max_groups_per_view` -> true overflow drop.
+        if st.active_groups >= self.def.max_groups_per_view
+            || st.active_group_bytes.saturating_add(new_entry_bytes) > self.max_group_bytes
+            || !try_reserve_tenant_bytes(
+                &self.tenant_group_bytes,
+                new_entry_bytes,
+                MAX_GROUP_BYTES_PER_TENANT,
+            )
+        {
+            // Group count, view byte budget, or per-tenant byte budget reached -> overflow drop.
             st.cardinality_overflow_drops = st.cardinality_overflow_drops.saturating_add(1);
             keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
             return;
@@ -2277,13 +2492,17 @@ impl CompiledRollupView {
         for (acc, cm) in metrics.iter_mut().zip(self.metrics.iter()) {
             contribs.push(acc.update_returning_contrib(cm, span));
         }
-        let key_box: Box<[u8]> = key_scratch.as_slice().into();
-        st.buckets
-            .entry(bucket_start_ns)
-            .or_default()
-            .insert(key_box.clone(), RollupGroupEntry { dims, metrics });
+        let key_arc: Arc<[u8]> = Arc::from(key_scratch.as_slice());
+        st.buckets.entry(bucket_start_ns).or_default().insert(
+            Arc::clone(&key_arc),
+            RollupGroupEntry {
+                dims,
+                metrics,
+                approx_bytes: new_entry_bytes,
+            },
+        );
         if let Some(lk) = lww_key {
-            st.seen.insert(
+            st.insert_seen(
                 lk,
                 RollupSeenRecord {
                     version: in_ver,
@@ -2291,7 +2510,7 @@ impl CompiledRollupView {
                     cost_provenance: span.cost_provenance,
                     pricing_hash,
                     bucket_start_ns,
-                    group_key: key_box,
+                    group_key: key_arc,
                     contribs,
                     reclaim_bucket_ns: marker_bucket,
                 },
@@ -2299,6 +2518,7 @@ impl CompiledRollupView {
         }
         st.agg_generation = st.agg_generation.wrapping_add(1);
         st.active_groups = st.active_groups.saturating_add(1);
+        st.active_group_bytes = st.active_group_bytes.saturating_add(new_entry_bytes);
         st.ingested_spans = st.ingested_spans.saturating_add(1);
     }
 
@@ -2326,7 +2546,10 @@ impl CompiledRollupView {
         }
         let keys = spans.filter(|s| is_trackable(s)).map(encode_rollup_lww_key);
         match st.seen.lookup(keys).read::<RollupSeenRecord>(kr) {
-            Ok(found) => st.seen.promote(found),
+            Ok(found) => {
+                st.seen.promote(found);
+                st.recompute_hot_seen_bytes();
+            }
             Err(e) => self.mark_records_unreadable(st, &e),
         }
     }
@@ -2357,9 +2580,13 @@ impl CompiledRollupView {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let hot_before = st.seen.hot_len();
+        let hot_bytes_before = st.hot_seen_bytes;
         match prefetched {
             Some((epoch, read)) if epoch == st.seen.epoch() => match read {
-                Ok(found) => st.seen.promote(found),
+                Ok(found) => {
+                    st.seen.promote(found);
+                    st.recompute_hot_seen_bytes();
+                }
                 Err(e) => self.mark_records_unreadable(&mut st, &e),
             },
             // No runs were read, or a save moved records between runs and memory while they
@@ -2371,8 +2598,15 @@ impl CompiledRollupView {
             self.ingest_one_locked(&mut st, sp, &mut scratch);
         }
         // Ask once per threshold crossed, so a failing save is not retried on every batch.
+        // Trigger spill on both hot record count and hot record bytes (independent of active
+        // group bytes, so rolling small-group views with large keys still spill promptly).
         let hot_after = st.seen.hot_len();
-        Ok(hot_after / ROLLUP_RECORD_SPILL_THRESHOLD > hot_before / ROLLUP_RECORD_SPILL_THRESHOLD)
+        let hot_bytes_after = st.hot_seen_bytes;
+        let count_crossed = hot_after / ROLLUP_RECORD_SPILL_THRESHOLD
+            > hot_before / ROLLUP_RECORD_SPILL_THRESHOLD;
+        let bytes_crossed =
+            hot_bytes_after / MAX_INLINE_RECORD_BYTES > hot_bytes_before / MAX_INLINE_RECORD_BYTES;
+        Ok(count_crossed || bytes_crossed)
     }
 }
 
@@ -2390,7 +2624,7 @@ fn keep_replacement(
     if (replaced_bucket.is_some() || version > 0)
         && let Some(lk) = lww_key
     {
-        st.seen.insert(
+        st.insert_seen(
             lk.clone(),
             RollupSeenRecord::without_contribution(version, false, bucket_start_ns),
         );
@@ -2468,7 +2702,7 @@ fn encode_group_entry(out: &mut Vec<u8>, entry: &RollupGroupEntry) -> Result<()>
 /// A view's buckets in the snapshot's inline layout: the bucket count, then each bucket's
 /// start, entry count and entries. Returns `None` once the encoding passes `room` bytes.
 fn encode_inline_buckets(
-    buckets: &BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: &BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     room: usize,
 ) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::with_capacity(1024);
@@ -2491,7 +2725,7 @@ fn encode_inline_buckets(
 /// within `page_max` bytes unless a single entry is larger, and a bucket may continue in the
 /// next payload.
 fn encode_aggregate_pages(
-    buckets: &BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: &BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     page_max: usize,
 ) -> Result<Vec<Vec<u8>>> {
     let mut pages = Vec::new();
@@ -2581,7 +2815,11 @@ fn decode_group_entry(
         }
         metrics.push(ms);
     }
-    Ok(RollupGroupEntry { dims, metrics })
+    Ok(RollupGroupEntry {
+        dims,
+        metrics,
+        approx_bytes: 0,
+    })
 }
 
 /// Merge the buckets of one aggregate page payload of `view` into `buckets`. `groups` counts
@@ -2590,8 +2828,9 @@ fn decode_group_entry(
 fn decode_aggregate_page(
     raw: &[u8],
     view: &CompiledRollupView,
-    buckets: &mut BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    buckets: &mut BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>>,
     groups: &mut usize,
+    decoded_bytes: &mut usize,
 ) -> Result<()> {
     let mut pos = 0usize;
     let chunks = read_u32_le(raw, &mut pos)? as usize;
@@ -2611,7 +2850,7 @@ fn decode_aggregate_page(
         }
         let map = buckets.entry(bucket_ts).or_default();
         for _ in 0..entry_count {
-            let entry = decode_group_entry(raw, &mut pos, view)?;
+            let mut entry = decode_group_entry(raw, &mut pos, view)?;
             if *groups >= view.def.max_groups_per_view {
                 return Err(DbError::Corruption(format!(
                     "rollup aggregate pages of view '{}' hold more than max_groups_per_view ({}) groups",
@@ -2619,13 +2858,23 @@ fn decode_aggregate_page(
                 )));
             }
             CompiledRollupView::encode_group_key_from_dims(&entry.dims, &mut key_scratch);
-            if map.insert(key_scratch.as_slice().into(), entry).is_some() {
+            let entry_bytes =
+                estimate_group_entry_bytes(key_scratch.len(), &entry.dims, &entry.metrics);
+            if decoded_bytes.saturating_add(entry_bytes) > view.max_group_bytes {
+                return Err(DbError::Corruption(format!(
+                    "rollup aggregate pages of view '{}' exceed per-view byte budget ({})",
+                    view.def.name, view.max_group_bytes
+                )));
+            }
+            entry.approx_bytes = entry_bytes;
+            if map.insert(Arc::from(key_scratch.as_slice()), entry).is_some() {
                 return Err(DbError::Corruption(format!(
                     "duplicate group in bucket {bucket_ts} of rollup view '{}' aggregate pages",
                     view.def.name
                 )));
             }
             *groups += 1;
+            *decoded_bytes = decoded_bytes.saturating_add(entry_bytes);
         }
     }
     if pos != raw.len() {
@@ -2726,11 +2975,12 @@ fn load_view_aggregate_pages(
     seqs: Vec<u64>,
     keyring: Option<&KeyRing>,
 ) -> Result<()> {
-    let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+    let mut buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>> = BTreeMap::new();
     let mut failed: Option<DbError> = None;
     // Groups decoded so far, so a damaged page set fails at the group cap, not after every
     // page is held in memory.
     let mut decoded_groups = 0usize;
+    let mut decoded_bytes = 0usize;
     for &seq in &seqs {
         let loaded = load_sealed_envelope(
             &dir.join(agg_page_file_name(id, seq)),
@@ -2739,7 +2989,15 @@ fn load_view_aggregate_pages(
             keyring,
             MAX_STREAMING_STATE_FILE_BYTES,
         )
-        .and_then(|raw| decode_aggregate_page(&raw, view, &mut buckets, &mut decoded_groups));
+        .and_then(|raw| {
+            decode_aggregate_page(
+                &raw,
+                view,
+                &mut buckets,
+                &mut decoded_groups,
+                &mut decoded_bytes,
+            )
+        });
         if let Err(e) = loaded {
             failed = Some(e);
             break;
@@ -2756,11 +3014,26 @@ fn load_view_aggregate_pages(
         .state
         .write()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let prev_bytes = std::mem::take(&mut st.active_group_bytes);
+    release_tenant_bytes(&view.tenant_group_bytes, prev_bytes);
+    if failed.is_none()
+        && !try_reserve_tenant_bytes(
+            &view.tenant_group_bytes,
+            decoded_bytes,
+            MAX_GROUP_BYTES_PER_TENANT,
+        )
+    {
+        failed = Some(DbError::Corruption(format!(
+            "rollup aggregate pages of view '{}' exceed per-tenant byte budget ({MAX_GROUP_BYTES_PER_TENANT})",
+            view.def.name
+        )));
+    }
     match failed {
         None => {
             let generation = st.agg_generation;
             st.buckets = buckets;
             st.active_groups = groups;
+            st.active_group_bytes = decoded_bytes;
             st.agg_pages = Some(AggregatePages {
                 id,
                 seqs,
@@ -2777,6 +3050,7 @@ fn load_view_aggregate_pages(
             );
             st.buckets = BTreeMap::new();
             st.active_groups = 0;
+            st.active_group_bytes = 0;
             st.needs_rebuild = true;
         }
     }
@@ -2816,6 +3090,18 @@ struct ViewRegistry {
     views: BTreeMap<(String, String), Arc<CompiledRollupView>>,
     /// Tenant -> list of views owned by that tenant for O(1) ingest dispatch.
     by_tenant: HashMap<String, Vec<Arc<CompiledRollupView>>>,
+    /// Shared per-tenant active group byte counter across all views of that tenant.
+    tenant_group_bytes: HashMap<String, Arc<AtomicUsize>>,
+}
+
+impl ViewRegistry {
+    fn tenant_budget(&mut self, tenant_id: &str) -> Arc<AtomicUsize> {
+        Arc::clone(
+            self.tenant_group_bytes
+                .entry(tenant_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
+        )
+    }
 }
 
 /// True O(1) Incremental Rollup Materialized View Engine (`AggregatingMergeTree` / `SummingMergeTree`).
@@ -2997,7 +3283,9 @@ impl IncrementalRollupEngine {
             .collect();
         let mut out = Vec::with_capacity(stale.len());
         for (key, old) in stale {
-            let fresh = Arc::new(CompiledRollupView::new(old.def.clone()));
+            let budget = reg.tenant_budget(&key.0);
+            old.clear_buckets_and_release_budget();
+            let fresh = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
             {
                 let mut st = fresh
                     .state
@@ -3162,6 +3450,7 @@ impl IncrementalRollupEngine {
                 if let Some(list) = reg.by_tenant.get_mut(&key.0) {
                     list.retain(|v| !Arc::ptr_eq(v, &fill.view));
                 }
+                fill.view.clear_buckets_and_release_budget();
                 true
             } else {
                 false
@@ -3334,7 +3623,8 @@ impl IncrementalRollupEngine {
         let mut scratch = Vec::with_capacity(64);
         let kr = self.record_key_ring();
         for (key, old) in &reg.views {
-            let view = Arc::new(CompiledRollupView::new(old.def.clone()));
+            let budget = fresh.tenant_budget(&key.0);
+            let view = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
             fresh.views.insert(key.clone(), Arc::clone(&view));
             fresh.by_tenant.entry(key.0.clone()).or_default().push(view);
         }
@@ -3383,14 +3673,22 @@ impl IncrementalRollupEngine {
                 def.name, def.tenant_id
             )));
         }
-        if reg.views.len() >= MAX_SNAPSHOT_VIEWS {
+        let tenant_view_count = reg.by_tenant.get(&def.tenant_id).map_or(0, Vec::len);
+        if tenant_view_count >= MAX_VIEWS_PER_TENANT {
             return Err(DbError::PayloadTooLarge(format!(
-                "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_VIEWS}) reached",
+                "cannot register rollup view '{}': per-tenant views cap ({MAX_VIEWS_PER_TENANT}) reached for tenant '{}'",
+                def.name, def.tenant_id
+            )));
+        }
+        if reg.views.len() >= MAX_SNAPSHOT_TOTAL_VIEWS {
+            return Err(DbError::PayloadTooLarge(format!(
+                "cannot register rollup view '{}': total views cap ({MAX_SNAPSHOT_TOTAL_VIEWS}) reached",
                 def.name
             )));
         }
         let tenant = def.tenant_id.clone();
-        let compiled = Arc::new(CompiledRollupView::new(def));
+        let budget = reg.tenant_budget(&tenant);
+        let compiled = Arc::new(CompiledRollupView::new_with_budget(def, budget));
         if backfilling {
             compiled
                 .state
@@ -3412,12 +3710,15 @@ impl IncrementalRollupEngine {
             .registry
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let removed = reg
+        let removed_view = reg
             .views
-            .remove(&(tenant_id.to_string(), view_name.to_string()))
-            .is_some();
-        if removed && let Some(list) = reg.by_tenant.get_mut(tenant_id) {
-            list.retain(|v| v.def.name != view_name);
+            .remove(&(tenant_id.to_string(), view_name.to_string()));
+        let removed = removed_view.is_some();
+        if let Some(view) = removed_view {
+            view.clear_buckets_and_release_budget();
+            if let Some(list) = reg.by_tenant.get_mut(tenant_id) {
+                list.retain(|v| v.def.name != view_name);
+            }
         }
         Ok(removed)
     }
@@ -3998,7 +4299,7 @@ impl IncrementalRollupEngine {
                         rec.contribs[slot] = Some(1.0);
                     }
                 }
-                st.seen.insert(lk, rec);
+                st.insert_seen(lk, rec);
                 downgraded += 1;
             }
         }
@@ -4238,6 +4539,7 @@ impl IncrementalRollupEngine {
                 if st.seen.has_runs() || st.seen.hot_len() > 0 {
                     st.seen.discard_runs();
                     st.seen.discard_hot();
+                    st.hot_seen_bytes = 0;
                 }
             } else {
                 // Runs in another directory (a save to a new path) are rewritten into this one.
@@ -4248,6 +4550,7 @@ impl IncrementalRollupEngine {
                     .any(|r| r.path().parent() != Some(runs_dir));
                 if moved
                     || st.seen.hot_len() >= ROLLUP_RECORD_SPILL_THRESHOLD
+                    || st.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
                     || (force_spill && st.seen.hot_len() > 0)
                     || st.seen.needs_reencrypt(keyring)
                 {
@@ -4300,6 +4603,7 @@ impl IncrementalRollupEngine {
                         // Replaced runs stay on disk until a snapshot that no longer lists
                         // them is in place.
                         let _ = st.seen.finish_spill(done);
+                        st.recompute_hot_seen_bytes();
                     }
                     // A merge input run cannot be read. Only this view loses its records: it
                     // refuses reads until it is recreated, the damaged run is never merged
@@ -4309,11 +4613,13 @@ impl IncrementalRollupEngine {
                         view.mark_records_unreadable(&mut st, &e);
                         st.seen.discard_runs();
                         st.seen.discard_hot();
+                        st.hot_seen_bytes = 0;
                     }
                     // The output run cannot be written, for example on a full disk. Every
                     // record stays in memory and a later save retries.
                     Err(e) => {
                         st.seen.abort_spill();
+                        st.recompute_hot_seen_bytes();
                         return Err(e);
                     }
                 }
@@ -4488,9 +4794,9 @@ impl IncrementalRollupEngine {
         )?;
         let mut pos = 0usize;
         let view_count = read_u32_le(&raw, &mut pos)? as usize;
-        if view_count > MAX_SNAPSHOT_VIEWS {
+        if view_count > MAX_SNAPSHOT_TOTAL_VIEWS {
             return Err(DbError::Corruption(format!(
-                "MV snapshot view_count {view_count} exceeds cap {MAX_SNAPSHOT_VIEWS}"
+                "MV snapshot view_count {view_count} exceeds cap {MAX_SNAPSHOT_TOTAL_VIEWS}"
             )));
         }
 
@@ -4512,7 +4818,15 @@ impl IncrementalRollupEngine {
                 )));
             }
 
-            let compiled = Arc::new(CompiledRollupView::new(def));
+            let tenant_views_so_far = registry.by_tenant.get(&def.tenant_id).map_or(0, Vec::len);
+            if tenant_views_so_far >= MAX_VIEWS_PER_TENANT {
+                return Err(DbError::Corruption(format!(
+                    "MV snapshot per-tenant view count exceeds cap {MAX_VIEWS_PER_TENANT} for tenant '{}'",
+                    def.tenant_id
+                )));
+            }
+            let budget = registry.tenant_budget(&def.tenant_id);
+            let compiled = Arc::new(CompiledRollupView::new_with_budget(def, budget));
             let key = (compiled.def.tenant_id.clone(), compiled.def.name.clone());
             if registry.views.contains_key(&key) {
                 return Err(DbError::Corruption(format!(
@@ -4520,8 +4834,9 @@ impl IncrementalRollupEngine {
                     compiled.def.name, compiled.def.tenant_id
                 )));
             }
-            let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+            let mut buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>> = BTreeMap::new();
             let mut active_groups = 0usize;
+            let mut active_group_bytes = 0usize;
 
             for _ in 0..bucket_count {
                 let bucket_ts = read_u64_le(&raw, &mut pos)?;
@@ -4577,18 +4892,29 @@ impl IncrementalRollupEngine {
                         metrics.push(ms);
                     }
                     CompiledRollupView::encode_group_key_from_dims(&dims, &mut key_scratch);
-                    if map
-                        .insert(
-                            key_scratch.as_slice().into(),
-                            RollupGroupEntry { dims, metrics },
-                        )
-                        .is_none()
-                    {
+                    let entry_bytes =
+                        estimate_group_entry_bytes(key_scratch.len(), &dims, &metrics);
+                    let prev = map.insert(
+                        Arc::from(key_scratch.as_slice()),
+                        RollupGroupEntry {
+                            dims,
+                            metrics,
+                            approx_bytes: entry_bytes,
+                        },
+                    );
+                    if prev.is_none() {
                         active_groups = active_groups.saturating_add(1);
+                        active_group_bytes = active_group_bytes.saturating_add(entry_bytes);
                         if active_groups > compiled.def.max_groups_per_view {
                             return Err(DbError::Corruption(format!(
                                 "MV snapshot active_groups ({active_groups}) exceeds max_groups_per_view ({}) for view '{}'",
                                 compiled.def.max_groups_per_view, compiled.def.name
+                            )));
+                        }
+                        if active_group_bytes > compiled.max_group_bytes {
+                            return Err(DbError::Corruption(format!(
+                                "MV snapshot active_group_bytes ({active_group_bytes}) exceeds per-view byte budget ({}) for view '{}'",
+                                compiled.max_group_bytes, compiled.def.name
                             )));
                         }
                     }
@@ -4597,6 +4923,21 @@ impl IncrementalRollupEngine {
             }
 
             let computed_active_groups: usize = buckets.values().map(HashMap::len).sum();
+            let computed_active_bytes: usize = buckets
+                .values()
+                .flat_map(|m| m.values())
+                .map(|e| e.approx_bytes)
+                .sum();
+            if !try_reserve_tenant_bytes(
+                &compiled.tenant_group_bytes,
+                computed_active_bytes,
+                MAX_GROUP_BYTES_PER_TENANT,
+            ) {
+                return Err(DbError::Corruption(format!(
+                    "MV snapshot exceeds per-tenant byte budget ({MAX_GROUP_BYTES_PER_TENANT}) for tenant '{}'",
+                    compiled.def.tenant_id
+                )));
+            }
             {
                 let mut st = compiled
                     .state
@@ -4604,6 +4945,7 @@ impl IncrementalRollupEngine {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 st.buckets = buckets;
                 st.active_groups = computed_active_groups;
+                st.active_group_bytes = computed_active_bytes;
                 st.ingested_spans = ingested_spans;
                 st.cardinality_overflow_drops = cardinality_overflow_drops;
             }
@@ -4651,7 +4993,7 @@ impl IncrementalRollupEngine {
                     let is_deleted = raw[pos] != 0;
                     pos += 1;
                     let bucket_start_ns = read_u64_le(&raw, &mut pos)?;
-                    let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
+                    let group_key: Arc<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
                     let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
@@ -4708,6 +5050,7 @@ impl IncrementalRollupEngine {
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
                 st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+                st.recompute_hot_seen_bytes();
             }
 
             // Optional `RLWW03` trailer: real flags and the record runs of each view.
@@ -4781,6 +5124,7 @@ impl IncrementalRollupEngine {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
                     st.seen = KeyedRecordStore::from_parts(hot, runs, next_seq);
+                    st.recompute_hot_seen_bytes();
                 }
 
                 // Optional `RAGP01` section: the aggregate pages of views whose buckets did
@@ -5176,7 +5520,7 @@ mod record_store_tests {
                     compiled.def.name, compiled.def.tenant_id
                 )));
             }
-            let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+            let mut buckets: BTreeMap<u64, HashMap<Arc<[u8]>, RollupGroupEntry>> = BTreeMap::new();
             let mut active_groups = 0usize;
 
             for _ in 0..bucket_count {
@@ -5233,10 +5577,16 @@ mod record_store_tests {
                         metrics.push(ms);
                     }
                     CompiledRollupView::encode_group_key_from_dims(&dims, &mut key_scratch);
+                    let entry_bytes =
+                        estimate_group_entry_bytes(key_scratch.len(), &dims, &metrics);
                     if map
                         .insert(
-                            key_scratch.as_slice().into(),
-                            RollupGroupEntry { dims, metrics },
+                            Arc::from(key_scratch.as_slice()),
+                            RollupGroupEntry {
+                                dims,
+                                metrics,
+                                approx_bytes: entry_bytes,
+                            },
                         )
                         .is_none()
                     {
@@ -5306,7 +5656,7 @@ mod record_store_tests {
                     let is_deleted = raw[pos] != 0;
                     pos += 1;
                     let bucket_start_ns = read_u64_le(&raw, &mut pos)?;
-                    let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
+                    let group_key: Arc<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
                     let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
                     let mut contribs = Vec::with_capacity(c_cnt);
                     let mut cost_provenance = crate::model::span::CostProvenance::Legacy;
@@ -5352,6 +5702,7 @@ mod record_store_tests {
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
                 st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+                st.recompute_hot_seen_bytes();
             }
         }
 
@@ -6485,8 +6836,16 @@ mod aggregate_page_tests {
         assert!(pages.iter().all(|p| p.len() <= PAGE));
         let mut decoded = BTreeMap::new();
         let mut decoded_groups = 0usize;
+        let mut decoded_bytes = 0usize;
         for page in &pages {
-            decode_aggregate_page(page, &v, &mut decoded, &mut decoded_groups).unwrap();
+            decode_aggregate_page(
+                page,
+                &v,
+                &mut decoded,
+                &mut decoded_groups,
+                &mut decoded_bytes,
+            )
+            .unwrap();
         }
         assert_eq!(decoded.len(), st.buckets.len());
         assert_eq!(decoded_groups, BIG as usize);
@@ -6517,10 +6876,17 @@ mod aggregate_page_tests {
         let capped = CompiledRollupView::new(capped_def);
         let mut decoded = BTreeMap::new();
         let mut decoded_groups = 0usize;
+        let mut decoded_bytes = 0usize;
         let err = pages
             .iter()
             .try_for_each(|page| {
-                decode_aggregate_page(page, &capped, &mut decoded, &mut decoded_groups)
+                decode_aggregate_page(
+                    page,
+                    &capped,
+                    &mut decoded,
+                    &mut decoded_groups,
+                    &mut decoded_bytes,
+                )
             })
             .expect_err("pages holding more groups than MAX_GROUPS are refused")
             .to_string();
@@ -6731,6 +7097,304 @@ mod aggregate_page_tests {
         assert!(
             loaded.query_rollup("rv_hll", "", None, &[]).is_err(),
             "changed user_id on pre-upgrade HLL span must invalidate stale rollup"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rollup_quota_and_budget_tests {
+    use super::*;
+
+    fn mk_view_def(tenant: &str, name: &str, group_by: Vec<String>) -> RollupViewDef {
+        RollupViewDef {
+            name: name.into(),
+            tenant_id: tenant.into(),
+            time_bucket_ns: 86_400_000_000_000,
+            group_by_fields: group_by,
+            where_filters: vec![],
+            metrics: vec![RollupMetricSpec::count()],
+            max_groups_per_view: DEFAULT_MAX_GROUPS_PER_VIEW,
+            created_ns: 1,
+        }
+    }
+
+    fn mk_span_with_attrs(tenant: &str, id: u64, attrs: Vec<(String, String)>) -> Span {
+        let mut s = Span::default();
+        let mut tb = [0u8; 16];
+        tb[8..].copy_from_slice(&id.to_le_bytes());
+        let mut sb = [0u8; 8];
+        sb.copy_from_slice(&id.to_le_bytes());
+        s.trace_id = TraceId(tb);
+        s.span_id = SpanId(sb);
+        s.start_ns = 1_700_000_000_000_000_000;
+        s.end_ns = s.start_ns + 1_000_000;
+        s.attributes
+            .insert("tenant_id".into(), JsonValue::String(tenant.into()));
+        for (k, v) in attrs {
+            s.attributes.insert(k, JsonValue::String(v));
+        }
+        s
+    }
+
+    #[test]
+    fn rollup_rejects_duplicate_group_by_fields() {
+        // Positive control: distinct group_by fields validate and register cleanly.
+        let eng = IncrementalRollupEngine::new();
+        let ok_def = mk_view_def(
+            "tenant_ok",
+            "v_distinct",
+            vec!["attributes.k0".into(), "attributes.k1".into()],
+        );
+        eng.create_view(ok_def)
+            .expect("distinct group_by fields must succeed");
+
+        // Repeated identical attribute 32 times must be rejected.
+        let dup_32 = mk_view_def(
+            "tenant_dup",
+            "v_dup32",
+            vec!["attributes.k".into(); MAX_GROUP_BY_FIELDS],
+        );
+        assert!(
+            matches!(dup_32.validate(), Err(DbError::InvalidArgument(_))),
+            "duplicate attributes.k repeated 32 times must fail validation"
+        );
+        assert!(
+            matches!(eng.create_view(dup_32), Err(DbError::InvalidArgument(_))),
+            "create_view must reject duplicate group_by fields"
+        );
+
+        // Case and prefix aliases resolving to the same dimension must also be rejected.
+        let dup_alias = mk_view_def(
+            "tenant_dup",
+            "v_alias",
+            vec!["attributes.k".into(), "k".into()],
+        );
+        assert!(matches!(
+            dup_alias.validate(),
+            Err(DbError::InvalidArgument(_))
+        ));
+        let dup_case = mk_view_def(
+            "tenant_dup",
+            "v_case",
+            vec!["model".into(), "MODEL".into()],
+        );
+        assert!(matches!(
+            dup_case.validate(),
+            Err(DbError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn rollup_enforces_per_view_and_per_tenant_byte_budgets() {
+        let eng = IncrementalRollupEngine::new();
+        // Positive control: small view with compact keys ingests all groups with 0 overflow drops.
+        eng.create_view(mk_view_def(
+            "tenant_small",
+            "v_small",
+            vec!["attributes.k0".into()],
+        ))
+        .unwrap();
+        for i in 1..=20u64 {
+            let sp = mk_span_with_attrs("tenant_small", i, vec![("k0".into(), format!("g{i}"))]);
+            eng.ingest_span(&sp).unwrap();
+        }
+        let st_small = eng.view_stats("v_small", "tenant_small").unwrap();
+        assert_eq!(st_small.active_groups, 20);
+        assert_eq!(st_small.cardinality_overflow_drops, 0);
+
+        // High-width view: 32 distinct 4 KiB attributes (~256 KiB per group).
+        // 1,200 distinct groups would consume ~300 MiB without a byte budget; the 256 MiB
+        // per-view budget must bound active groups well below 1,200 and record overflow drops.
+        let fields_32: Vec<String> = (0..MAX_GROUP_BY_FIELDS)
+            .map(|i| format!("attributes.k{i}"))
+            .collect();
+        eng.create_view(mk_view_def("tenant_heavy", "v_heavy_0", fields_32.clone()))
+            .unwrap();
+        let pad = "a".repeat(MAX_DIM_VALUE_BYTES - 16);
+        for i in 1..=1_200u64 {
+            let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                .collect();
+            let sp = mk_span_with_attrs("tenant_heavy", i, attrs);
+            eng.ingest_span(&sp).unwrap();
+        }
+        let st0 = eng.view_stats("v_heavy_0", "tenant_heavy").unwrap();
+        assert!(
+            st0.cardinality_overflow_drops > 0 && st0.active_groups < 1_100,
+            "per-view byte budget must cap large-key groups (got active_groups={}, drops={})",
+            st0.active_groups,
+            st0.cardinality_overflow_drops
+        );
+
+        // Multiple heavy views for the same tenant must share the 512 MiB per-tenant byte budget,
+        // without blocking a separate tenant from creating and populating its own view.
+        for v_idx in 1..=2 {
+            eng.create_view(mk_view_def(
+                "tenant_heavy",
+                &format!("v_heavy_{v_idx}"),
+                fields_32.clone(),
+            ))
+            .unwrap();
+        }
+        for i in 1_201..=2_400u64 {
+            let attrs: Vec<(String, String)> = (0..MAX_GROUP_BY_FIELDS)
+                .map(|j| (format!("k{j}"), format!("{i:08}_{j:02}_{pad}")))
+                .collect();
+            let sp = mk_span_with_attrs("tenant_heavy", i, attrs);
+            eng.ingest_span(&sp).unwrap();
+        }
+        let total_heavy_groups: usize = (0..=2)
+            .map(|v_idx| {
+                eng.view_stats(&format!("v_heavy_{v_idx}"), "tenant_heavy")
+                    .unwrap()
+                    .active_groups
+            })
+            .sum();
+        // With 3 views of 256 MiB each, the 512 MiB per-tenant budget must hold total groups well
+        // below 3 * ~1,000 (~3,000).
+        assert!(
+            total_heavy_groups < 2_200,
+            "per-tenant byte budget must cap aggregate group memory across views (total_heavy_groups={total_heavy_groups})"
+        );
+
+        // Separate tenant must not be affected by tenant_heavy hitting its byte budget.
+        eng.create_view(mk_view_def(
+            "tenant_isolated",
+            "v_iso",
+            vec!["attributes.k0".into()],
+        ))
+        .unwrap();
+        for i in 1..=20u64 {
+            let sp = mk_span_with_attrs(
+                "tenant_isolated",
+                i,
+                vec![("k0".into(), format!("iso_{i}"))],
+            );
+            eng.ingest_span(&sp).unwrap();
+        }
+        let st_iso = eng.view_stats("v_iso", "tenant_isolated").unwrap();
+        assert_eq!(st_iso.active_groups, 20);
+        assert_eq!(st_iso.cardinality_overflow_drops, 0);
+    }
+
+    #[test]
+    fn rollup_view_slot_limit_is_per_tenant() {
+        let eng = IncrementalRollupEngine::new();
+        for i in 0..MAX_SNAPSHOT_VIEWS {
+            eng.create_view(mk_view_def(
+                "tenant_a",
+                &format!("v_a_{i}"),
+                vec!["model".into()],
+            ))
+            .unwrap();
+        }
+        // Tenant A cannot exceed its per-tenant view quota.
+        assert!(matches!(
+            eng.create_view(mk_view_def(
+                "tenant_a",
+                "v_a_overflow",
+                vec!["model".into()]
+            )),
+            Err(DbError::PayloadTooLarge(_))
+        ));
+        // Tenant B must still be able to create views and survive snapshot save/reload.
+        eng.create_view(mk_view_def(
+            "tenant_b",
+            "v_b_0",
+            vec!["model".into()],
+        ))
+        .expect("filling tenant_a view quota must not block tenant_b");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_quota_slot_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let snap_path = tmp_dir.join("rollups.timv");
+        eng.save_snapshot(&snap_path, None).unwrap();
+        let reloaded = IncrementalRollupEngine::load_snapshot(&snap_path, None).unwrap();
+        let b_views = reloaded.list_views("tenant_b").unwrap();
+        assert_eq!(b_views.len(), 1);
+        assert_eq!(b_views[0].name, "v_b_0");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rollup_rolling_buckets_bound_hot_seen_bytes_and_trigger_spill() {
+        let eng = IncrementalRollupEngine::new();
+        let mut def = mk_view_def(
+            "tenant_roll",
+            "v_roll",
+            (0..8).map(|i| format!("attributes.k{i}")).collect(),
+        );
+        def.time_bucket_ns = 1_000_000_000; // 1s rolling buckets
+        def.max_groups_per_view = 2; // tiny active group cap, so active_group_bytes stays small
+        eng.create_view(def).unwrap();
+
+        // Ingest 600 spans across 600 distinct 1s buckets, each with 8 * 4 KiB = 32 KiB group keys.
+        // Without clearing evicted group keys, st.seen would accumulate ~19+ MiB in hot memory
+        // despite active_group_bytes staying tiny (~128 KiB).
+        for i in 1..=600u64 {
+            let mut sp = mk_span_with_attrs(
+                "tenant_roll",
+                i,
+                (0..8)
+                    .map(|k| (format!("k{k}"), format!("r{i:06}_{k}_{}", "x".repeat(3800))))
+                    .collect(),
+            );
+            sp.start_ns = 1_700_000_000_000_000_000 + i * 1_000_000_000;
+            sp.end_ns = sp.start_ns + 1_000;
+            eng.ingest_span(&sp).unwrap();
+        }
+        let view = eng
+            .registry
+            .read()
+            .unwrap()
+            .views
+            .get(&("tenant_roll".to_string(), "v_roll".to_string()))
+            .cloned()
+            .unwrap();
+        let st = view.state.read().unwrap();
+        assert!(
+            st.active_groups <= 2,
+            "active_groups must respect max_groups_per_view=2, got {}",
+            st.active_groups
+        );
+        assert!(
+            st.hot_seen_bytes < 2 * 1024 * 1024,
+            "evicted rolling buckets must release large group_key payloads from st.seen (got hot_seen_bytes={})",
+            st.hot_seen_bytes
+        );
+        drop(st);
+
+        // Separately verify that a single non-evicted bucket with large keys triggers an early
+        // spill signal once hot_seen_bytes crosses MAX_INLINE_RECORD_BYTES, even when hot_len is
+        // far below ROLLUP_RECORD_SPILL_THRESHOLD (65,536) and active_group_bytes is small.
+        let mut def_single = mk_view_def(
+            "tenant_spill",
+            "v_spill",
+            (0..8).map(|i| format!("attributes.k{i}")).collect(),
+        );
+        def_single.time_bucket_ns = 86_400_000_000_000;
+        def_single.max_groups_per_view = 16;
+        eng.create_view(def_single).unwrap();
+
+        let shared_attrs: Vec<(String, String)> = (0..8)
+            .map(|k| (format!("k{k}"), format!("same_{k}_{}", "y".repeat(3800))))
+            .collect();
+        let mut spill_requested = false;
+        for i in 1..=600u64 {
+            let sp = mk_span_with_attrs("tenant_spill", i, shared_attrs.clone());
+            eng.ingest_span(&sp).unwrap();
+            if eng.record_spill_wanted() {
+                spill_requested = true;
+                break;
+            }
+        }
+        assert!(
+            spill_requested,
+            "hot st.seen bytes crossing MAX_INLINE_RECORD_BYTES must request early spill independent of active_group_bytes"
         );
     }
 }

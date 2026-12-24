@@ -885,6 +885,9 @@ pub(crate) struct SecondaryIndexes {
     /// Reverse index `(trace_id, span_id) -> dim` for O(1) cross-dimension eviction on update
     /// or deletion.
     pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    /// Tenant tags inherited by synthetic multimodal vector entries (media chunks and voice turns)
+    /// so tenant-scoped vector searches filter them in O(1) without requiring a matching span row.
+    pub multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>>,
     /// Explicit embedding dimensions whose spans were skipped because the width exceeded
     /// [`MAX_EXPLICIT_VECTOR_DIM`] or the store reached [`MAX_EXPLICIT_PARTITION_DIMS`].
     /// Persisted in `indexes/skipped_explicit_dims.json` so REST searches for any skipped
@@ -1354,19 +1357,93 @@ pub(crate) fn synthetic_multimodal_span_id(kind: &str, id: &str) -> SpanId {
     SpanId(bytes)
 }
 
+pub(crate) fn extract_multimodal_tenant_tags(
+    attrs: &BTreeMap<String, JsonValue>,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    for key in ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"] {
+        if let Some(val) = attrs.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !tags.iter().any(|t: &String| t == trimmed) {
+                tags.push(trimmed.to_string());
+            }
+        }
+    }
+    tags
+}
+
+#[inline]
+fn is_pcm16_codec_alias(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_lowercase().as_str(),
+        "pcm16" | "pcm_s16le" | "s16le" | "l16" | "pcm"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_multimodal_vector_for_dim(
+    trace_id: TraceId,
+    span_id: SpanId,
+    emb: &[f32],
+    vector: &mut HnswIndex,
+    vector_partitions: &mut BTreeMap<usize, HnswIndex>,
+    vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    compression_profile: crate::codec::compress::CompressionProfile,
+) -> bool {
+    if emb.is_empty()
+        || emb.len() > MAX_EXPLICIT_VECTOR_DIM
+        || emb.iter().any(|v| !v.is_finite())
+    {
+        return false;
+    }
+    if let Some(&prev_dim) = vector_partition_dims.get(&(trace_id, span_id))
+        && prev_dim != emb.len()
+    {
+        vector_partition_dims.remove(&(trace_id, span_id));
+        if let Some(prev_part) = vector_partitions.get_mut(&prev_dim) {
+            let _ = prev_part.remove(trace_id, span_id);
+            if prev_part.is_empty() {
+                vector_partitions.remove(&prev_dim);
+            }
+        }
+    }
+    if emb.len() == vector.dim() {
+        vector.insert(trace_id, span_id, emb);
+        true
+    } else if vector_partitions.contains_key(&emb.len())
+        || vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
+    {
+        let _ = vector.remove(trace_id, span_id);
+        let part = vector_partitions.entry(emb.len()).or_insert_with(|| {
+            let mut h = HnswIndex::new(emb.len(), DistanceMetric::Cosine);
+            h.set_compression_profile(compression_profile);
+            h
+        });
+        part.insert(trace_id, span_id, emb);
+        vector_partition_dims.insert((trace_id, span_id), emb.len());
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn index_media_chunk_into_secondary(
     trace_id: TraceId,
     track_id: &str,
     chunk: &MediaChunkRef,
     fulltext: &mut FullTextIndex,
     vector: &mut HnswIndex,
+    vector_partitions: &mut BTreeMap<usize, HnswIndex>,
+    vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    compression_profile: crate::codec::compress::CompressionProfile,
     auto_sketch: bool,
 ) -> bool {
     let has_txt = !chunk.transcript.trim().is_empty();
     let has_emb = chunk
         .embedding
         .as_ref()
-        .is_some_and(|e| e.len() == vector.dim());
+        .is_some_and(|e| !e.is_empty() && e.len() <= MAX_EXPLICIT_VECTOR_DIM);
     if !has_txt && !has_emb {
         return false;
     }
@@ -1378,15 +1455,22 @@ pub(crate) fn index_media_chunk_into_secondary(
     if has_txt && !fulltext.has_scoped_document("", trace_id, sid) {
         fulltext.append_to_document(trace_id, sid, &[chunk.transcript.as_str()], &[]);
     }
-    if let Some(ref emb) = chunk.embedding {
-        if emb.len() == vector.dim() {
-            vector.insert(trace_id, sid, emb);
-        }
-    } else if auto_sketch && has_txt {
+    let indexed_emb = chunk.embedding.as_deref().is_some_and(|emb| {
+        insert_multimodal_vector_for_dim(
+            trace_id,
+            sid,
+            emb,
+            vector,
+            vector_partitions,
+            vector_partition_dims,
+            compression_profile,
+        )
+    });
+    if !indexed_emb && auto_sketch && has_txt {
         let emb = embed_text_sketch(&chunk.transcript, vector.dim());
         vector.insert(trace_id, sid, &emb);
     }
-    true
+    has_txt || indexed_emb
 }
 
 #[inline]
@@ -1749,6 +1833,9 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
         if idx.remove_span_vector_identity(tid, sid) {
             removed = true;
         }
+        if idx.multimodal_vector_tenants.remove(&(tid, sid)).is_some() {
+            removed = true;
+        }
     }
     if let Some(ref ivf) = idx.ivf_vector
         && ivf.mark_deleted(ids) > 0
@@ -2036,6 +2123,53 @@ impl DbInner {
             by_name.entry(k.clone()).or_insert_with(|| p.clone());
         }
         Ok(by_name.into_values().collect())
+    }
+
+    /// O(1) lookup of effective RLS policies belonging to `role_name` (case-insensitive),
+    /// combining durable `eval_lsm` per-role index and any in-memory `ephemeral_policies`.
+    /// Reads strictly through `&self` without re-acquiring `TrajectDb::inner`.
+    pub(crate) fn policies_for_role_effective(&self, role_name: &str) -> Result<Vec<RlsPolicy>> {
+        let mut pols = self.eval_lsm.policies_for_role(role_name)?;
+        if self.ephemeral_policies.is_empty() {
+            return Ok(pols);
+        }
+        let durable_names: HashSet<String> = pols
+            .iter()
+            .map(|p| p.policy_name.to_ascii_lowercase())
+            .collect();
+        for (k, p) in &self.ephemeral_policies {
+            if p.role_name.eq_ignore_ascii_case(role_name) && !durable_names.contains(k) {
+                pols.push(p.clone());
+            }
+        }
+        Ok(pols)
+    }
+
+    /// O(1) lookup of effective RLS policies matching `role_name` with exact case sensitivity,
+    /// preserving legacy replicated-apply semantics where required.
+    pub(crate) fn policies_for_role_exact_effective(
+        &self,
+        role_name: &str,
+    ) -> Result<Vec<RlsPolicy>> {
+        let mut pols = self.policies_for_role_effective(role_name)?;
+        pols.retain(|p| p.role_name == role_name);
+        Ok(pols)
+    }
+
+    /// O(1) check whether `role_name` (case-insensitive) has any effective RLS policy.
+    pub(crate) fn has_policy_for_role_effective(&self, role_name: &str) -> Result<bool> {
+        if self.eval_lsm.has_policy_for_role(role_name)? {
+            return Ok(true);
+        }
+        Ok(self
+            .ephemeral_policies
+            .values()
+            .any(|p| p.role_name.eq_ignore_ascii_case(role_name)))
+    }
+
+    /// O(1) check whether any effective RLS policy exists in the store.
+    pub(crate) fn has_any_policy_effective(&self) -> Result<bool> {
+        Ok(!self.ephemeral_policies.is_empty() || self.eval_lsm.has_any_policy()?)
     }
     /// Atomically snapshot all live memtable spans (both in-flight immutable flushing memtable
     /// and active striped memtable) for 100% read-your-own-writes consistency with zero gaps.
@@ -3046,6 +3180,47 @@ impl AuthLookupCache {
         self.policy_names.insert(policy_name);
         self.roles_by_name
             .insert(name, CachedRoleInfo::from_role(role, own, true));
+        true
+    }
+
+    /// Incrementally update a single role's cached policy list when a policy is created,
+    /// avoiding an O(roles + policies) full auth cache rebuild on SQL `CREATE POLICY`.
+    fn upsert_policy_incremental(&mut self, policy: &RlsPolicy, role_def: Option<&GrantedRole>, role_policies: Vec<RlsPolicy>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let policy_name = policy.policy_name.to_ascii_lowercase();
+        let role_low = policy.role_name.to_ascii_lowercase();
+        // If replacing an existing policy name, it might have belonged to a different role.
+        if self.policy_names.contains(&policy_name) {
+            return false;
+        }
+        let was_empty = self.policy_names.is_empty();
+        self.policy_names.insert(policy_name);
+        if was_empty {
+            for info in self
+                .roles_by_name
+                .values_mut()
+                .chain(self.key_to_role.values_mut())
+            {
+                if info.unscoped_single_tenant {
+                    info.tenant_scopes.retain(|scope| scope != "*");
+                    info.unscoped_single_tenant = false;
+                }
+            }
+        }
+        if let Some(r) = role_def {
+            let info = CachedRoleInfo::from_role(r, role_policies, true);
+            if let Some(hash) = info.api_key_hash {
+                self.key_to_role.insert(hash, info.clone());
+            }
+            self.roles_by_name.insert(role_low, info);
+        } else {
+            self.pending_policies
+                .entry(role_low)
+                .or_default()
+                .push(policy.clone());
+        }
         true
     }
 
@@ -6157,6 +6332,9 @@ impl TrajectDb {
                         &eval_lsm,
                         &mut fulltext,
                         &mut vector,
+                        &mut vector_partitions,
+                        &mut vector_partition_dims,
+                        config.compression_profile,
                         config.auto_sketch_embeddings,
                         config.vector_dim,
                     )?;
@@ -6174,6 +6352,9 @@ impl TrajectDb {
                         &eval_lsm,
                         &mut fulltext,
                         &mut vector,
+                        &mut vector_partitions,
+                        &mut vector_partition_dims,
+                        config.compression_profile,
                         config.auto_sketch_embeddings,
                         config.vector_dim,
                     )?;
@@ -6190,6 +6371,9 @@ impl TrajectDb {
                                 chunk,
                                 &mut fulltext,
                                 &mut vector,
+                                &mut vector_partitions,
+                                &mut vector_partition_dims,
+                                config.compression_profile,
                                 config.auto_sketch_embeddings,
                             );
                         }
@@ -7414,6 +7598,44 @@ impl TrajectDb {
                 WalRecordType::VoiceTurn => {
                     let vt = VoiceTurn::decode_bin(&entry.payload)?;
                     eval_lsm.put_voice_turn(&vt)?;
+                    if !config.disable_inmem_secondary_indexes {
+                        let sid = vt
+                            .span_id
+                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                        let txt = vt.searchable_text();
+                        if !txt.trim().is_empty() && !fulltext.has_scoped_document("", vt.trace_id, sid) {
+                            let mut jpaths = Vec::new();
+                            for (k, v) in vt.attributes.iter().take(32) {
+                                v.flatten_paths(k, &mut jpaths);
+                            }
+                            fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
+                            indexes_dirty = true;
+                        }
+                        let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                            insert_multimodal_vector_for_dim(
+                                vt.trace_id,
+                                sid,
+                                emb,
+                                &mut vector,
+                                &mut vector_partitions,
+                                &mut vector_partition_dims,
+                                config.compression_profile,
+                            )
+                        });
+                        if indexed_emb {
+                            if vt.span_id.is_some() {
+                                linked_vector_ids.insert((vt.trace_id, sid));
+                            }
+                            indexes_dirty = true;
+                        } else if config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                            let emb = embed_text_sketch(&txt, vector.dim());
+                            vector.insert(vt.trace_id, sid, &emb);
+                            if vt.span_id.is_some() {
+                                linked_vector_ids.insert((vt.trace_id, sid));
+                            }
+                            indexes_dirty = true;
+                        }
+                    }
                 }
                 WalRecordType::MediaTrack => {
                     let mt = MediaTrack::decode_bin(&entry.payload)?;
@@ -7430,6 +7652,9 @@ impl TrajectDb {
                                 &chunk,
                                 &mut fulltext,
                                 &mut vector,
+                                &mut vector_partitions,
+                                &mut vector_partition_dims,
+                                config.compression_profile,
                                 config.auto_sketch_embeddings,
                             )
                         {
@@ -7715,6 +7940,9 @@ impl TrajectDb {
                 &eval_lsm,
                 &mut fulltext,
                 &mut vector,
+                &mut vector_partitions,
+                &mut vector_partition_dims,
+                config.compression_profile,
                 config.auto_sketch_embeddings,
                 config.vector_dim,
             )?;
@@ -7846,6 +8074,9 @@ impl TrajectDb {
                     &removed_pairs,
                     &mut fulltext,
                     &mut vector,
+                    &mut vector_partitions,
+                    &mut vector_partition_dims,
+                    config.compression_profile,
                     config.auto_sketch_embeddings,
                 )?;
                 indexes_dirty = true;
@@ -8434,12 +8665,17 @@ impl TrajectDb {
         {
             ivf_delta_dirty = true;
         }
+        let mut multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
+        if !config.disable_inmem_secondary_indexes {
+            collect_multimodal_vector_tenants(&eval_lsm, &mut multimodal_vector_tenants)?;
+        }
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
             fulltext_complete,
             vector,
             vector_partitions,
             vector_partition_dims,
+            multimodal_vector_tenants,
             skipped_explicit_dims,
             linked_vector_ids,
             compression_profile: config.compression_profile,
@@ -20000,21 +20236,43 @@ impl TrajectDb {
                     .append_to_document(turn.trace_id, sid, &[search_txt.as_str()], &jpaths);
                 idx.dirty = true;
             }
-            if let Some(ref emb) = turn.embedding {
-                if emb.len() == idx.vector.dim() {
-                    idx.vector.insert(turn.trace_id, sid, emb);
-                    if turn.span_id.is_some() {
-                        idx.linked_vector_ids.insert((turn.trace_id, sid));
-                    }
-                    idx.dirty = true;
-                }
-            } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
-                let emb = embed_text_sketch(&search_txt, idx.vector.dim());
-                idx.vector.insert(turn.trace_id, sid, &emb);
+            let profile = idx.compression_profile;
+            let idx_ref = &mut *idx;
+            let indexed_emb = turn.embedding.as_deref().is_some_and(|emb| {
+                insert_multimodal_vector_for_dim(
+                    turn.trace_id,
+                    sid,
+                    emb,
+                    &mut idx_ref.vector,
+                    &mut idx_ref.vector_partitions,
+                    &mut idx_ref.vector_partition_dims,
+                    profile,
+                )
+            });
+            if indexed_emb {
                 if turn.span_id.is_some() {
-                    idx.linked_vector_ids.insert((turn.trace_id, sid));
+                    idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
                 }
-                idx.dirty = true;
+                let tags = extract_multimodal_tenant_tags(&turn.attributes);
+                if !tags.is_empty() {
+                    idx_ref
+                        .multimodal_vector_tenants
+                        .insert((turn.trace_id, sid), tags);
+                }
+                idx_ref.dirty = true;
+            } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
+                let emb = embed_text_sketch(&search_txt, idx_ref.vector.dim());
+                idx_ref.vector.insert(turn.trace_id, sid, &emb);
+                if turn.span_id.is_some() {
+                    idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
+                }
+                let tags = extract_multimodal_tenant_tags(&turn.attributes);
+                if !tags.is_empty() {
+                    idx_ref
+                        .multimodal_vector_tenants
+                        .insert((turn.trace_id, sid), tags);
+                }
+                idx_ref.dirty = true;
             }
         }
 
@@ -20219,8 +20477,8 @@ impl TrajectDb {
         let chunk_index = db.eval_lsm.next_media_chunk_index(track_id)?;
         let ts_ns = track.start_ns.saturating_add(start_ms.saturating_mul(1_000_000));
         let raw_len = raw_bytes.len() as u64;
-        let is_pcm16_audio =
-            track.modality.eq_ignore_ascii_case("AUDIO") && track.codec.eq_ignore_ascii_case("pcm16");
+        let is_pcm16_audio = track.modality.eq_ignore_ascii_case("AUDIO")
+            && is_pcm16_codec_alias(&track.codec);
         let is_visual = track.modality.eq_ignore_ascii_case("VIDEO")
             || track.modality.eq_ignore_ascii_case("SCREEN");
 
@@ -20241,11 +20499,15 @@ impl TrajectDb {
         let mut encoded_bytes = 0u64;
 
         if is_pcm16_audio {
-            let sr = track.sample_rate_hz.unwrap_or(16_000);
-            let ch = track.channels.unwrap_or(1);
+            let sr = track.sample_rate_hz.unwrap_or(16_000).max(1);
+            let ch = track.channels.unwrap_or(1).max(1);
             let (analysis, peak) = analyze_pcm16_with_peak(raw_bytes, sr, ch);
-            if inferred_end_ms <= start_ms && analysis.duration_ms > 0 {
-                inferred_end_ms = start_ms + analysis.duration_ms;
+            let total_frames = (raw_bytes.len() / 2) / (ch as usize);
+            if inferred_end_ms <= start_ms && total_frames > 0 {
+                // Use ceiling milliseconds so fractional-ms chunks (e.g. 1024 frames @ 24 kHz)
+                // are not truncated during range selection and WAV export.
+                let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
+                inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
             }
             rms_dbfs = Some(analysis.rms_dbfs);
             speech_ratio = Some(analysis.speech_ratio);
@@ -20344,6 +20606,22 @@ impl TrajectDb {
                 track.last_keyframe_dhash = Some(dh);
             }
         } else {
+            if track.modality.eq_ignore_ascii_case("AUDIO") && inferred_end_ms <= start_ms {
+                let codec_low = track.codec.trim().to_ascii_lowercase();
+                if matches!(
+                    codec_low.as_str(),
+                    "mulaw" | "mu-law" | "ulaw" | "u-law" | "pcmu" | "g711_ulaw"
+                        | "alaw" | "a-law" | "pcma" | "g711_alaw"
+                ) {
+                    let sr = track.sample_rate_hz.unwrap_or(8_000).max(1);
+                    let ch = track.channels.unwrap_or(1).max(1) as usize;
+                    let total_frames = raw_bytes.len() / ch;
+                    if total_frames > 0 {
+                        let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
+                        inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
+                    }
+                }
+            }
             let (h_blob, was_dedup, phys) = db.merkle.intern_blob_with_dedup(raw_bytes)?;
             encoded_bytes = raw_len;
             encoding = ChunkEncoding::RawLz4;
@@ -20407,7 +20685,7 @@ impl TrajectDb {
             db.merkle.reference_payload(&hash);
         }
 
-        // Index transcript or multimodal embedding into BM25 + SQ8 HNSW!
+        // Index transcript or multimodal embedding into BM25 + SQ8 HNSW (including per-width partitions)!
         if !clean_transcript.is_empty() || embedding.is_some() {
             db.indexer.sync_barrier();
             if let Ok(mut idx) = db.indexes.write() {
@@ -20415,24 +20693,40 @@ impl TrajectDb {
                     "chunk",
                     &format!("{track_id}:{chunk_index}"),
                 );
+                let profile = idx.compression_profile;
+                let idx_ref = &mut *idx;
                 if !clean_transcript.is_empty() {
-                    idx.fulltext.append_to_document(
+                    idx_ref.fulltext.append_to_document(
                         track.trace_id,
                         sid,
                         &[clean_transcript.as_str()],
                         &[],
                     );
-                    idx.dirty = true;
+                    idx_ref.dirty = true;
                 }
-                if let Some(emb) = embedding {
-                    if emb.len() == idx.vector.dim() {
-                        idx.vector.insert(track.trace_id, sid, emb);
-                        idx.dirty = true;
-                    }
+                let indexed_emb = embedding.is_some_and(|emb| {
+                    insert_multimodal_vector_for_dim(
+                        track.trace_id,
+                        sid,
+                        emb,
+                        &mut idx_ref.vector,
+                        &mut idx_ref.vector_partitions,
+                        &mut idx_ref.vector_partition_dims,
+                        profile,
+                    )
+                });
+                if indexed_emb {
+                    idx_ref.dirty = true;
                 } else if db.config.auto_sketch_embeddings && !clean_transcript.is_empty() {
-                    let emb = embed_text_sketch(&clean_transcript, idx.vector.dim());
-                    idx.vector.insert(track.trace_id, sid, &emb);
-                    idx.dirty = true;
+                    let emb = embed_text_sketch(&clean_transcript, idx_ref.vector.dim());
+                    idx_ref.vector.insert(track.trace_id, sid, &emb);
+                    idx_ref.dirty = true;
+                }
+                let tags = extract_multimodal_tenant_tags(&track.attributes);
+                if !tags.is_empty() {
+                    idx_ref
+                        .multimodal_vector_tenants
+                        .insert((track.trace_id, sid), tags);
                 }
             }
         }
@@ -20616,9 +20910,69 @@ impl TrajectDb {
             (track, selected, merkle)
         };
 
-        let sr = track.sample_rate_hz.unwrap_or(16_000);
-        let ch = track.channels.unwrap_or(1);
-        let bytes_per_frame = (ch as usize) * 2;
+        #[derive(Clone, Copy)]
+        enum WavSourceCodec {
+            Pcm16,
+            Mulaw,
+            Alaw,
+        }
+
+        if !track.modality.eq_ignore_ascii_case("AUDIO") {
+            return Err(DbError::InvalidArgument(format!(
+                "WAV export requires an AUDIO track (track '{track_id}' has modality '{}')",
+                track.modality
+            )));
+        }
+        let codec_low = track.codec.trim().to_ascii_lowercase();
+        let wav_codec = if is_pcm16_codec_alias(&codec_low) {
+            WavSourceCodec::Pcm16
+        } else {
+            match codec_low.as_str() {
+                "mulaw" | "mu-law" | "ulaw" | "u-law" | "pcmu" | "g711_ulaw" => {
+                    WavSourceCodec::Mulaw
+                }
+                "alaw" | "a-law" | "pcma" | "g711_alaw" => WavSourceCodec::Alaw,
+                _ => {
+                    return Err(DbError::InvalidArgument(format!(
+                        "WAV export is not supported for audio codec '{}' on track '{track_id}'; use format=json for raw chunks",
+                        track.codec
+                    )));
+                }
+            }
+        };
+
+        let default_sr = match wav_codec {
+            WavSourceCodec::Pcm16 => 16_000,
+            WavSourceCodec::Mulaw | WavSourceCodec::Alaw => 8_000,
+        };
+        let sr = track.sample_rate_hz.unwrap_or(default_sr).max(1);
+        let ch = track.channels.unwrap_or(1).max(1);
+        let in_bytes_per_frame = match wav_codec {
+            WavSourceCodec::Pcm16 => (ch as usize) * 2,
+            WavSourceCodec::Mulaw | WavSourceCodec::Alaw => ch as usize,
+        };
+        let out_bytes_per_frame = (ch as usize) * 2;
+
+        let chunk_frame_window = |meta: &MediaChunkRef, chunk_bytes: u64| -> (usize, usize) {
+            let total_frames = (chunk_bytes as usize) / in_bytes_per_frame;
+            if meta.end_ms == meta.start_ms {
+                return (0, total_frames);
+            }
+            let s_frame = if start_ms <= meta.start_ms {
+                0
+            } else {
+                let rel_start_ms = start_ms.saturating_sub(meta.start_ms);
+                (((rel_start_ms as u128) * (sr as u128)) / 1000) as usize
+            }
+            .min(total_frames);
+            let e_frame = if end_ms >= meta.end_ms {
+                total_frames
+            } else {
+                let rel_end_ms = end_ms.saturating_sub(meta.start_ms);
+                ((((rel_end_ms as u128) * (sr as u128)) / 1000) as usize).min(total_frames)
+            };
+            (s_frame, e_frame)
+        };
 
         // Pre-flight check on stitched PCM size + 44-byte WAV header before decoding any chunk.
         let mut est_pcm_bytes: u64 = 0;
@@ -20628,21 +20982,9 @@ impl TrajectDb {
             if clip_end_ms <= clip_start_ms && meta.end_ms > meta.start_ms {
                 continue;
             }
-            let chunk_pcm_bytes = if meta.end_ms == meta.start_ms {
-                meta.raw_bytes
-            } else {
-                let rel_start_ms = clip_start_ms.saturating_sub(meta.start_ms);
-                let rel_end_ms = clip_end_ms.saturating_sub(meta.start_ms);
-                let start_frame = (rel_start_ms.saturating_mul(sr as u64)) / 1000;
-                let end_frame = (rel_end_ms.saturating_mul(sr as u64)) / 1000;
-                let b_start = start_frame
-                    .saturating_mul(bytes_per_frame as u64)
-                    .min(meta.raw_bytes);
-                let b_end = end_frame
-                    .saturating_mul(bytes_per_frame as u64)
-                    .min(meta.raw_bytes);
-                b_end.saturating_sub(b_start)
-            };
+            let (s_frame, e_frame) = chunk_frame_window(meta, meta.raw_bytes);
+            let chunk_pcm_bytes = (e_frame.saturating_sub(s_frame) as u64)
+                .saturating_mul(out_bytes_per_frame as u64);
             est_pcm_bytes = est_pcm_bytes.saturating_add(chunk_pcm_bytes);
             if est_pcm_bytes > max_pcm_bytes as u64 {
                 return Err(DbError::PayloadTooLarge(format!(
@@ -20659,7 +21001,7 @@ impl TrajectDb {
             if clip_end_ms <= clip_start_ms && meta.end_ms > meta.start_ms {
                 continue;
             }
-            let pcm = match meta.encoding {
+            let raw_chunk = match meta.encoding {
                 ChunkEncoding::SilenceDtx => vec![0u8; meta.raw_bytes as usize],
                 ChunkEncoding::Pcm16DeltaDtx => {
                     let enc = merkle.read_blob(meta.blob_hash)?;
@@ -20675,24 +21017,26 @@ impl TrajectDb {
                 }
                 ChunkEncoding::RawLz4 => merkle.read_blob(meta.blob_hash)?,
             };
-            let rel_start_ms = clip_start_ms.saturating_sub(meta.start_ms);
-            let rel_end_ms = clip_end_ms.saturating_sub(meta.start_ms);
-            let start_frame = ((rel_start_ms * sr as u64) / 1000) as usize;
-            let end_frame = ((rel_end_ms * sr as u64) / 1000) as usize;
-            let byte_start = (start_frame * bytes_per_frame).min(pcm.len());
-            let byte_end = if meta.end_ms == meta.start_ms {
-                pcm.len()
-            } else {
-                (end_frame * bytes_per_frame).min(pcm.len())
-            };
+            let (start_frame, end_frame) = chunk_frame_window(&meta, raw_chunk.len() as u64);
+            let byte_start = (start_frame * in_bytes_per_frame).min(raw_chunk.len());
+            let byte_end = (end_frame * in_bytes_per_frame).min(raw_chunk.len());
             if byte_end > byte_start {
-                let add = byte_end - byte_start;
-                if stitched.len().saturating_add(add) > max_pcm_bytes {
+                let slice = &raw_chunk[byte_start..byte_end];
+                let pcm_add = match wav_codec {
+                    WavSourceCodec::Pcm16 => std::borrow::Cow::Borrowed(slice),
+                    WavSourceCodec::Mulaw => std::borrow::Cow::Owned(
+                        crate::multimodal::stream::decode_mulaw_to_pcm16(slice),
+                    ),
+                    WavSourceCodec::Alaw => std::borrow::Cow::Owned(
+                        crate::multimodal::stream::decode_alaw_to_pcm16(slice),
+                    ),
+                };
+                if stitched.len().saturating_add(pcm_add.len()) > max_pcm_bytes {
                     return Err(DbError::PayloadTooLarge(format!(
                         "media track '{track_id}' WAV slice exceeds {max_bytes} byte cap; narrow start_ms/end_ms"
                     )));
                 }
-                stitched.extend_from_slice(&pcm[byte_start..byte_end]);
+                stitched.extend_from_slice(&pcm_add);
             }
         }
         Ok(encode_wav_pcm16(&stitched, sr, ch))
@@ -22435,10 +22779,7 @@ impl TrajectDb {
             let r = db.eval_lsm.get_role(rname)?.ok_or_else(|| {
                 DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
             })?;
-            let bound = db
-                .all_policies_effective()?
-                .iter()
-                .any(|p| p.role_name.eq_ignore_ascii_case(&r.role_name));
+            let bound = db.has_policy_for_role_effective(&r.role_name)?;
             (r, bound)
         };
         let unscoped_admin = r.is_superuser || (r.can_admin && !rls_bound);
@@ -27684,26 +28025,47 @@ impl TrajectDb {
         // Fail-closed: reject duplicate API keys mapped to a different role so authentication
         // can NEVER be ambiguous or hijack another role's privileges!
         if let Some(kh) = new_key_hash {
-            for existing in db.eval_lsm.all_roles()? {
-                if !existing.role_name.eq_ignore_ascii_case(&role_name)
-                    && existing
-                        .api_key_b3_bytes()
-                        .is_some_and(|eh| ct_bytes_eq(&eh, &kh))
-                {
-                    let conflict = existing.definition.role_name;
-                    drop(db);
-                    let _ = self.audit_logger.log_event(
-                        actor,
-                        actor,
-                        "*",
-                        "rbac.change",
-                        format!("create_role:{role_name}:duplicate_api_key:{conflict}"),
-                        "deny",
-                    );
-                    return Err(DbError::InvalidArgument(format!(
-                        "API key is already bound to another role '{conflict}'"
-                    )));
+            let cached_conflict = self.auth_cache.read().ok().and_then(|cache| {
+                if !cache.valid {
+                    return None;
                 }
+                let conflict = cache
+                    .key_to_role
+                    .get(&kh)
+                    .filter(|existing| !existing.role_name.eq_ignore_ascii_case(&role_name))
+                    .map(|existing| existing.role_name.clone());
+                Some(conflict)
+            });
+            let conflict_name = match cached_conflict {
+                Some(conflict) => conflict,
+                None => {
+                    let mut found = None;
+                    for existing in db.eval_lsm.all_roles()? {
+                        if !existing.role_name.eq_ignore_ascii_case(&role_name)
+                            && existing
+                                .api_key_b3_bytes()
+                                .is_some_and(|eh| ct_bytes_eq(&eh, &kh))
+                        {
+                            found = Some(existing.definition.role_name);
+                            break;
+                        }
+                    }
+                    found
+                }
+            };
+            if let Some(conflict) = conflict_name {
+                drop(db);
+                let _ = self.audit_logger.log_event(
+                    actor,
+                    actor,
+                    "*",
+                    "rbac.change",
+                    format!("create_role:{role_name}:duplicate_api_key:{conflict}"),
+                    "deny",
+                );
+                return Err(DbError::InvalidArgument(format!(
+                    "API key is already bound to another role '{conflict}'"
+                )));
             }
         }
         db.wal
@@ -28025,7 +28387,16 @@ impl TrajectDb {
         db.wal.append(WalRecordType::PolicyPut, &policy.encode_bin())?;
         db.eval_lsm.put_policy(&policy)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        self.rebuild_auth_cache_locked(&db);
+        let role_def = db.eval_lsm.get_role(&policy.role_name)?;
+        let role_pols = db.policies_for_role_effective(&policy.role_name)?;
+        let updated = self
+            .auth_cache
+            .write()
+            .ok()
+            .is_some_and(|mut cache| cache.upsert_policy_incremental(&policy, role_def.as_ref(), role_pols));
+        if !updated {
+            self.rebuild_auth_cache_locked(&db);
+        }
         drop(db);
         self.sync_stateless_rbac_state()?;
         let _ = self
@@ -29105,6 +29476,65 @@ impl TrajectDb {
                     if let Ok(vt) = VoiceTurn::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::VoiceTurn, &entry.payload)?;
                         db.eval_lsm.put_voice_turn(&vt)?;
+                        if !db.config.disable_inmem_secondary_indexes
+                            && let Ok(mut idx) = db.indexes.write()
+                        {
+                            let sid = vt.span_id.unwrap_or_else(|| {
+                                synthetic_multimodal_span_id("voice", &vt.turn_id)
+                            });
+                            let txt = vt.searchable_text();
+                            let profile = idx.compression_profile;
+                            let idx_ref = &mut *idx;
+                            if !txt.trim().is_empty() {
+                                let mut jpaths = Vec::new();
+                                for (k, v) in vt.attributes.iter().take(32) {
+                                    v.flatten_paths(k, &mut jpaths);
+                                }
+                                idx_ref.fulltext.append_to_document(
+                                    vt.trace_id,
+                                    sid,
+                                    &[txt.as_str()],
+                                    &jpaths,
+                                );
+                                idx_ref.dirty = true;
+                            }
+                            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                                insert_multimodal_vector_for_dim(
+                                    vt.trace_id,
+                                    sid,
+                                    emb,
+                                    &mut idx_ref.vector,
+                                    &mut idx_ref.vector_partitions,
+                                    &mut idx_ref.vector_partition_dims,
+                                    profile,
+                                )
+                            });
+                            if indexed_emb {
+                                if vt.span_id.is_some() {
+                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                }
+                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                if !tags.is_empty() {
+                                    idx_ref
+                                        .multimodal_vector_tenants
+                                        .insert((vt.trace_id, sid), tags);
+                                }
+                                idx_ref.dirty = true;
+                            } else if db.config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                                let emb = embed_text_sketch(&txt, idx_ref.vector.dim());
+                                idx_ref.vector.insert(vt.trace_id, sid, &emb);
+                                if vt.span_id.is_some() {
+                                    idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
+                                }
+                                let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                                if !tags.is_empty() {
+                                    idx_ref
+                                        .multimodal_vector_tenants
+                                        .insert((vt.trace_id, sid), tags);
+                                }
+                                idx_ref.dirty = true;
+                            }
+                        }
                         applied += 1;
                     }
                 }
@@ -29138,6 +29568,7 @@ impl TrajectDb {
                             && let Ok(mut idx) = db.indexes.write()
                         {
                             let auto_sketch = db.config.auto_sketch_embeddings;
+                            let profile = idx.compression_profile;
                             let idx_ref = &mut *idx;
                             if index_media_chunk_into_secondary(
                                 track.trace_id,
@@ -29145,8 +29576,21 @@ impl TrajectDb {
                                 &chunk,
                                 &mut idx_ref.fulltext,
                                 &mut idx_ref.vector,
+                                &mut idx_ref.vector_partitions,
+                                &mut idx_ref.vector_partition_dims,
+                                profile,
                                 auto_sketch,
                             ) {
+                                let sid = synthetic_multimodal_span_id(
+                                    "chunk",
+                                    &format!("{tid}:{}", chunk.chunk_index),
+                                );
+                                let tags = extract_multimodal_tenant_tags(&track.attributes);
+                                if !tags.is_empty() {
+                                    idx_ref
+                                        .multimodal_vector_tenants
+                                        .insert((track.trace_id, sid), tags);
+                                }
                                 idx_ref.dirty = true;
                             }
                         }
@@ -31890,7 +32334,7 @@ impl TrajectDb {
             let mut filtered = Vec::with_capacity(k.min(raw_hits.len()));
             let mut filtered_out = 0usize;
             for h in raw_hits {
-                let matches_tenant = self
+                let mut matches_tenant = self
                     .get_trace_spans(&h.trace_id)
                     .ok()
                     .map(|spans| {
@@ -31905,6 +32349,20 @@ impl TrajectDb {
                         })
                     })
                     .unwrap_or(false);
+                if !matches_tenant {
+                    matches_tenant = self
+                        .inner
+                        .read()
+                        .ok()
+                        .and_then(|db| {
+                            db.indexes.read().ok().map(|idx| {
+                                idx.multimodal_vector_tenants
+                                    .get(&(h.trace_id, h.span_id))
+                                    .is_some_and(|tags| tags.iter().any(|t| t == want_t))
+                            })
+                        })
+                        .unwrap_or(false);
+                }
                 if matches_tenant {
                     filtered.push(h);
                     if filtered.len() >= k {
@@ -46321,12 +46779,16 @@ fn write_multimodal_synth_id_stamp(tidx: &Path, thnsw: &Path, stamp: &Path) -> R
 /// `VoiceTurn`, `MediaTrack` chunks) whose trace was removed via `excluded_traces` or whose
 /// effective `(trace_id, span_id)` was removed via `removed_pairs`, matching the deterministic
 /// keying and text/vector rules of [`index_multimodal_docs_into_secondary`].
+#[allow(clippy::too_many_arguments)]
 fn reindex_surviving_multimodal_for_pruned_secondary(
     eval_lsm: &EvalLsmStore,
     excluded_traces: &HashSet<TraceId>,
     removed_pairs: &HashSet<(TraceId, SpanId)>,
     fulltext: &mut FullTextIndex,
     vector: &mut HnswIndex,
+    vector_partitions: &mut BTreeMap<usize, HnswIndex>,
+    vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    compression_profile: crate::codec::compress::CompressionProfile,
     auto_sketch: bool,
 ) -> Result<()> {
     let mut affected_traces: HashSet<TraceId> = excluded_traces.clone();
@@ -46347,6 +46809,9 @@ fn reindex_surviving_multimodal_for_pruned_secondary(
         removed_pairs,
         fulltext,
         vector,
+        vector_partitions,
+        vector_partition_dims,
+        compression_profile,
         auto_sketch,
     );
     Ok(())
@@ -46362,6 +46827,9 @@ fn insert_matching_multimodal_records(
     removed_pairs: &HashSet<(TraceId, SpanId)>,
     fulltext: &mut FullTextIndex,
     vector: &mut HnswIndex,
+    vector_partitions: &mut BTreeMap<usize, HnswIndex>,
+    vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    compression_profile: crate::codec::compress::CompressionProfile,
     auto_sketch: bool,
 ) {
     let dim = vector.dim();
@@ -46422,11 +46890,18 @@ fn insert_matching_multimodal_records(
                 }
                 fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
             }
-            if let Some(ref emb) = vt.embedding {
-                if emb.len() == dim {
-                    vector.insert(vt.trace_id, sid, emb);
-                }
-            } else if auto_sketch && !txt.trim().is_empty() {
+            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+                insert_multimodal_vector_for_dim(
+                    vt.trace_id,
+                    sid,
+                    emb,
+                    vector,
+                    vector_partitions,
+                    vector_partition_dims,
+                    compression_profile,
+                )
+            });
+            if !indexed_emb && auto_sketch && !txt.trim().is_empty() {
                 let emb = embed_text_sketch(&txt, dim);
                 vector.insert(vt.trace_id, sid, &emb);
             }
@@ -46444,6 +46919,9 @@ fn insert_matching_multimodal_records(
                 chunk,
                 fulltext,
                 vector,
+                vector_partitions,
+                vector_partition_dims,
+                compression_profile,
                 auto_sketch,
             );
         }
@@ -46551,6 +47029,8 @@ fn prune_secondary_indexes_for_erasure(
             idx.vector_partitions.retain(|_, p| !p.is_empty());
             idx.vector_partition_dims
                 .retain(|(tid, _), _| !excluded_traces.contains(tid));
+            idx.multimodal_vector_tenants
+                .retain(|(tid, _), _| !excluded_traces.contains(tid));
             idx.ivf_delta.retain(|packed| {
                 let mut tid = [0u8; 16];
                 tid.copy_from_slice(&packed[0..16]);
@@ -46608,9 +47088,12 @@ fn prune_secondary_indexes_for_erasure(
                 || !surviving_chunks.is_empty())
                 && let Ok(mut idx) = db.indexes.write()
             {
+                let profile = idx.compression_profile;
                 let SecondaryIndexes {
                     ref mut fulltext,
                     ref mut vector,
+                    ref mut vector_partitions,
+                    ref mut vector_partition_dims,
                     ..
                 } = *idx;
                 insert_matching_multimodal_records(
@@ -46622,8 +47105,41 @@ fn prune_secondary_indexes_for_erasure(
                     &removed_pairs,
                     fulltext,
                     vector,
+                    vector_partitions,
+                    vector_partition_dims,
+                    profile,
                     auto_sketch,
                 );
+                for vt in &surviving_voices {
+                    let sid = vt
+                        .span_id
+                        .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+                    if excluded_traces.contains(&vt.trace_id)
+                        || removed_pairs.contains(&(vt.trace_id, sid))
+                    {
+                        let tags = extract_multimodal_tenant_tags(&vt.attributes);
+                        if !tags.is_empty() {
+                            idx.multimodal_vector_tenants
+                                .insert((vt.trace_id, sid), tags);
+                        }
+                    }
+                }
+                for (trace_id, track_id, chunk) in &surviving_chunks {
+                    let sid = synthetic_multimodal_span_id(
+                        "chunk",
+                        &format!("{track_id}:{}", chunk.chunk_index),
+                    );
+                    if (excluded_traces.contains(trace_id)
+                        || removed_pairs.contains(&(*trace_id, sid)))
+                        && let Ok(Some(track)) = db.eval_lsm.get_media_track_meta(track_id)
+                    {
+                        let tags = extract_multimodal_tenant_tags(&track.attributes);
+                        if !tags.is_empty() {
+                            idx.multimodal_vector_tenants
+                                .insert((*trace_id, sid), tags);
+                        }
+                    }
+                }
                 db.indexer.fulltext_full.store(
                     idx.fulltext.doc_count() >= MAX_INMEM_FULLTEXT_DOCS,
                     Ordering::Relaxed,
@@ -46744,12 +47260,44 @@ fn prune_secondary_indexes_for_erasure(
         || ivf_arc.deleted_count() > 0)
 }
 
+fn collect_multimodal_vector_tenants(
+    eval_lsm: &EvalLsmStore,
+    out: &mut HashMap<(TraceId, SpanId), Vec<String>>,
+) -> Result<()> {
+    for vt in eval_lsm.all_voice_turns()? {
+        let tags = extract_multimodal_tenant_tags(&vt.attributes);
+        if !tags.is_empty() {
+            let sid = vt
+                .span_id
+                .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &vt.turn_id));
+            out.insert((vt.trace_id, sid), tags);
+        }
+    }
+    for track in eval_lsm.all_media_tracks()? {
+        let tags = extract_multimodal_tenant_tags(&track.attributes);
+        if !tags.is_empty() {
+            for chunk in &track.chunks {
+                let sid = synthetic_multimodal_span_id(
+                    "chunk",
+                    &format!("{}:{}", track.track_id, chunk.chunk_index),
+                );
+                out.insert((track.trace_id, sid), tags.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Index linked media assets, computer actions, voice turns, and media-track chunks from
 /// `eval_lsm` into secondary full-text and HNSW indexes.
+#[allow(clippy::too_many_arguments)]
 fn index_multimodal_docs_into_secondary(
     eval_lsm: &EvalLsmStore,
     fulltext: &mut FullTextIndex,
     vector: &mut HnswIndex,
+    vector_partitions: &mut BTreeMap<usize, HnswIndex>,
+    vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    compression_profile: crate::codec::compress::CompressionProfile,
     auto_sketch: bool,
     dim: usize,
 ) -> Result<()> {
@@ -46799,11 +47347,18 @@ fn index_multimodal_docs_into_secondary(
             }
             fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
         }
-        if let Some(ref emb) = vt.embedding {
-            if emb.len() == dim {
-                vector.insert(vt.trace_id, sid, emb);
-            }
-        } else if auto_sketch && !txt.trim().is_empty() {
+        let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
+            insert_multimodal_vector_for_dim(
+                vt.trace_id,
+                sid,
+                emb,
+                vector,
+                vector_partitions,
+                vector_partition_dims,
+                compression_profile,
+            )
+        });
+        if !indexed_emb && auto_sketch && !txt.trim().is_empty() {
             let emb = embed_text_sketch(&txt, dim);
             vector.insert(vt.trace_id, sid, &emb);
         }
@@ -46816,6 +47371,9 @@ fn index_multimodal_docs_into_secondary(
                 chunk,
                 fulltext,
                 vector,
+                vector_partitions,
+                vector_partition_dims,
+                compression_profile,
                 auto_sketch,
             );
         }
@@ -46838,8 +47396,8 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         fulltext: mut new_ft,
         complete: new_ft_complete,
         vector: mut new_vec,
-        vector_partitions: new_parts,
-        vector_partition_dims: new_part_dims,
+        vector_partitions: mut new_parts,
+        vector_partition_dims: mut new_part_dims,
         skipped_explicit_dims: new_skipped_dims,
         excluded: mut ivf_excluded_ids,
     } = secondary_rebuild::Sources::capture(db).build()?;
@@ -46857,9 +47415,14 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         &db.eval_lsm,
         &mut new_ft,
         &mut new_vec,
+        &mut new_parts,
+        &mut new_part_dims,
+        db.config.compression_profile,
         auto_sketch,
         dim,
     )?;
+    let mut new_mm_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
+    collect_multimodal_vector_tenants(&db.eval_lsm, &mut new_mm_tenants)?;
 
     // Reconcile `.tivf` IVF-RaBitQ vector index in place by excluding ONLY deleted/purged span
     // IDs and traces (preserving admin-built vectors without the old 50k cutoff, `TRA-22`).
@@ -46905,6 +47468,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         idx.vector = new_vec;
         idx.vector_partitions = new_parts;
         idx.vector_partition_dims = new_part_dims;
+        idx.multimodal_vector_tenants = new_mm_tenants;
         idx.skipped_explicit_dims = new_skipped_dims;
         idx.sketches_current = true;
         idx.multimodal_synth_ids_current = true;
@@ -54502,7 +55066,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if db.all_policies_effective()?.is_empty() {
+            if !db.has_any_policy_effective()? {
                 return Ok(None);
             }
         }

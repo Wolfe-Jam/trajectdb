@@ -8472,10 +8472,8 @@ fn execute_rl_rollout_forest_flight(
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
             if !rdef.is_superuser {
-                let all_pols = inner.all_policies_effective()?;
-                let role_has_any_policy = all_pols
-                    .iter()
-                    .any(|p| p.role_name.eq_ignore_ascii_case(rn));
+                let role_pols = inner.policies_for_role_effective(rn)?;
+                let role_has_any_policy = !role_pols.is_empty();
                 let unscoped_admin = is_admin && rdef.can_admin && !role_has_any_policy;
                 if !unscoped_admin {
                     if !rdef.allows_table("spans") {
@@ -8484,10 +8482,8 @@ fn execute_rl_rollout_forest_flight(
                             rdef.role_name
                         )));
                     }
-                    for p in all_pols {
-                        if p.role_name.eq_ignore_ascii_case(rn)
-                            && (p.table_name == "spans" || p.table_name == "*")
-                        {
+                    for p in role_pols {
+                        if p.table_name == "spans" || p.table_name == "*" {
                             span_pols.push(p);
                         }
                     }
