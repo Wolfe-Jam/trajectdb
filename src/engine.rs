@@ -6647,24 +6647,76 @@ impl TrajectDb {
         fn build_replay_purge_spans(
             span_memtable: &[Arc<Span>],
             replay_older_parts: &HashMap<SpanLwwKey, Vec<(u64, Arc<Span>)>>,
-            match_part: impl Fn(&Span) -> bool,
         ) -> Vec<Arc<Span>> {
-            let mut out = Vec::with_capacity(span_memtable.len());
+            let extra: usize = replay_older_parts.values().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(span_memtable.len() + extra);
             for sp in span_memtable {
                 if !sp.span_id.is_zero()
                     && let Some(parts) = replay_older_parts.get(&sp.lww_key())
                 {
-                    out.push(Arc::new(merge_replay_winner_with_parts(sp, parts)));
                     for (_, part) in parts {
-                        if match_part(part) {
-                            out.push(Arc::clone(part));
-                        }
+                        out.push(Arc::clone(part));
                     }
-                } else {
-                    out.push(Arc::clone(sp));
                 }
+                out.push(Arc::clone(sp));
             }
             out
+        }
+
+        fn promote_surviving_replay_parts(
+            span_memtable: &mut Vec<Arc<Span>>,
+            replay_span_pos: &mut HashMap<SpanLwwKey, usize>,
+            replay_span_lsn: &mut HashMap<(TraceId, SpanId), u64>,
+            replay_winner_lsn: &mut HashMap<SpanLwwKey, u64>,
+            replay_older_parts: &mut HashMap<SpanLwwKey, Vec<(u64, Arc<Span>)>>,
+        ) {
+            replay_span_pos.clear();
+            for (idx, s) in span_memtable.iter().enumerate() {
+                if !s.span_id.is_zero() {
+                    replay_span_pos.insert(s.lww_key(), idx);
+                }
+            }
+            let promoted_keys: Vec<SpanLwwKey> = replay_older_parts
+                .keys()
+                .filter(|k| !replay_span_pos.contains_key(*k))
+                .cloned()
+                .collect();
+            let mut promoted = Vec::with_capacity(promoted_keys.len());
+            for key in promoted_keys {
+                if let Some(mut parts) = replay_older_parts.remove(&key)
+                    && let Some((part_lsn, part_sp)) = parts.pop()
+                {
+                    promoted.push((part_lsn, key, part_sp, parts));
+                }
+            }
+            promoted.sort_by_key(|(part_lsn, _, _, _)| *part_lsn);
+            let mut promoted_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
+            for (part_lsn, key, part_sp, parts) in promoted {
+                let idx = span_memtable.len();
+                promoted_pairs.insert((part_sp.trace_id, part_sp.span_id));
+                replay_winner_lsn.insert(key.clone(), part_lsn);
+                span_memtable.push(part_sp);
+                replay_span_pos.insert(key.clone(), idx);
+                if !parts.is_empty() {
+                    replay_older_parts.insert(key, parts);
+                }
+            }
+            replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
+            if !promoted_pairs.is_empty() {
+                let mut max_lsn: HashMap<(TraceId, SpanId), u64> = HashMap::new();
+                for (k, &lsn) in replay_winner_lsn.iter() {
+                    let pair = (k.trace_id, k.span_id);
+                    if promoted_pairs.contains(&pair) {
+                        max_lsn
+                            .entry(pair)
+                            .and_modify(|v| *v = (*v).max(lsn))
+                            .or_insert(lsn);
+                    }
+                }
+                for (pair, lsn) in max_lsn {
+                    replay_span_lsn.insert(pair, lsn);
+                }
+            }
         }
         // On-disk contract: `lww_unreconciled` present means read-time dedup is on, and it always
         // wins. `lww_reconciled` present without it means off. Neither present (a directory
@@ -7253,11 +7305,7 @@ impl TrajectDb {
                     let user_target = SpanUserMatch::purge(uid);
                     let purge_spans_owned = (entry.lsn > flushed_lsn
                         && !replay_older_parts.is_empty())
-                    .then(|| {
-                        build_replay_purge_spans(&span_memtable, &replay_older_parts, |p| {
-                            user_target.matches(p)
-                        })
-                    });
+                    .then(|| build_replay_purge_spans(&span_memtable, &replay_older_parts));
                     let purge_spans_slice = purge_spans_owned
                         .as_deref()
                         .unwrap_or(span_memtable.as_slice());
@@ -7305,12 +7353,7 @@ impl TrajectDb {
                                 .or_insert(entry.lsn);
                         })?;
                         span_memtable.retain(|s| {
-                            let matches = target.matches(s)
-                                || (!s.span_id.is_zero()
-                                    && replay_older_parts.get(&s.lww_key()).is_some_and(|parts| {
-                                        target.matches(&merge_replay_winner_with_parts(s, parts))
-                                    }));
-                            if matches {
+                            if target.matches(s) {
                                 let packed = pack_ivf_id(s.trace_id, s.span_id);
                                 replayed_ivf_excluded_ids.insert(packed);
                                 replayed_ivf_excluded_id_lsns
@@ -7321,17 +7364,7 @@ impl TrajectDb {
                             }
                             true
                         });
-                        replay_span_pos.clear();
-                        for (idx, s) in span_memtable.iter().enumerate() {
-                            if !s.span_id.is_zero() {
-                                replay_span_pos.insert(s.lww_key(), idx);
-                            }
-                        }
-                        replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
-                        replay_older_parts.retain(|k, parts| {
-                            if !replay_span_pos.contains_key(k) {
-                                return false;
-                            }
+                        replay_older_parts.retain(|_, parts| {
                             parts.retain(|(_, p)| {
                                 if target.matches(p) {
                                     let packed = pack_ivf_id(p.trace_id, p.span_id);
@@ -7346,6 +7379,13 @@ impl TrajectDb {
                             });
                             !parts.is_empty()
                         });
+                        promote_surviving_replay_parts(
+                            &mut span_memtable,
+                            &mut replay_span_pos,
+                            &mut replay_span_lsn,
+                            &mut replay_winner_lsn,
+                            &mut replay_older_parts,
+                        );
                         gdpr_replayed = true;
                     } else if entry.lsn > idx_watermark_lsn {
                         gdpr_replayed = true;
@@ -7437,11 +7477,7 @@ impl TrajectDb {
                         };
                         let trace_purge_spans_owned = (entry.lsn > flushed_lsn
                             && !replay_older_parts.is_empty())
-                        .then(|| {
-                            build_replay_purge_spans(&span_memtable, &replay_older_parts, |p| {
-                                p.trace_id == tid
-                            })
-                        });
+                        .then(|| build_replay_purge_spans(&span_memtable, &replay_older_parts));
                         let trace_purge_spans_slice = trace_purge_spans_owned
                             .as_deref()
                             .unwrap_or(span_memtable.as_slice());
@@ -7619,37 +7655,13 @@ impl TrajectDb {
                             parts.retain(|(_, sp)| delete.retain(sp, &mut batch_deleted_ids));
                             !parts.is_empty()
                         });
-                        replay_span_pos.clear();
-                        for (idx, s) in span_memtable.iter().enumerate() {
-                            if !s.span_id.is_zero() {
-                                replay_span_pos.insert(s.lww_key(), idx);
-                            }
-                        }
-                        let promoted_keys: Vec<SpanLwwKey> = replay_older_parts
-                            .keys()
-                            .filter(|k| !replay_span_pos.contains_key(*k))
-                            .cloned()
-                            .collect();
-                        let mut promoted = Vec::with_capacity(promoted_keys.len());
-                        for key in promoted_keys {
-                            if let Some(mut parts) = replay_older_parts.remove(&key)
-                                && let Some((part_lsn, part_sp)) = parts.pop()
-                            {
-                                promoted.push((part_lsn, key, part_sp, parts));
-                            }
-                        }
-                        promoted.sort_by_key(|(part_lsn, _, _, _)| *part_lsn);
-                        for (part_lsn, key, part_sp, parts) in promoted {
-                            let idx = span_memtable.len();
-                            replay_span_lsn.insert((part_sp.trace_id, part_sp.span_id), part_lsn);
-                            replay_winner_lsn.insert(key.clone(), part_lsn);
-                            span_memtable.push(part_sp);
-                            replay_span_pos.insert(key.clone(), idx);
-                            if !parts.is_empty() {
-                                replay_older_parts.insert(key, parts);
-                            }
-                        }
-                        replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
+                        promote_surviving_replay_parts(
+                            &mut span_memtable,
+                            &mut replay_span_pos,
+                            &mut replay_span_lsn,
+                            &mut replay_winner_lsn,
+                            &mut replay_older_parts,
+                        );
                         delete.replay_segments(
                             &mut columnar,
                             &mut batch_deleted_ids,
@@ -29379,6 +29391,10 @@ impl TrajectDb {
                     let Some(user_id) = db.wal_purged_identity(&sp, entry.lsn, &mut purges)? else {
                         return Err(err);
                     };
+                    let partial_mask = sp
+                        .attributes
+                        .get(crate::model::ids::ATTR_PARTIAL_MASK)
+                        .cloned();
                     sp = Span {
                         trace_id: sp.trace_id,
                         span_id: sp.span_id,
@@ -29387,6 +29403,10 @@ impl TrajectDb {
                         end_ns: sp.end_ns,
                         ..Span::default()
                     };
+                    if let Some(mask) = partial_mask {
+                        sp.attributes
+                            .insert(crate::model::ids::ATTR_PARTIAL_MASK.to_string(), mask);
+                    }
                 }
                 let mut hydrated = sp.to_internal_json();
                 if preserve_raw
@@ -76819,5 +76839,116 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_delete_promotion_preserves_other_tenant_tombstone_lsn() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_promo_tenant_lsn_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tomb_bak = std::env::temp_dir().join(format!(
+            "trajectdb_promo_tenant_lsn_bak_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&tomb_bak).unwrap();
+
+        let tid = "b234567890abcdef1234567890abcdef";
+        let sid = "b111222233334444";
+        let other_tid = "b999999990abcdef1234567890abcdef";
+        let other_sid = "b999222233334444";
+        let parse = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+        let make_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+        let b_tomb_key = parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2,"attributes":{{"tenant_id":"tenant_b"}}}}"#
+        ))
+        .lww_key();
+
+        {
+            let db = TrajectDb::open(make_cfg()).unwrap();
+            // LSN 1: Tenant A Part 1 (status UNSET so the later status='OK' DELETE keeps it).
+            let a_p1 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a_part1","status":"UNSET","start_ns":1700000001000000000,"attributes":{{"tenant_id":"tenant_a"}}}}"#
+            ));
+            // LSN 2: Unrelated span so durable tombstone floor advances strictly past Part 1 LSN 1.
+            let unrelated = parse(&format!(
+                r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"unrelated","start_ns":1700000001000000000}}"#
+            ));
+            db.ingest_spans(vec![a_p1]).unwrap();
+            db.ingest_spans(vec![unrelated]).unwrap();
+        }
+
+        // Persist durable tombstone floor at LSN 2 (> Part 1 LSN 1) without flushing WAL.
+        fs::create_dir_all(dir.join("multi_raft")).unwrap();
+        {
+            let db = TrajectDb::open(make_cfg()).unwrap();
+            let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
+            for entry in fs::read_dir(&tomb_dir).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), tomb_bak.join(entry.file_name())).unwrap();
+            }
+
+            // LSN 3: Tenant A Part 2 (incomplete partial update; Part 1 moves to replay_older_parts).
+            let a_p2 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","end_ns":1700000005000000000,"attributes":{{"tenant_id":"tenant_a"}}}}"#
+            ));
+            db.ingest_spans(vec![a_p2]).unwrap();
+
+            // LSN 4: Tenant B tombstone sharing the same (trace_id, span_id) above tomb_persisted_lsn.
+            let b_tomb = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2,"attributes":{{"tenant_id":"tenant_b"}}}}"#
+            ));
+            db.ingest_spans(vec![b_tomb]).unwrap();
+
+            // LSN 5: Predicate DELETE removes ONLY Tenant A Part 2, promoting Tenant A Part 1 (LSN 1).
+            db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
+        }
+
+        // Restore durable tombstone manifest at floor LSN 2 to simulate crash before checkpoint.
+        let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
+        fs::remove_dir_all(&tomb_dir).unwrap();
+        fs::create_dir_all(&tomb_dir).unwrap();
+        for entry in fs::read_dir(&tomb_bak).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), tomb_dir.join(entry.file_name())).unwrap();
+        }
+
+        {
+            let reopened = TrajectDb::open(make_cfg()).unwrap();
+            let b_ver = reopened
+                .inner
+                .read()
+                .unwrap()
+                .lww_tombstones
+                .get(&b_tomb_key, None)
+                .unwrap();
+            assert_eq!(
+                b_ver,
+                Some(2),
+                "Tenant B tombstone at LSN 4 must not be dropped when Tenant A promotes Part 1 at LSN 1"
+            );
+            let a_rows = reopened
+                .query(&format!(
+                    "SELECT name, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(a_rows.len(), 1);
+            assert_eq!(a_rows[0][0].as_str(), Some("a_part1"));
+            assert_eq!(a_rows[0][1].as_str(), Some("UNSET"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tomb_bak);
     }
 }

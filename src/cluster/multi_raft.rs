@@ -78081,4 +78081,208 @@ mod routed_replication_tests {
         drop(dbs);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn restarted_replica_keeps_both_parts() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_restarted_replica_parts_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            let db_dir = root.join(format!("lvl{apply_level}_db"));
+            let raft_dir = root.join(format!("lvl{apply_level}_raft"));
+            let tid = format!("d{apply_level}34567890abcdef1234567890abcdef");
+            let sid = format!("d{apply_level}11222233334444");
+
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                ShardRaftGroup::open(cfg).unwrap()
+            };
+
+            let q = format!(
+                "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, duration_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            );
+            let q_ft = format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND MATCHES 'zephyr_part1_only'"
+            );
+
+            let part1_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"raft_agent_turn","model":"gpt-5","session_id":"sess-raft-{apply_level}","input":"zephyr_part1_only prompt","start_ns":1700000001000000000,"attributes":{{"tier":"gold"}}}}"#
+            );
+            let part2_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"raft_part2_output","end_ns":1700000005000000000,"status":"OK","attributes":{{"stage":"done"}}}}"#
+            );
+
+            let live_rows;
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                let entries = vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(part1_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(part2_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin_rp.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    },
+                ];
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries,
+                    leader_commit: 2,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply, "level {apply_level}: append failed");
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 2);
+
+                live_rows = db.query(&q).unwrap().rows;
+                assert_eq!(live_rows.len(), 1, "level {apply_level}: expected 1 merged span");
+                assert_eq!(live_rows[0][0].as_str(), Some("raft_agent_turn"));
+                assert_eq!(live_rows[0][1].as_str(), Some("gpt-5"));
+                assert_eq!(
+                    live_rows[0][2].as_str(),
+                    Some(format!("sess-raft-{apply_level}").as_str())
+                );
+                assert!(live_rows[0][3]
+                    .as_str()
+                    .is_some_and(|s| s.contains("zephyr_part1_only")));
+                assert_eq!(live_rows[0][4].as_str(), Some("raft_part2_output"));
+                assert_eq!(live_rows[0][5].as_i64(), Some(1_700_000_001_000_000_000));
+                assert_eq!(live_rows[0][6].as_i64(), Some(1_700_000_005_000_000_000));
+                assert_eq!(live_rows[0][7].as_i64(), Some(4_000_000_000));
+                assert_eq!(live_rows[0][8].as_str(), Some("OK"));
+                // Drop WITHOUT flushing to simulate restart with both parts only in WAL.
+            }
+
+            // 1. Restart before flush -> both parts must survive WAL replay.
+            let watermark;
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                watermark = group.persist_dir.join("applied_index.state");
+                assert_eq!(
+                    db.query(&q).unwrap().rows,
+                    live_rows,
+                    "level {apply_level}: restarted replica lost part fields before Raft replay"
+                );
+                assert_eq!(
+                    db.query(&q_ft).unwrap().rows.len(),
+                    1,
+                    "level {apply_level}: Part-1-only token must remain searchable after restart"
+                );
+            }
+
+            // 2. Rewind persisted applied_index to 0, reopen, and replay both Raft entries again.
+            persist_applied_index(&watermark, 0).unwrap();
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                assert_eq!(group.last_applied_index(), 0);
+                let hb = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 2,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 2,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&hb).unwrap();
+                assert!(resp.success && should_apply, "level {apply_level}: replay heartbeat failed");
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 2);
+
+                assert_eq!(
+                    db.query(&q).unwrap().rows,
+                    live_rows,
+                    "level {apply_level}: rewound Raft replay must keep both parts intact"
+                );
+                assert_eq!(
+                    db.query(&q_ft).unwrap().rows.len(),
+                    1,
+                    "level {apply_level}: Part-1-only token must stay searchable after Raft replay"
+                );
+                db.flush().unwrap();
+            }
+
+            // 3. Reopen after flush -> both parts persist on disk.
+            {
+                let db = TrajectDb::open(make_db_cfg()).unwrap();
+                assert_eq!(
+                    db.query(&q).unwrap().rows,
+                    live_rows,
+                    "level {apply_level}: flushed store must match live merged row"
+                );
+                let hydrated = db.get_trace_spans_hydrated_by_str(&tid).unwrap();
+                assert_eq!(hydrated.len(), 1);
+                assert_eq!(
+                    hydrated[0].attributes.get("tier").and_then(|v| v.as_str()),
+                    Some("gold")
+                );
+                assert_eq!(
+                    hydrated[0].attributes.get("stage").and_then(|v| v.as_str()),
+                    Some("done")
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
