@@ -32,7 +32,7 @@ spec:
       containers:
         - name: coordinator
           # Pin to immutable @sha256:<digest> in release CI
-          image: ghcr.io/future-agi/trajectdb:v1.12.0
+          image: ghcr.io/future-agi/trajectdb:v1.13.2
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

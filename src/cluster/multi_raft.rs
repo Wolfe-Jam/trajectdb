@@ -7459,7 +7459,8 @@ fn classify_local_http_write_response(
             let is_deterministic_403 = resp.status == 403
                 && !low.contains("unknown role")
                 && !low.contains("unknown caller_role")
-                && (!principal_can_write
+                && (err_class.as_deref() == Some("deterministic_client")
+                    || !principal_can_write
                     || (!principal_is_superuser && low.contains("superuser privilege required"))
                     || (!principal_is_admin
                         && (low.contains("admin/superuser privilege required")
@@ -11443,7 +11444,8 @@ impl ShardRaftGroup {
     ///
     /// Replay guards:
     /// - Earlier entries that succeed before a mid-batch error are persisted before returning `Err`.
-    /// - Custom table mutations (INSERT, TRUNCATE, UPDATE, DELETE, CLEAR COLUMN), built-in
+    /// - Custom table mutations (INSERT, TRUNCATE, UPDATE, DELETE, CLEAR COLUMN), relational user
+    ///   table mutations (CREATE, ALTER, INSERT, UPDATE, DELETE, TRUNCATE, DROP), built-in
     ///   `CLEAR COLUMN`, and custom-table-sourced MV feeds record the highest applied
     ///   `(shard_id, raft_index, step_ordinal)` per table / MV and skip any write at or below it.
     ///   Step ordinals are assigned deterministically by top-level statement position (and action
@@ -13196,6 +13198,36 @@ impl ShardRaftGroup {
                 503 => DbError::ResourceExhausted(msg),
                 _ => DbError::Storage(format!("HTTP {status}: {msg}")),
             });
+        }
+
+        // Pre-check media track chunk appends and robotics ingest endpoints on the leader BEFORE
+        // appending to the Raft log so unknown tracks, missing MCAP master channels, unauthorized
+        // tenants, or geo-blocked robotics writes are refused without entering consensus.
+        if method == "POST"
+            && segs.len() == 6
+            && segs[0] == "api"
+            && segs[1] == "v1"
+            && segs[2] == "media"
+            && segs[3] == "tracks"
+            && segs[5] == "chunks"
+        {
+            let track_id = crate::server::routes::url_decode_path_segment(segs[4]);
+            crate::server::routes::precheck_media_track_chunk_append(
+                &self.db,
+                &track_id,
+                principal,
+            )?;
+        }
+        if method == "POST" && path == "/api/v1/robotics/mcap" {
+            crate::server::routes::precheck_robotics_mcap_request(&self.db, req, principal)?;
+        }
+        if method == "POST"
+            && matches!(
+                path,
+                "/api/v1/robotics/video/ingest" | "/api/v1/robotics/spatial/ingest"
+            )
+        {
+            crate::server::routes::precheck_robotics_json_tenant_and_geo(&self.db, req, principal)?;
         }
 
         // SQL endpoints (`/api/v1/query` and ClickHouse `POST /`): pre-authorize SQL privileges,

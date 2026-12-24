@@ -12,14 +12,14 @@
 #   ./studio/install.sh
 #
 #   # Or directly via curl from GitHub:
-#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.12.0/studio/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/future-agi/trajectdb/v1.13.2/studio/install.sh | bash
 #
 #   # Optional custom install prefix or immediate launch:
 #   TRAJECTDB_STUDIO_BIN_DIR="$HOME/.local/bin" ./studio/install.sh --launch
 
 set -euo pipefail
 
-VERSION="${TRAJECTDB_VERSION:-v1.12.0}"
+VERSION="${TRAJECTDB_VERSION:-v1.13.2}"
 REPO="${TRAJECTDB_REPO:-future-agi/trajectdb}"
 REPO_RAW_BASE="${TRAJECTDB_STUDIO_RAW_URL:-https://raw.githubusercontent.com/${REPO}/${VERSION}/studio}"
 CHECKSUMS_URL="${TRAJECTDB_STUDIO_CHECKSUMS_URL:-https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS.txt}"

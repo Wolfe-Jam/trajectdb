@@ -764,3 +764,165 @@ fn span_named_subscripts_on_spans_stay_nullable_next_to_custom_maps() {
         }
     });
 }
+
+#[test]
+fn derived_table_json_path_and_dotted_column_merge_parity() {
+    with_uncached_db(|db| {
+        db.query("CREATE TABLE ev_json_merge (id Int64, payload JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO ev_json_merge VALUES (1, '{"name":"outer","user":{"name":"ann"}}')"#,
+        )
+        .unwrap();
+
+        // Case 1: JSON path over a derived column that is itself a JSON extract expression.
+        let q1 = "SELECT u->'name' FROM (SELECT payload->'user' AS u FROM ev_json_merge) s";
+        let q1_lim =
+            "SELECT u->'name' FROM (SELECT payload->'user' AS u FROM ev_json_merge LIMIT 100) s";
+        assert_eq!(rows(db, q1_lim), vec![vec![string("ann")]], "positive control q1");
+        assert_eq!(rows(db, q1), vec![vec![string("ann")]], "q1 must match unmerged subquery");
+
+        // Case 2: derived alias shadows physical column name.
+        let q2 =
+            "SELECT payload->'name' FROM (SELECT payload->'user' AS payload FROM ev_json_merge) s";
+        let q2_lim = "SELECT payload->'name' FROM (SELECT payload->'user' AS payload FROM ev_json_merge LIMIT 100) s";
+        assert_eq!(rows(db, q2_lim), vec![vec![string("ann")]], "positive control q2");
+        assert_eq!(
+            rows(db, q2),
+            vec![vec![string("ann")]],
+            "q2 must read inner payload->'user', not physical outer payload"
+        );
+
+        // Case 3: dotted access on renamed derived column.
+        let q3 = "SELECT p.name FROM (SELECT payload AS p FROM ev_json_merge) s";
+        let q3_lim = "SELECT p.name FROM (SELECT payload AS p FROM ev_json_merge LIMIT 100) s";
+        assert_eq!(rows(db, q3_lim), vec![vec![string("outer")]], "positive control q3");
+        assert_eq!(rows(db, q3), vec![vec![string("outer")]], "q3 dotted access must rewrite");
+
+        // Case 4: outer WHERE and non-column expression (if()) on derived JSON column.
+        let q4 = "SELECT u->'name' FROM (SELECT payload->'user' AS u FROM ev_json_merge) s WHERE u->'name' = 'ann'";
+        assert_eq!(rows(db, q4), vec![vec![string("ann")]], "WHERE on derived JSON path");
+
+        let q5 = "SELECT u->'name' FROM (SELECT if(id = 1, payload->'user', payload) AS u FROM ev_json_merge) s";
+        assert_eq!(rows(db, q5), vec![vec![string("ann")]], "JSON path over if() derived column");
+
+        // Case 5: plain column rename with -> keeps working (positive control for normal merge).
+        let q_plain = "SELECT p->'name' FROM (SELECT payload AS p FROM ev_json_merge) s";
+        assert_eq!(rows(db, q_plain), vec![vec![string("outer")]], "plain column rename ->");
+
+        // Sibling: spans.attributes through a derived table.
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "json-derived".into(),
+            start_ns: 1700000000000000000,
+            end_ns: 1700000000000000001,
+            attributes: BTreeMap::from([(
+                "user".to_string(),
+                JsonValue::Object(BTreeMap::from([("name".to_string(), string("ann"))])),
+            )]),
+            ..Span::default()
+        })
+        .unwrap();
+        let q_span = "SELECT u->'name' FROM (SELECT attributes->'user' AS u FROM spans) s";
+        assert_eq!(rows(db, q_span), vec![vec![string("ann")]], "spans derived JSON path");
+    });
+}
+
+#[test]
+fn custom_table_where_on_select_alias_with_default_extra_columns() {
+    with_uncached_db(|db| {
+        db.query("CREATE TABLE people_alias (first String, last String) ENGINE = MergeTree ORDER BY first")
+            .unwrap();
+        db.query("INSERT INTO people_alias VALUES ('Ann', 'Lee'), ('Bob', 'Ray')")
+            .unwrap();
+
+        // Positive control table with allow_extra_columns = 0.
+        db.query(
+            "CREATE TABLE people_strict (first String, last String) ENGINE = MergeTree ORDER BY first SETTINGS allow_extra_columns = 0",
+        )
+        .unwrap();
+        db.query("INSERT INTO people_strict VALUES ('Ann', 'Lee'), ('Bob', 'Ray')")
+            .unwrap();
+
+        for flush in [false, true] {
+            if flush {
+                db.custom_tables().flush_table("people_alias").unwrap();
+                db.custom_tables().flush_table("people_strict").unwrap();
+            }
+
+            // Positive controls: '=' on default table and LIKE on strict table.
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE full_name = 'Ann Lee'"
+                ),
+                vec![vec![string("Ann Lee")]],
+                "positive control '=' flushed={flush}"
+            );
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_strict WHERE full_name LIKE 'Ann%'"
+                ),
+                vec![vec![string("Ann Lee")]],
+                "positive control strict LIKE flushed={flush}"
+            );
+
+            // Operators that must not push an undeclared SELECT alias as an extra column.
+            for (label, sql, want) in [
+                (
+                    "LIKE",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE full_name LIKE 'Ann%'",
+                    vec![vec![string("Ann Lee")]],
+                ),
+                (
+                    "ILIKE",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE full_name ILIKE 'ann%'",
+                    vec![vec![string("Ann Lee")]],
+                ),
+                (
+                    "NOT LIKE",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE full_name NOT LIKE 'Bob%'",
+                    vec![vec![string("Ann Lee")]],
+                ),
+                (
+                    "IS NOT NULL",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE full_name IS NOT NULL ORDER BY full_name",
+                    vec![vec![string("Ann Lee")], vec![string("Bob Ray")]],
+                ),
+                (
+                    "NOT IN",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE full_name NOT IN ('Bob Ray')",
+                    vec![vec![string("Ann Lee")]],
+                ),
+                (
+                    "startsWith",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE startsWith(full_name, 'Ann')",
+                    vec![vec![string("Ann Lee")]],
+                ),
+                (
+                    "position(lower(...))",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE position(lower(full_name), 'ann') > 0",
+                    vec![vec![string("Ann Lee")]],
+                ),
+                (
+                    "GROUP BY with alias WHERE LIKE",
+                    "SELECT concat(first, ' ', last) AS full_name, count() FROM people_alias WHERE full_name LIKE 'Ann%' GROUP BY full_name",
+                    vec![vec![string("Ann Lee"), Int(1)]],
+                ),
+                (
+                    "declared col AND alias LIKE",
+                    "SELECT concat(first, ' ', last) AS full_name FROM people_alias WHERE first = 'Ann' AND full_name LIKE 'Ann%'",
+                    vec![vec![string("Ann Lee")]],
+                ),
+            ] {
+                assert_eq!(
+                    rows(db, sql),
+                    want,
+                    "SELECT alias WHERE ({label}) failed on default table flushed={flush}"
+                );
+            }
+        }
+    });
+}

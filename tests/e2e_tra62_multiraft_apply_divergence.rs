@@ -1419,3 +1419,409 @@ fn test_admin_delete_by_filter_replicates_and_survives_follower_snapshot_catchup
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
+    use std::collections::HashSet;
+    use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+    use trajectdb::ingest::mcap::{McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter};
+    use trajectdb::model::ids::{now_unix_nanos, TraceId};
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let dir = make_temp_dir("media_robotics_refusals");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))
+            .with_region_id("us-east-1");
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        db.create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin_super".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create admin_super");
+        db.create_role(RoleDef {
+            role_name: "writer_a".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_writer_a".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create writer_a");
+        for tbl in ["spans", "media_assets", "media_tracks"] {
+            db.create_policy(RlsPolicy {
+                policy_name: format!("rls_writer_a_{tbl}"),
+                table_name: tbl.into(),
+                role_name: "writer_a".into(),
+                filter_column: "user_id".into(),
+                filter_value: "tenant_a".into(),
+                created_ns: now_unix_nanos(),
+            })
+            .expect("create rls");
+        }
+        // Geo-residency policies: allow us-east-1 for tenant_a (positive control) and forbid us-east-1 for tenant_eu_only.
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-central-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("tenant_a", us.clone(), vec![us]).unwrap(),
+        )
+        .expect("set tenant_a geo policy");
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("tenant_eu_only", eu.clone(), vec![eu]).unwrap(),
+        )
+        .expect("set tenant_eu_only geo policy");
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+    let writer_headers = || {
+        let mut h = BTreeMap::new();
+        h.insert("x-api-key".into(), "key_writer_a".into());
+        h.insert("content-type".into(), "application/json".into());
+        h
+    };
+    let super_json_headers = || {
+        let mut h = BTreeMap::new();
+        h.insert("x-api-key".into(), "key_admin_super".into());
+        h.insert("content-type".into(), "application/json".into());
+        h
+    };
+    let super_mcap_headers = || {
+        let mut h = BTreeMap::new();
+        h.insert("x-api-key".into(), "key_admin_super".into());
+        h.insert("content-type".into(), "application/x-mcap".into());
+        h
+    };
+
+    // Build a minimal valid MCAP episode with topic `/imu` and a minimal valid H.264 Annex-B IDR stream.
+    let mut w = McapWriter::new(
+        McapHeader::default(),
+        McapWriteOptions {
+            compression: McapCompression::None,
+            use_chunks: false,
+            chunk_target_bytes: 1024,
+        },
+    );
+    let sid = w.add_schema("test", "raw", b"").unwrap();
+    let cid = w.add_channel(sid, "/imu", "raw", BTreeMap::new()).unwrap();
+    w.write_message(&McapMessage {
+        channel_id: cid,
+        sequence: 0,
+        log_time: 100,
+        publish_time: 100,
+        data: b"ok".to_vec(),
+    })
+    .unwrap();
+    let mcap_bytes = w.finish().unwrap();
+
+    let mut h264_idr = Vec::new();
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x8D, 0x68, 0x05, 0x00]);
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80]);
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0, 0x00, 0x11, 0x22]);
+    let h264_b64 = trajectdb::codec::base64::base64_encode(&h264_idr);
+
+    // Positive controls for ALL 4 endpoints: valid requests succeed (201) and replicate to all nodes.
+    let ok_tid = TraceId::new_random().to_hex();
+    let create_track_body = format!(
+        r#"{{"track_id":"trk_ok","trace_id":"{ok_tid}","user_id":"tenant_a","attributes":{{"tenant_id":"tenant_a"}},"modality":"AUDIO","codec":"pcm16"}}"#
+    );
+    let r_trk = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/media/tracks".into(),
+            String::new(),
+            create_track_body.as_bytes(),
+            writer_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("positive control track create");
+    assert_eq!(r_trk.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_trk.index, Duration::from_secs(5));
+
+    let ok_chunk_body = format!(r#"{{"trace_id":"{ok_tid}","data_b64":"AAAA"}}"#);
+    let r_chunk = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/media/tracks/trk_ok/chunks".into(),
+            String::new(),
+            ok_chunk_body.as_bytes(),
+            writer_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("positive control chunk append");
+    assert_eq!(r_chunk.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_chunk.index, Duration::from_secs(5));
+
+    let r_img_ok = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/media/image".into(),
+            String::new(),
+            br#"{"user_id":"tenant_a","attributes":{"tenant_id":"tenant_a"},"width":1,"height":1,"pixel_format":"rgb8","pixels_b64":"AAAA"}"#,
+            writer_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("positive control media image upload");
+    assert_eq!(r_img_ok.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_img_ok.index, Duration::from_secs(5));
+
+    let r_mcap_ok = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/robotics/mcap".into(),
+            "tenant_id=tenant_a&master_channel=/imu".into(),
+            &mcap_bytes,
+            super_mcap_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("positive control MCAP upload");
+    assert_eq!(r_mcap_ok.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_mcap_ok.index, Duration::from_secs(5));
+
+    let valid_video_body = format!(
+        r#"{{"tenant_id":"tenant_a","track_id":"vid_ok","camera_name":"front","codec":"h264","raw_b64":"{h264_b64}"}}"#
+    );
+    let r_vid_ok = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/robotics/video/ingest".into(),
+            String::new(),
+            valid_video_body.as_bytes(),
+            super_json_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("positive control robotics video ingest");
+    assert_eq!(r_vid_ok.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_vid_ok.index, Duration::from_secs(5));
+
+    let r_sp_ok = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/robotics/spatial/ingest".into(),
+            String::new(),
+            br#"{"tenant_id":"tenant_a","entries":[{"record_id":1,"timestamp_ns":100,"lat":37.77,"lon":-122.41}]}"#,
+            super_json_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("positive control robotics spatial ingest");
+    assert_eq!(r_sp_ok.http_status, Some(201));
+    wait_all_replicas_applied(&nodes, r_sp_ok.index, Duration::from_secs(5));
+
+    let index_before_refusals = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+
+    // (a1) Non-admin writer unknown media track chunk append with trace_id -> NotFound before Raft append.
+    let missing_chunk_body = format!(
+        r#"{{"trace_id":"{}","data_b64":"AAAA"}}"#,
+        TraceId::new_random().to_hex()
+    );
+    let res_a1 = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/media/tracks/no-such-track/chunks".into(),
+        String::new(),
+        missing_chunk_body.as_bytes(),
+        writer_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_a1 {
+        Err(DbError::NotFound(msg)) => assert!(
+            msg.contains("no-such-track"),
+            "unexpected NotFound message: {msg}"
+        ),
+        other => panic!("expected NotFound for writer unknown track append, got {other:?}"),
+    }
+
+    // (a2) Superuser unknown media track chunk append -> MUST ALSO return NotFound before Raft append.
+    let res_a2 = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/media/tracks/no-such-track/chunks".into(),
+        String::new(),
+        missing_chunk_body.as_bytes(),
+        super_json_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_a2 {
+        Err(DbError::NotFound(msg)) => assert!(
+            msg.contains("no-such-track"),
+            "unexpected superuser NotFound message: {msg}"
+        ),
+        other => panic!("expected NotFound for superuser unknown track append, got {other:?}"),
+    }
+
+    // (b) Tenant-scoped image upload with unowned prev_frame_hash -> PermissionDenied before Raft append.
+    let bad_prev_hash = "ab".repeat(32);
+    let img_body = format!(
+        r#"{{"user_id":"tenant_a","attributes":{{"tenant_id":"tenant_a"}},"width":1,"height":1,"pixel_format":"rgb8","pixels_b64":"AAAA","prev_frame_hash":"{bad_prev_hash}"}}"#
+    );
+    let res_b = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/media/image".into(),
+        String::new(),
+        img_body.as_bytes(),
+        writer_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_b {
+        Err(DbError::PermissionDenied(msg)) => assert!(
+            msg.contains("prev_frame_hash"),
+            "unexpected prev_frame_hash refusal message: {msg}"
+        ),
+        other => panic!("expected PermissionDenied for unowned prev_frame_hash, got {other:?}"),
+    }
+
+    // (c) Authenticated MCAP with unknown master_channel -> NotFound before Raft append.
+    let res_c = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/robotics/mcap".into(),
+        "tenant_id=tenant_a&master_channel=/typo".into(),
+        &mcap_bytes,
+        super_mcap_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_c {
+        Err(DbError::NotFound(msg)) => assert!(
+            msg.contains("/typo"),
+            "unexpected MCAP master_channel refusal message: {msg}"
+        ),
+        other => panic!("expected NotFound for unknown MCAP master_channel, got {other:?}"),
+    }
+
+    // (d) Authenticated geo-residency refusals on MCAP, robotics video, and robotics spatial -> PermissionDenied before append.
+    let res_d1 = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/robotics/mcap".into(),
+        "tenant_id=tenant_eu_only".into(),
+        &mcap_bytes,
+        super_mcap_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_d1 {
+        Err(DbError::PermissionDenied(msg)) => assert!(
+            msg.contains("geo_residency") || msg.contains("residency"),
+            "unexpected geo MCAP refusal message: {msg}"
+        ),
+        other => panic!("expected PermissionDenied for geo-blocked MCAP, got {other:?}"),
+    }
+
+    let geo_vid_body = format!(
+        r#"{{"tenant_id":"tenant_eu_only","track_id":"vid1","camera_name":"front","codec":"h264","raw_b64":"{h264_b64}"}}"#
+    );
+    let res_d2 = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/robotics/video/ingest".into(),
+        String::new(),
+        geo_vid_body.as_bytes(),
+        super_json_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_d2 {
+        Err(DbError::PermissionDenied(msg)) => assert!(
+            msg.contains("geo_residency") || msg.contains("residency"),
+            "unexpected geo video refusal message: {msg}"
+        ),
+        other => panic!("expected PermissionDenied for geo-blocked video ingest, got {other:?}"),
+    }
+
+    let res_d3 = router.propose_local_http_write_quorum(
+        0,
+        "POST".into(),
+        "/api/v1/robotics/spatial/ingest".into(),
+        String::new(),
+        br#"{"tenant_id":"tenant_eu_only","entries":[{"record_id":2,"timestamp_ns":200,"lat":37.77,"lon":-122.41}]}"#,
+        super_json_headers(),
+        None,
+        Duration::from_secs(5),
+    );
+    match res_d3 {
+        Err(DbError::PermissionDenied(msg)) => assert!(
+            msg.contains("geo_residency") || msg.contains("residency"),
+            "unexpected geo spatial refusal message: {msg}"
+        ),
+        other => panic!("expected PermissionDenied for geo-blocked spatial ingest, got {other:?}"),
+    }
+
+    // Confirm NO refused request advanced the Raft log and ZERO followers halted.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        nodes[leader_idx].shard_status(0).unwrap().commit_index,
+        index_before_refusals,
+        "refused requests must not advance leader commit_index"
+    );
+    for (i, n) in nodes.iter().enumerate() {
+        let st = n.shard_status(0).unwrap();
+        assert_eq!(
+            st.last_applied, index_before_refusals,
+            "replica {i} last_applied must not advance past pre-refusal index"
+        );
+        let halted_idx = n
+            .shard_group(0)
+            .and_then(|g| g.apply_halted_index());
+        assert!(
+            halted_idx.is_none() && !dbs[i].is_multi_raft_apply_halted(),
+            "replica {i} halted after refused media/robotics requests: halted_idx={halted_idx:?}"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
