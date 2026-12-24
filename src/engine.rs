@@ -6633,6 +6633,39 @@ impl TrajectDb {
         let mut indexes_dirty = need_index_rebuild;
         let mut replay_span_pos: HashMap<SpanLwwKey, usize> = HashMap::new();
         let mut replay_span_lsn: HashMap<(TraceId, SpanId), u64> = HashMap::new();
+        let mut replay_winner_lsn: HashMap<SpanLwwKey, u64> = HashMap::new();
+        let mut replay_older_parts: HashMap<SpanLwwKey, Vec<(u64, Arc<Span>)>> = HashMap::new();
+
+        fn merge_replay_winner_with_parts(winner: &Span, parts: &[(u64, Arc<Span>)]) -> Span {
+            let mut merged = winner.clone();
+            for (_, part) in parts.iter().rev() {
+                merged.merge_partial_from(part);
+            }
+            merged
+        }
+
+        fn build_replay_purge_spans(
+            span_memtable: &[Arc<Span>],
+            replay_older_parts: &HashMap<SpanLwwKey, Vec<(u64, Arc<Span>)>>,
+            match_part: impl Fn(&Span) -> bool,
+        ) -> Vec<Arc<Span>> {
+            let mut out = Vec::with_capacity(span_memtable.len());
+            for sp in span_memtable {
+                if !sp.span_id.is_zero()
+                    && let Some(parts) = replay_older_parts.get(&sp.lww_key())
+                {
+                    out.push(Arc::new(merge_replay_winner_with_parts(sp, parts)));
+                    for (_, part) in parts {
+                        if match_part(part) {
+                            out.push(Arc::clone(part));
+                        }
+                    }
+                } else {
+                    out.push(Arc::clone(sp));
+                }
+            }
+            out
+        }
         // On-disk contract: `lww_unreconciled` present means read-time dedup is on, and it always
         // wins. `lww_reconciled` present without it means off. Neither present (a directory
         // written before these markers existed, or a new store) means derive the flag from the
@@ -6994,12 +7027,55 @@ impl TrajectDb {
                                         new_del,
                                         1,
                                     ) {
-                                        replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
-                                        span_memtable[existing_idx] = Arc::new(sp);
+                                        let old_lsn = replay_winner_lsn
+                                            .get(&key)
+                                            .copied()
+                                            .unwrap_or_else(|| {
+                                                replay_span_lsn
+                                                    .get(&(sp.trace_id, sp.span_id))
+                                                    .copied()
+                                                    .unwrap_or(0)
+                                            });
+                                        let new_arc = Arc::new(sp);
+                                        let old_arc = std::mem::replace(
+                                            &mut span_memtable[existing_idx],
+                                            Arc::clone(&new_arc),
+                                        );
+                                        replay_span_lsn
+                                            .insert((new_arc.trace_id, new_arc.span_id), entry.lsn);
+                                        replay_winner_lsn.insert(key.clone(), entry.lsn);
+                                        if !old_del
+                                            && !new_del
+                                            && old_ver == new_ver
+                                            && new_arc.has_incomplete_partial_mask()
+                                        {
+                                            if new_arc.covers_older_part(&old_arc) {
+                                                if let Some(parts) =
+                                                    replay_older_parts.get_mut(&key)
+                                                {
+                                                    while parts.last().is_some_and(|(_, part)| {
+                                                        new_arc.covers_older_part(part)
+                                                    }) {
+                                                        parts.pop();
+                                                    }
+                                                    if parts.is_empty() {
+                                                        replay_older_parts.remove(&key);
+                                                    }
+                                                }
+                                            } else {
+                                                replay_older_parts
+                                                    .entry(key)
+                                                    .or_default()
+                                                    .push((old_lsn, old_arc));
+                                            }
+                                        } else {
+                                            replay_older_parts.remove(&key);
+                                        }
                                     }
                                 } else {
                                     let idx = span_memtable.len();
                                     replay_span_lsn.insert((sp.trace_id, sp.span_id), entry.lsn);
+                                    replay_winner_lsn.insert(key.clone(), entry.lsn);
                                     span_memtable.push(Arc::new(sp));
                                     replay_span_pos.insert(key, idx);
                                 }
@@ -7174,8 +7250,19 @@ impl TrajectDb {
                             planned_media_keys: Some(&planned_media_keys),
                         },
                     );
+                    let user_target = SpanUserMatch::purge(uid);
+                    let purge_spans_owned = (entry.lsn > flushed_lsn
+                        && !replay_older_parts.is_empty())
+                    .then(|| {
+                        build_replay_purge_spans(&span_memtable, &replay_older_parts, |p| {
+                            user_target.matches(p)
+                        })
+                    });
+                    let purge_spans_slice = purge_spans_owned
+                        .as_deref()
+                        .unwrap_or(span_memtable.as_slice());
                     MerklePurgeTarget::User(uid).replay(
-                        (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
+                        (entry.lsn > flushed_lsn).then_some((&columnar, purge_spans_slice)),
                         &mut eval_lsm,
                         &mut merkle,
                         &media_acl,
@@ -7192,7 +7279,7 @@ impl TrajectDb {
                     // Replaying an older purge against segments flushed after the purge
                     // would wrongly wipe post-purge spans.
                     if entry.lsn > flushed_lsn {
-                        let target = SpanUserMatch::purge(uid);
+                        let target = user_target;
                         if !read_only
                             && include_trace_linked
                             && !uid.is_empty()
@@ -7202,7 +7289,7 @@ impl TrajectDb {
                             let _ = erase_branch_overlays_for_user(
                                 &branches,
                                 &columnar,
-                                span_memtable.as_slice(),
+                                purge_spans_slice,
                                 target,
                                 None,
                                 None,
@@ -7218,7 +7305,12 @@ impl TrajectDb {
                                 .or_insert(entry.lsn);
                         })?;
                         span_memtable.retain(|s| {
-                            if target.matches(s) {
+                            let matches = target.matches(s)
+                                || (!s.span_id.is_zero()
+                                    && replay_older_parts.get(&s.lww_key()).is_some_and(|parts| {
+                                        target.matches(&merge_replay_winner_with_parts(s, parts))
+                                    }));
+                            if matches {
                                 let packed = pack_ivf_id(s.trace_id, s.span_id);
                                 replayed_ivf_excluded_ids.insert(packed);
                                 replayed_ivf_excluded_id_lsns
@@ -7235,6 +7327,25 @@ impl TrajectDb {
                                 replay_span_pos.insert(s.lww_key(), idx);
                             }
                         }
+                        replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
+                        replay_older_parts.retain(|k, parts| {
+                            if !replay_span_pos.contains_key(k) {
+                                return false;
+                            }
+                            parts.retain(|(_, p)| {
+                                if target.matches(p) {
+                                    let packed = pack_ivf_id(p.trace_id, p.span_id);
+                                    replayed_ivf_excluded_ids.insert(packed);
+                                    replayed_ivf_excluded_id_lsns
+                                        .entry(packed)
+                                        .and_modify(|v| *v = (*v).max(entry.lsn))
+                                        .or_insert(entry.lsn);
+                                    return false;
+                                }
+                                true
+                            });
+                            !parts.is_empty()
+                        });
                         gdpr_replayed = true;
                     } else if entry.lsn > idx_watermark_lsn {
                         gdpr_replayed = true;
@@ -7324,8 +7435,19 @@ impl TrajectDb {
                             Some(allowed) => PurgeKeyFilter::OnlyKeys(allowed),
                             None => PurgeKeyFilter::All,
                         };
+                        let trace_purge_spans_owned = (entry.lsn > flushed_lsn
+                            && !replay_older_parts.is_empty())
+                        .then(|| {
+                            build_replay_purge_spans(&span_memtable, &replay_older_parts, |p| {
+                                p.trace_id == tid
+                            })
+                        });
+                        let trace_purge_spans_slice = trace_purge_spans_owned
+                            .as_deref()
+                            .unwrap_or(span_memtable.as_slice());
                         MerklePurgeTarget::Trace(tid).replay(
-                            (entry.lsn > flushed_lsn).then_some((&columnar, span_memtable.as_slice())),
+                            (entry.lsn > flushed_lsn)
+                                .then_some((&columnar, trace_purge_spans_slice)),
                             &mut eval_lsm,
                             &mut merkle,
                             &media_acl,
@@ -7360,6 +7482,9 @@ impl TrajectDb {
                                     replay_span_pos.insert(s.lww_key(), idx);
                                 }
                             }
+                            replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
+                            replay_older_parts
+                                .retain(|k, _| k.trace_id != tid && replay_span_pos.contains_key(k));
                             columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
                             gdpr_replayed = true;
                         } else if entry.lsn > idx_watermark_lsn {
@@ -7442,6 +7567,9 @@ impl TrajectDb {
                                 replay_span_pos.insert(s.lww_key(), idx);
                             }
                         }
+                        replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
+                        replay_older_parts
+                            .retain(|k, _| k.trace_id != tid && replay_span_pos.contains_key(k));
                         let mut one = HashSet::with_capacity(1);
                         one.insert(tid);
                         columnar.purge_traces_during_replay_at_lsn(&one, entry.lsn)?;
@@ -7487,12 +7615,41 @@ impl TrajectDb {
                         let mut batch_deleted_ids: HashSet<[u8; 24]> = HashSet::new();
                         span_memtable
                             .retain(|sp| delete.retain(sp, &mut batch_deleted_ids));
+                        replay_older_parts.retain(|_, parts| {
+                            parts.retain(|(_, sp)| delete.retain(sp, &mut batch_deleted_ids));
+                            !parts.is_empty()
+                        });
                         replay_span_pos.clear();
                         for (idx, s) in span_memtable.iter().enumerate() {
                             if !s.span_id.is_zero() {
                                 replay_span_pos.insert(s.lww_key(), idx);
                             }
                         }
+                        let promoted_keys: Vec<SpanLwwKey> = replay_older_parts
+                            .keys()
+                            .filter(|k| !replay_span_pos.contains_key(*k))
+                            .cloned()
+                            .collect();
+                        let mut promoted = Vec::with_capacity(promoted_keys.len());
+                        for key in promoted_keys {
+                            if let Some(mut parts) = replay_older_parts.remove(&key)
+                                && let Some((part_lsn, part_sp)) = parts.pop()
+                            {
+                                promoted.push((part_lsn, key, part_sp, parts));
+                            }
+                        }
+                        promoted.sort_by_key(|(part_lsn, _, _, _)| *part_lsn);
+                        for (part_lsn, key, part_sp, parts) in promoted {
+                            let idx = span_memtable.len();
+                            replay_span_lsn.insert((part_sp.trace_id, part_sp.span_id), part_lsn);
+                            replay_winner_lsn.insert(key.clone(), part_lsn);
+                            span_memtable.push(part_sp);
+                            replay_span_pos.insert(key.clone(), idx);
+                            if !parts.is_empty() {
+                                replay_older_parts.insert(key, parts);
+                            }
+                        }
+                        replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
                         delete.replay_segments(
                             &mut columnar,
                             &mut batch_deleted_ids,
@@ -7907,7 +8064,31 @@ impl TrajectDb {
                 }
             }
         }
-        let span_memtable = retained_memtable;
+        let (span_memtable, raw_memtable_rows): (Vec<Arc<Span>>, Option<Vec<Arc<Span>>>) =
+            if replay_older_parts.is_empty() {
+                (retained_memtable, None)
+            } else {
+                let extra_parts: usize = replay_older_parts.values().map(Vec::len).sum();
+                let mut indexed_rows = Vec::with_capacity(retained_memtable.len());
+                let mut raw_rows = Vec::with_capacity(retained_memtable.len() + extra_parts);
+                for sp in retained_memtable {
+                    if !sp.span_id.is_zero()
+                        && !span_is_deleted(&sp)
+                        && let Some(parts) = replay_older_parts.remove(&sp.lww_key())
+                    {
+                        let merged = merge_replay_winner_with_parts(&sp, &parts);
+                        for (_, part) in parts {
+                            raw_rows.push(part);
+                        }
+                        raw_rows.push(sp);
+                        indexed_rows.push(Arc::new(merged));
+                    } else {
+                        raw_rows.push(Arc::clone(&sp));
+                        indexed_rows.push(sp);
+                    }
+                }
+                (indexed_rows, Some(raw_rows))
+            };
         if gdpr_replayed && !config.object_store_primary {
             // Rebuild in-memory secondary indexes so spans purged during WAL replay cannot leak
             // through BM25 or HNSW index hits.
@@ -8861,7 +9042,7 @@ impl TrajectDb {
 
         let striped_memtable = StripedSpanMemTable::new();
         striped_memtable.insert_arcs(
-            span_memtable,
+            raw_memtable_rows.unwrap_or(span_memtable),
             memtable_min_lsn,
             memtable_max_lsn,
             memtable_approx_bytes,
@@ -76582,5 +76763,61 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_follower);
+    }
+
+    #[test]
+    fn repeats_replay_to_one_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_repeats_replay_one_row_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let tid = "55555555555555555555555555555555";
+        let sid = "6666666666666666";
+        let make_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+
+        {
+            let db = TrajectDb::open(make_cfg()).unwrap();
+            let batch: Vec<Span> = (1..=1_000u64)
+                .map(|i| {
+                    let raw = format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001000000000,"latency_ms":{i}}}"#
+                    );
+                    Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap()
+                })
+                .collect();
+            db.ingest_spans(batch).unwrap();
+            // Drop without flush so all 1,000 repeats are replayed from WAL on reopen.
+        }
+
+        {
+            let reopened = TrajectDb::open(make_cfg()).unwrap();
+            let mem_len = reopened.inner.read().unwrap().span_memtable.total_len();
+            assert_eq!(
+                mem_len, 1,
+                "1,000 covered latency_ms repeats must replay into a single memtable row"
+            );
+            let res = reopened
+                .query(&format!(
+                    "SELECT start_ns, end_ns, duration_ns FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap();
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.rows[0][0].as_i64(), Some(1_700_000_001_000_000_000));
+            assert_eq!(res.rows[0][1].as_i64(), Some(1_700_000_002_000_000_000));
+            assert_eq!(res.rows[0][2].as_i64(), Some(1_000_000_000));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

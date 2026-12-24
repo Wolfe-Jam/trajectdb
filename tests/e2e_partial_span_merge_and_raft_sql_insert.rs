@@ -928,3 +928,513 @@ fn lww_tombstone_watermark_blocks_pre_delete_field_resurrection_on_partial_updat
     assert_eq!(root_sp.status, SpanStatus::Ok);
     assert_eq!(root_sp.output_text, "post_resurrect");
 }
+
+fn post_spans_http(db: &TrajectDb, body: &str) -> (u16, String) {
+    let resp = trajectdb::server::routes::handle_request(
+        db,
+        &trajectdb::server::http::HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: body.as_bytes().to_vec(),
+        },
+    );
+    (
+        resp.status,
+        String::from_utf8_lossy(&resp.body).into_owned(),
+    )
+}
+
+#[test]
+fn covers_older_part_checks_masks_attrs_and_clears() {
+    let tid = "11111111111111111111111111111111";
+    let sid = "2222222222222222";
+
+    let part_a = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"llm","start_ns":1700000001000000000,"attributes":{{"tier":"gold","env":"prod"}}}}"#
+    ));
+    let part_b = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"done","end_ns":1700000005000000000}}"#
+    ));
+    assert!(!part_b.covers_older_part(&part_a));
+    assert!(!part_a.covers_older_part(&part_b));
+
+    // Same fields + same attributes (or explicitly cleared attribute counts as present).
+    let covers_with_clear = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"llm2","start_ns":1700000002000000000,"attributes":{{"tier":null,"env":"staging"}}}}"#
+    ));
+    assert!(covers_with_clear.covers_older_part(&part_a));
+
+    // Missing an older cleared attribute means not covered.
+    let lacks_clear = parse_span(&format!(
+        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"llm3","start_ns":1700000003000000000,"attributes":{{"env":"prod"}}}}"#
+    ));
+    assert!(!lacks_clear.covers_older_part(&covers_with_clear));
+
+    // Complete/wholesale span always covers any partial span; partial span never covers wholesale.
+    let wholesale = Span {
+        trace_id: TraceId::parse_flexible(tid).unwrap(),
+        span_id: SpanId::parse_flexible(sid).unwrap(),
+        name: "whole".into(),
+        start_ns: 1_700_000_001_000_000_000,
+        end_ns: 1_700_000_002_000_000_000,
+        ..Span::default()
+    };
+    assert!(wholesale.covers_older_part(&part_a));
+    assert!(wholesale.covers_older_part(&covers_with_clear));
+    assert!(!part_a.covers_older_part(&wholesale));
+}
+
+#[test]
+fn two_unflushed_parts_survive_reopen() {
+    let dir = TempDirGuard::new("two_unflushed_parts");
+    let tid = "1234567890abcdef1234567890abcdef";
+    let sid_plain = "1111222233334444";
+    let sid_no_ts = "1111222233334445";
+    let sid_v7 = "1111222233334446";
+
+    let q_plain = format!(
+        "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, duration_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_plain}'"
+    );
+    let q_no_ts = format!(
+        "SELECT name, model, output_text, start_ns, end_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_no_ts}'"
+    );
+    let q_v7 = format!(
+        "SELECT name, model, session_id, input_text, output_text, start_ns, end_ns, duration_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_v7}'"
+    );
+
+    let live_plain;
+    let live_no_ts;
+    let live_v7;
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+
+        // Plain two-part HTTP POST /api/v1/spans (no _version).
+        let (st1, b1) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_plain}","name":"agent_turn","model":"gpt-5","session_id":"sess-wal-01","input":"summarize quarterly results","start_ns":1700000001000000000,"attributes":{{"project_id":"tenant_a","tier":"gold","stage":"start"}}}}"#
+            ),
+        );
+        assert_eq!(st1, 201, "plain part 1 failed: {b1}");
+        let (st2, b2) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_plain}","output":"quarterly revenue grew 18%","end_ns":1700000005000000000,"status":"OK","attributes":{{"project_id":"tenant_a","stage":"complete"}}}}"#
+            ),
+        );
+        assert_eq!(st2, 201, "plain part 2 failed: {b2}");
+
+        // Part 2 omits both start_ns and end_ns: arrival timestamp must not overwrite Part 1's start_ns.
+        let (st3, b3) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_no_ts}","name":"follow_up","model":"gpt-5-mini","start_ns":1700000010000000000}}"#
+            ),
+        );
+        assert_eq!(st3, 201, "no_ts part 1 failed: {b3}");
+        let (st4, b4) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_no_ts}","output":"done_without_ts","status":"OK"}}"#
+            ),
+        );
+        assert_eq!(st4, 201, "no_ts part 2 failed: {b4}");
+
+        // Same explicit _version: 7 on both parts.
+        let (st5, b5) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_v7}","name":"v7_turn","model":"claude-4","session_id":"sess-v7","input":"v7 prompt body","start_ns":1700000020000000000,"_version":7,"attributes":{{"project_id":"tenant_a","tier":"silver"}}}}"#
+            ),
+        );
+        assert_eq!(st5, 201, "v7 part 1 failed: {b5}");
+        let (st6, b6) = post_spans_http(
+            &db,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_v7}","output":"v7 output body","end_ns":1700000026000000000,"status":"OK","_version":7,"attributes":{{"project_id":"tenant_a"}}}}"#
+            ),
+        );
+        assert_eq!(st6, 201, "v7 part 2 failed: {b6}");
+
+        live_plain = db.query(&q_plain).unwrap().rows;
+        live_no_ts = db.query(&q_no_ts).unwrap().rows;
+        live_v7 = db.query(&q_v7).unwrap().rows;
+        assert_eq!(live_plain.len(), 1);
+        assert_eq!(live_plain[0][0].as_str(), Some("agent_turn"));
+        assert_eq!(live_plain[0][1].as_str(), Some("gpt-5"));
+        assert_eq!(live_plain[0][2].as_str(), Some("sess-wal-01"));
+        assert!(live_plain[0][3]
+            .as_str()
+            .is_some_and(|s| s.contains("summarize quarterly results")));
+        assert_eq!(live_plain[0][4].as_str(), Some("quarterly revenue grew 18%"));
+        assert_eq!(live_plain[0][5].as_i64(), Some(1_700_000_001_000_000_000));
+        assert_eq!(live_plain[0][6].as_i64(), Some(1_700_000_005_000_000_000));
+        assert_eq!(live_plain[0][7].as_i64(), Some(4_000_000_000));
+        assert_eq!(live_plain[0][8].as_str(), Some("OK"));
+
+        assert_eq!(live_no_ts.len(), 1);
+        assert_eq!(live_no_ts[0][3].as_i64(), Some(1_700_000_010_000_000_000));
+        assert_eq!(live_no_ts[0][4].as_i64(), Some(1_700_000_010_000_000_000));
+
+        assert_eq!(live_v7.len(), 1);
+        assert_eq!(live_v7[0][0].as_str(), Some("v7_turn"));
+        assert_eq!(live_v7[0][1].as_str(), Some("claude-4"));
+        assert_eq!(live_v7[0][7].as_i64(), Some(6_000_000_000));
+        // Drop WITHOUT calling flush().
+    }
+
+    // Reopen without flush -> verify exact parity with live reads, plus 3rd partial update & flush.
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert_eq!(reopened.query(&q_plain).unwrap().rows, live_plain);
+        assert_eq!(reopened.query(&q_no_ts).unwrap().rows, live_no_ts);
+        assert_eq!(reopened.query(&q_v7).unwrap().rows, live_v7);
+
+        let hydrated = reopened.get_trace_spans_hydrated_by_str(tid).unwrap();
+        let sp_plain = hydrated
+            .iter()
+            .find(|s| s.span_id.to_hex() == sid_plain)
+            .expect("plain span hydrated after reopen");
+        assert_eq!(
+            sp_plain.attributes.get("tier").and_then(|v| v.as_str()),
+            Some("gold")
+        );
+        assert_eq!(
+            sp_plain.attributes.get("stage").and_then(|v| v.as_str()),
+            Some("complete")
+        );
+        let sp_v7 = hydrated
+            .iter()
+            .find(|s| s.span_id.to_hex() == sid_v7)
+            .expect("v7 span hydrated after reopen");
+        assert_eq!(
+            sp_v7.attributes.get("tier").and_then(|v| v.as_str()),
+            Some("silver")
+        );
+
+        // Fulltext index built at reopen must see merged Part 1 input + Part 2 output.
+        let ft_hits = reopened
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND MATCHES 'quarterly'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(ft_hits.len(), 1);
+
+        let (st7, b7) = post_spans_http(
+            &reopened,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_plain}","cost_usd":0.12,"attributes":{{"project_id":"tenant_a"}}}}"#
+            ),
+        );
+        assert_eq!(st7, 201, "part 3 failed: {b7}");
+        reopened.flush().unwrap();
+    }
+
+    // Reopen after flush -> all fields and the post-reopen 3rd part persist.
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert_eq!(post_flush.query(&q_plain).unwrap().rows, live_plain);
+        assert_eq!(post_flush.query(&q_no_ts).unwrap().rows, live_no_ts);
+        assert_eq!(post_flush.query(&q_v7).unwrap().rows, live_v7);
+        let cost = post_flush
+            .query(&format!(
+                "SELECT cost_usd FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_plain}'"
+            ))
+            .unwrap()
+            .rows[0][0]
+            .as_f64()
+            .unwrap();
+        assert!((cost - 0.12).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn merged_write_replays_to_one_row() {
+    let dir = TempDirGuard::new("merged_write_one_row");
+    let tid = "2234567890abcdef1234567890abcdef";
+    let sid = "2111222233334444";
+
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let part_a = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"agent_call","model":"gpt-5","start_ns":1700000001000000000,"attributes":{{"tier":"gold"}}}}"#
+        ));
+        let part_p = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"partial_out","end_ns":1700000005000000000,"status":"OK"}}"#
+        ));
+        let merged_lww = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","finish_reason":"stop"}}"#
+        ));
+        db.ingest_spans(vec![part_a]).unwrap();
+        db.ingest_spans(vec![part_p]).unwrap();
+        db.ingest_spans_lww(vec![merged_lww]).unwrap();
+        // Drop WITHOUT calling flush(): WAL holds A, P, and the merged row carrying finish_reason="stop".
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let before = reopened
+            .query(&format!(
+                "SELECT name, model, output_text, finish_reason FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0][0].as_str(), Some("agent_call"));
+        assert_eq!(before[0][1].as_str(), Some("gpt-5"));
+        assert_eq!(before[0][2].as_str(), Some("partial_out"));
+        assert_eq!(before[0][3].as_str(), Some("stop"));
+
+        reopened
+            .query("DELETE FROM spans WHERE finish_reason = 'stop'")
+            .unwrap();
+        let after = reopened
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert!(
+            after.is_empty(),
+            "covered parts A and P must not remain after deleting the merged row: {after:?}"
+        );
+    }
+}
+
+#[test]
+fn follower_row_delete_keeps_other_part() {
+    let leader_dir = TempDirGuard::new("follower_del_leader");
+    let follower_dir = TempDirGuard::new("follower_del_follower");
+    let tid = "4234567890abcdef1234567890abcdef";
+    let sid = "4111222233334444";
+
+    let query = format!(
+        "SELECT name, input_text, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+    );
+
+    let leader_rows;
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        let part_a = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"part_a_name","input":"keep_prompt","status":"UNSET","start_ns":1700000001000000000}}"#
+        ));
+        let part_p = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"deleted_output","end_ns":1700000005000000000,"status":"OK"}}"#
+        ));
+        leader.ingest_spans(vec![part_a]).unwrap();
+        leader.ingest_spans(vec![part_p]).unwrap();
+        leader
+            .query("DELETE FROM spans WHERE status = 'OK'")
+            .unwrap();
+
+        leader_rows = leader.query(&query).unwrap().rows;
+        assert_eq!(leader_rows.len(), 1);
+        assert_eq!(leader_rows[0][0].as_str(), Some("part_a_name"));
+        assert!(leader_rows[0][1]
+            .as_str()
+            .is_some_and(|s| s.contains("keep_prompt")));
+        assert_eq!(leader_rows[0][2].as_str(), Some(""));
+        assert_ne!(leader_rows[0][3].as_str(), Some("OK"));
+
+        let wal_entries = leader.wal_entries_since(0, 10_000).unwrap();
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        // Drop follower WITHOUT calling flush() so WAL replays A, P, and SpanDelete.
+    }
+
+    {
+        let reopened_follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        let follower_rows = reopened_follower.query(&query).unwrap().rows;
+        assert_eq!(
+            follower_rows, leader_rows,
+            "reopened follower must match leader and retain A without deleted part P"
+        );
+    }
+}
+
+#[test]
+fn user_purge_takes_all_parts() {
+    let leader_dir = TempDirGuard::new("user_purge_leader");
+    let follower_dir = TempDirGuard::new("user_purge_follower");
+    let tid_a = "6234567890abcdef1234567890abcdef";
+    let sid_a = "6111222233334444";
+    let tid_b = "7234567890abcdef1234567890abcdef";
+    let sid_b = "7111222233334444";
+    let tid_bob = "8234567890abcdef1234567890abcdef";
+    let sid_bob = "8111222233334444";
+
+    {
+        let leader = TrajectDb::open(test_db_cfg(leader_dir.path())).unwrap();
+        let follower = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+
+        // Span A: Part 1 carries user_id="alice" + input; Part 2 omits user_id and adds output.
+        let a_p1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid_a}","span_id":"{sid_a}","user_id":"alice","name":"alice_span_1","input":"alice secret prompt 1","start_ns":1700000001000000000}}"#
+        ));
+        let a_p2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid_a}","span_id":"{sid_a}","output":"alice secret output 1","end_ns":1700000005000000000,"status":"OK"}}"#
+        ));
+        // Span B: Part 1 omits user_id + carries input; Part 2 sets user_id="alice" + output.
+        let b_p1 = parse_span(&format!(
+            r#"{{"trace_id":"{tid_b}","span_id":"{sid_b}","name":"alice_span_2","input":"alice secret prompt 2","start_ns":1700000002000000000}}"#
+        ));
+        let b_p2 = parse_span(&format!(
+            r#"{{"trace_id":"{tid_b}","span_id":"{sid_b}","user_id":"alice","output":"alice secret output 2","end_ns":1700000006000000000,"status":"OK"}}"#
+        ));
+        // Bystander Bob span must remain intact.
+        let bob = parse_span(&format!(
+            r#"{{"trace_id":"{tid_bob}","span_id":"{sid_bob}","user_id":"bob","name":"bob_span","input":"bob prompt","output":"bob output","start_ns":1700000003000000000}}"#
+        ));
+
+        leader
+            .ingest_spans(vec![a_p1, b_p1, bob])
+            .unwrap();
+        leader.ingest_spans(vec![a_p2, b_p2]).unwrap();
+        leader.delete_user_data("alice").unwrap();
+
+        let wal_entries = leader.wal_entries_since(0, 10_000).unwrap();
+        follower.apply_replicated_wal_entries(wal_entries).unwrap();
+        // Drop follower WITHOUT calling flush() so WAL replays all parts + GdprPurgeUser.
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(follower_dir.path())).unwrap();
+        let alice_a = reopened
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid_a}'"
+            ))
+            .unwrap()
+            .rows;
+        let alice_b = reopened
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid_b}'"
+            ))
+            .unwrap()
+            .rows;
+        assert!(
+            alice_a.is_empty(),
+            "user purge during WAL replay must remove both parts when Part 1 set user_id: {alice_a:?}"
+        );
+        assert!(
+            alice_b.is_empty(),
+            "user purge during WAL replay must remove both parts when Part 2 set user_id: {alice_b:?}"
+        );
+
+        let bob_rows = reopened
+            .query(&format!(
+                "SELECT name, user_id FROM spans WHERE trace_id = '{tid_bob}' AND span_id = '{sid_bob}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(bob_rows.len(), 1);
+        assert_eq!(bob_rows[0][0].as_str(), Some("bob_span"));
+        assert_eq!(bob_rows[0][1].as_str(), Some("bob"));
+    }
+}
+
+#[test]
+fn late_row_below_delete_stays_hidden() {
+    let dir = TempDirGuard::new("late_row_below_delete");
+    let tid = "9234567890abcdef1234567890abcdef";
+    let sid = "9111222233334444";
+
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let v1_part = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"before_delete","model":"gpt-5","start_ns":1700000001000000000,"_version":1}}"#
+        ));
+        let v2_del = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        ));
+        let v1_late = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"late_v1","status":"OK","_version":1}}"#
+        ));
+        db.ingest_spans(vec![v1_part]).unwrap();
+        db.ingest_spans(vec![v2_del]).unwrap();
+        db.ingest_spans(vec![v1_late]).unwrap();
+        assert!(
+            db.query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows
+            .is_empty()
+        );
+        // Drop WITHOUT calling flush().
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let rows = reopened
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert!(
+            rows.is_empty(),
+            "deleted span with late lower-version partial row must stay hidden on reopen"
+        );
+        reopened.flush().unwrap();
+    }
+
+    {
+        let post_flush = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        assert!(
+            post_flush
+                .query(&format!(
+                    "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn cross_segment_intermediate_version_beats_late_lower_wal_row() {
+    let dir = TempDirGuard::new("cross_seg_ver_order");
+    let tid = "a234567890abcdef1234567890abcdef";
+    let sid = "a111222233334444";
+
+    {
+        let db = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let v5_flushed = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v5_new","model":"m5","start_ns":1700000001000000000,"_version":5}}"#
+        ));
+        db.ingest_spans(vec![v5_flushed]).unwrap();
+        db.flush().unwrap();
+
+        let v6_partial = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"v6_out","end_ns":1700000006000000000,"status":"OK","_version":6}}"#
+        ));
+        let v1_stale = parse_span(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"v1_stale","model":"m1","start_ns":1700000000000000000,"_version":1}}"#
+        ));
+        db.ingest_spans(vec![v6_partial]).unwrap();
+        db.ingest_spans(vec![v1_stale]).unwrap();
+        // Drop WITHOUT calling flush().
+    }
+
+    {
+        let reopened = TrajectDb::open(test_db_cfg(dir.path())).unwrap();
+        let rows = reopened
+            .query(&format!(
+                "SELECT name, model, output_text, start_ns, end_ns, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_str(), Some("v5_new"));
+        assert_eq!(rows[0][1].as_str(), Some("m5"));
+        assert_eq!(rows[0][2].as_str(), Some("v6_out"));
+        assert_eq!(rows[0][3].as_i64(), Some(1_700_000_001_000_000_000));
+        assert_eq!(rows[0][4].as_i64(), Some(1_700_000_006_000_000_000));
+        assert_eq!(rows[0][5].as_str(), Some("OK"));
+    }
+}

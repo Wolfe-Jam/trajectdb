@@ -2706,6 +2706,58 @@ impl Span {
     /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
     ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
     ///   associative across partial compaction and arbitrary scan groupings.
+    #[inline]
+    fn is_partial_attr_control_key(k: &str) -> bool {
+        is_internal_raw_id_attr(k)
+            || matches!(
+                k,
+                "_version"
+                    | "_peerdb_version"
+                    | "is_deleted"
+                    | "_peerdb_is_deleted"
+                    | "input"
+                    | "output_text"
+                    | "tool_args"
+                    | "tool_result"
+            )
+    }
+
+    /// Returns `true` when `older` has no field bit, user attribute, or cleared attribute that
+    /// `self` lacks (a cleared attribute counts as present), so dropping `older` behind `self`
+    /// cannot change the merged result of [`Self::merge_partial_from`].
+    pub fn covers_older_part(&self, older: &Span) -> bool {
+        let Some(cur_mask) = self.partial_mask() else {
+            return true;
+        };
+        if cur_mask.is_complete() {
+            return true;
+        }
+        let old_mask = older.partial_mask().unwrap_or_else(PartialSpanMask::full);
+        if ((old_mask.present & PartialSpanMask::ALL_FIELD_BITS) & !cur_mask.present) != 0 {
+            return false;
+        }
+        if cur_mask.clear_all_attrs {
+            return true;
+        }
+        if old_mask.clear_all_attrs {
+            return false;
+        }
+        for k in older.attributes.keys() {
+            if Self::is_partial_attr_control_key(k) {
+                continue;
+            }
+            if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
+                return false;
+            }
+        }
+        for k in &old_mask.cleared_attrs {
+            if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn merge_partial_from(&mut self, older: &Span) {
         let Some(mut cur_mask) = self.partial_mask() else {
             return;
@@ -2898,23 +2950,9 @@ impl Span {
         inherit_field!(PartialSpanMask::BIT_EVENTS, events);
 
         // Merge user attributes associatively while respecting explicit clears and clear-all.
-        let is_attr_control_key = |k: &str| {
-            is_internal_raw_id_attr(k)
-                || matches!(
-                    k,
-                    "_version"
-                        | "_peerdb_version"
-                        | "is_deleted"
-                        | "_peerdb_is_deleted"
-                        | "input"
-                        | "output_text"
-                        | "tool_args"
-                        | "tool_result"
-                )
-        };
         if !cur_mask.clear_all_attrs {
             for (k, v) in &older.attributes {
-                if is_attr_control_key(k) {
+                if Self::is_partial_attr_control_key(k) {
                     continue;
                 }
                 if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
