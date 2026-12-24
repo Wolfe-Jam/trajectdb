@@ -1471,14 +1471,19 @@ fn grpo_http_stream_paginates_above_64mib_with_cursor_and_max_batches() {
         &HttpRequest {
             method: "GET".into(),
             path: "/api/v1/training/grpo/stream".into(),
-            query: "tenant_id=*&rank=0&world_size=1&batch_size=31&format=tdbdl1".into(),
+            query: "tenant_id=*&rank=0&world_size=1&batch_size=31&paginate=1&format=tdbdl1".into(),
             headers: HashMap::new(),
             body: Vec::new(),
         },
     );
     assert_eq!(
         single_too_big.status, 413,
-        "single frame exceeding 64 MiB must still return 413"
+        "single frame exceeding 64 MiB must still return 413 even when paginate=1"
+    );
+    let single_err_txt = String::from_utf8_lossy(&single_too_big.body);
+    assert!(
+        single_err_txt.contains("single GRPO micro-batch frame exceeds"),
+        "single-frame 413 must report single-frame cap error, got: {single_err_txt}"
     );
 
     // JSON format with max_batches=2 paginates cleanly (200 + has_more + cursor_token).
@@ -1610,6 +1615,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
         assert q.get("paginate") == "1", f"expected paginate=1 opt-in, got {q}"
         assert self.headers.get("X-TrajectDB-Paginate") == "1", "missing X-TrajectDB-Paginate header"
         assert "cursor_token" not in q, f"stale cursor_token must be stripped from paginated requests: {q}"
+        mode = q.get("mode", "")
+        if mode == "concat_tdbdl1":
+            # Two joined rank exports (batch_seq 0,1 followed by 0,1) in one final response.
+            b0 = pages["tdbdl1"][""][0]
+            body = b0 + b0
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "false")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "concat_tdbdl1_static":
+            # Static-file style HTTP response (no X-TrajectDB-Has-More header, two joined final rank exports).
+            b_final = open(os.path.join(page_dir, "tdbdl1_2.body"), "rb").read()
+            body = b_final + b_final
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "concat_json":
+            import json as _json
+            body = _json.dumps([
+                {"batch_seq": 0, "rank": 0},
+                {"batch_seq": 1, "rank": 0},
+                {"batch_seq": 0, "rank": 1},
+                {"batch_seq": 1, "rank": 1},
+            ]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "false")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "tdbdl1_missing_cursor":
+            # Strip cursor tokens by sending a non-final page with has_more=true and no cursor header,
+            # repeating the exact same cursor when queried again.
+            body = pages["tdbdl1"][""][0]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "true")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "json_missing_cursor":
+            import json as _json
+            body = _json.dumps({
+                "batches": [{"batch_seq": 0}, {"batch_seq": 1}],
+                "has_more": True,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "true")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         fmt = q.get("format", "tdbdl1")
         cur = q.get("cursor", "")
         req_counts[fmt] += 1
@@ -1673,6 +1739,77 @@ try:
     resume_seqs = [rec["batch_seq"] for rec in ds_resume]
     assert resume_seqs == [2, 3, 4, 5], f"cursor_token resume seqs mismatch: {resume_seqs}"
     assert req_counts["json"] == 2, f"expected 2 resume pages, got {req_counts['json']}"
+
+    # Concatenated multi-rank TDBDL1 and JSON exports in one response must not drop batches
+    # whose batch_seq resets to 0 within the same page.
+    ds_concat_bin = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=concat_tdbdl1",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    concat_bin_seqs = []
+    for b in ds_concat_bin:
+        concat_bin_seqs.append(b.batch_seq)
+        b.release()
+    assert concat_bin_seqs == [0, 1, 0, 1], f"concatenated tdbdl1 dropped batches: {concat_bin_seqs}"
+
+    ds_concat_static = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=concat_tdbdl1_static",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    concat_static_seqs = []
+    for b in ds_concat_static:
+        concat_static_seqs.append(b.batch_seq)
+        b.release()
+    assert concat_static_seqs == [4, 5, 4, 5], f"static concatenated tdbdl1 dropped batches: {concat_static_seqs}"
+
+    ds_concat_json = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=concat_json",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    concat_json_seqs = [rec["batch_seq"] for rec in ds_concat_json]
+    assert concat_json_seqs == [0, 1, 0, 1], f"concatenated json dropped batches: {concat_json_seqs}"
+
+    # When has_more=true without a new cursor (JSON or TDBDL1), raise RuntimeError instead of silently ending.
+    ds_json_err = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=json_missing_cursor",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    try:
+        list(ds_json_err)
+        raise AssertionError("expected RuntimeError when JSON has_more=true lacks cursor")
+    except RuntimeError:
+        pass
+
+    ds_bin_err = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=tdbdl1_missing_cursor",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    try:
+        for b in ds_bin_err:
+            b.release()
+        raise AssertionError("expected RuntimeError when TDBDL1 has_more=true repeats stale cursor")
+    except RuntimeError:
+        pass
     print("PYTHON_GRPO_HTTP_MULTIPAGE_OK")
 finally:
     srv.shutdown()

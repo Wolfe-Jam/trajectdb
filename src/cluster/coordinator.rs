@@ -7255,6 +7255,8 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-trajectdb-read-only",
         "x-trajectdb-sql-dialect",
         "x-trajectdb-branch",
+        "x-trajectdb-paginate",
+        "x-trajectdb-cursor",
     ] {
         if let Some(v) = req.headers.get(k) {
             if k == "x-clickhouse-key" || k == "x-api-key" || k == "authorization" {
@@ -8408,7 +8410,7 @@ fn forward_read_to_endpoints(
     endpoints: &[String],
 ) -> HttpResponse {
     let path = full_target_path(req);
-    match send_with_safe_failover(
+    match send_with_safe_failover_budgeted_with_headers(
         state,
         endpoints,
         &req.method,
@@ -8417,10 +8419,26 @@ fn forward_read_to_endpoints(
         fwd_hdrs,
         true,
         state.max_fanin_bytes,
+        None,
     ) {
-        Ok((status, body)) => {
+        Ok((status, hdrs, body)) => {
             let ct = infer_forwarded_content_type(req, &body);
-            HttpResponse::bytes(status, ct, body)
+            let mut resp = HttpResponse::bytes(status, ct, body);
+            for (hdr_key, out_name) in [
+                ("x-trajectdb-cursor", "X-TrajectDB-Cursor"),
+                ("x-trajectdb-has-more", "X-TrajectDB-Has-More"),
+                ("x-trajectdb-batch-count", "X-TrajectDB-Batch-Count"),
+            ] {
+                if let Some(val) = hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(hdr_key))
+                    .map(|(_, v)| v.as_str())
+                {
+                    resp.extra_headers
+                        .push((out_name.to_string(), val.to_string()));
+                }
+            }
+            resp
         }
         Err(e) => shard_send_error_response(e),
     }
@@ -54436,6 +54454,198 @@ mod route_fence_cutover_tests {
             panic!("expected select");
         };
         assert!(detect_late_payload_plan(&sel_lp).is_none());
+    }
+
+    #[test]
+    fn test_single_shard_coordinator_grpo_stream_pagination_headers() {
+        use crate::model::ids::TraceId;
+        use crate::model::rl::RlSignal;
+        use crate::storage::dlpack_feeder::{TDBDL1_FLAG_FINAL_FRAME, decode_dlpack_stream_frames};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_coord_grpo_page_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg0 = crate::DbConfig::new(dir.join("s0"));
+        cfg0.async_secondary_indexing = false;
+        let db0 = crate::engine::TrajectDb::open(cfg0).unwrap();
+        for g in 0..6u32 {
+            for r in 0..4u32 {
+                let mut tid_bytes = [0u8; 16];
+                tid_bytes[0..4].copy_from_slice(&g.to_be_bytes());
+                tid_bytes[4..8].copy_from_slice(&r.to_be_bytes());
+                db0.put_rl_signal_for_tenant(
+                    "*",
+                    RlSignal {
+                        signal_id: format!("coord_sig_{g}_{r}"),
+                        trace_id: TraceId(tid_bytes),
+                        rollout_group_id: format!("coord_grp_{g:02}"),
+                        generation_id: "gen_1".into(),
+                        policy_version: 1,
+                        outcome_reward: Some(if r < 2 { 1.0 } else { 0.0 }),
+                        token_ids: vec![11, 22, 33, 44],
+                        ..RlSignal::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let send_raw = |method: &str,
+                        path: &str,
+                        extra_hdrs: &[(&str, &str)],
+                        body: &[u8]|
+         -> (u16, HashMap<String, String>, Vec<u8>) {
+            let mut st = TcpStream::connect(&coord.addr).unwrap();
+            st.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req_str = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+                coord.addr
+            );
+            for (k, v) in extra_hdrs {
+                req_str.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !body.is_empty() {
+                req_str.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    body.len()
+                ));
+            }
+            req_str.push_str("\r\n");
+            st.write_all(req_str.as_bytes()).unwrap();
+            if !body.is_empty() {
+                st.write_all(body).unwrap();
+            }
+            st.flush().unwrap();
+            let mut raw = Vec::new();
+            st.read_to_end(&mut raw).unwrap();
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP response header separator");
+            let hdr_txt = String::from_utf8_lossy(&raw[..sep]);
+            let resp_body = raw[sep + 4..].to_vec();
+            let mut lines = hdr_txt.lines();
+            let code = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let mut hdr_map = HashMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(":") {
+                    hdr_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            (code, hdr_map, resp_body)
+        };
+
+        // Read all 3 pages end-to-end through the 1-shard coordinator with max_batches=2,
+        // forwarding X-TrajectDB-Paginate and X-TrajectDB-Cursor via request headers.
+        let mut cursor: Option<String> = None;
+        let mut first_page_cursor: Option<String> = None;
+        let mut page_count = 0usize;
+        let mut collected_seqs = Vec::new();
+        loop {
+            let mut hdrs = vec![("X-TrajectDB-Paginate", "1")];
+            if let Some(ref cur) = cursor {
+                hdrs.push(("X-TrajectDB-Cursor", cur.as_str()));
+            }
+            let (status, resp_hdrs, body) = send_raw(
+                "GET",
+                "/api/v1/training/grpo/stream?tenant_id=*&rank=0&world_size=1&batch_size=1&max_batches=2&format=tdbdl1",
+                &hdrs,
+                &[],
+            );
+            assert_eq!(status, 200, "page {page_count} failed: {}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                resp_hdrs.get("x-trajectdb-batch-count").map(String::as_str),
+                Some("2"),
+                "coordinator must preserve X-TrajectDB-Batch-Count on page {page_count}: {resp_hdrs:?}"
+            );
+            let has_more = resp_hdrs
+                .get("x-trajectdb-has-more")
+                .map(String::as_str)
+                .unwrap_or("");
+            assert!(
+                has_more == "true" || has_more == "false",
+                "coordinator must preserve X-TrajectDB-Has-More on page {page_count}: {resp_hdrs:?}"
+            );
+            let next_cur = resp_hdrs
+                .get("x-trajectdb-cursor")
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !next_cur.is_empty(),
+                "coordinator must preserve X-TrajectDB-Cursor on page {page_count}: {resp_hdrs:?}"
+            );
+            let frames = decode_dlpack_stream_frames(&body).unwrap();
+            assert_eq!(frames.len(), 2);
+            for f in &frames {
+                collected_seqs.push(f.header.batch_seq);
+            }
+            if has_more == "true" {
+                assert_eq!(
+                    frames.last().unwrap().header.flags & TDBDL1_FLAG_FINAL_FRAME,
+                    0,
+                    "non-final page must omit FINAL_FRAME"
+                );
+                if first_page_cursor.is_none() {
+                    first_page_cursor = Some(next_cur.clone());
+                }
+            } else {
+                assert_ne!(
+                    frames.last().unwrap().header.flags & TDBDL1_FLAG_FINAL_FRAME,
+                    0,
+                    "final page must set FINAL_FRAME"
+                );
+            }
+            page_count += 1;
+            if has_more != "true" {
+                break;
+            }
+            cursor = Some(next_cur);
+            assert!(page_count <= 4, "pagination must terminate");
+        }
+        assert_eq!(page_count, 3, "6 batches with max_batches=2 must take 3 coordinator pages");
+        assert_eq!(collected_seqs, vec![0, 1, 2, 3, 4, 5]);
+
+        // POST with X-TrajectDB-Paginate + X-TrajectDB-Cursor headers must also forward and return pagination headers.
+        let p1_cur = first_page_cursor.expect("page 1 cursor");
+        let post_body = br#"{"tenant_id":"*","rank":0,"world_size":1,"batch_size":1,"max_batches":2,"format":"json"}"#;
+        let (post_st, post_hdrs, post_resp) = send_raw(
+            "POST",
+            "/api/v1/training/grpo/stream",
+            &[
+                ("X-TrajectDB-Paginate", "1"),
+                ("X-TrajectDB-Cursor", p1_cur.as_str()),
+            ],
+            post_body,
+        );
+        assert_eq!(post_st, 200, "POST coordinator page failed: {}", String::from_utf8_lossy(&post_resp));
+        assert_eq!(post_hdrs.get("x-trajectdb-has-more").map(String::as_str), Some("true"));
+        assert_eq!(post_hdrs.get("x-trajectdb-batch-count").map(String::as_str), Some("2"));
+        assert!(post_hdrs.get("x-trajectdb-cursor").is_some_and(|c| !c.is_empty() && c != &p1_cur));
+        let pv = json::parse(std::str::from_utf8(&post_resp).unwrap()).unwrap();
+        let p_seqs: Vec<i64> = pv
+            .get("batches")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|b| b.get("batch_seq").and_then(|v| v.as_i64()).unwrap())
+            .collect();
+        assert_eq!(p_seqs, vec![2, 3]);
+
+        drop(coord);
+        drop(srv0);
+        drop(db0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

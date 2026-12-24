@@ -6393,20 +6393,28 @@ impl GrpoStreamSampler {
                         eff_seq_len,
                         cursor_token.len(),
                     );
-                    if batches.is_empty() {
-                        if est_bytes.is_none_or(|b| b > wire_cap) {
+                    let Some(est) = est_bytes else {
+                        if batches.is_empty() {
                             return Err(DbError::PayloadTooLarge(format!(
                                 "single GRPO micro-batch frame exceeds {} byte HTTP stream cap; reduce batch_size",
                                 wire_cap
                             )));
                         }
-                    } else if est_bytes
-                        .is_none_or(|b| total_wire_bytes.saturating_add(b) > wire_cap)
-                    {
+                        has_more = true;
+                        break;
+                    };
+                    if batches.is_empty() {
+                        if est > wire_cap {
+                            return Err(DbError::PayloadTooLarge(format!(
+                                "single GRPO micro-batch frame exceeds {} byte HTTP stream cap; reduce batch_size",
+                                wire_cap
+                            )));
+                        }
+                    } else if total_wire_bytes.saturating_add(est) > wire_cap {
                         has_more = true;
                         break;
                     }
-                    total_wire_bytes = total_wire_bytes.saturating_add(est_bytes.unwrap());
+                    total_wire_bytes = total_wire_bytes.saturating_add(est);
                 }
             }
 

@@ -2678,6 +2678,8 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                     return
                 if prefix == TDBDL1_MAGIC:
                     chained = _PrefixedStream(prefix, resp)
+                    page_resume_after = resume_after
+                    page_max_seq = resume_after
                     saw_final = False
                     page_batches = 0
                     page_cursor = hdr_cursor
@@ -2687,22 +2689,31 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                             saw_final = True
                         if batch.cursor_token:
                             page_cursor = batch.cursor_token
-                        if batch.batch_seq <= resume_after:
+                        if batch.batch_seq <= page_resume_after:
                             batch.release()
                             continue
-                        resume_after = batch.batch_seq
+                        if batch.batch_seq > page_max_seq:
+                            page_max_seq = batch.batch_seq
                         self._record_batch_progress(batch.batch_seq, batch.cursor_token)
                         yield _convert_batch_framework(batch, self.framework)
-                    if saw_final or hdr_has_more == "false" or page_batches == 0:
+                    has_more = (hdr_has_more == "true") or (
+                        hdr_has_more != "false" and not saw_final and page_batches > 0
+                    )
+                    if not has_more:
                         return
                     if not page_cursor or page_cursor == cur:
-                        return
+                        raise RuntimeError(
+                            "GRPO HTTP stream indicated more pages without providing a new cursor"
+                        )
+                    resume_after = page_max_seq
                     cur = page_cursor
                 else:
                     body = prefix + resp.read()
                     text = body.decode("utf-8").strip()
                     if not text:
                         return
+                    page_resume_after = resume_after
+                    page_max_seq = resume_after
                     json_has_more: Optional[bool] = None
                     json_cursor: Optional[str] = hdr_cursor
                     if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
@@ -2724,9 +2735,10 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                         cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
                         if cur_tok:
                             json_cursor = cur_tok
-                        if seq <= resume_after:
+                        if seq <= page_resume_after:
                             continue
-                        resume_after = seq
+                        if seq > page_max_seq:
+                            page_max_seq = seq
                         self._record_batch_progress(seq, cur_tok)
                         yield rec
                     has_more = (
@@ -2734,8 +2746,13 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                         if json_has_more is not None
                         else (hdr_has_more == "true")
                     )
-                    if not has_more or not records or not json_cursor or json_cursor == cur:
+                    if not has_more:
                         return
+                    if not records or not json_cursor or json_cursor == cur:
+                        raise RuntimeError(
+                            "GRPO HTTP stream indicated more pages without providing a new cursor"
+                        )
+                    resume_after = page_max_seq
                     cur = json_cursor
 
     def __iter__(self) -> Iterator[Any]:
