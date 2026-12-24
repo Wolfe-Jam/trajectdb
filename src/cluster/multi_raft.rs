@@ -8944,7 +8944,8 @@ impl ShardRaftGroup {
                 }
             };
             let grace = Duration::from_millis(self.auto_snapshot_repair_delay_ms);
-            if !immediate_repair && now.duration_since(first_seen) < grace {
+            let must_compact = rt.node.snapshot_index < h_idx;
+            if now.duration_since(first_seen) < grace && !(immediate_repair && must_compact) {
                 return false;
             }
             if rt.persisted_applied_index < h_idx {
@@ -78667,14 +78668,16 @@ mod routed_replication_tests {
         let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db")))?);
         let mut l_peers = HashMap::new();
         l_peers.insert(2u64, "127.0.0.1:19992".to_string());
-        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+        let mut l_cfg = ShardRaftConfig::new(
             0,
             1,
             "127.0.0.1:19991",
             l_peers,
             dir.join("leader_raft"),
             Arc::clone(&leader_db),
-        ))?;
+        );
+        l_cfg.auto_snapshot_repair_delay_ms = 25;
+        let leader = ShardRaftGroup::open(l_cfg)?;
         {
             let mut rt = leader.runtime.lock().unwrap();
             rt.node.role = RaftRole::Leader;
@@ -78691,16 +78694,22 @@ mod routed_replication_tests {
             !reset_for_stale_snap,
             "leader with snapshot_index=15 must trigger compaction instead of looping rejected snapshot for follower halted_at_index=25"
         );
-        // Once leader compacts to snapshot_index = 28 (>= 25), immediate repair resets peer 2 cleanly!
+        // Once leader has snapshot_index = 28 (>= 25), forced repair waits out the grace window
+        // so AppendEntries can establish match_index in a new term before resetting next_index=1.
         {
             let mut rt = leader.runtime.lock().unwrap();
             rt.node.snapshot_index = 28;
         }
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode(2, follower.apply_halted_index(), true),
+            "when leader snapshot already covers halted_at_index, repair must respect grace window"
+        );
+        thread::sleep(Duration::from_millis(35));
         let reset_after_compact =
             leader.observe_peer_apply_halted_with_mode(2, follower.apply_halted_index(), true);
         assert!(
             reset_after_compact,
-            "leader with snapshot_index=28 >= 25 must initiate snapshot repair for peer 2"
+            "leader with snapshot_index=28 >= 25 must initiate snapshot repair after grace window"
         );
 
         drop((leader, leader_db, follower, follower_db));
@@ -80112,7 +80121,7 @@ mod routed_replication_tests {
         }
 
         // Wait for the leader to actually attempt and hit the failing repair snapshot at least once!
-        let attempt_deadline = Instant::now() + Duration::from_secs(6);
+        let attempt_deadline = Instant::now() + Duration::from_secs(9);
         while !leader_g
             .runtime
             .lock()
@@ -80379,6 +80388,313 @@ mod routed_replication_tests {
         assert_eq!(db_follower.get_trace_spans(&tids[2]).unwrap().len(), 1);
 
         drop((follower, db_follower, leader, db_leader));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_new_leader_with_shorter_waiting_peer_commits_writes_when_repair_fails() {
+        let dir = temp_dir("snap_new_leader_shorter_waiting_fail");
+        let mut nodes = Vec::new();
+        for node_id in 1..=3u64 {
+            let mut cfg = MultiRaftNodeConfig::new(
+                node_id,
+                "127.0.0.1:0",
+                dir.join(format!("node_{node_id}")),
+            );
+            cfg.heartbeat_ms = 40;
+            cfg.election_timeout_ms = 600;
+            cfg.snapshot_threshold = 0;
+            nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+        }
+        let mut dbs = Vec::new();
+        for node in &nodes {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|other| other.node_id() != node.node_id())
+                .map(|other| (other.node_id(), other.addr().to_string()))
+                .collect();
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{}", node.node_id())))).unwrap(),
+            );
+            node.add_shard(0, peers, db.clone(), None).unwrap();
+            dbs.push(db);
+        }
+
+        // Wait for initial leader A.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let init_leader_idx = loop {
+            if let Some(i) = (0..3).find(|&i| {
+                nodes[i]
+                    .shard_status(0)
+                    .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
+            }) {
+                break i;
+            }
+            assert!(Instant::now() < deadline, "cluster did not elect initial leader");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let init_term = nodes[init_leader_idx].shard_status(0).unwrap().current_term;
+        let followers: Vec<usize> = (0..3).filter(|&i| i != init_leader_idx).collect();
+        let new_leader_idx = followers[0];
+        let waiting_idx = followers[1];
+        let waiting_peer_id = (waiting_idx + 1) as u64;
+
+        let init_leader_g = nodes[init_leader_idx].shard_group(0).unwrap();
+        let propose_on = |g: &Arc<ShardRaftGroup>, sql: String| -> u64 {
+            let retry_dl = Instant::now() + Duration::from_secs(12);
+            loop {
+                match g.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.clone(), None), None) {
+                    Ok(Ok((idx, term, _))) => {
+                        match g.wait_for_commit(idx, term, 1, Duration::from_secs(5)) {
+                            Ok(_) => return idx,
+                            Err(_) if Instant::now() < retry_dl => {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => panic!("write must commit on leader: {e}"),
+                        }
+                    }
+                    Ok(Err(_)) if Instant::now() < retry_dl => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    other => panic!("propose_cmd_local failed: {other:?}"),
+                }
+            }
+        };
+
+        let ddl_idx = propose_on(
+            &init_leader_g,
+            "CREATE TABLE ct_new_term_fail (id UInt64) ENGINE = MergeTree ORDER BY id".into(),
+        );
+        // Seed one row and wait for automatic apply-level and feature adoption entries to finish
+        // so no extra background entry lands between partitioning waiting_idx and extra_idx.
+        let base_idx = propose_on(
+            &init_leader_g,
+            "INSERT INTO ct_new_term_fail (id) VALUES (1)".into(),
+        );
+        let adopt_dl = Instant::now() + Duration::from_secs(6);
+        loop {
+            let ready = {
+                let rt = init_leader_g.runtime.lock().unwrap();
+                rt.active_apply_level >= crate::cluster::apply_level::APPLY_LEVEL_MAX
+                    && rt.node.last_applied >= rt.node.last_log_index()
+            };
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < adopt_dl, "adoption entries did not settle");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let stable_tip = init_leader_g
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .last_log_index()
+            .max(base_idx);
+        let sync_dl = Instant::now() + Duration::from_secs(6);
+        while nodes[new_leader_idx].shard_status(0).unwrap().last_applied < stable_tip
+            || nodes[waiting_idx].shard_status(0).unwrap().last_applied < stable_tip
+        {
+            assert!(Instant::now() < sync_dl);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Compact new_leader's snapshot at `stable_tip >= target` FIRST, then partition waiting_idx
+        // and commit ONE extra entry to init_leader + new_leader so:
+        //   - new_leader.snapshot_index == stable_tip (>= target),
+        //   - new_leader.last_log_index == extra_idx (1 entry ahead of waiting_idx),
+        //   - waiting_idx.last_log_index == stable_tip (1 entry shorter, at snapshot boundary!).
+        let new_leader_g = nodes[new_leader_idx].shard_group(0).unwrap();
+        let nl_snap_idx = new_leader_g.force_compact_snapshot().unwrap();
+        assert!(nl_snap_idx >= ddl_idx);
+        let sync_w = Instant::now() + Duration::from_secs(6);
+        while nodes[waiting_idx].shard_status(0).unwrap().last_applied < nl_snap_idx {
+            assert!(Instant::now() < sync_w);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        nodes[waiting_idx].set_partitioned(true);
+        let extra_idx = propose_on(
+            &init_leader_g,
+            "INSERT INTO ct_new_term_fail (id) VALUES (10)".into(),
+        );
+        let sync_nl = Instant::now() + Duration::from_secs(6);
+        while nodes[new_leader_idx].shard_status(0).unwrap().last_applied < extra_idx {
+            assert!(Instant::now() < sync_nl);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Mark waiting_idx as waiting with target = ddl_idx (<= nl_snap_idx), with its log 1 entry
+        // shorter than new_leader's log (extra_idx - 1 == nl_snap_idx), and make EVERY snapshot
+        // install on waiting_idx fail via the staging file blocker!
+        let waiting_g = nodes[waiting_idx].shard_group(0).unwrap();
+        let blocker_path = waiting_g.persist_dir.join("snapshot_stream_v2.incoming");
+        if blocker_path.is_dir() {
+            let _ = fs::remove_dir_all(&blocker_path);
+        }
+        fs::write(&blocker_path, b"block-snapshot-staging").unwrap();
+        {
+            let _apply_guard = waiting_g.apply_lock.lock().unwrap();
+            let mut rt = waiting_g.runtime.lock().unwrap();
+            assert_eq!(rt.node.last_log_index(), nl_snap_idx);
+            assert!(extra_idx > nl_snap_idx, "new_leader must be ahead of waiting_idx");
+            persist_install_pending(
+                &waiting_g.persist_dir.join(INSTALL_PENDING_STATE_FILE),
+                ddl_idx,
+            )
+            .unwrap();
+            waiting_g.record_snapshot_install_failure_locked(
+                &mut rt,
+                ddl_idx,
+                &DbError::Storage("simulated waiting replica shorter log".into()),
+            );
+        }
+
+        // Stop initial leader A completely (third server down!) and reconnect waiting_idx so
+        // new_leader_idx elects itself in a NEW term with `match_index[waiting] == 0`!
+        nodes[init_leader_idx].stop();
+        nodes[waiting_idx].set_partitioned(false);
+
+        let elect_dl = Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Ok(st) = nodes[new_leader_idx].shard_status(0)
+                && st.role == RaftRole::Leader
+                && st.current_term > init_term
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < elect_dl,
+                "new_leader_idx must win election in a new term with waiting peer's vote"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // First write commits during the grace window (while new leader learns match_index >= nl_snap_idx
+        // via AppendEntries instead of jumping straight into a failing repair at match_index == 0).
+        propose_on(
+            &new_leader_g,
+            "INSERT INTO ct_new_term_fail (id) VALUES (20)".into(),
+        );
+
+        // Wait for the grace window to expire and the new leader to attempt & fail snapshot repair!
+        let repair_dl = Instant::now() + Duration::from_secs(9);
+        while !new_leader_g
+            .runtime
+            .lock()
+            .unwrap()
+            .peer_snapshot_repair_at
+            .contains_key(&waiting_peer_id)
+        {
+            assert!(
+                Instant::now() < repair_dl,
+                "new leader must attempt snapshot repair after grace window"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(Duration::from_millis(120));
+
+        // Even AFTER the failing repair attempt in the new term, writes MUST continue committing!
+        let mut last_idx = extra_idx;
+        for id in [30u64, 40] {
+            last_idx = propose_on(
+                &new_leader_g,
+                format!("INSERT INTO ct_new_term_fail (id) VALUES ({id})"),
+            );
+        }
+        assert_eq!(
+            dbs[new_leader_idx]
+                .query("SELECT count() FROM ct_new_term_fail")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(5),
+            "new leader must keep committing writes while repair fails and third server is down"
+        );
+        assert!(waiting_g.is_snapshot_install_pending());
+
+        // Also check candidate leader reads `apply_halted_index` on a `success: true`,
+        // `installed_index: None` snapshot reply (`on_snapshot_send_outcome`).
+        {
+            let (cur_term, cur_snap) = {
+                let rt = new_leader_g.runtime.lock().unwrap();
+                (rt.node.current_term, rt.node.snapshot_index)
+            };
+            let future_target = cur_snap + 50;
+            let caps = PeerCaps {
+                ops: Some(advertised_capabilities()),
+                apply_level_min: crate::cluster::apply_level::APPLY_LEVEL_MIN,
+                apply_level_max: crate::cluster::apply_level::APPLY_LEVEL_MAX,
+                apply_halted_index: Some(future_target),
+                snapshot_install_pending: true,
+            };
+            let step = new_leader_g.on_snapshot_send_outcome(
+                waiting_peer_id,
+                cur_term,
+                cur_snap,
+                Instant::now(),
+                Ok(SnapshotSendOutcome::Sent(
+                    InstallSnapshotResp {
+                        term: cur_term,
+                        success: true,
+                    },
+                    caps,
+                    None,
+                )),
+            );
+            assert!(step.reached_peer);
+            assert_eq!(
+                new_leader_g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .peer_apply_halted
+                    .get(&waiting_peer_id)
+                    .map(|(idx, _)| *idx),
+                Some(future_target),
+                "candidate leader must observe apply_halted_index from success=true non-installed snapshot reply"
+            );
+            // Restore real halted tracking before healing.
+            new_leader_g
+                .runtime
+                .lock()
+                .unwrap()
+                .peer_apply_halted
+                .remove(&waiting_peer_id);
+        }
+
+        // Unblock disk and expire repair cooldown: waiting_idx heals and converges on all 4 rows!
+        fs::remove_file(&blocker_path).unwrap();
+        new_leader_g
+            .runtime
+            .lock()
+            .unwrap()
+            .peer_snapshot_repair_at
+            .remove(&waiting_peer_id);
+        let heal_dl = Instant::now() + Duration::from_secs(10);
+        while waiting_g.is_snapshot_install_pending()
+            || dbs[waiting_idx].is_multi_raft_apply_halted()
+            || nodes[waiting_idx].shard_status(0).unwrap().last_applied < last_idx
+        {
+            assert!(
+                Instant::now() < heal_dl,
+                "waiting replica must heal and apply all 4 rows once snapshot failure clears"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            dbs[waiting_idx]
+                .query("SELECT count() FROM ct_new_term_fail")
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(5)
+        );
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop((nodes, dbs));
         let _ = fs::remove_dir_all(&dir);
     }
 }
