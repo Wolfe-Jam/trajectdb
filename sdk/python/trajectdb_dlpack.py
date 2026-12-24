@@ -2638,60 +2638,105 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
     def _iter_http_endpoint(self, eff_rank: int, eff_world: int) -> Iterator[Any]:
         assert self.endpoint is not None
         parsed = urllib.parse.urlparse(self.endpoint)
-        q = dict(urllib.parse.parse_qsl(parsed.query))
-        q["rank"] = str(eff_rank)
-        q["world_size"] = str(eff_world)
-        q["epoch"] = str(self.epoch)
+        base_q = dict(urllib.parse.parse_qsl(parsed.query))
+        initial_url_cursor = base_q.pop("cursor", None) or base_q.pop("cursor_token", None)
+        base_q["rank"] = str(eff_rank)
+        base_q["world_size"] = str(eff_world)
+        base_q["epoch"] = str(self.epoch)
+        base_q["paginate"] = "1"
         if self.tenant_id:
-            q["tenant_id"] = self.tenant_id
+            base_q["tenant_id"] = self.tenant_id
         with self._state_lock:
-            cur = self._cursor
+            cur = self._cursor or initial_url_cursor
             resume_after = self._last_batch_seq
-        if cur:
-            q["cursor"] = cur
-        url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q)))
-        req_headers = {"Accept": "application/octet-stream, application/x-ndjson, application/json", **self.headers}
-        if cur:
-            req_headers["X-TrajectDB-Cursor"] = cur
-        if self.tenant_id:
-            req_headers["X-TrajectDB-Tenant"] = self.tenant_id
 
-        req = urllib.request.Request(url, headers=req_headers, method="GET")
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            prefix = _read_exact(resp, len(TDBDL1_MAGIC))
-            if not prefix:
-                return
-            if prefix == TDBDL1_MAGIC:
-                chained = _PrefixedStream(prefix, resp)
-                for batch in iter_dlpack_stream_frames(chained, verify_crc=self.verify_crc):
-                    if batch.batch_seq <= resume_after:
-                        batch.release()
-                        continue
-                    self._record_batch_progress(batch.batch_seq, batch.cursor_token)
-                    yield _convert_batch_framework(batch, self.framework)
+        while True:
+            q = dict(base_q)
+            q.pop("cursor_token", None)
+            if cur:
+                q["cursor"] = cur
             else:
-                body = prefix + resp.read()
-                text = body.decode("utf-8").strip()
-                if not text:
+                q.pop("cursor", None)
+            url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q)))
+            req_headers = {
+                "Accept": "application/octet-stream, application/x-ndjson, application/json",
+                "X-TrajectDB-Paginate": "1",
+                **self.headers,
+            }
+            if cur:
+                req_headers["X-TrajectDB-Cursor"] = cur
+            if self.tenant_id:
+                req_headers["X-TrajectDB-Tenant"] = self.tenant_id
+
+            req = urllib.request.Request(url, headers=req_headers, method="GET")
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                hdr_has_more = (resp.headers.get("X-TrajectDB-Has-More") or "").strip().lower()
+                hdr_cursor = (resp.headers.get("X-TrajectDB-Cursor") or "").strip() or None
+                prefix = _read_exact(resp, len(TDBDL1_MAGIC))
+                if not prefix:
                     return
-                if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
-                    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+                if prefix == TDBDL1_MAGIC:
+                    chained = _PrefixedStream(prefix, resp)
+                    saw_final = False
+                    page_batches = 0
+                    page_cursor = hdr_cursor
+                    for batch in iter_dlpack_stream_frames(chained, verify_crc=self.verify_crc):
+                        page_batches += 1
+                        if batch.is_final:
+                            saw_final = True
+                        if batch.cursor_token:
+                            page_cursor = batch.cursor_token
+                        if batch.batch_seq <= resume_after:
+                            batch.release()
+                            continue
+                        resume_after = batch.batch_seq
+                        self._record_batch_progress(batch.batch_seq, batch.cursor_token)
+                        yield _convert_batch_framework(batch, self.framework)
+                    if saw_final or hdr_has_more == "false" or page_batches == 0:
+                        return
+                    if not page_cursor or page_cursor == cur:
+                        return
+                    cur = page_cursor
                 else:
-                    parsed_json = json.loads(text)
-                    if isinstance(parsed_json, list):
-                        records = parsed_json
-                    elif isinstance(parsed_json, dict) and isinstance(parsed_json.get("batches"), list):
-                        records = parsed_json["batches"]
+                    body = prefix + resp.read()
+                    text = body.decode("utf-8").strip()
+                    if not text:
+                        return
+                    json_has_more: Optional[bool] = None
+                    json_cursor: Optional[str] = hdr_cursor
+                    if "ndjson" in ctype or ("\n" in text and not text.startswith("[")):
+                        records = [json.loads(line) for line in text.splitlines() if line.strip()]
                     else:
-                        records = [parsed_json]
-                for i, rec in enumerate(records):
-                    seq = int(rec.get("batch_seq", i)) if isinstance(rec, dict) else i
-                    cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
-                    if seq <= resume_after:
-                        continue
-                    self._record_batch_progress(seq, cur_tok)
-                    yield rec
+                        parsed_json = json.loads(text)
+                        if isinstance(parsed_json, list):
+                            records = parsed_json
+                        elif isinstance(parsed_json, dict) and isinstance(parsed_json.get("batches"), list):
+                            records = parsed_json["batches"]
+                            if isinstance(parsed_json.get("has_more"), bool):
+                                json_has_more = parsed_json["has_more"]
+                            if isinstance(parsed_json.get("cursor_token"), str) and parsed_json["cursor_token"]:
+                                json_cursor = parsed_json["cursor_token"]
+                        else:
+                            records = [parsed_json]
+                    for i, rec in enumerate(records):
+                        seq = int(rec.get("batch_seq", i)) if isinstance(rec, dict) else i
+                        cur_tok = rec.get("cursor_token") if isinstance(rec, dict) else None
+                        if cur_tok:
+                            json_cursor = cur_tok
+                        if seq <= resume_after:
+                            continue
+                        resume_after = seq
+                        self._record_batch_progress(seq, cur_tok)
+                        yield rec
+                    has_more = (
+                        json_has_more
+                        if json_has_more is not None
+                        else (hdr_has_more == "true")
+                    )
+                    if not has_more or not records or not json_cursor or json_cursor == cur:
+                        return
+                    cur = json_cursor
 
     def __iter__(self) -> Iterator[Any]:
         with self._state_lock:

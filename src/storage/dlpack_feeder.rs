@@ -6020,6 +6020,32 @@ struct RankEmitParams {
     start_groups_consumed: u64,
     start_seq_cursor: u64,
     expected_fingerprint: Option<u64>,
+    max_batches: Option<usize>,
+    max_wire_bytes: Option<usize>,
+}
+
+fn estimate_grpo_frame_wire_bytes(
+    batch_size: usize,
+    seq_len: usize,
+    cursor_token_len: usize,
+) -> Option<usize> {
+    let tok_elems = batch_size.checked_mul(seq_len)?;
+    let tensor_lens = [
+        tok_elems.checked_mul(8)?,
+        tok_elems,
+        batch_size.checked_mul(4)?,
+        batch_size.checked_mul(4)?,
+        batch_size.checked_mul(8)?,
+        batch_size.checked_mul(8)?,
+        batch_size.checked_mul(8)?,
+    ];
+    let mut pos = TDBDL1_HEADER_SIZE
+        .checked_add(tensor_lens.len().checked_mul(SHM_BUNDLE_DESC_SIZE)?)?
+        .checked_add(cursor_token_len)?;
+    for len in tensor_lens {
+        pos = align_up(pos, TENSOR_ALIGNMENT)?.checked_add(len)?;
+    }
+    Some(pos)
 }
 
 impl GrpoStreamSampler {
@@ -6254,6 +6280,15 @@ impl GrpoStreamSampler {
         config: &GrpoSamplerConfig,
         params: RankEmitParams,
     ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats)> {
+        let (batches, stats, _has_more) = self.emit_rank_batches_paged(config, params)?;
+        Ok((batches, stats))
+    }
+
+    fn emit_rank_batches_paged(
+        &self,
+        config: &GrpoSamplerConfig,
+        params: RankEmitParams,
+    ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats, bool)> {
         let RankEmitParams {
             rank,
             world_size,
@@ -6262,7 +6297,14 @@ impl GrpoStreamSampler {
             start_groups_consumed,
             start_seq_cursor,
             expected_fingerprint,
+            max_batches,
+            max_wire_bytes,
         } = params;
+        if let Some(0) = max_batches {
+            return Err(DbError::InvalidArgument(
+                "GRPO max_batches must be >= 1 when specified".into(),
+            ));
+        }
         let epoch_u32 = u32::try_from(epoch).map_err(|_| {
             DbError::InvalidArgument(format!("GRPO epoch {epoch} exceeds u32::MAX"))
         })?;
@@ -6305,11 +6347,69 @@ impl GrpoStreamSampler {
         let feeder = TrainingFeeder::new(feeder_cfg)?;
 
         let remaining = &rank_groups[start_idx..];
-        let mut batches = Vec::with_capacity(remaining.len().div_ceil(config.groups_per_batch));
+        let total_chunks = remaining.len().div_ceil(config.groups_per_batch);
+        let init_cap = max_batches.map_or(total_chunks, |m| total_chunks.min(m));
+        let mut batches = Vec::with_capacity(init_cap);
         let mut consumed = start_groups_consumed;
         let mut batch_seq = start_seq_cursor;
+        let mut total_wire_bytes = 0usize;
+        let mut has_more = false;
 
         for group_chunk in remaining.chunks(config.groups_per_batch) {
+            if max_batches.is_some_and(|limit| batches.len() >= limit) {
+                has_more = true;
+                break;
+            }
+
+            let next_consumed = consumed.saturating_add(group_chunk.len() as u64);
+            let next_seq = batch_seq.saturating_add(1);
+            let next_cursor = DistributedStreamCursor {
+                epoch,
+                rank,
+                world_size,
+                seq_cursor: next_seq,
+                groups_consumed: next_consumed,
+                seed,
+                tenant_id: config.tenant_id.clone(),
+                min_policy_version: config.min_policy_version,
+                partition_fingerprint,
+            };
+            let cursor_token = next_cursor.encode_token(config.cursor_signing_key.as_ref());
+
+            if let Some(wire_cap) = max_wire_bytes {
+                let rollout_count: usize = group_chunk.iter().map(|g| g.members.len()).sum();
+                let raw_max_seq = group_chunk
+                    .iter()
+                    .flat_map(|g| g.members.iter())
+                    .map(|(rec, _)| rec.token_ids.len())
+                    .max()
+                    .unwrap_or(0);
+                let eff_seq_len = config
+                    .max_seq_len
+                    .map_or(raw_max_seq, |cap| raw_max_seq.min(cap));
+                if eff_seq_len > 0 && rollout_count > 0 {
+                    let est_bytes = estimate_grpo_frame_wire_bytes(
+                        rollout_count,
+                        eff_seq_len,
+                        cursor_token.len(),
+                    );
+                    if batches.is_empty() {
+                        if est_bytes.is_none_or(|b| b > wire_cap) {
+                            return Err(DbError::PayloadTooLarge(format!(
+                                "single GRPO micro-batch frame exceeds {} byte HTTP stream cap; reduce batch_size",
+                                wire_cap
+                            )));
+                        }
+                    } else if est_bytes
+                        .is_none_or(|b| total_wire_bytes.saturating_add(b) > wire_cap)
+                    {
+                        has_more = true;
+                        break;
+                    }
+                    total_wire_bytes = total_wire_bytes.saturating_add(est_bytes.unwrap());
+                }
+            }
+
             let mut rlvr_rows: Vec<RlvrRollout> = Vec::new();
             let mut rollout_ids: Vec<u64> = Vec::new();
             let mut policy_versions: Vec<u64> = Vec::new();
@@ -6334,20 +6434,7 @@ impl GrpoStreamSampler {
             let refs: Vec<&RlvrRollout> = rlvr_rows.iter().collect();
             let packed = feeder.pack_rlvr_batch(&refs, epoch_u32)?;
 
-            consumed = consumed.saturating_add(group_chunk.len() as u64);
-            let next_seq = batch_seq.saturating_add(1);
-            let next_cursor = DistributedStreamCursor {
-                epoch,
-                rank,
-                world_size,
-                seq_cursor: next_seq,
-                groups_consumed: consumed,
-                seed,
-                tenant_id: config.tenant_id.clone(),
-                min_policy_version: config.min_policy_version,
-                partition_fingerprint,
-            };
-            let cursor_token = next_cursor.encode_token(config.cursor_signing_key.as_ref());
+            consumed = next_consumed;
             batches.push(GrpoMicroBatch {
                 batch_seq,
                 epoch,
@@ -6365,7 +6452,7 @@ impl GrpoStreamSampler {
         }
 
         stats.batches_emitted = batches.len();
-        Ok((batches, stats))
+        Ok((batches, stats, has_more))
     }
 
     /// Deterministically sample all GRPO micro-batches for `(rank, world_size, epoch, seed)`.
@@ -6387,6 +6474,37 @@ impl GrpoStreamSampler {
                 start_groups_consumed: 0,
                 start_seq_cursor: 0,
                 expected_fingerprint: None,
+                max_batches: None,
+                max_wire_bytes: None,
+            },
+        )
+    }
+
+    /// Deterministically sample up to `max_batches` / `max_wire_bytes` GRPO micro-batches for
+    /// `(rank, world_size, epoch, seed)`, returning whether more batches remain for the rank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_rank_batches_paged(
+        &self,
+        config: &GrpoSamplerConfig,
+        rank: u32,
+        world_size: u32,
+        epoch: u64,
+        seed: u64,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats, bool)> {
+        self.emit_rank_batches_paged(
+            config,
+            RankEmitParams {
+                rank,
+                world_size,
+                epoch,
+                seed,
+                start_groups_consumed: 0,
+                start_seq_cursor: 0,
+                expected_fingerprint: None,
+                max_batches,
+                max_wire_bytes,
             },
         )
     }
@@ -6398,6 +6516,20 @@ impl GrpoStreamSampler {
         config: &GrpoSamplerConfig,
         cursor: &DistributedStreamCursor,
     ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats)> {
+        let (batches, stats, _has_more) =
+            self.resume_rank_batches_paged(config, cursor, None, None)?;
+        Ok((batches, stats))
+    }
+
+    /// Resume a rank's GRPO stream from a `DistributedStreamCursor` with optional page limits
+    /// (`max_batches` and `max_wire_bytes`), returning whether more batches remain for the rank.
+    pub fn resume_rank_batches_paged(
+        &self,
+        config: &GrpoSamplerConfig,
+        cursor: &DistributedStreamCursor,
+        max_batches: Option<usize>,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Vec<GrpoMicroBatch>, GrpoSamplingStats, bool)> {
         config.validate()?;
         if cursor.tenant_id != config.tenant_id {
             return Err(DbError::PermissionDenied(format!(
@@ -6411,7 +6543,7 @@ impl GrpoStreamSampler {
                 cursor.min_policy_version, config.min_policy_version
             )));
         }
-        self.emit_rank_batches(
+        self.emit_rank_batches_paged(
             config,
             RankEmitParams {
                 rank: cursor.rank,
@@ -6421,6 +6553,8 @@ impl GrpoStreamSampler {
                 start_groups_consumed: cursor.groups_consumed,
                 start_seq_cursor: cursor.seq_cursor,
                 expected_fingerprint: Some(cursor.partition_fingerprint),
+                max_batches,
+                max_wire_bytes,
             },
         )
     }
