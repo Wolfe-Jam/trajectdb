@@ -909,11 +909,11 @@ fn parse_lww_agg_plan(
 
     let mut order_by = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
-        let col_idx = if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+        let col_idx = if let Some(Expr::Ordinal(ord)) = &ob.expr
             && *ord >= 1
-            && (*ord as usize) <= columns.len()
+            && *ord <= columns.len()
         {
-            (*ord as usize) - 1
+            *ord - 1
         } else if let Some(idx) = columns
             .iter()
             .position(|c| c.eq_ignore_ascii_case(&ob.column))

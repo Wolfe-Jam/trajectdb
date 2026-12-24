@@ -1173,10 +1173,24 @@ pub fn fold_constant_expr(expr: Expr) -> Expr {
                 {
                     return Expr::Literal(Literal::Bool(false));
                 }
-                if matches!(l, Expr::Literal(Literal::Bool(true))) {
+                if matches!(l, Expr::Literal(Literal::Bool(true)))
+                    && !matches!(
+                        r,
+                        Expr::Literal(
+                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
+                        )
+                    )
+                {
                     return r;
                 }
-                if matches!(r, Expr::Literal(Literal::Bool(true))) {
+                if matches!(r, Expr::Literal(Literal::Bool(true)))
+                    && !matches!(
+                        l,
+                        Expr::Literal(
+                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
+                        )
+                    )
+                {
                     return l;
                 }
             } else if op == BinOp::Or {
@@ -1185,10 +1199,24 @@ pub fn fold_constant_expr(expr: Expr) -> Expr {
                 {
                     return Expr::Literal(Literal::Bool(true));
                 }
-                if matches!(l, Expr::Literal(Literal::Bool(false))) {
+                if matches!(l, Expr::Literal(Literal::Bool(false)))
+                    && !matches!(
+                        r,
+                        Expr::Literal(
+                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
+                        )
+                    )
+                {
                     return r;
                 }
-                if matches!(r, Expr::Literal(Literal::Bool(false))) {
+                if matches!(r, Expr::Literal(Literal::Bool(false)))
+                    && !matches!(
+                        l,
+                        Expr::Literal(
+                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
+                        )
+                    )
+                {
                     return l;
                 }
             }

@@ -27550,7 +27550,43 @@ impl TrajectDb {
     }
 
     pub fn analyze_table(&self, table_name: &str) -> Result<Vec<ColumnStat>> {
-        let res = self.query(&format!("SELECT * FROM {table_name}"))?;
+        self.analyze_table_as_role(None, table_name, None)
+    }
+
+    pub(crate) fn analyze_table_as_role(
+        &self,
+        database: Option<&str>,
+        table_name: &str,
+        active_role: Option<&str>,
+    ) -> Result<Vec<ColumnStat>> {
+        let quote_ident = |ident: &str| -> Result<String> {
+            if ident.is_empty() || ident.contains('\0') {
+                return Err(DbError::QueryParse("expected valid table identifier".into()));
+            }
+            Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+        };
+        let target_sql = match database {
+            Some(db_name) => format!("{}.{}", quote_ident(db_name)?, quote_ident(table_name)?),
+            None => quote_ident(table_name)?,
+        };
+        let sql = format!("SELECT * FROM {target_sql}");
+        let effective_role: Option<String> = match active_role {
+            Some(r) => Some(r.to_string()),
+            None => THREAD_SESSION_ROLES
+                .with(|m| m.borrow().get(&self.instance_id).cloned()),
+        };
+        let res = if active_role.is_some() || database.is_some() {
+            self.execute_sql_in_database_as_role_with_pg_dialect(
+                &sql,
+                database,
+                effective_role.as_deref(),
+                None,
+                DEFAULT_TX_SESSION,
+                false,
+            )?
+        } else {
+            self.query(&sql)?
+        };
         let mut stats = Vec::with_capacity(res.columns.len());
         for (c_idx, col) in res.columns.iter().enumerate() {
             let vals: Vec<&JsonValue> = res
@@ -27560,12 +27596,18 @@ impl TrajectDb {
                 .collect();
             stats.push(ColumnStat::compute(table_name, col, &vals));
         }
-        let mut db = self
-            .inner
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        db.table_stats
-            .insert(table_name.to_ascii_lowercase(), stats.clone());
+        let is_rls_scoped = match effective_role.as_deref() {
+            Some(r) => self.role_is_rls_bound(r)?,
+            None => false,
+        };
+        if !is_rls_scoped {
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.table_stats
+                .insert(table_name.to_ascii_lowercase(), stats.clone());
+        }
         Ok(stats)
     }
 

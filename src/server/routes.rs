@@ -15078,13 +15078,20 @@ fn handle_clickhouse_http(
             let native_rev = parse_query_param(&req.query, "client_protocol_version")
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(0);
-            let mut native_bytes =
-                crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints_and_rev(
-                    &cols,
-                    &row_vecs,
-                    &ch_col_types,
-                    native_rev,
-                );
+            let mut native_bytes = match crate::server::clickhouse_tcp::try_encode_http_native_block_rows_with_hints_and_rev(
+                &cols,
+                &row_vecs,
+                &ch_col_types,
+                native_rev,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        400,
+                        &format!("ClickHouse FORMAT Native encode error: {e}"),
+                    );
+                }
+            };
             let ch_compress = parse_query_param(&req.query, "compress")
                 .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
             if ch_compress {
