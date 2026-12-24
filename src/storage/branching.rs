@@ -4397,6 +4397,270 @@ impl BranchCatalog {
             .map(|g| g.segment_refcounts.get(&seg_id).copied().unwrap_or(0) > 0)
             .unwrap_or(true) // Fail-safe: never allow GC if lock is poisoned!
     }
+
+    /// Returns `true` if any branch (or main overlay) holds overlay spans or overlay evals.
+    pub fn has_any_overlays(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                g.branches
+                    .values()
+                    .chain(g.main_overlays.values())
+                    .any(|m| !m.overlay_spans.is_empty() || !m.overlay_evals.is_empty())
+            })
+            .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
+    }
+
+    /// Returns `true` if any branch (or main overlay) holds overlay evals.
+    pub fn has_any_overlay_evals(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                g.branches
+                    .values()
+                    .chain(g.main_overlays.values())
+                    .any(|m| !m.overlay_evals.is_empty())
+            })
+            .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
+    }
+
+    /// Collect all non-zero trace IDs of overlay spans matching `matches_span` across every
+    /// branch in every tenant.
+    pub fn matching_overlay_span_traces<F>(&self, matches_span: F) -> Result<HashSet<TraceId>>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut traces = HashSet::new();
+        for meta in g.branches.values().chain(g.main_overlays.values()) {
+            for sp in meta.overlay_spans.values() {
+                if !sp.trace_id.is_zero() && matches_span(sp) {
+                    traces.insert(sp.trace_id);
+                }
+            }
+        }
+        Ok(traces)
+    }
+
+    /// Erase matching overlay spans and linked overlay evals from every branch in every tenant
+    /// and durably persist the catalog before returning.
+    ///
+    /// When `max_updated_at_ns` is `Some(ts)`, only branches whose `updated_at_ns <= ts` are
+    /// inspected (used during crash recovery replay so post-erasure branch writes are preserved).
+    pub fn purge_user_overlays<F>(
+        &self,
+        matches_span: F,
+        exclusive_traces: &HashSet<TraceId>,
+        erased_spans: &HashSet<(TraceId, SpanId)>,
+        max_updated_at_ns: Option<i64>,
+    ) -> Result<(usize, usize)>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let now = now_unix_nanos() as i64;
+        let mut spans_removed = 0usize;
+        let mut evals_removed = 0usize;
+        let mut prev_branches: Vec<((String, String), BranchMeta)> = Vec::new();
+        let mut prev_main: Vec<(String, BranchMeta)> = Vec::new();
+
+        let scrub_meta = |meta: &mut BranchMeta| -> (usize, usize) {
+            if let Some(cap_ns) = max_updated_at_ns
+                && meta.updated_at_ns > cap_ns
+            {
+                return (0, 0);
+            }
+            let mut local_erased_span_keys: Vec<String> = Vec::new();
+            let mut local_erased_spans: HashSet<(TraceId, SpanId)> = HashSet::new();
+            let mut local_other_user_traces: HashSet<TraceId> = HashSet::new();
+            for (k, sp) in &meta.overlay_spans {
+                if matches_span(sp) {
+                    local_erased_span_keys.push(k.clone());
+                    if !sp.trace_id.is_zero() && !sp.span_id.is_zero() {
+                        local_erased_spans.insert((sp.trace_id, sp.span_id));
+                    }
+                } else if !sp.trace_id.is_zero() && !sp.is_lww_deleted() {
+                    local_other_user_traces.insert(sp.trace_id);
+                }
+            }
+            let mut local_erased_eval_keys: Vec<String> = Vec::new();
+            for (ek, ev) in &meta.overlay_evals {
+                let matched = if let Some(sid) = ev.span_id {
+                    erased_spans.contains(&(ev.trace_id, sid))
+                        || local_erased_spans.contains(&(ev.trace_id, sid))
+                } else {
+                    !ev.trace_id.is_zero()
+                        && exclusive_traces.contains(&ev.trace_id)
+                        && !local_other_user_traces.contains(&ev.trace_id)
+                };
+                if matched {
+                    local_erased_eval_keys.push(ek.clone());
+                }
+            }
+            let s_cnt = local_erased_span_keys.len();
+            let e_cnt = local_erased_eval_keys.len();
+            if s_cnt > 0 || e_cnt > 0 {
+                for k in local_erased_span_keys {
+                    meta.overlay_spans.remove(&k);
+                    meta.overlay_span_ids.remove(&k);
+                    meta.span_write_seqs.remove(&k);
+                }
+                for ek in local_erased_eval_keys {
+                    meta.overlay_evals.remove(&ek);
+                    meta.eval_write_seqs.remove(&ek);
+                }
+                meta.updated_at_ns = now;
+            }
+            (s_cnt, e_cnt)
+        };
+
+        for (k, meta) in &mut g.branches {
+            let snap = meta.clone();
+            let (s_cnt, e_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 {
+                prev_branches.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+            }
+        }
+        for (k, meta) in &mut g.main_overlays {
+            let snap = meta.clone();
+            let (s_cnt, e_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 {
+                prev_main.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+            }
+        }
+
+        if spans_removed > 0 || evals_removed > 0 {
+            g.dirty = true;
+            if let Err(err) = self.persist_locked(&mut g, true) {
+                for (k, snap) in prev_branches {
+                    g.branches.insert(k, snap);
+                }
+                for (k, snap) in prev_main {
+                    g.main_overlays.insert(k, snap);
+                }
+                return Err(err);
+            }
+        }
+        Ok((spans_removed, evals_removed))
+    }
+
+    /// Erase all overlay spans, overlay evals, and trace-matching tombstones for `trace_id`
+    /// across every branch in every tenant and durably persist the catalog before returning.
+    pub fn purge_trace_overlays(
+        &self,
+        trace_id: &TraceId,
+        max_updated_at_ns: Option<i64>,
+    ) -> Result<(usize, usize)> {
+        if trace_id.is_zero() {
+            return Ok((0, 0));
+        }
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let now = now_unix_nanos() as i64;
+        let mut spans_removed = 0usize;
+        let mut evals_removed = 0usize;
+        let mut tombstones_removed = 0usize;
+        let mut prev_branches: Vec<((String, String), BranchMeta)> = Vec::new();
+        let mut prev_main: Vec<(String, BranchMeta)> = Vec::new();
+
+        let scrub_meta = |meta: &mut BranchMeta| -> (usize, usize, usize) {
+            if let Some(cap_ns) = max_updated_at_ns
+                && meta.updated_at_ns > cap_ns
+            {
+                return (0, 0, 0);
+            }
+            let span_keys: Vec<String> = meta
+                .overlay_spans
+                .iter()
+                .filter(|(_, sp)| sp.trace_id == *trace_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let tomb_keys: Vec<String> = meta
+                .tombstone_span_ids
+                .iter()
+                .filter_map(|k| {
+                    decode_span_overlay_key(k)
+                        .and_then(|(tid_str, _)| {
+                            let (tid, _) = TraceId::parse_lossless(&tid_str);
+                            (tid == *trace_id).then(|| k.clone())
+                        })
+                })
+                .collect();
+            let eval_keys: Vec<String> = meta
+                .overlay_evals
+                .iter()
+                .filter(|(_, ev)| ev.trace_id == *trace_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let s_cnt = span_keys.len();
+            let t_cnt = tomb_keys.len();
+            let e_cnt = eval_keys.len();
+            if s_cnt > 0 || t_cnt > 0 || e_cnt > 0 {
+                for k in span_keys {
+                    meta.overlay_spans.remove(&k);
+                    meta.overlay_span_ids.remove(&k);
+                    meta.span_write_seqs.remove(&k);
+                }
+                for k in tomb_keys {
+                    meta.tombstone_span_ids.remove(&k);
+                    meta.span_write_seqs.remove(&k);
+                }
+                for k in eval_keys {
+                    meta.overlay_evals.remove(&k);
+                    meta.eval_write_seqs.remove(&k);
+                }
+                meta.updated_at_ns = now;
+            }
+            (s_cnt, e_cnt, t_cnt)
+        };
+
+        for (k, meta) in &mut g.branches {
+            let snap = meta.clone();
+            let (s_cnt, e_cnt, t_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 || t_cnt > 0 {
+                prev_branches.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+                tombstones_removed += t_cnt;
+            }
+        }
+        for (k, meta) in &mut g.main_overlays {
+            let snap = meta.clone();
+            let (s_cnt, e_cnt, t_cnt) = scrub_meta(meta);
+            if s_cnt > 0 || e_cnt > 0 || t_cnt > 0 {
+                prev_main.push((k.clone(), snap));
+                spans_removed += s_cnt;
+                evals_removed += e_cnt;
+                tombstones_removed += t_cnt;
+            }
+        }
+
+        if spans_removed > 0 || evals_removed > 0 || tombstones_removed > 0 {
+            g.dirty = true;
+            if let Err(err) = self.persist_locked(&mut g, true) {
+                for (k, snap) in prev_branches {
+                    g.branches.insert(k, snap);
+                }
+                for (k, snap) in prev_main {
+                    g.main_overlays.insert(k, snap);
+                }
+                return Err(err);
+            }
+        }
+        Ok((spans_removed, evals_removed))
+    }
 }
 
 fn restore_branch_snapshot(
