@@ -4199,22 +4199,110 @@ impl StatelessS3Ingestor {
         Ok(receipt)
     }
 
-    /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS.
+    /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS,
+    /// waiting for any already-drained in-flight batches to commit as well.
+    ///
+    /// Under one buffer lock, notes every upload already in flight and drains the spans buffered
+    /// at arrival, then uploads that buffer and waits only for the noted uploads so steady
+    /// concurrent ingest from other clients cannot starve this call. If any noted upload fails,
+    /// its spans were returned to the buffer by `flush_batch`, so this call attempts one recovery
+    /// upload of the buffer before returning an error.
     pub fn flush_now(&self) -> Result<Option<StatelessFlushReceipt>> {
-        let (batch, batch_bytes, ticket) = {
+        let wait_secs = self.core.config.commit_deadline_secs();
+        let in_raft_apply = crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let deadline = (!in_raft_apply).then(|| Instant::now() + Duration::from_secs(wait_secs));
+
+        let (own_drain, mut waiter) = {
             let mut guard = self
                 .core
                 .buffer
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if guard.spans.is_empty() {
-                return Ok(None);
-            }
-            guard.drain_for_flush()
+            let tickets = guard.watch_drains_in_flight();
+            let own_drain = if guard.spans.is_empty() {
+                None
+            } else {
+                Some(guard.drain_for_flush())
+            };
+            let waiter = DrainWaiter {
+                buffer: &self.core.buffer,
+                tickets,
+            };
+            (own_drain, waiter)
         };
-        let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
-        receipt.spans_accepted = receipt.spans_flushed;
-        Ok(Some(receipt))
+
+        let mut own_receipt = None;
+        if let Some((batch, batch_bytes, ticket)) = own_drain {
+            let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
+            receipt.spans_accepted = receipt.spans_flushed;
+            own_receipt = Some(receipt);
+        }
+
+        if waiter.tickets.is_empty() {
+            return Ok(own_receipt);
+        }
+
+        let wait_outcome = {
+            let mut guard = self
+                .core
+                .buffer
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let outcome = loop {
+                match guard.watched_drains(&waiter.tickets) {
+                    WatchedDrains::Committed => break WatchedDrains::Committed,
+                    WatchedDrains::Failed => break WatchedDrains::Failed,
+                    WatchedDrains::InFlight => {
+                        let remaining = deadline
+                            .and_then(|d| d.checked_duration_since(Instant::now()))
+                            .filter(|r| !r.is_zero());
+                        match remaining {
+                            Some(rem) => {
+                                guard = self
+                                    .core
+                                    .drain_done
+                                    .wait_timeout(guard, rem)
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                    .0;
+                            }
+                            None => break WatchedDrains::InFlight,
+                        }
+                    }
+                }
+            };
+            waiter.release(&mut guard);
+            outcome
+        };
+
+        match wait_outcome {
+            WatchedDrains::Committed => Ok(own_receipt),
+            WatchedDrains::Failed => {
+                // A noted in-flight upload failed and returned its spans to the buffer.
+                // Upload the restored buffer once more before reporting the error so
+                // one-shot callers (such as graceful shutdown) do not lose those spans.
+                let retry_drain = {
+                    let mut guard = self
+                        .core
+                        .buffer
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    if guard.spans.is_empty() {
+                        None
+                    } else {
+                        Some(guard.drain_for_flush())
+                    }
+                };
+                if let Some((batch, batch_bytes, ticket)) = retry_drain {
+                    let _ = self.core.flush_batch(batch, batch_bytes, ticket)?;
+                }
+                Err(DbError::Storage(
+                    "stateless flush failed while waiting for in-flight batch to commit".into(),
+                ))
+            }
+            WatchedDrains::InFlight => Err(DbError::ResourceExhausted(
+                "timed out waiting for in-flight stateless flush batch to commit".into(),
+            )),
+        }
     }
 
     /// Merge old micro-segments into a single compacted `.tseg` + `.tidx` (applying cross-segment
@@ -6716,11 +6804,9 @@ impl StatelessS3ServerEngine {
 
     /// Flush any currently buffered `Async`-mode spans to S3 immediately.
     pub fn flush(&self) -> Result<Option<StatelessFlushReceipt>> {
-        let receipt = self.ingestor.flush_now()?;
-        if receipt.as_ref().is_some_and(|r| r.flushed) {
-            self.reader.invalidate_poll_ttl();
-        }
-        Ok(receipt)
+        let res = self.ingestor.flush_now();
+        self.reader.invalidate_poll_ttl();
+        res
     }
 
     /// Return all active segments from the manifest, polling/refreshing from S3 according to
@@ -9288,6 +9374,438 @@ mod tests {
         let all = reader.scan_all().unwrap();
         assert_eq!(all.len(), 2);
 
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+    #[test]
+    fn test_flush_now_waits_for_in_flight_background_drain() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        for fail_first in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let mut release_guard = ReleaseOnDrop(Some(release_tx));
+            let store = Arc::new(FirstSegmentPutBlocks {
+                inner: InMemoryObjectStore::new(),
+                segment_puts: AtomicU64::new(0),
+                entered: Mutex::new(entered_tx),
+                release: Mutex::new(release_rx),
+                fail_first,
+            });
+            let cache_dir = std::env::temp_dir().join(format!(
+                "tdb_flush_now_inflight_{fail_first}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let cfg = StatelessS3Config {
+                durability: StatelessDurability::Async,
+                max_batch_spans: 100,
+                max_batch_bytes: 1024 * 1024,
+                max_retry_bytes: 4 * 1024 * 1024,
+                flush_interval_ms: 20,
+                local_cache_dir: cache_dir.clone(),
+                max_cache_bytes: 1024 * 1024,
+                prefix: "flush-inflight".into(),
+                ..StatelessS3Config::default()
+            };
+            let ingestor =
+                StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+            let mut sp = make_span(1_000, "gpt-5");
+            sp.user_id = "alice".into();
+            let r = ingestor.ingest_spans(vec![sp]).unwrap();
+            assert!(!r.flushed);
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("background flusher must drain and enter first segment PUT");
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            thread::scope(|s| {
+                let ing_ref = &ingestor;
+                s.spawn(move || {
+                    let res = ing_ref.flush_now();
+                    let _ = done_tx.send(res);
+                });
+                // While the background drain is still blocked in S3 PUT, flush_now must wait.
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                    "flush_now returned early while background drain was still in flight (fail_first={fail_first})"
+                );
+                release_guard.0.take().unwrap().send(()).unwrap();
+                let flush_res = done_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("flush_now must complete after in-flight PUT unblocks");
+                if fail_first {
+                    assert!(
+                        flush_res.is_err(),
+                        "flush_now must report an error when the in-flight background drain fails, got {flush_res:?}"
+                    );
+                } else {
+                    flush_res.expect("flush_now must succeed once in-flight drain commits");
+                    assert_eq!(ing_ref.current_manifest_version().unwrap(), 1);
+                }
+            });
+
+            // Positive control: once idle with nothing buffered or in-flight, flush_now returns Ok(None).
+            if !fail_first {
+                assert!(ingestor.flush_now().unwrap().is_none());
+            }
+            drop(ingestor);
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+    }
+
+    #[test]
+    fn test_flush_now_does_not_starve_on_followup_active_drains() {
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        struct BlockingSpecificPutsStore {
+            inner: InMemoryObjectStore,
+            segment_puts: AtomicU64,
+            entered_0: Mutex<Option<mpsc::Sender<()>>>,
+            release_0: Mutex<mpsc::Receiver<()>>,
+            entered_2: Mutex<Option<mpsc::Sender<()>>>,
+            release_2: Mutex<mpsc::Receiver<()>>,
+        }
+        impl ObjectStore for BlockingSpecificPutsStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                if key.ends_with(".tseg") {
+                    let idx = self.segment_puts.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        if let Some(tx) = self.entered_0.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = self
+                            .release_0
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10));
+                    } else if idx == 2 {
+                        if let Some(tx) = self.entered_2.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = self
+                            .release_2
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.last_modified_secs(key)
+            }
+            fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+                self.inner.get_bounded(key, max_bytes)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let (entered0_tx, entered0_rx) = mpsc::channel();
+        let (release0_tx, release0_rx) = mpsc::channel();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        let mut guard0 = ReleaseOnDrop(Some(release0_tx));
+        let mut guard2 = ReleaseOnDrop(Some(release2_tx));
+
+        let store = Arc::new(BlockingSpecificPutsStore {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered_0: Mutex::new(Some(entered0_tx)),
+            release_0: Mutex::new(release0_rx),
+            entered_2: Mutex::new(Some(entered2_tx)),
+            release_2: Mutex::new(release2_rx),
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_now_no_starve_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 2,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "flush-no-starve".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        let (ing1_tx, ing1_rx) = mpsc::channel();
+        let (flush_tx, flush_rx) = mpsc::channel();
+        let (ing2_tx, ing2_rx) = mpsc::channel();
+        thread::scope(|s| {
+            let ing_ref = &ingestor;
+            // Batch 1 (2 spans >= max_batch_spans) drains immediately and blocks in PUT #0.
+            s.spawn(move || {
+                let _ = ing1_tx.send(
+                    ing_ref.ingest_spans(vec![make_span(1_000, "gpt-5"), make_span(1_500, "gpt-5")]),
+                );
+            });
+            entered0_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("batch 1 must enter segment PUT #0");
+
+            // Buffer span 3 before flush_now starts.
+            let buffered = ing_ref
+                .ingest_spans(vec![make_span(2_000, "gpt-5")])
+                .unwrap();
+            assert!(!buffered.flushed);
+
+            // flush_now notes batch 1, drains & uploads span 3 (PUT #1, unblocked),
+            // and waits only for batch 1.
+            s.spawn(move || {
+                let _ = flush_tx.send(ing_ref.flush_now());
+            });
+            let wait_own = Instant::now() + Duration::from_secs(10);
+            while store.segment_puts.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < wait_own,
+                    "flush_now must upload arrival-buffered span 3 (PUT #1) promptly"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                flush_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "flush_now must still wait for batch 1 (already in flight on arrival)"
+            );
+
+            // A concurrent client starts batch 2 AFTER flush_now arrived; batch 2 blocks in PUT #2.
+            s.spawn(move || {
+                let _ = ing2_tx.send(
+                    ing_ref.ingest_spans(vec![make_span(3_000, "gpt-5"), make_span(4_000, "gpt-5")]),
+                );
+            });
+            entered2_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("batch 2 must enter segment PUT #2");
+
+            // Unblock batch 1 while batch 2 is STILL blocked: flush_now must finish promptly
+            // without waiting on batch 2 (which started after flush_now arrived).
+            guard0.0.take().unwrap().send(()).unwrap();
+            ing1_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("batch 1 ingest must finish")
+                .expect("batch 1 ingest must succeed");
+            let receipt = flush_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("flush_now must not starve waiting on newer uploads")
+                .expect("flush_now must succeed")
+                .expect("flush_now must return receipt for buffered span 3");
+            assert_eq!(receipt.spans_flushed, 1);
+
+            // Release batch 2 and verify all 5 spans are durable.
+            guard2.0.take().unwrap().send(()).unwrap();
+            ing2_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("batch 2 ingest must finish")
+                .expect("batch 2 ingest must succeed");
+        });
+
+        let reader =
+            StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+        assert_eq!(
+            reader.scan_all().unwrap().len(),
+            5,
+            "all five spans (batch 1, buffered span 3, and batch 2) must be durable"
+        );
+        drop(ingestor);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_flush_now_saves_buffered_and_restored_spans_when_inflight_fails_at_shutdown() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: true,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_now_shutdown_fail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 100,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 20,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "flush-shutdown-fail".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+
+        let mut alice = make_span(1_000, "gpt-5");
+        alice.user_id = "alice".into();
+        let r1 = ingestor.ingest_spans(vec![alice]).unwrap();
+        assert!(!r1.flushed);
+
+        // Background flusher drains alice and blocks in PUT #0 (configured to fail on release).
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("background flusher must drain alice into PUT #0");
+
+        // Bob arrives and stays buffered behind the in-flight upload.
+        let mut bob = make_span(2_000, "gpt-5");
+        bob.user_id = "bob".into();
+        let r2 = ingestor.ingest_spans(vec![bob]).unwrap();
+        assert!(!r2.flushed);
+
+        // Graceful shutdown calls flush_now() once: it must upload bob, wait on alice,
+        // retry alice once after PUT #0 fails, and still report the failed in-flight upload.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::scope(|s| {
+            let ing_ref = &ingestor;
+            s.spawn(move || {
+                let _ = done_tx.send(ing_ref.flush_now());
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "flush_now must wait on the in-flight upload even after uploading buffered bob"
+            );
+            release_guard.0.take().unwrap().send(()).unwrap();
+            let res = done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("flush_now must return after PUT #0 fails and recovery upload finishes");
+            assert!(
+                res.is_err(),
+                "flush_now must report an error when a noted in-flight upload failed, got {res:?}"
+            );
+        });
+
+        drop(ingestor);
+        let reader =
+            StatelessS3Reader::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg).unwrap();
+        let mut users: Vec<String> = reader
+            .scan_all()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.user_id)
+            .collect();
+        users.sort();
+        assert_eq!(
+            users,
+            vec!["alice".to_string(), "bob".to_string()],
+            "both buffered bob and restored alice must be persisted on shutdown after transient upload failure"
+        );
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_flush_now_waits_inside_non_raft_migration() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tdb_flush_now_migration_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_batch_spans: 100,
+            max_batch_bytes: 1024 * 1024,
+            max_retry_bytes: 4 * 1024 * 1024,
+            flush_interval_ms: 20,
+            local_cache_dir: cache_dir.clone(),
+            max_cache_bytes: 1024 * 1024,
+            prefix: "flush-migration".into(),
+            ..StatelessS3Config::default()
+        };
+        let ingestor =
+            StatelessS3Ingestor::new(Arc::clone(&store) as Arc<dyn ObjectStore>, cfg.clone());
+        let _ = ingestor.ingest_spans(vec![make_span(1_000, "gpt-5")]).unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("background drain must enter PUT #0");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::scope(|s| {
+            let ing_ref = &ingestor;
+            s.spawn(move || {
+                // Standalone migrations set ReplicatedApplyGuard without a Raft apply entry;
+                // flush_now must still wait for in-flight uploads instead of timing out immediately.
+                let _migration_guard = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _ = done_tx.send(ing_ref.flush_now());
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                "flush_now inside a non-Raft migration must wait rather than timing out immediately"
+            );
+            release_guard.0.take().unwrap().send(()).unwrap();
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("flush_now must complete after PUT #0 finishes")
+                .expect("flush_now inside a non-Raft migration must succeed");
+        });
+        assert_eq!(ingestor.current_manifest_version().unwrap(), 1);
+        drop(ingestor);
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }
