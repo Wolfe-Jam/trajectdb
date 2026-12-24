@@ -6103,7 +6103,6 @@ impl IvfVectorIndex {
             if self.directory[cand.cluster_id as usize].exact_len == 0 {
                 scratch.stage15_done[idx] = true;
                 all_evaluated_exact = false;
-                let dist = clamp_metric_distance(cand.est_dist, self.metric);
                 kth_dist = push_top_k_hit(
                     &mut scratch.scored,
                     VectorHit {
@@ -6112,8 +6111,8 @@ impl IvfVectorIndex {
                         span_id: cand.span_id,
                         raw_trace_id: None,
                         raw_span_id: None,
-                        distance: dist,
-                        similarity: distance_to_similarity(dist, self.metric),
+                        distance: cand.est_dist,
+                        similarity: distance_to_similarity(cand.est_dist, self.metric),
                     },
                     k,
                 );
@@ -6205,6 +6204,12 @@ impl IvfVectorIndex {
             }
         }
         let _ = kth_dist;
+        if !all_evaluated_exact {
+            for hit in &mut scratch.scored {
+                hit.distance = clamp_metric_distance(hit.distance, self.metric);
+                hit.similarity = distance_to_similarity(hit.distance, self.metric);
+            }
+        }
         stats.used_exact_rerank = all_evaluated_exact && !scratch.scored.is_empty();
         stats.stage2_tv01_us = t2.elapsed().as_secs_f64() * 1e6;
         Ok((scratch.scored.clone(), stats))
