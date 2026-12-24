@@ -25185,6 +25185,91 @@ fn parse_merge_policy_json(val: &JsonValue) -> crate::error::Result<crate::stora
 
 // ── 1. Context Compaction REST + MCP Core ────────────────────────────────────────────────────────
 
+/// Leader pre-proposal check for replicated `POST /api/v1/compaction/record`: enforces the
+/// 512-byte identifier caps and the leader's compaction edge index memory budgets BEFORE appending
+/// to the Multi-Raft log so node-local index usage never causes replicas to diverge during apply.
+pub(crate) fn pre_check_replicated_compaction_record(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    use crate::error::DbError;
+    if !principal_can_write_globally(db, principal) {
+        return Err(DbError::PermissionDenied(
+            "forbidden: role lacks write privileges".into(),
+        ));
+    }
+    let val = parse_http_json_object_or_empty(req)
+        .map_err(|r| DbError::InvalidArgument(String::from_utf8_lossy(&r.body).into_owned()))?;
+    let edge_src = match val.get("edge") {
+        Some(ev) if matches!(ev, JsonValue::Object(_)) => ev,
+        Some(_) => {
+            return Err(DbError::InvalidArgument(
+                "'edge' must be a JSON object".into(),
+            ));
+        }
+        None => &val,
+    };
+    let req_tenant = json_opt_tenant(edge_src)
+        .and_then(|t| if t.is_some() { Ok(t) } else { json_opt_tenant(&val) })?;
+    let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
+    if let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
+        && tid.len() > 512
+    {
+        return Err(DbError::PayloadTooLarge(
+            "trace_id exceeds 512 byte limit".into(),
+        ));
+    }
+    if let Some(st) = edge_src.get("strategy").and_then(|v| v.as_str())
+        && st.len() > 512
+    {
+        return Err(DbError::PayloadTooLarge(
+            "strategy exceeds 512 byte limit".into(),
+        ));
+    }
+    if eff_tenant.len() > 512 {
+        return Err(DbError::PayloadTooLarge(
+            "tenant_id exceeds 512 byte limit".into(),
+        ));
+    }
+    if let Some(arr) = edge_src
+        .get("compacted_turn_hashes")
+        .and_then(|v| v.as_array())
+        && arr.len() > 100_000
+    {
+        return Err(DbError::InvalidArgument(
+            "compacted_turn_hashes exceeds 100000 limit".into(),
+        ));
+    }
+    let Some(mut edge_obj) = edge_src.as_object().cloned() else {
+        return Err(DbError::InvalidArgument(
+            "expected compaction edge JSON object".into(),
+        ));
+    };
+    edge_obj.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+    if edge_obj
+        .get("timestamp_ns")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        <= 0
+    {
+        edge_obj.insert("timestamp_ns".into(), JsonValue::Int(1));
+    }
+    let edge =
+        crate::storage::merkle_dag::CompactionEdge::from_json(&JsonValue::Object(edge_obj))?;
+    let trace_head_opt: Option<[u8; 32]> = match val.get("trace_head") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) if s.trim().is_empty() => None,
+        Some(JsonValue::String(s)) => Some(parse_hex_32_v190(s.as_str(), "trace_head")?),
+        Some(_) => {
+            return Err(DbError::InvalidArgument(
+                "'trace_head' must be a 64-character hex string".into(),
+            ));
+        }
+    };
+    db.pre_check_compaction_edge_proposal(&edge, trace_head_opt)
+}
+
 fn handle_compaction_record(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -25213,7 +25298,8 @@ fn handle_compaction_record(
         Err(e) => return db_err_to_http_resp(e),
     };
 
-    if let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
+    if !crate::cluster::apply_level::legacy_compaction_id_cap_active()
+        && let Some(tid) = edge_src.get("trace_id").and_then(|v| v.as_str())
         && tid.len() > 512
     {
         return HttpResponse::error_json(413, "trace_id exceeds 512 byte limit");
@@ -28752,6 +28838,8 @@ fn exec_training_grpo_stream_response(
     min_policy_version: u64,
     skip_zero_variance: bool,
     cursor_token: Option<&str>,
+    max_batches: Option<usize>,
+    paginate: bool,
     format: &str,
 ) -> HttpResponse {
     if world_size == 0 || rank >= world_size {
@@ -28782,7 +28870,7 @@ fn exec_training_grpo_stream_response(
         return query_governor_busy_json();
     };
 
-    let (batches, next_cursor) = match db.stream_grpo_batches(
+    let (batches, next_cursor, has_more) = match db.stream_grpo_batches_paged(
         &eff_tenant,
         rank,
         world_size,
@@ -28793,31 +28881,61 @@ fn exec_training_grpo_stream_response(
         min_policy_version,
         skip_zero_variance,
         cursor_token,
+        max_batches,
+        Some(MAX_HTTP_GRPO_STREAM_BYTES),
     ) {
         Ok(res) => res,
         Err(e) => return db_err_to_http_resp(e),
     };
 
+    if !paginate && has_more {
+        return HttpResponse::error_json(
+            413,
+            "GRPO TDBDL1 binary stream exceeds 64 MiB safety limit; pass paginate=1 (or X-TrajectDB-Paginate: 1) or max_batches to stream in pages",
+        );
+    }
     let mut wire_bytes = Vec::new();
+    let mut emitted_count = 0usize;
+    let mut final_has_more = has_more;
     for (idx, batch) in batches.iter().enumerate() {
-        let is_final = idx + 1 == batches.len();
+        let is_final = !final_has_more && idx + 1 == batches.len();
         let frame = match batch.to_dlpack_stream_frame(is_final) {
             Ok(f) => f,
             Err(e) => return db_err_to_http_resp(e),
         };
         if wire_bytes.len().saturating_add(frame.len()) > MAX_HTTP_GRPO_STREAM_BYTES {
-            return HttpResponse::error_json(
-                413,
-                "GRPO TDBDL1 binary stream exceeds 64 MiB safety limit",
-            );
+            if !paginate {
+                return HttpResponse::error_json(
+                    413,
+                    "GRPO TDBDL1 binary stream exceeds 64 MiB safety limit; pass paginate=1 (or X-TrajectDB-Paginate: 1) or max_batches to stream in pages",
+                );
+            }
+            if emitted_count == 0 {
+                return HttpResponse::error_json(
+                    413,
+                    "single GRPO TDBDL1 binary frame exceeds 64 MiB safety limit; reduce batch_size",
+                );
+            }
+            final_has_more = true;
+            break;
         }
         wire_bytes.extend_from_slice(&frame);
+        emitted_count += 1;
     }
+    let emitted_batches = &batches[..emitted_count];
+    let eff_cursor = emitted_batches
+        .last()
+        .map(|b| b.cursor_token.clone())
+        .or(next_cursor);
 
     if is_tdbdl1 {
         let mut resp = HttpResponse::bytes(200, "application/octet-stream", wire_bytes)
-            .with_header("X-TrajectDB-Batch-Count", batches.len().to_string());
-        if let Some(cur) = next_cursor {
+            .with_header("X-TrajectDB-Batch-Count", emitted_batches.len().to_string())
+            .with_header(
+                "X-TrajectDB-Has-More",
+                if final_has_more { "true" } else { "false" },
+            );
+        if let Some(cur) = eff_cursor {
             resp = resp.with_header("X-TrajectDB-Cursor", cur);
         }
         return resp;
@@ -28828,24 +28946,38 @@ fn exec_training_grpo_stream_response(
     out.insert("rank".into(), JsonValue::Int(rank as i64));
     out.insert("world_size".into(), JsonValue::Int(world_size as i64));
     out.insert("epoch".into(), JsonValue::Int(epoch as i64));
-    out.insert("batch_count".into(), JsonValue::Int(batches.len() as i64));
+    out.insert(
+        "batch_count".into(),
+        JsonValue::Int(emitted_batches.len() as i64),
+    );
+    out.insert("has_more".into(), JsonValue::Bool(final_has_more));
     out.insert(
         "cursor_token".into(),
-        next_cursor
+        eff_cursor
             .as_ref()
             .map(|c| JsonValue::String(c.clone()))
             .unwrap_or(JsonValue::Null),
     );
     out.insert(
         "batches".into(),
-        JsonValue::Array(batches.iter().map(grpo_micro_batch_to_json).collect()),
+        JsonValue::Array(
+            emitted_batches
+                .iter()
+                .map(grpo_micro_batch_to_json)
+                .collect(),
+        ),
     );
     out.insert(
         "tdbdl1_b64".into(),
         JsonValue::String(base64::base64_encode(&wire_bytes)),
     );
-    let mut resp = HttpResponse::json(200, JsonValue::Object(out).to_canonical_string());
-    if let Some(cur) = next_cursor {
+    let mut resp = HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+        .with_header("X-TrajectDB-Batch-Count", emitted_batches.len().to_string())
+        .with_header(
+            "X-TrajectDB-Has-More",
+            if final_has_more { "true" } else { "false" },
+        );
+    if let Some(cur) = eff_cursor {
         resp = resp.with_header("X-TrajectDB-Cursor", cur);
     }
     resp
@@ -28915,6 +29047,27 @@ fn handle_training_grpo_stream_post(
         Some(JsonValue::String(_)) => None,
         Some(_) => return HttpResponse::error_json(400, "'cursor_token' must be a string"),
     };
+    let max_batches = match val.get("max_batches") {
+        None | Some(JsonValue::Null) => None,
+        Some(_) => match json_opt_bounded_usize(&val, &["max_batches"], 1, 1, 65_536) {
+            Ok(v) => Some(v),
+            Err(e) => return db_err_to_http_resp(e),
+        },
+    };
+    let body_paginate = match val.get("paginate") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(JsonValue::Int(i)) => *i != 0,
+        Some(JsonValue::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        Some(_) => return HttpResponse::error_json(400, "'paginate' must be a boolean"),
+    };
+    let query_paginate = parse_query_param(&req.query, "paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let hdr_paginate = req
+        .headers
+        .get("x-trajectdb-paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let paginate = body_paginate || query_paginate || hdr_paginate || max_batches.is_some();
     let format = match val.get("format") {
         None | Some(JsonValue::Null) => parse_query_param(&req.query, "format")
             .unwrap_or_else(|| "json".to_string()),
@@ -28934,6 +29087,8 @@ fn handle_training_grpo_stream_post(
         min_policy_version,
         skip_zero_variance,
         cursor_token.as_deref(),
+        max_batches,
+        paginate,
         &format,
     )
 }
@@ -29023,6 +29178,25 @@ fn handle_training_grpo_stream_get(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+    let max_batches = match parse_query_param(&req.query, "max_batches") {
+        None => None,
+        Some(s) => match s.parse::<usize>() {
+            Ok(v) if (1..=65_536).contains(&v) => Some(v),
+            _ => {
+                return HttpResponse::error_json(
+                    400,
+                    "query parameter 'max_batches' must be an integer in 1..=65536",
+                );
+            }
+        },
+    };
+    let query_paginate = parse_query_param(&req.query, "paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let hdr_paginate = req
+        .headers
+        .get("x-trajectdb-paginate")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let paginate = query_paginate || hdr_paginate || max_batches.is_some();
     let format = parse_query_param(&req.query, "format").unwrap_or_else(|| {
         let accept = req
             .headers
@@ -29048,6 +29222,8 @@ fn handle_training_grpo_stream_get(
         min_policy_version,
         skip_zero_variance,
         cursor_token.as_deref(),
+        max_batches,
+        paginate,
         &format,
     )
 }
