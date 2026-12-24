@@ -848,6 +848,24 @@
     if (typeof raw !== 'string') return raw;
     return raw.replace(/"\\u0000__TDB_RAW_INT__(-?\d+)__\\u0000"/g, '$1');
   }
+  function hasDuplicateColumnLabels(cols) {
+    const seen = new Set();
+    for (const c of cols) {
+      if (seen.has(c)) return true;
+      seen.add(c);
+    }
+    return false;
+  }
+  function buildResultJsonPayload(cols, rows) {
+    return hasDuplicateColumnLabels(cols)
+      ? { columns: cols, rows }
+      : rows.map((row) => Object.fromEntries(cols.map((c, i) => [c, row[i]])));
+  }
+  function buildRowJsonPayload(cols, row) {
+    return hasDuplicateColumnLabels(cols)
+      ? { columns: cols, row }
+      : Object.fromEntries(cols.map((c, i) => [c, row[i]]));
+  }
 
   async function apiFetch(path, opts = {}) {
     const prof = opts.profile || activeProfile();
@@ -1351,7 +1369,7 @@
     }
 
     if (state.resView === 'json') {
-      const objs = rows.slice(0, 1000).map((row) => Object.fromEntries(cols.map((c, i) => [c, row[i]])));
+      const objs = buildResultJsonPayload(cols, rows.slice(0, 1000));
       $('res-main').innerHTML = `<pre style="margin:12px;font-family:var(--mono);font-size:12px;line-height:1.5;">${esc(stringifyJsonLossless(objs, 2))}${rows.length > 1000 ? '\n… (showing first 1,000 rows; use JSON export for all)' : ''}</pre>`;
       return;
     }
@@ -1436,7 +1454,7 @@
       const idx = Number(tr.dataset.rowIdx);
       const cols = state.lastResult.columns || [];
       const row = state.lastResult.rows[idx] || [];
-      const obj = Object.fromEntries(cols.map((c, i) => [c, row[i]]));
+      const obj = buildRowJsonPayload(cols, row);
       $('insp-title').textContent = `Row #${idx + 1}`;
       $('insp-pre').textContent = stringifyJsonLossless(obj, 2);
       $('res-inspector').classList.add('open');
@@ -1525,7 +1543,7 @@
   };
   $('btn-exp-json').onclick = () => {
     const r = state.lastResult; if (!r) return toast('No query results to export', 'warn');
-    const objs = (r.rows || []).map((row) => Object.fromEntries((r.columns || []).map((c, i) => [c, row[i]])));
+    const objs = buildResultJsonPayload(r.columns || [], r.rows || []);
     downloadBlob('trajectdb_export.json', stringifyJsonLossless(objs, 2), 'application/json');
   };
   $('btn-exp-md').onclick = () => {
