@@ -20085,6 +20085,36 @@ impl<'a> DictPrecheckCtx<'a> {
     }
 }
 
+/// Parse a `PREPARE` SQL template into a `Statement` for static pre-checks by substituting
+/// `$1..$N` placeholders first with numeric `"0"` and falling back to
+/// [`PREPARED_PARAM_STR_SENTINEL`] when numeric binding fails to parse.
+pub(crate) fn parse_prepared_template_probe(sql_template: &str) -> Result<Statement> {
+    let max_idx = max_prepared_placeholder_index(sql_template);
+    if max_idx == 0 {
+        return crate::query::parser::parse_query_with_dialect(
+            sql_template,
+            crate::query::lexer::SqlDialect::Standard,
+        );
+    }
+    let num_params = vec!["0".to_string(); max_idx];
+    let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+    match crate::query::parser::parse_query_with_dialect(
+        &probe_num,
+        crate::query::lexer::SqlDialect::Standard,
+    ) {
+        Ok(parsed_stmt) => Ok(parsed_stmt),
+        Err(first_err) => {
+            let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+            let probe_str = crate::security::bind_prepared_params(sql_template, &str_params)?;
+            crate::query::parser::parse_query_with_dialect(
+                &probe_str,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .map_err(|_| first_err)
+        }
+    }
+}
+
 fn max_prepared_placeholder_index(template: &str) -> usize {
     let bytes = template.as_bytes();
     let mut max_idx = 0usize;
@@ -20632,32 +20662,7 @@ fn pre_check_statement_dict_reads_inner(
             pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
         }
         Statement::PrepareStmt { sql_template, .. } => {
-            let max_idx = max_prepared_placeholder_index(sql_template);
-            let parsed = if max_idx == 0 {
-                crate::query::parser::parse_query_with_dialect(
-                    sql_template,
-                    crate::query::lexer::SqlDialect::Standard,
-                )?
-            } else {
-                let num_params = vec!["0".to_string(); max_idx];
-                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
-                match crate::query::parser::parse_query_with_dialect(
-                    &probe_num,
-                    crate::query::lexer::SqlDialect::Standard,
-                ) {
-                    Ok(parsed_stmt) => parsed_stmt,
-                    Err(first_err) => {
-                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
-                        let probe_str =
-                            crate::security::bind_prepared_params(sql_template, &str_params)?;
-                        crate::query::parser::parse_query_with_dialect(
-                            &probe_str,
-                            crate::query::lexer::SqlDialect::Standard,
-                        )
-                        .map_err(|_| first_err)?
-                    }
-                }
-            };
+            let parsed = parse_prepared_template_probe(sql_template)?;
             let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
             pre_check_statement_dict_reads_inner(db, &parsed, &child)
         }
