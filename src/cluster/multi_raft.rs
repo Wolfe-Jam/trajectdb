@@ -71236,6 +71236,204 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn snapshot_install_updates_in_memory_role_index_immediately() {
+        let dir = temp_dir("snap_role_index");
+        let mut src_cfg = DbConfig::new(dir.join("src"));
+        src_cfg.enable_query_cache = false;
+        let src_db = Arc::new(TrajectDb::open(src_cfg).unwrap());
+        src_db.inner.write().unwrap().eval_lsm.retain_raft_tombstones = true;
+
+        // Leader creates snap_reader (then revokes spans), creates & drops snap_removed, and creates snap_added.
+        src_db
+            .create_role(crate::security::RoleDef {
+                role_name: "snap_reader".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["spans".into()]),
+                api_key: None,
+                created_ns: 10,
+            })
+            .unwrap();
+        src_db
+            .revoke_role_table("snap_reader", "spans", false)
+            .unwrap();
+        src_db
+            .create_role(crate::security::RoleDef {
+                role_name: "snap_removed".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["spans".into()]),
+                api_key: None,
+                created_ns: 10,
+            })
+            .unwrap();
+        src_db.drop_role("snap_removed").unwrap();
+        src_db
+            .create_role(crate::security::RoleDef {
+                role_name: "snap_added".into(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["spans".into()]),
+                api_key: None,
+                created_ns: 10,
+            })
+            .unwrap();
+
+        let mut dst_cfg = DbConfig::new(dir.join("dst"));
+        dst_cfg.enable_query_cache = false;
+        let dst_db = Arc::new(TrajectDb::open(dst_cfg).unwrap());
+        let mut sp = Span::default();
+        sp.trace_id = TraceId::new_random();
+        sp.span_id = SpanId::new_random();
+        sp.name = "snap_span".into();
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = sp.start_ns + 1_000;
+        dst_db.ingest_span(sp).unwrap();
+        for name in ["snap_reader", "snap_removed"] {
+            dst_db
+                .create_role(crate::security::RoleDef {
+                    role_name: name.into(),
+                    is_superuser: false,
+                    can_write: false,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["spans".into()]),
+                    api_key: None,
+                    created_ns: 1,
+                })
+                .unwrap();
+        }
+        // Flush follower eval_lsm past 512 KB into .tsst and warm its in-memory role index.
+        {
+            let mut inner = dst_db.inner.write().unwrap();
+            for i in 0..5_010usize {
+                inner
+                    .eval_lsm
+                    .put_policy(&crate::security::RlsPolicy {
+                        policy_name: format!("dst_pol_{i}"),
+                        role_name: format!("dst_other_{i}"),
+                        table_name: "spans".into(),
+                        filter_column: "project_id".into(),
+                        filter_value: format!("org-{i}"),
+                        created_ns: 1,
+                    })
+                    .unwrap();
+            }
+            assert!(inner.eval_lsm.sst_count() >= 1);
+            let _ = inner.eval_lsm.flush().unwrap();
+        }
+        assert_eq!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_reader"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_removed"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+        let blocks_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        assert_eq!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_reader"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - blocks_before,
+            0
+        );
+
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:2",
+            peers,
+            dir.join("raft"),
+            dst_db.clone(),
+        ))
+        .unwrap();
+        let snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: 1,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: {
+                let mut chunks = Vec::new();
+                src_db
+                    .stream_keyed_tables_chunks(1024 * 1024, |chunk| {
+                        chunks.push(chunk);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(chunks.len(), 1);
+                chunks.pop()
+            },
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+        };
+        group.install_snapshot_into_db(&snap, &HashSet::new()).unwrap();
+
+        // Altered privileges, dropped role, and newly added role take effect on the very next query.
+        assert!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_reader"))
+                .is_err(),
+            "revoked privilege from Multi-Raft snapshot must take effect immediately"
+        );
+        assert!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_removed"))
+                .is_err(),
+            "dropped role from Multi-Raft snapshot must take effect immediately"
+        );
+        assert_eq!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_added"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+        let blocks_after_snap = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        assert_eq!(
+            dst_db
+                .query_as_role("SELECT COUNT(*) FROM spans", Some("snap_added"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - blocks_after_snap,
+            0,
+            "queries after Multi-Raft snapshot install must perform zero SST block reads"
+        );
+
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn level_1_replicated_apply_matches_dev_dictionary_semantics() {
         let dir = temp_dir("lvl1_dict_dev_parity");
         let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
