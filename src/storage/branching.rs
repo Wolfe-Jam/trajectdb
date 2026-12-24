@@ -2024,9 +2024,9 @@ fn diff_eval_maps(
 
     let mut eval_metric_deltas = BTreeMap::new();
     for (metric_name, acc) in metrics {
-        let base_mean = (acc.base_num_count > 0).then(|| acc.base_sum / acc.base_num_count as f64);
+        let base_mean = (acc.base_num_count > 0).then_some(acc.base_sum / acc.base_num_count as f64);
         let target_mean =
-            (acc.target_num_count > 0).then(|| acc.target_sum / acc.target_num_count as f64);
+            (acc.target_num_count > 0).then_some(acc.target_sum / acc.target_num_count as f64);
         let mean_delta = match (base_mean, target_mean) {
             (Some(bm), Some(tm)) => tm - bm,
             (None, Some(tm)) => tm,
