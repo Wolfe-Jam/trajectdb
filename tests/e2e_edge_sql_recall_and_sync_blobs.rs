@@ -1267,13 +1267,29 @@ fn edge_sync_rejects_amplified_prefix_and_empty_turn_chains_bounded() {
         nodes.join(","),
         spans.join(","),
     );
+    let coord_edge_sync_with_retry = |body: &str| -> (u16, String) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut backoff_ms = 50u64;
+        loop {
+            let (st, resp) = http_post_json(&coord.addr, "/api/v1/edge/sync", body);
+            if st == 503
+                && resp.contains("shard 0 leader unavailable; retry edge sync push")
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(400);
+                continue;
+            }
+            return (st, resp);
+        }
+    };
+
     let (st_node_amp, r_node_amp) = http_post_json(&http.addr, "/api/v1/edge/sync", &byte_amp_body);
     assert_eq!(
         st_node_amp, 200,
         "O(unique nodes) direct interning must handle 7x4MiB shared prefix across 10k spans on node without OOM/413: {r_node_amp}"
     );
-    let (st_coord_amp, r_coord_amp) =
-        http_post_json(&coord.addr, "/api/v1/edge/sync", &byte_amp_body);
+    let (st_coord_amp, r_coord_amp) = coord_edge_sync_with_retry(&byte_amp_body);
     assert_eq!(
         st_coord_amp, 200,
         "O(unique nodes) direct interning must handle 7x4MiB shared prefix across 10k spans on coord without OOM/413: {r_coord_amp}"
@@ -1315,8 +1331,7 @@ fn edge_sync_rejects_amplified_prefix_and_empty_turn_chains_bounded() {
         st_node_empty, 200,
         "O(unique nodes) direct interning must handle 40k empty-turn chain across 10k spans on node: {r_node_empty}"
     );
-    let (st_coord_empty, r_coord_empty) =
-        http_post_json(&coord.addr, "/api/v1/edge/sync", &empty_amp_body);
+    let (st_coord_empty, r_coord_empty) = coord_edge_sync_with_retry(&empty_amp_body);
     assert_eq!(
         st_coord_empty, 200,
         "O(unique nodes) direct interning must handle 40k empty-turn chain across 10k spans on coord: {r_coord_empty}"
