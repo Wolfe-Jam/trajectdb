@@ -7574,6 +7574,89 @@ fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a s
     }
 }
 
+fn is_analyze_table_http_sql(req: &HttpRequest) -> bool {
+    let method = req.method.to_ascii_uppercase();
+    let path = req.path.trim_end_matches('/');
+    let is_clickhouse_sql = (method == "POST" || method == "GET") && path.is_empty();
+    let (sql, dialect) = if is_clickhouse_sql {
+        let ch_prepared =
+            crate::server::routes::clickhouse_http_request_sql(req).and_then(|(_, prep)| prep);
+        match ch_prepared {
+            Some(s) => (s, crate::query::lexer::SqlDialect::ClickHouse),
+            None => match extract_local_http_sql(req) {
+                Some(pair) => pair,
+                None => return false,
+            },
+        }
+    } else {
+        match extract_local_http_sql(req) {
+            Some(pair) => pair,
+            None => return false,
+        }
+    };
+    matches!(
+        crate::query::parser::parse_query_with_dialect(sql.trim(), dialect),
+        Ok(crate::query::ast::Statement::AnalyzeTable { .. })
+    )
+}
+
+fn is_deterministic_analyze_table_http_permission_refusal(
+    req: &HttpRequest,
+    resp: &HttpResponse,
+    principal_is_superuser: bool,
+) -> bool {
+    if principal_is_superuser
+        || resp.status != 403
+        || !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+        )
+    {
+        return false;
+    }
+    let low = std::str::from_utf8(&resp.body)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if low.contains("keyring is locked")
+        || low.contains("key ring is locked")
+        || low.contains("read-only replica")
+        || low.contains("unknown role")
+        || low.contains("unknown caller_role")
+        || low.contains("does not exist")
+        || !low.contains("permission denied")
+    {
+        return false;
+    }
+    is_analyze_table_http_sql(req)
+}
+
+fn is_deterministic_analyze_table_ddl_permission_refusal(
+    sql: &str,
+    effective_role: Option<&str>,
+    err: &DbError,
+) -> bool {
+    if effective_role.is_none()
+        || !matches!(err, DbError::PermissionDenied(_))
+        || AppliedEntryError::is_transient_local_state_error(err)
+        || !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+        )
+    {
+        return false;
+    }
+    let low = err.to_string().to_ascii_lowercase();
+    if low.contains("unknown role")
+        || low.contains("unknown caller_role")
+        || low.contains("does not exist")
+        || !low.contains("permission denied")
+    {
+        return false;
+    }
+    matches!(
+        crate::query::parser::parse_query(sql),
+        Ok(crate::query::ast::Statement::AnalyzeTable { .. })
+    )
+}
+
 fn is_idempotent_http_ddl_replay_applied(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -12150,6 +12233,28 @@ impl ShardRaftGroup {
                             idempotency_replayed: false,
                         })
                     }
+                    Err(err)
+                        if is_deterministic_analyze_table_ddl_permission_refusal(
+                            &sql,
+                            effective_role,
+                            &err,
+                        ) =>
+                    {
+                        let msg = match err {
+                            DbError::PermissionDenied(m) => m,
+                            other => other.to_string(),
+                        };
+                        Ok(ApplyEntryOutcome {
+                            applied_count: 0,
+                            fence_bump: None,
+                            added_traces: Vec::new(),
+                            removed_trace: None,
+                            touched_keyed: Vec::new(),
+                            apply_error: Some(AppliedEntryError::PermissionDenied(msg)),
+                            http_response: None,
+                            idempotency_replayed: false,
+                        })
+                    }
                     Err(err) => Err(err),
                 }
             }
@@ -12303,7 +12408,13 @@ impl ShardRaftGroup {
                             idempotency_replayed: false,
                         });
                     }
-                    return Err(err);
+                    if !is_deterministic_analyze_table_http_permission_refusal(
+                        &local_req,
+                        &resp,
+                        principal_is_superuser,
+                    ) {
+                        return Err(err);
+                    }
                 }
                 let added_traces = if (200..300).contains(&resp.status) {
                     extract_trace_ids_from_local_http_write(
@@ -13697,6 +13808,18 @@ impl ShardRaftGroup {
         };
 
         match stmt {
+            Statement::AnalyzeTable {
+                database,
+                table_name,
+            } => {
+                crate::query::executor::pre_check_analyze_table_target(
+                    &self.db,
+                    database.as_deref(),
+                    active_database,
+                    table_name,
+                    active_role,
+                )?;
+            }
             Statement::AlterTable {
                 database,
                 table,

@@ -2013,7 +2013,12 @@ impl Parser<'_> {
                 return Ok(Statement::AnalyzeVoice { target_id });
             }
             let _ = self.eat_kw("TABLE");
-            let (database, table_name) = self.parse_db_and_table_ident_strict()?;
+            let (database, table_name) =
+                if crate::cluster::apply_level::legacy_analyze_table_scoped_role_active() {
+                    self.parse_db_and_table_ident()?
+                } else {
+                    self.parse_db_and_table_ident_strict()?
+                };
             return Ok(Statement::AnalyzeTable { database, table_name });
         }
         if self.eat_kw("DETECT") {

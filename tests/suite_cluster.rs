@@ -44,6 +44,8 @@ mod e2e_coordinator_limit_by_array_agg_nulls;
 mod e2e_geo_residency_and_wan_lww_convergence;
 #[path = "e2e_mixed_version_matrix.rs"]
 mod e2e_mixed_version_matrix;
+#[path = "e2e_multiraft_alter_action_index_and_analyze_rls.rs"]
+mod e2e_multiraft_alter_action_index_and_analyze_rls;
 #[path = "e2e_multiraft_apply_hydration_and_cold_halt.rs"]
 mod e2e_multiraft_apply_hydration_and_cold_halt;
 #[path = "e2e_multiraft_shard_snapshot_keyed_scope.rs"]

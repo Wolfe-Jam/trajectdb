@@ -28067,15 +28067,38 @@ impl TrajectDb {
     }
 
     pub fn analyze_table(&self, table_name: &str) -> Result<Vec<ColumnStat>> {
-        self.analyze_table_as_role(None, table_name, None)
+        self.analyze_table_as_role(None, None, table_name, None)
     }
 
     pub(crate) fn analyze_table_as_role(
         &self,
         database: Option<&str>,
+        active_database: Option<&str>,
         table_name: &str,
         active_role: Option<&str>,
     ) -> Result<Vec<ColumnStat>> {
+        if crate::cluster::apply_level::legacy_analyze_table_scoped_role_active() {
+            // Preserve exact v1.13.2 behavior for replicated level-1 and level-2 entries during
+            // rolling upgrades: run the scan unscoped and unconditionally refresh `table_stats`.
+            let res = self.query(&format!("SELECT * FROM {table_name}"))?;
+            let mut stats = Vec::with_capacity(res.columns.len());
+            for (c_idx, col) in res.columns.iter().enumerate() {
+                let vals: Vec<&JsonValue> = res
+                    .rows
+                    .iter()
+                    .map(|r| r.get(c_idx).unwrap_or(&JsonValue::Null))
+                    .collect();
+                stats.push(ColumnStat::compute(table_name, col, &vals));
+            }
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.table_stats
+                .insert(table_name.to_ascii_lowercase(), stats.clone());
+            db.data_generation.fetch_add(1, Ordering::Relaxed);
+            return Ok(stats);
+        }
         let quote_ident = |ident: &str| -> Result<String> {
             if ident.is_empty() || ident.contains('\0') {
                 return Err(DbError::QueryParse("expected valid table identifier".into()));
@@ -28087,15 +28110,16 @@ impl TrajectDb {
             None => quote_ident(table_name)?,
         };
         let sql = format!("SELECT * FROM {target_sql}");
+        let effective_db = database.or(active_database);
         let effective_role: Option<String> = match active_role {
             Some(r) => Some(r.to_string()),
             None => THREAD_SESSION_ROLES
                 .with(|m| m.borrow().get(&self.instance_id).cloned()),
         };
-        let res = if active_role.is_some() || database.is_some() {
+        let res = if active_role.is_some() || effective_db.is_some() {
             self.execute_sql_in_database_as_role_with_pg_dialect(
                 &sql,
-                database,
+                effective_db,
                 effective_role.as_deref(),
                 None,
                 DEFAULT_TX_SESSION,
