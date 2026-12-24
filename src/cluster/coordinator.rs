@@ -5195,10 +5195,25 @@ fn fetch_registered_lake_external_tables(
     out
 }
 
+fn split_table_db_and_bare(raw: &str, active_db: &str) -> (bool, String) {
+    let trimmed = raw.trim().trim_matches(|c| c == '`' || c == '"');
+    let (db, bare) = crate::query::namespace::split_name(trimmed, active_db);
+    let is_default = db
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .eq_ignore_ascii_case("default");
+    let bare_low = bare
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    (is_default, bare_low)
+}
+
 fn select_reads_only_reference_sources(
     sel: &crate::query::ast::SelectStmt,
     broadcast_dims: &HashSet<String>,
     external_lake_tables: &HashSet<String>,
+    active_db: &str,
     outer_ctes: &HashSet<String>,
     depth: usize,
 ) -> bool {
@@ -5212,6 +5227,7 @@ fn select_reads_only_reference_sources(
             &cte.query,
             broadcast_dims,
             external_lake_tables,
+            active_db,
             &ctes,
             depth + 1,
         ) {
@@ -5220,51 +5236,43 @@ fn select_reads_only_reference_sources(
         ctes.insert(cte.name.to_ascii_lowercase());
     }
     let is_ref_source = |tref: &TableRef, raw_name: Option<&str>| -> bool {
-        let bare_raw = raw_name.map(|raw| {
-            raw.rsplit('.')
-                .next()
-                .unwrap_or(raw)
-                .trim_matches(|c| c == '`' || c == '"')
-                .trim()
-                .to_ascii_lowercase()
-        });
+        let resolved_raw = raw_name.map(|raw| split_table_db_and_bare(raw, active_db));
+        let raw_is_default_db = resolved_raw
+            .as_ref()
+            .map_or_else(|| active_db.trim().eq_ignore_ascii_case("default"), |(d, _)| *d);
+        let bare_raw = resolved_raw.as_ref().map(|(_, b)| b.as_str());
         match tref {
-            TableRef::Experiments
-            | TableRef::ExperimentNamed { .. }
-            | TableRef::Generations
-            | TableRef::ExternalParquet { .. }
-            | TableRef::ExternalIceberg { .. } => true,
+            TableRef::ExternalParquet { .. } | TableRef::ExternalIceberg { .. } => true,
+            TableRef::Experiments | TableRef::Generations => {
+                raw_is_default_db || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
+            }
             TableRef::Subquery(sub) => select_reads_only_reference_sources(
                 sub,
                 broadcast_dims,
                 external_lake_tables,
+                active_db,
                 &ctes,
                 depth + 1,
             ),
             TableRef::MaterializedView(n) => {
-                let bare = n
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(n)
-                    .trim_matches(|c| c == '`' || c == '"')
-                    .trim()
-                    .to_ascii_lowercase();
+                let (n_is_default, bare) = split_table_db_and_bare(n, active_db);
                 // Do NOT treat `__dual__` or `system.*` as reference tables here; tableless and
                 // `system.*` queries (including CTEs over `system.*`) are governed exclusively by
                 // `is_single_shard_metadata_sql` and the node-metadata refusal guard.
                 if bare == "__dual__" || n.to_ascii_lowercase().starts_with("system.") {
                     return false;
                 }
-                ctes.contains(&bare)
+                let is_cte = raw_name.map_or(!n.contains('.'), |r| !r.contains('.'))
+                    && ctes.contains(&bare);
+                let is_default = resolved_raw.as_ref().map_or(n_is_default, |(d, _)| *d);
+                is_cte
                     || broadcast_dims.contains(&bare)
-                    || external_lake_tables.contains(&bare)
-                    || bare_raw
-                        .as_deref()
-                        .is_some_and(|b| broadcast_dims.contains(b) || external_lake_tables.contains(b))
+                    || bare_raw.is_some_and(|b| broadcast_dims.contains(b))
+                    || (is_default
+                        && (external_lake_tables.contains(&bare)
+                            || bare_raw.is_some_and(|b| external_lake_tables.contains(b))))
             }
-            _ => bare_raw
-                .as_deref()
-                .is_some_and(|b| broadcast_dims.contains(b)),
+            _ => bare_raw.is_some_and(|b| broadcast_dims.contains(b)),
         }
     };
     if !is_ref_source(&sel.from, sel.from_raw_name.as_deref()) {
@@ -5280,6 +5288,7 @@ fn select_reads_only_reference_sources(
             rhs,
             broadcast_dims,
             external_lake_tables,
+            active_db,
             &ctes,
             depth + 1,
         ) {
@@ -7173,9 +7182,10 @@ fn try_route_broadcast_dim_dml(
         return None;
     }
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
-    let table_name = match crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok()? {
+    let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok()?;
+    let table_name = match &parsed_stmt {
         crate::query::ast::Statement::UpdateTable { table, .. }
-        | crate::query::ast::Statement::DeleteFrom { table, .. } => table,
+        | crate::query::ast::Statement::DeleteFrom { table, .. } => table.clone(),
         _ => return None,
     };
     if fwd_hdrs_is_read_only(fwd_hdrs) {
@@ -7202,12 +7212,15 @@ fn try_route_broadcast_dim_dml(
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
-    if let Some((new_sid, new_eps, _)) = dual_write_target
-        && !shards.iter().any(|(sid, _)| *sid == new_sid)
-    {
-        shards.push((new_sid, new_eps));
+    let mut has_rebalance_shard = false;
+    if let Some((new_sid, new_eps, _)) = dual_write_target {
+        has_rebalance_shard = true;
+        if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            shards.push((new_sid, new_eps));
+        }
     }
     for (psid, peps) in state.pending_prune_source_shards() {
+        has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == psid) {
             shards.push((psid, peps));
         }
@@ -7218,6 +7231,12 @@ fn try_route_broadcast_dim_dml(
             503,
             "no shards configured in coordinator",
         ));
+    }
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    if shards.len() > 1
+        && dml_subquery_reads_shard_rows(&parsed_stmt, active_db, has_rebalance_shard)
+    {
+        return Some(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR));
     }
     let _mut_lock = if state.has_active_migration_in_flight() {
         state.migration_delete_seq.fetch_add(1, Ordering::AcqRel);
@@ -7255,6 +7274,8 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-trajectdb-read-only",
         "x-trajectdb-sql-dialect",
         "x-trajectdb-branch",
+        "x-trajectdb-paginate",
+        "x-trajectdb-cursor",
     ] {
         if let Some(v) = req.headers.get(k) {
             if k == "x-clickhouse-key" || k == "x-api-key" || k == "authorization" {
@@ -8408,7 +8429,7 @@ fn forward_read_to_endpoints(
     endpoints: &[String],
 ) -> HttpResponse {
     let path = full_target_path(req);
-    match send_with_safe_failover(
+    match send_with_safe_failover_budgeted_with_headers(
         state,
         endpoints,
         &req.method,
@@ -8417,10 +8438,26 @@ fn forward_read_to_endpoints(
         fwd_hdrs,
         true,
         state.max_fanin_bytes,
+        None,
     ) {
-        Ok((status, body)) => {
+        Ok((status, hdrs, body)) => {
             let ct = infer_forwarded_content_type(req, &body);
-            HttpResponse::bytes(status, ct, body)
+            let mut resp = HttpResponse::bytes(status, ct, body);
+            for (hdr_key, out_name) in [
+                ("x-trajectdb-cursor", "X-TrajectDB-Cursor"),
+                ("x-trajectdb-has-more", "X-TrajectDB-Has-More"),
+                ("x-trajectdb-batch-count", "X-TrajectDB-Batch-Count"),
+            ] {
+                if let Some(val) = hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(hdr_key))
+                    .map(|(_, v)| v.as_str())
+                {
+                    resp.extra_headers
+                        .push((out_name.to_string(), val.to_string()));
+                }
+            }
+            resp
         }
         Err(e) => shard_send_error_response(e),
     }
@@ -12520,12 +12557,15 @@ fn broadcast_write_all_shards(
         .into_iter()
         .map(|s| (s.shard_id, s.endpoints.clone()))
         .collect();
-    if let Some((new_sid, new_eps, _)) = dual_write_target
-        && !shards.iter().any(|(sid, _)| *sid == new_sid)
-    {
-        shards.push((new_sid, new_eps));
+    let mut has_rebalance_shard = false;
+    if let Some((new_sid, new_eps, _)) = dual_write_target {
+        has_rebalance_shard = true;
+        if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            shards.push((new_sid, new_eps));
+        }
     }
     for (psid, peps) in state.pending_prune_source_shards() {
+        has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == psid) {
             shards.push((psid, peps));
         }
@@ -12533,6 +12573,13 @@ fn broadcast_write_all_shards(
     shards.sort_by_key(|(sid, _)| *sid);
     if shards.is_empty() {
         return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+    if shards.len() > 1
+        && req.path == "/api/v1/admin/migrations/rollback"
+        && let Some(refused) =
+            check_rollback_cross_shard_dml_subqueries(&req.body, has_rebalance_shard)
+    {
+        return refused;
     }
     let path = full_target_path(req);
     // For Iceberg REST `create_table`, mint one table UUID for the entire cross-shard broadcast
@@ -15153,7 +15200,7 @@ fn extract_pinned_trace_id_from_select(sel: &crate::query::ast::SelectStmt) -> O
         return extract_pinned_id_col_from_expr(sel.where_clause.as_ref()?, false);
     }
     let allow_id_col = match &sel.from {
-        TableRef::Spans | TableRef::Scores => false,
+        TableRef::Spans | TableRef::Scores | TableRef::ExperimentNamed { .. } => false,
         TableRef::Traces => true,
         TableRef::MaterializedView(n) => {
             let low = n.to_ascii_lowercase();
@@ -17338,6 +17385,12 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         }) => Some((order_by.clone(), *limit, *offset)),
         _ => None,
     };
+    let active_db_pre = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    let has_rebalance_shard_pre = state.has_active_migration_in_flight()
+        || !state.pending_prune_source_shards().is_empty();
+    let dml_subquery_refused = parsed_stmt.as_ref().is_some_and(|stmt| {
+        dml_subquery_reads_shard_rows(stmt, active_db_pre, has_rebalance_shard_pre)
+    });
     let mut parsed_select = match parsed_stmt {
         Some(crate::query::ast::Statement::Select(sel)) => Some(sel),
         _ => None,
@@ -17369,10 +17422,18 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         })
         .unwrap_or_else(|| "all".to_string());
 
-    let (_read_guard, mut shards, exclude_by_shard) =
-        state.enter_read_ring_and_exclusions(ast_pinned_tid.as_deref())?;
+    let (_read_guard, mut shards, exclude_by_shard) = state.enter_read_ring_and_exclusions(
+        if dml_subquery_refused {
+            None
+        } else {
+            ast_pinned_tid.as_deref()
+        },
+    )?;
     if shards.is_empty() {
         return Err((503, "coordinator has no shards configured".into()));
+    }
+    if dml_subquery_refused && (shards.len() > 1 || has_rebalance_shard_pre) {
+        return Err((400, CROSS_SHARD_DML_SUBQUERY_ERR.to_string()));
     }
     let (use_readers, allow_writer_fallback) =
         resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
@@ -17406,8 +17467,10 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
         HashSet::new()
     };
 
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+
     // Single-shard read when every table referenced by the SELECT is held in full on every shard:
-    // broadcast dimension tables, built-in reference tables (`experiments`, `generations`),
+    // broadcast dimension tables, default-db built-in reference tables (`experiments`, `generations`),
     // external lake table functions (`parquet()`, `iceberg()`), and registered lake external tables.
     let is_reference_single_read = parsed_select.as_ref().is_some_and(|sel| {
         !select_is_tableless_source(sel)
@@ -17416,6 +17479,7 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                 sel,
                 &state.broadcast_dimension_tables,
                 &external_lake_tables,
+                active_db,
                 &HashSet::new(),
                 0,
             )
@@ -17531,15 +17595,14 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
                                 .min(state.max_fanin_bytes)
                                 .max(16 * 1024)
                         });
-                let mut shuffle_broadcast_dims = state.broadcast_dimension_tables.clone();
-                shuffle_broadcast_dims.extend(external_lake_tables.iter().cloned());
                 let exchange = ShuffleExchange::new(shard_eps)
                     .with_mtls_client(state.effective_client_tls().cloned())
                     .with_max_fanin_bytes(state.max_fanin_bytes)
                     .with_spill_dir(Some(spill_dir))
                     .with_spill_budget_bytes(spill_budget)
                     .with_spill_key_ring(state.spill_key_ring.clone())
-                    .with_broadcast_dimension_tables(shuffle_broadcast_dims)
+                    .with_broadcast_dimension_tables(state.broadcast_dimension_tables.clone())
+                    .with_external_lake_tables(external_lake_tables.clone())
                     .with_per_shard_exclude_headers(per_shard_exclude)
                     .with_fwd_headers(fwd_hdrs.to_vec());
                 let shuffle_fetcher = |shard_idx: usize,
@@ -19193,6 +19256,374 @@ fn migration_body_has_spans_clear_column(
 /// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
 /// materialized view, dictionary or database. An `ALTER TABLE` that deletes, updates or clears
 /// rows (`DELETE`, `UPDATE`, `CLEAR COLUMN`) is a row change, not a schema change.
+const CROSS_SHARD_DML_SUBQUERY_ERR: &str =
+    "DELETE/UPDATE with a subquery over sharded rows is not run across shards: each shard would answer it from its own rows. Run the subquery first and pass its result as literals.";
+
+/// True when `e` contains any subquery whose `SELECT` reads sharded table rows (fails
+/// [`select_is_tableless_in_scope`]). The match is exhaustive so new `Expr` variants must be
+/// classified before compilation.
+fn expr_has_sharded_subquery(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    let empty_ctes = HashSet::new();
+    match e {
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            expr_has_sharded_subquery(expr)
+                || !select_is_tableless_in_scope(subquery, &empty_ctes, 0)
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => {
+            !select_is_tableless_in_scope(sub, &empty_ctes, 0)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_sharded_subquery(left) || expr_has_sharded_subquery(right)
+        }
+        Expr::Not(x)
+        | Expr::UnaryNeg(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. }
+        | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. }
+        | Expr::CountDistinct(x)
+        | Expr::Lambda { body: x, .. } => expr_has_sharded_subquery(x),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_sharded_subquery(expr)
+                || expr_has_sharded_subquery(low)
+                || expr_has_sharded_subquery(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_sharded_subquery)
+                || branches
+                    .iter()
+                    .any(|(c, v)| expr_has_sharded_subquery(c) || expr_has_sharded_subquery(v))
+                || else_expr.as_deref().is_some_and(expr_has_sharded_subquery)
+        }
+        Expr::Function { args, .. } => args.iter().any(expr_has_sharded_subquery),
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(expr_has_sharded_subquery)
+                || partition_by_exprs.iter().any(expr_has_sharded_subquery)
+                || order_by
+                    .iter()
+                    .any(|ob| ob.expr.as_ref().is_some_and(expr_has_sharded_subquery))
+        }
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+    }
+}
+
+/// Narrow allowlist for the co-located `spans`/`scores` trace-id pattern that evaluates cleanly
+/// per shard when no rebalance shard is present:
+/// `trace_id IN (SELECT [DISTINCT] trace_id FROM spans|scores [WHERE <tableless expr>])`
+/// using bare names in the `default` database with no other `SELECT` clauses.
+fn is_safe_colocated_spans_trace_in(
+    lhs: &crate::query::ast::Expr,
+    subquery: &crate::query::ast::SelectStmt,
+    active_db: &str,
+) -> bool {
+    use crate::query::ast::{Expr, SelectItem, SelectStmt, TableRef};
+    if !active_db.eq_ignore_ascii_case("default") {
+        return false;
+    }
+    if !matches!(lhs, Expr::Column(col) if col.eq_ignore_ascii_case("trace_id")) {
+        return false;
+    }
+    let SelectStmt {
+        ctes,
+        distinct: _,
+        projections,
+        from,
+        from_raw_name,
+        final_modifier,
+        from_alias,
+        from_column_aliases,
+        time_travel,
+        branch,
+        joins,
+        array_joins,
+        sample,
+        where_clause,
+        group_by,
+        group_by_exprs,
+        with_rollup,
+        having,
+        order_by,
+        limit_by,
+        limit,
+        offset,
+        set_ops,
+    } = subquery;
+    if !matches!(from, TableRef::Spans | TableRef::Scores) {
+        return false;
+    }
+    let bare_from_ok = from_raw_name.as_deref().is_some_and(|raw| {
+        raw.eq_ignore_ascii_case("spans") || raw.eq_ignore_ascii_case("scores")
+    });
+    if !bare_from_ok {
+        return false;
+    }
+    if !ctes.is_empty()
+        || from_alias.is_some()
+        || !from_column_aliases.is_empty()
+        || *final_modifier
+        || time_travel.is_some()
+        || branch.is_some()
+        || !joins.is_empty()
+        || !array_joins.is_empty()
+        || sample.is_some()
+        || !group_by.is_empty()
+        || !group_by_exprs.is_empty()
+        || *with_rollup
+        || having.is_some()
+        || !order_by.is_empty()
+        || limit_by.is_some()
+        || limit.is_some()
+        || *offset != 0
+        || !set_ops.is_empty()
+    {
+        return false;
+    }
+    let proj_ok = matches!(
+        projections.as_slice(),
+        [SelectItem::Expr {
+            expr: Expr::Column(col),
+            alias: None
+        }] if col.eq_ignore_ascii_case("trace_id")
+    );
+    if !proj_ok {
+        return false;
+    }
+    let empty_ctes = HashSet::new();
+    where_clause
+        .as_ref()
+        .is_none_or(|w| expr_is_tableless_in_scope(w, &empty_ctes, 0))
+}
+
+fn dml_where_reads_shard_rows(
+    e: &crate::query::ast::Expr,
+    allow_spans_trace_in: bool,
+    active_db: &str,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if allow_spans_trace_in {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinOp::And | BinOp::Or,
+                right,
+            } => {
+                return dml_where_reads_shard_rows(left, true, active_db)
+                    || dml_where_reads_shard_rows(right, true, active_db);
+            }
+            Expr::InSubquery { expr, subquery }
+                if is_safe_colocated_spans_trace_in(expr, subquery, active_db) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    expr_has_sharded_subquery(e)
+}
+
+fn is_bare_default_spans_target(
+    database: Option<&str>,
+    table: &str,
+    active_db: &str,
+) -> bool {
+    database.is_none()
+        && active_db.eq_ignore_ascii_case("default")
+        && table.eq_ignore_ascii_case("spans")
+}
+
+/// True when `stmt` is a mutating `DELETE`, `UPDATE`, or `ALTER TABLE ... DELETE/UPDATE`
+/// (including wrapped in `EXPLAIN ANALYZE` or `PREPARE`) whose `WHERE` or `SET` expressions
+/// contain a subquery reading sharded rows. Preserves only the co-located
+/// `trace_id IN (SELECT [DISTINCT] trace_id FROM spans|scores [WHERE ...])` shape on bare
+/// `spans` in `default` when no rebalance shard is active.
+fn dml_subquery_reads_shard_rows(
+    stmt: &crate::query::ast::Statement,
+    active_db: &str,
+    has_rebalance_shard: bool,
+) -> bool {
+    dml_subquery_reads_shard_rows_depth(stmt, active_db, has_rebalance_shard, 0)
+}
+
+fn dml_subquery_reads_shard_rows_depth(
+    stmt: &crate::query::ast::Statement,
+    active_db: &str,
+    has_rebalance_shard: bool,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    if depth >= 4 {
+        return false;
+    }
+    match stmt {
+        Statement::ExplainAnalyze(inner) => {
+            dml_subquery_reads_shard_rows_depth(inner, active_db, has_rebalance_shard, depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            crate::query::executor::parse_prepared_template_probe(sql_template).is_ok_and(|inner| {
+                dml_subquery_reads_shard_rows_depth(
+                    &inner,
+                    active_db,
+                    has_rebalance_shard,
+                    depth + 1,
+                )
+            })
+        }
+        Statement::DeleteFrom {
+            database,
+            table,
+            where_clause,
+        } => {
+            let allow_spans_trace_in = !has_rebalance_shard
+                && is_bare_default_spans_target(database.as_deref(), table, active_db);
+            where_clause
+                .as_ref()
+                .is_some_and(|w| dml_where_reads_shard_rows(w, allow_spans_trace_in, active_db))
+        }
+        Statement::UpdateTable {
+            database,
+            table,
+            assignments,
+            where_clause,
+        } => {
+            let allow_spans_trace_in = !has_rebalance_shard
+                && is_bare_default_spans_target(database.as_deref(), table, active_db);
+            assignments.iter().any(|(_, e)| expr_has_sharded_subquery(e))
+                || where_clause.as_ref().is_some_and(|w| {
+                    dml_where_reads_shard_rows(w, allow_spans_trace_in, active_db)
+                })
+        }
+        Statement::AlterTable {
+            database,
+            table,
+            actions,
+        } => {
+            let allow_spans_trace_in = !has_rebalance_shard
+                && is_bare_default_spans_target(database.as_deref(), table, active_db);
+            actions.iter().any(|action| match action {
+                AlterTableAction::DeleteWhere { where_clause } => {
+                    dml_where_reads_shard_rows(where_clause, allow_spans_trace_in, active_db)
+                }
+                AlterTableAction::Update {
+                    assignments,
+                    where_clause,
+                } => {
+                    assignments.iter().any(|(_, e)| expr_has_sharded_subquery(e))
+                        || dml_where_reads_shard_rows(where_clause, allow_spans_trace_in, active_db)
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Refuse a multi-shard `/api/v1/admin/migrations/record` request whose forward statements or
+/// `down` statements contain a cross-shard DML subquery (including inside `PREPARE` templates),
+/// unless every replica endpoint already records `version`.
+fn check_migration_cross_shard_dml_subqueries(
+    state: &CoordinatorState,
+    endpoints: &[(u32, String)],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    version: &str,
+    split_apply_level: u32,
+    has_rebalance_shard: bool,
+) -> Option<HttpResponse> {
+    let distinct_shards: HashSet<u32> = endpoints.iter().map(|(sid, _)| *sid).collect();
+    if distinct_shards.len() <= 1 {
+        return None;
+    }
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        crate::storage::migrations::split_migration_sql_at(split_apply_level, sql).ok()?
+    } else {
+        Vec::new()
+    };
+    let mut has_disallowed = false;
+    for sql in &sqls {
+        if crate::query::parser::parse_query(sql)
+            .is_ok_and(|stmt| dml_subquery_reads_shard_rows(&stmt, "default", has_rebalance_shard))
+        {
+            has_disallowed = true;
+            break;
+        }
+    }
+    if !has_disallowed
+        && let Some(down_arr) = parsed.get("down").and_then(|v| v.as_array())
+    {
+        for item in down_arr {
+            let Some(sql) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if crate::query::parser::parse_query(sql).is_ok_and(|stmt| {
+                dml_subquery_reads_shard_rows(&stmt, "default", has_rebalance_shard)
+            }) {
+                has_disallowed = true;
+                break;
+            }
+        }
+    }
+    if !has_disallowed {
+        return None;
+    }
+    let recorded_everywhere = !endpoints.is_empty()
+        && endpoints.iter().all(|(_, ep)| {
+            fetch_shard_migration_recorded(state, std::slice::from_ref(ep), fwd_hdrs, version)
+                == Some(true)
+        });
+    if recorded_everywhere {
+        return None;
+    }
+    Some(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR))
+}
+
+/// Refuse a multi-shard `/api/v1/admin/migrations/rollback` request whose `inverse_sqls` contain
+/// a cross-shard DML subquery before contacting any shard.
+fn check_rollback_cross_shard_dml_subqueries(
+    body: &[u8],
+    has_rebalance_shard: bool,
+) -> Option<HttpResponse> {
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let arr = parsed.get("inverse_sqls").and_then(|v| v.as_array())?;
+    for item in arr {
+        let Some(sql) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if crate::query::parser::parse_query(sql)
+            .is_ok_and(|stmt| dml_subquery_reads_shard_rows(&stmt, "default", has_rebalance_shard))
+        {
+            return Some(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR));
+        }
+    }
+    None
+}
+
 fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
     match stmt {
@@ -19329,18 +19760,28 @@ fn broadcast_cluster_ddl(
         .collect();
     // Forward ALL cluster DDL/DML (`DELETE FROM`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
     // `CREATE TABLE`, etc.) to `dual_write_target` AND any `pending_prune_sources` too (`TRA-18`)!
-    if let Some((new_sid, new_eps, _)) = dual_write_target
-        && !shards.iter().any(|(sid, _)| *sid == new_sid)
-    {
-        shards.push((new_sid, new_eps));
+    let mut has_rebalance_shard = false;
+    if let Some((new_sid, new_eps, _)) = dual_write_target {
+        has_rebalance_shard = true;
+        if !shards.iter().any(|(sid, _)| *sid == new_sid) {
+            shards.push((new_sid, new_eps));
+        }
     }
     for (psid, peps) in state.pending_prune_source_shards() {
+        has_rebalance_shard = true;
         if !shards.iter().any(|(sid, _)| *sid == psid) {
             shards.push((psid, peps));
         }
     }
     if shards.is_empty() {
         return Err(HttpResponse::error_json(503, "coordinator has no shards configured"));
+    }
+    let active_db = extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
+    if shards.len() > 1
+        && crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+            .is_ok_and(|stmt| dml_subquery_reads_shard_rows(&stmt, active_db, has_rebalance_shard))
+    {
+        return Err(HttpResponse::error_json(400, CROSS_SHARD_DML_SUBQUERY_ERR));
     }
     // Every Multi-Raft replica applies replicated schema DDL with its own binary, and a statement
     // that fails on one build can succeed on another. Refuse a schema statement while the
@@ -23754,6 +24195,23 @@ fn broadcast_admin_all_replicas(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+        let mr_endpoints: Vec<(u32, String)> = shards
+            .iter()
+            .flat_map(|(sid, _, eps)| eps.iter().cloned().map(move |ep| (*sid, ep)))
+            .collect();
+        let mr_has_rebalance = state.has_active_migration_in_flight()
+            || !state.pending_prune_source_shards().is_empty();
+        if let Some(refused) = check_migration_cross_shard_dml_subqueries(
+            state,
+            &mr_endpoints,
+            fwd_hdrs,
+            stamped_body_vec.as_slice(),
+            &mig_version,
+            cluster_apply_level,
+            mr_has_rebalance,
+        ) {
+            return refused;
+        }
         let qualified_inverse_rewrites =
             migration_qualified_inverse_rewrites_at(body, cluster_apply_level);
         let stamped_body = stamped_body_vec.as_slice();
@@ -24029,6 +24487,19 @@ fn broadcast_admin_all_replicas(
     };
     if endpoints.is_empty() {
         return HttpResponse::error_json(503, "no shards registered");
+    }
+    let has_rebalance_shard = state.has_active_migration_in_flight()
+        || !state.pending_prune_source_shards().is_empty();
+    if let Some(refused) = check_migration_cross_shard_dml_subqueries(
+        state,
+        &endpoints,
+        fwd_hdrs,
+        stamped_body,
+        &mig_version,
+        crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        has_rebalance_shard,
+    ) {
+        return refused;
     }
     // Without Multi-Raft each replica runs the migration under its own build's checks, so a
     // replica on an earlier build could store what this build refuses. Check the migration here
@@ -27048,7 +27519,9 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
 fn is_trace_partitioned_table(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
     use crate::query::ast::TableRef;
     match table {
-        TableRef::Spans | TableRef::Scores | TableRef::Traces => true,
+        TableRef::Spans | TableRef::Scores | TableRef::Traces | TableRef::ExperimentNamed { .. } => {
+            true
+        }
         TableRef::MaterializedView(n) => matches!(
             n.to_ascii_lowercase().as_str(),
             "traces" | "tracer_eval_logger" | "tracer_eval_logger_v2"
@@ -37749,10 +38222,192 @@ fn resolve_derived_col_idx(
     None
 }
 
+fn resolve_derived_json_nested_path(cell: &JsonValue, path: &str) -> Option<JsonValue> {
+    let clean = path.trim().trim_start_matches("$.");
+    if clean.is_empty() {
+        return Some(cell.clone());
+    }
+    let mut cur: JsonValue = match cell {
+        JsonValue::String(s) => json::parse(s).ok()?,
+        other => other.clone(),
+    };
+    if let JsonValue::Object(ref m) = cur
+        && let Some(v) = m.get(clean)
+    {
+        return Some(v.clone());
+    }
+    for seg in clean.split('.') {
+        cur = match cur {
+            JsonValue::Object(ref m) => m.get(seg)?.clone(),
+            JsonValue::Array(ref arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                arr.get(idx)?.clone()
+            }
+            JsonValue::String(ref s) => {
+                let parsed = json::parse(s).ok()?;
+                match parsed {
+                    JsonValue::Object(ref m) => m.get(seg)?.clone(),
+                    JsonValue::Array(ref arr) => {
+                        let idx = seg.parse::<usize>().ok()?;
+                        arr.get(idx)?.clone()
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn resolve_derived_dot_path(
+    col_name: &str,
+    row: &[JsonValue],
+    ctx: &DerivedEvalCtx<'_>,
+) -> Option<JsonValue> {
+    // Strip optional outer `from_alias.` qualifier first (`s.p.name` -> `p.name`).
+    let stripped = if let Some(al) = ctx.from_alias
+        && let Some((first, rest)) = col_name.split_once('.')
+        && first.eq_ignore_ascii_case(al)
+    {
+        if let Some(idx) = ctx.in_cols.iter().position(|c| c.eq_ignore_ascii_case(rest)) {
+            return row.get(idx).cloned();
+        }
+        Some(rest)
+    } else {
+        None
+    };
+
+    for candidate in stripped.into_iter().chain(std::iter::once(col_name)) {
+        // Try longest matching prefix column first so `p.name` resolves `.name` on derived
+        // column `p` rather than binding to an unrelated `name` column.
+        let mut dot_positions: Vec<usize> = candidate
+            .char_indices()
+            .filter_map(|(i, ch)| (ch == '.').then_some(i))
+            .collect();
+        dot_positions.reverse();
+        for pos in dot_positions {
+            let prefix = &candidate[..pos];
+            let remainder = &candidate[pos + 1..];
+            if let Some(idx) = ctx
+                .in_cols
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(prefix))
+                && let Some(cell) = row.get(idx)
+            {
+                return Some(
+                    resolve_derived_json_nested_path(cell, remainder).unwrap_or(JsonValue::Null),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn expr_references_unqualified_col(e: &crate::query::ast::Expr, target: &str) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Column(c) => !c.contains('.') && c.eq_ignore_ascii_case(target),
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            (!column.contains('.') && column.eq_ignore_ascii_case(target))
+                || source_column
+                    .written_column(column)
+                    .is_some_and(|w| !w.contains('.') && w.eq_ignore_ascii_case(target))
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_references_unqualified_col(a, target)),
+        Expr::Binary { left, right, .. } => {
+            expr_references_unqualified_col(left, target)
+                || expr_references_unqualified_col(right, target)
+        }
+        Expr::UnaryNeg(inner)
+        | Expr::Not(inner)
+        | Expr::CountDistinct(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::InList { expr: inner, .. }
+        | Expr::NotInList { expr: inner, .. }
+        | Expr::Lambda { body: inner, .. }
+        | Expr::InSubquery { expr: inner, .. }
+        | Expr::NotInSubquery { expr: inner, .. } => expr_references_unqualified_col(inner, target),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_unqualified_col(expr, target)
+                || expr_references_unqualified_col(low, target)
+                || expr_references_unqualified_col(high, target)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_references_unqualified_col(o, target))
+                || branches.iter().any(|(c, v)| {
+                    expr_references_unqualified_col(c, target)
+                        || expr_references_unqualified_col(v, target)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|el| expr_references_unqualified_col(el, target))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_references_unqualified_col(a, target))
+                || partition_by
+                    .iter()
+                    .any(|p| !p.contains('.') && p.eq_ignore_ascii_case(target))
+                || order_by.iter().any(|ob| {
+                    (!ob.column.contains('.') && ob.column.eq_ignore_ascii_case(target))
+                        || ob
+                            .expr
+                            .as_ref()
+                            .is_some_and(|oe| expr_references_unqualified_col(oe, target))
+                })
+        }
+        _ => false,
+    }
+}
+
 fn eval_derived_row_expr(
     e: &crate::query::ast::Expr,
     row: &[JsonValue],
     ctx: &DerivedEvalCtx<'_>,
+    depth: usize,
+) -> JsonValue {
+    let mut active_projs = Vec::new();
+    let mut alias_cache = vec![None; ctx.outer_projs.len()];
+    let mut hit_cycle = false;
+    eval_derived_row_expr_guarded(
+        e,
+        row,
+        ctx,
+        &mut active_projs,
+        &mut alias_cache,
+        &mut hit_cycle,
+        depth,
+    )
+}
+
+fn eval_derived_row_expr_guarded(
+    e: &crate::query::ast::Expr,
+    row: &[JsonValue],
+    ctx: &DerivedEvalCtx<'_>,
+    active_projs: &mut Vec<usize>,
+    alias_cache: &mut [Option<JsonValue>],
+    hit_cycle: &mut bool,
     depth: usize,
 ) -> JsonValue {
     use crate::query::ast::Expr;
@@ -37762,38 +38417,167 @@ fn eval_derived_row_expr(
     }
     match e {
         Expr::Literal(lit) => eval_literal_json(lit),
-        Expr::Column(c) => resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols)
-            .and_then(|idx| row.get(idx).cloned())
-            .unwrap_or(JsonValue::Null),
+        Expr::Column(c) => {
+            if let Some(idx) = ctx.in_cols.iter().position(|col| col.eq_ignore_ascii_case(c)) {
+                return row.get(idx).cloned().unwrap_or(JsonValue::Null);
+            }
+            if c.contains('.')
+                && let Some(v) = resolve_derived_dot_path(c, row, ctx)
+            {
+                return v;
+            }
+            if let Some(idx) = resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols) {
+                return row.get(idx).cloned().unwrap_or(JsonValue::Null);
+            }
+            // Fall back to outer non-aggregate SELECT projection aliases (e.g. `WHERE uname LIKE ...`),
+            // refusing self-referential or cyclic alias definitions and memoizing each alias once
+            // per row so chained aliases stay O(N) instead of exponential.
+            if !c.contains('.')
+                && let Some((idx, (_, proj_expr))) =
+                    ctx.outer_projs.iter().enumerate().find(|(_, (alias, pe))| {
+                        alias.eq_ignore_ascii_case(c)
+                            && !expr_contains_any_agg(pe)
+                            && !expr_references_unqualified_col(pe, alias)
+                    })
+            {
+                if active_projs.contains(&idx) {
+                    *hit_cycle = true;
+                    return JsonValue::Null;
+                }
+                if let Some(cached) = alias_cache.get(idx).and_then(|o| o.as_ref()) {
+                    return cached.clone();
+                }
+                active_projs.push(idx);
+                let mut sub_cycle = false;
+                let v = eval_derived_row_expr_guarded(
+                    proj_expr,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    &mut sub_cycle,
+                    depth + 1,
+                );
+                active_projs.pop();
+                if sub_cycle {
+                    *hit_cycle = true;
+                } else if let Some(slot) = alias_cache.get_mut(idx) {
+                    *slot = Some(v.clone());
+                }
+                return v;
+            }
+            JsonValue::Null
+        }
         // A subscript reads the derived column it was written with when the input has one (a
         // custom table's own `Map` column), and the span `attributes` column otherwise.
         Expr::JsonExtract {
             column,
             path,
             source_column,
-        } => source_column
-            .written_column(column)
-            .and_then(|written| resolve_derived_col_idx(&written, ctx.from_alias, ctx.in_cols))
-            .or_else(|| resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols))
-            .and_then(|idx| row.get(idx))
-            .and_then(|cell| match cell {
-                JsonValue::Object(m) => m.get(path).cloned(),
-                JsonValue::String(s) => json::parse(s).ok().and_then(|v| v.get(path).cloned()),
-                _ => None,
-            })
-            .unwrap_or(JsonValue::Null),
+        } => {
+            let resolve_col_or_dot = |name: &str| -> Option<JsonValue> {
+                if let Some(idx) = ctx.in_cols.iter().position(|col| col.eq_ignore_ascii_case(name))
+                {
+                    return row.get(idx).cloned();
+                }
+                if name.contains('.')
+                    && let Some(v) = resolve_derived_dot_path(name, row, ctx)
+                {
+                    return Some(v);
+                }
+                resolve_derived_col_idx(name, ctx.from_alias, ctx.in_cols)
+                    .and_then(|idx| row.get(idx).cloned())
+            };
+            let cell_opt: Option<JsonValue> = source_column
+                .written_column(column)
+                .and_then(|written| resolve_col_or_dot(&written))
+                .or_else(|| resolve_col_or_dot(column))
+                .or_else(|| {
+                    if column.contains('.') {
+                        return None;
+                    }
+                    let (idx, (_, pe)) =
+                        ctx.outer_projs.iter().enumerate().find(|(_, (alias, pe))| {
+                            alias.eq_ignore_ascii_case(column)
+                                && !expr_contains_any_agg(pe)
+                                && !expr_references_unqualified_col(pe, alias)
+                        })?;
+                    if active_projs.contains(&idx) {
+                        *hit_cycle = true;
+                        return None;
+                    }
+                    if let Some(cached) = alias_cache.get(idx).and_then(|o| o.as_ref()) {
+                        return Some(cached.clone());
+                    }
+                    active_projs.push(idx);
+                    let mut sub_cycle = false;
+                    let v = eval_derived_row_expr_guarded(
+                        pe,
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        &mut sub_cycle,
+                        depth + 1,
+                    );
+                    active_projs.pop();
+                    if sub_cycle {
+                        *hit_cycle = true;
+                    } else if let Some(slot) = alias_cache.get_mut(idx) {
+                        *slot = Some(v.clone());
+                    }
+                    Some(v)
+                });
+            cell_opt
+                .and_then(|cell| resolve_derived_json_nested_path(&cell, path))
+                .unwrap_or(JsonValue::Null)
+        }
         Expr::Function { name, args } => {
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
-                let cond = eval_derived_row_expr(&args[0], row, ctx, depth + 1);
+                let cond = eval_derived_row_expr_guarded(
+                    &args[0],
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                );
                 return if json_val_is_truthy(&cond) {
-                    eval_derived_row_expr(&args[1], row, ctx, depth + 1)
+                    eval_derived_row_expr_guarded(
+                        &args[1],
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    )
                 } else {
-                    eval_derived_row_expr(&args[2], row, ctx, depth + 1)
+                    eval_derived_row_expr_guarded(
+                        &args[2],
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    )
                 };
             }
             let eval_args: Vec<JsonValue> = args
                 .iter()
-                .map(|a| eval_derived_row_expr(a, row, ctx, depth + 1))
+                .map(|a| {
+                    eval_derived_row_expr_guarded(
+                        a,
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    )
+                })
                 .collect();
             eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
@@ -37803,11 +38587,26 @@ fn eval_derived_row_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let ov = eval_derived_row_expr(op, row, ctx, depth + 1);
+                let ov = eval_derived_row_expr_guarded(
+                    op,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                );
                 if !matches!(ov, JsonValue::Null) {
                     for (when_expr, val) in branches {
-                        let wv =
-                            eval_derived_row_expr(when_expr, row, ctx, depth + 1);
+                        let wv = eval_derived_row_expr_guarded(
+                            when_expr,
+                            row,
+                            ctx,
+                            active_projs,
+                            alias_cache,
+                            hit_cycle,
+                            depth + 1,
+                        );
                         if !matches!(wv, JsonValue::Null)
                             && predicate_cmp(
                                 &ov,
@@ -37817,25 +38616,65 @@ fn eval_derived_row_expr(
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
-                            return eval_derived_row_expr(val, row, ctx, depth + 1);
+                            return eval_derived_row_expr_guarded(
+                                val,
+                                row,
+                                ctx,
+                                active_projs,
+                                alias_cache,
+                                hit_cycle,
+                                depth + 1,
+                            );
                         }
                     }
                 }
             } else {
                 for (cond, val) in branches {
-                    let cv = eval_derived_row_expr(cond, row, ctx, depth + 1);
+                    let cv = eval_derived_row_expr_guarded(
+                        cond,
+                        row,
+                        ctx,
+                        active_projs,
+                        alias_cache,
+                        hit_cycle,
+                        depth + 1,
+                    );
                     if json_val_is_truthy(&cv) {
-                        return eval_derived_row_expr(val, row, ctx, depth + 1);
+                        return eval_derived_row_expr_guarded(
+                            val,
+                            row,
+                            ctx,
+                            active_projs,
+                            alias_cache,
+                            hit_cycle,
+                            depth + 1,
+                        );
                     }
                 }
             }
             match else_expr {
-                Some(el) => eval_derived_row_expr(el, row, ctx, depth + 1),
+                Some(el) => eval_derived_row_expr_guarded(
+                    el,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                ),
                 None => JsonValue::Null,
             }
         }
         Expr::Cast { expr, target_type } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             eval_dremel_cast_expr(expr, v, target_type, false)
         }
         Expr::Between {
@@ -37844,9 +38683,33 @@ fn eval_derived_row_expr(
             high,
             negated,
         } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
-            let lo = eval_derived_row_expr(low, row, ctx, depth + 1);
-            let hi = eval_derived_row_expr(high, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
+            let lo = eval_derived_row_expr_guarded(
+                low,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
+            let hi = eval_derived_row_expr_guarded(
+                high,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
@@ -37861,7 +38724,15 @@ fn eval_derived_row_expr(
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
         Expr::InList { expr, list } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
@@ -37875,7 +38746,15 @@ fn eval_derived_row_expr(
             JsonValue::Bool(found)
         }
         Expr::NotInList { expr, list } => {
-            let v = eval_derived_row_expr(expr, row, ctx, depth + 1);
+            let v = eval_derived_row_expr_guarded(
+                expr,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
@@ -37888,18 +38767,42 @@ fn eval_derived_row_expr(
             });
             JsonValue::Bool(!found)
         }
-        Expr::UnaryNeg(x) => match eval_derived_row_expr(x, row, ctx, depth + 1) {
+        Expr::UnaryNeg(x) => match eval_derived_row_expr_guarded(
+            x,
+            row,
+            ctx,
+            active_projs,
+            alias_cache,
+            hit_cycle,
+            depth + 1,
+        ) {
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Not(x) => match eval_derived_row_expr(x, row, ctx, depth + 1) {
+        Expr::Not(x) => match eval_derived_row_expr_guarded(
+            x,
+            row,
+            ctx,
+            active_projs,
+            alias_cache,
+            hit_cycle,
+            depth + 1,
+        ) {
             JsonValue::Bool(b) => JsonValue::Bool(!b),
             _ => JsonValue::Null,
         },
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
-                eval_derived_row_expr(expr, row, ctx, depth + 1),
+                eval_derived_row_expr_guarded(
+                    expr,
+                    row,
+                    ctx,
+                    active_projs,
+                    alias_cache,
+                    hit_cycle,
+                    depth + 1,
+                ),
                 JsonValue::Null
             );
             JsonValue::Bool(if *negated { !is_n } else { is_n })
@@ -37908,11 +38811,37 @@ fn eval_derived_row_expr(
             // Calendar date shifts over derived rows (`TRA-87`); see `eval_having_val_guarded`.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
                 return shift
-                    .eval(|arg| eval_derived_row_expr(arg, row, ctx, depth + 1))
+                    .eval(|arg| {
+                        eval_derived_row_expr_guarded(
+                            arg,
+                            row,
+                            ctx,
+                            active_projs,
+                            alias_cache,
+                            hit_cycle,
+                            depth + 1,
+                        )
+                    })
                     .unwrap_or(JsonValue::Null);
             }
-            let lv = eval_derived_row_expr(left, row, ctx, depth + 1);
-            let rv = eval_derived_row_expr(right, row, ctx, depth + 1);
+            let lv = eval_derived_row_expr_guarded(
+                left,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
+            let rv = eval_derived_row_expr_guarded(
+                right,
+                row,
+                ctx,
+                active_projs,
+                alias_cache,
+                hit_cycle,
+                depth + 1,
+            );
             eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
         }
         _ => JsonValue::Null,
@@ -39123,12 +40052,11 @@ fn eval_derived_group_expr(
                     .and_then(|r| r.get(col_idx).cloned())
                     .unwrap_or(JsonValue::Null));
             }
-            if let Some((idx, (_, pe))) = ctx
-                .outer_projs
-                .iter()
-                .enumerate()
-                .find(|(idx, (n, _))| n.eq_ignore_ascii_case(c) && !active_projs.contains(idx))
-            {
+            if let Some((idx, (_, pe))) = ctx.outer_projs.iter().enumerate().find(|(idx, (n, pe))| {
+                n.eq_ignore_ascii_case(c)
+                    && !active_projs.contains(idx)
+                    && !expr_references_unqualified_col(pe, n)
+            }) {
                 active_projs.insert(idx);
                 let val = eval_derived_group_expr(pe, group, ctx, active_projs, depth + 1);
                 active_projs.remove(&idx);
@@ -39404,11 +40332,37 @@ fn eval_select_over_derived_table_with_dialect(
     if !has_group_by && !has_any_agg {
         for r in &filtered {
             let mut vals = Vec::with_capacity(out_cols.len());
+            let mut alias_cache: Vec<Option<JsonValue>> = vec![None; outer_projs.len()];
+            let mut outer_proj_idx = 0usize;
             for p in &sel.projections {
                 match p {
                     SelectItem::Wildcard => vals.extend(r.iter().cloned()),
                     SelectItem::Expr { expr, .. } => {
-                        vals.push(eval_derived_row_expr(expr, r, ctx, 0));
+                        let v = if let Some(cached) =
+                            alias_cache.get(outer_proj_idx).and_then(|o| o.as_ref())
+                        {
+                            cached.clone()
+                        } else {
+                            let mut active_projs = vec![outer_proj_idx];
+                            let mut hit_cycle = false;
+                            let computed = eval_derived_row_expr_guarded(
+                                expr,
+                                r,
+                                ctx,
+                                &mut active_projs,
+                                &mut alias_cache,
+                                &mut hit_cycle,
+                                0,
+                            );
+                            if !hit_cycle
+                                && let Some(slot) = alias_cache.get_mut(outer_proj_idx)
+                            {
+                                *slot = Some(computed.clone());
+                            }
+                            computed
+                        };
+                        vals.push(v);
+                        outer_proj_idx += 1;
                     }
                 }
             }
@@ -39441,7 +40395,17 @@ fn eval_select_over_derived_table_with_dialect(
                         return vals[idx].clone();
                     }
                     if let Some(ref e) = ob.expr {
-                        return eval_derived_row_expr(e, r, ctx, 0);
+                        let mut active_projs = Vec::new();
+                        let mut hit_cycle = false;
+                        return eval_derived_row_expr_guarded(
+                            e,
+                            r,
+                            ctx,
+                            &mut active_projs,
+                            &mut alias_cache,
+                            &mut hit_cycle,
+                            0,
+                        );
                     }
                     resolve_derived_col_idx(&ob.column, ctx.from_alias, ctx.in_cols)
                         .and_then(|idx| r.get(idx).cloned())
@@ -53826,6 +54790,37 @@ mod route_fence_cutover_tests {
         );
         assert_eq!(read_uuid_of(&db1, "idem_t"), ui0);
 
+        // Create with a 70 KiB field default succeeds through coordinator and stores on both shards.
+        let big_default = "c".repeat(70 * 1024);
+        let big_body = format!(
+            r#"{{"name":"big_def_t","schema":{{"type":"struct","fields":[{{"id":1,"name":"v","type":"string","initial-default":"{big_default}"}}]}}}}"#
+        );
+        let (st_big, body_big) = send("POST", "/v1/namespaces/acme/tables", None, &big_body);
+        assert_eq!(
+            st_big, 200,
+            "coordinator create with 70 KiB default must succeed: {body_big}"
+        );
+        for (label, db) in [("shard0", &db0), ("shard1", &db1)] {
+            let (st, val) = db.iceberg_catalog().load_table("acme", "big_def_t");
+            assert_eq!(st, 200, "{label} missing big_def_t: {val:?}");
+            assert_eq!(
+                val.get("metadata")
+                    .unwrap()
+                    .get("schemas")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("fields")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()[0]
+                    .get("initial-default")
+                    .unwrap(),
+                &JsonValue::String(big_default.clone()),
+                "{label} must store exact 70 KiB initial-default"
+            );
+        }
+
         drop(coord);
         srv0.stop();
         srv1.stop();
@@ -54439,6 +55434,198 @@ mod route_fence_cutover_tests {
     }
 
     #[test]
+    fn test_single_shard_coordinator_grpo_stream_pagination_headers() {
+        use crate::model::ids::TraceId;
+        use crate::model::rl::RlSignal;
+        use crate::storage::dlpack_feeder::{TDBDL1_FLAG_FINAL_FRAME, decode_dlpack_stream_frames};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_coord_grpo_page_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg0 = crate::DbConfig::new(dir.join("s0"));
+        cfg0.async_secondary_indexing = false;
+        let db0 = crate::engine::TrajectDb::open(cfg0).unwrap();
+        for g in 0..6u32 {
+            for r in 0..4u32 {
+                let mut tid_bytes = [0u8; 16];
+                tid_bytes[0..4].copy_from_slice(&g.to_be_bytes());
+                tid_bytes[4..8].copy_from_slice(&r.to_be_bytes());
+                db0.put_rl_signal_for_tenant(
+                    "*",
+                    RlSignal {
+                        signal_id: format!("coord_sig_{g}_{r}"),
+                        trace_id: TraceId(tid_bytes),
+                        rollout_group_id: format!("coord_grp_{g:02}"),
+                        generation_id: "gen_1".into(),
+                        policy_version: 1,
+                        outcome_reward: Some(if r < 2 { 1.0 } else { 0.0 }),
+                        token_ids: vec![11, 22, 33, 44],
+                        ..RlSignal::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let send_raw = |method: &str,
+                        path: &str,
+                        extra_hdrs: &[(&str, &str)],
+                        body: &[u8]|
+         -> (u16, HashMap<String, String>, Vec<u8>) {
+            let mut st = TcpStream::connect(&coord.addr).unwrap();
+            st.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut req_str = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+                coord.addr
+            );
+            for (k, v) in extra_hdrs {
+                req_str.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !body.is_empty() {
+                req_str.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    body.len()
+                ));
+            }
+            req_str.push_str("\r\n");
+            st.write_all(req_str.as_bytes()).unwrap();
+            if !body.is_empty() {
+                st.write_all(body).unwrap();
+            }
+            st.flush().unwrap();
+            let mut raw = Vec::new();
+            st.read_to_end(&mut raw).unwrap();
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP response header separator");
+            let hdr_txt = String::from_utf8_lossy(&raw[..sep]);
+            let resp_body = raw[sep + 4..].to_vec();
+            let mut lines = hdr_txt.lines();
+            let code = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let mut hdr_map = HashMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(":") {
+                    hdr_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            (code, hdr_map, resp_body)
+        };
+
+        // Read all 3 pages end-to-end through the 1-shard coordinator with max_batches=2,
+        // forwarding X-TrajectDB-Paginate and X-TrajectDB-Cursor via request headers.
+        let mut cursor: Option<String> = None;
+        let mut first_page_cursor: Option<String> = None;
+        let mut page_count = 0usize;
+        let mut collected_seqs = Vec::new();
+        loop {
+            let mut hdrs = vec![("X-TrajectDB-Paginate", "1")];
+            if let Some(ref cur) = cursor {
+                hdrs.push(("X-TrajectDB-Cursor", cur.as_str()));
+            }
+            let (status, resp_hdrs, body) = send_raw(
+                "GET",
+                "/api/v1/training/grpo/stream?tenant_id=*&rank=0&world_size=1&batch_size=1&max_batches=2&format=tdbdl1",
+                &hdrs,
+                &[],
+            );
+            assert_eq!(status, 200, "page {page_count} failed: {}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                resp_hdrs.get("x-trajectdb-batch-count").map(String::as_str),
+                Some("2"),
+                "coordinator must preserve X-TrajectDB-Batch-Count on page {page_count}: {resp_hdrs:?}"
+            );
+            let has_more = resp_hdrs
+                .get("x-trajectdb-has-more")
+                .map(String::as_str)
+                .unwrap_or("");
+            assert!(
+                has_more == "true" || has_more == "false",
+                "coordinator must preserve X-TrajectDB-Has-More on page {page_count}: {resp_hdrs:?}"
+            );
+            let next_cur = resp_hdrs
+                .get("x-trajectdb-cursor")
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !next_cur.is_empty(),
+                "coordinator must preserve X-TrajectDB-Cursor on page {page_count}: {resp_hdrs:?}"
+            );
+            let frames = decode_dlpack_stream_frames(&body).unwrap();
+            assert_eq!(frames.len(), 2);
+            for f in &frames {
+                collected_seqs.push(f.header.batch_seq);
+            }
+            if has_more == "true" {
+                assert_eq!(
+                    frames.last().unwrap().header.flags & TDBDL1_FLAG_FINAL_FRAME,
+                    0,
+                    "non-final page must omit FINAL_FRAME"
+                );
+                if first_page_cursor.is_none() {
+                    first_page_cursor = Some(next_cur.clone());
+                }
+            } else {
+                assert_ne!(
+                    frames.last().unwrap().header.flags & TDBDL1_FLAG_FINAL_FRAME,
+                    0,
+                    "final page must set FINAL_FRAME"
+                );
+            }
+            page_count += 1;
+            if has_more != "true" {
+                break;
+            }
+            cursor = Some(next_cur);
+            assert!(page_count <= 4, "pagination must terminate");
+        }
+        assert_eq!(page_count, 3, "6 batches with max_batches=2 must take 3 coordinator pages");
+        assert_eq!(collected_seqs, vec![0, 1, 2, 3, 4, 5]);
+
+        // POST with X-TrajectDB-Paginate + X-TrajectDB-Cursor headers must also forward and return pagination headers.
+        let p1_cur = first_page_cursor.expect("page 1 cursor");
+        let post_body = br#"{"tenant_id":"*","rank":0,"world_size":1,"batch_size":1,"max_batches":2,"format":"json"}"#;
+        let (post_st, post_hdrs, post_resp) = send_raw(
+            "POST",
+            "/api/v1/training/grpo/stream",
+            &[
+                ("X-TrajectDB-Paginate", "1"),
+                ("X-TrajectDB-Cursor", p1_cur.as_str()),
+            ],
+            post_body,
+        );
+        assert_eq!(post_st, 200, "POST coordinator page failed: {}", String::from_utf8_lossy(&post_resp));
+        assert_eq!(post_hdrs.get("x-trajectdb-has-more").map(String::as_str), Some("true"));
+        assert_eq!(post_hdrs.get("x-trajectdb-batch-count").map(String::as_str), Some("2"));
+        assert!(post_hdrs.get("x-trajectdb-cursor").is_some_and(|c| !c.is_empty() && c != &p1_cur));
+        let pv = json::parse(std::str::from_utf8(&post_resp).unwrap()).unwrap();
+        let p_seqs: Vec<i64> = pv
+            .get("batches")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|b| b.get("batch_seq").and_then(|v| v.as_i64()).unwrap())
+            .collect();
+        assert_eq!(p_seqs, vec![2, 3]);
+
+        drop(coord);
+        drop(srv0);
+        drop(db0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn effective_http_host_header_uses_dns_sni_with_endpoint_port() {
         assert_eq!(
             effective_http_host_header(
@@ -54565,4 +55752,57 @@ mod route_fence_cutover_tests {
             "shard re-parse of Dremel map_sql must preserve constant literal instead of ordinal"
         );
     }
+
+    #[test]
+    fn dml_subquery_reads_shard_rows_enforces_exact_spans_trace_in_exception() {
+        let parse = |sql: &str| {
+            crate::query::parser::parse_query_with_dialect(
+                sql,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .expect(sql)
+        };
+        let safe_sql =
+            "DELETE FROM spans WHERE trace_id IN (SELECT DISTINCT trace_id FROM scores WHERE score < 0.5)";
+        let safe_and_sql =
+            "DELETE FROM spans WHERE user_id = 'u1' AND (trace_id IN (SELECT trace_id FROM spans WHERE status = 'error') OR trace_id IN (SELECT DISTINCT trace_id FROM scores WHERE score < 0.2))";
+        let safe_stmt = parse(safe_sql);
+        let safe_and_stmt = parse(safe_and_sql);
+
+        // Allowed in default db when no rebalance shard is active.
+        assert!(!dml_subquery_reads_shard_rows(&safe_stmt, "default", false));
+        assert!(!dml_subquery_reads_shard_rows(&safe_and_stmt, "default", false));
+
+        // Refused when a rebalance shard is present or when active database is not `default`.
+        assert!(dml_subquery_reads_shard_rows(&safe_stmt, "default", true));
+        assert!(dml_subquery_reads_shard_rows(&safe_stmt, "analytics", false));
+
+        // Refused shapes: NOT IN, NOT (IN), qualified names, aliases, LIMIT/GROUP BY/JOIN, SET subquery,
+        // non-spans outer table, EXPLAIN ANALYZE, PREPARE template.
+        for bad in [
+            "DELETE FROM spans WHERE trace_id NOT IN (SELECT DISTINCT trace_id FROM scores WHERE score < 0.5)",
+            "DELETE FROM spans WHERE NOT (trace_id IN (SELECT trace_id FROM scores WHERE score < 0.5))",
+            "DELETE FROM default.spans WHERE trace_id IN (SELECT trace_id FROM scores WHERE score < 0.5)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM default.scores WHERE score < 0.5)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM eval_results WHERE score < 0.5)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM scores LIMIT 10)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM scores GROUP BY trace_id)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM scores WHERE user_id IN (SELECT user_id FROM keep_users))",
+            "UPDATE spans SET output_text = (SELECT max(name) FROM scores) WHERE trace_id = 't1'",
+            "DELETE FROM events WHERE trace_id IN (SELECT trace_id FROM scores)",
+            "EXPLAIN ANALYZE DELETE FROM events WHERE user_id NOT IN (SELECT user_id FROM keep_users)",
+            "PREPARE p_del AS DELETE FROM events WHERE user_id NOT IN (SELECT user_id FROM keep_users WHERE user_id != $1)",
+        ] {
+            let stmt = parse(bad);
+            assert!(
+                dml_subquery_reads_shard_rows(&stmt, "default", false),
+                "expected refusal for: {bad}"
+            );
+        }
+
+        // Tableless subqueries are always allowed.
+        let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
+        assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
 }

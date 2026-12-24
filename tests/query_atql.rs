@@ -187,3 +187,89 @@ fn test_full_sql_and_atql_suite() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_show_tree_deep_chain_no_stack_overflow() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_show_tree_deep_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open_path(&dir).unwrap();
+
+    // Positive control: shallow 5-span chain works and serializes cleanly.
+    let shallow_tid = TraceId::new_random();
+    let mut prev: Option<SpanId> = None;
+    let mut shallow_spans = Vec::new();
+    for i in 0..5u32 {
+        let sid = SpanId::new_random();
+        shallow_spans.push(Span {
+            trace_id: shallow_tid,
+            span_id: sid,
+            parent_span_id: prev,
+            kind: SpanKind::Tool,
+            tool_name: "step".into(),
+            start_ns: 1_000 + (i as u64) * 10,
+            end_ns: 1_005 + (i as u64) * 10,
+            step_index: i,
+            ..Span::default()
+        });
+        prev = Some(sid);
+    }
+    db.ingest_spans(shallow_spans).unwrap();
+    let shallow_res = db
+        .query(&format!("SHOW TREE '{}'", shallow_tid.to_hex()))
+        .unwrap();
+    assert_eq!(shallow_res.rows[0][1].as_i64(), Some(5));
+    assert_eq!(shallow_res.rows[0][2].as_i64(), Some(4));
+    assert!(shallow_res.to_json().to_canonical_string().contains("\"roots\""));
+
+    // Trigger: 15,000-deep linear parent chain run on a 2 MiB stack thread (matching default worker stacks).
+    let deep_tid = TraceId::new_random();
+    let depth_n: usize = 15_000;
+    let mut prev_deep: Option<SpanId> = None;
+    let mut batch = Vec::with_capacity(2_000);
+    for i in 0..depth_n {
+        let sid = SpanId::new_random();
+        batch.push(Span {
+            trace_id: deep_tid,
+            span_id: sid,
+            parent_span_id: prev_deep,
+            kind: SpanKind::Tool,
+            tool_name: "s".into(),
+            start_ns: 100_000 + (i as u64) * 10,
+            end_ns: 100_005 + (i as u64) * 10,
+            step_index: i as u32,
+            ..Span::default()
+        });
+        prev_deep = Some(sid);
+        if batch.len() == 2_000 {
+            db.ingest_spans(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        db.ingest_spans(batch).unwrap();
+    }
+
+    let deep_tid_hex = deep_tid.to_hex();
+    let db_arc = std::sync::Arc::new(db);
+    let db_worker = std::sync::Arc::clone(&db_arc);
+    let handle = std::thread::Builder::new()
+        .name("show-tree-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let res = db_worker
+                .query(&format!("SHOW TREE '{deep_tid_hex}'"))
+                .unwrap();
+            assert_eq!(res.rows[0][1].as_i64(), Some(depth_n as i64));
+            assert_eq!(res.rows[0][2].as_i64(), Some((depth_n - 1) as i64));
+            let serialized = res.to_json().to_canonical_string();
+            assert!(serialized.contains("\"roots\""));
+            drop(res);
+        })
+        .unwrap();
+    handle.join().unwrap();
+
+    drop(db_arc);
+    let _ = fs::remove_dir_all(&dir);
+}

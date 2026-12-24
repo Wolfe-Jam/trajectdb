@@ -1265,3 +1265,577 @@ print("PYTHON_V110_RLVR_CONNECTORS_E2E_OK")
         "missing success marker:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[test]
+fn grpo_http_stream_paginates_above_64mib_with_cursor_and_max_batches() {
+    use trajectdb::codec::json;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::rl::RlSignal;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_grpo_http_page_{}_{}",
+        std::process::id(),
+        V110_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    // 31 groups * 8 rollouts * 31,000 token_ids * 9 B/token ~= 69.2 MB (> 64 MiB HTTP cap).
+    let tokens: Vec<u32> = (0..31_000u32).map(|i| (i % 1000) + 1).collect();
+    for g in 0..31u32 {
+        for r in 0..8u32 {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0..4].copy_from_slice(&g.to_be_bytes());
+            tid_bytes[4..8].copy_from_slice(&r.to_be_bytes());
+            let sig = RlSignal {
+                signal_id: format!("sig_g{g}_r{r}"),
+                trace_id: TraceId(tid_bytes),
+                rollout_group_id: format!("grp_{g:03}"),
+                generation_id: "gen_1".into(),
+                policy_version: 1,
+                outcome_reward: Some(if r < 4 { 1.0 } else { 0.0 }),
+                token_ids: tokens.clone(),
+                ..RlSignal::default()
+            };
+            db.put_rl_signal_for_tenant("*", sig).unwrap();
+        }
+    }
+
+    // Positive control: world_size=2 fits in one response per rank with X-TrajectDB-Has-More: false.
+    for rank in 0..2 {
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/training/grpo/stream".into(),
+                query: format!(
+                    "tenant_id=*&rank={rank}&world_size=2&batch_size=4&format=tdbdl1"
+                ),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(resp.status, 200, "world_size=2 rank {rank} control must succeed");
+        let has_more = resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-has-more"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(has_more, Some("false"));
+    }
+
+    // Trigger: world_size=1 exceeds 64 MiB total; must paginate cleanly with 200 + cursor
+    // across both batch_size=4 and batch_size=1 without dropping batches or returning 413.
+    for batch_size in [4usize, 1usize] {
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        // Without explicit pagination opt-in (`paginate=1` / `X-TrajectDB-Paginate: 1` /
+        // `max_batches`), an over-64-MiB stream must keep returning HTTP 413 so legacy clients
+        // never silently train on only page 1.
+        let legacy_resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/training/grpo/stream".into(),
+                query: format!(
+                    "tenant_id=*&rank=0&world_size=1&batch_size={batch_size}&format=tdbdl1"
+                ),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(
+            legacy_resp.status,
+            413,
+            "non-paginated stream > 64 MiB (batch_size={batch_size}) must return 413, got {}: {}",
+            legacy_resp.status,
+            String::from_utf8_lossy(&legacy_resp.body)
+        );
+
+        let mut total_rollouts = 0usize;
+        let mut seen_seqs = BTreeSet::new();
+        loop {
+            pages += 1;
+            assert!(pages <= 32, "too many pages for batch_size={batch_size}");
+            let mut query = format!(
+                "tenant_id=*&rank=0&world_size=1&batch_size={batch_size}&paginate=1&format=tdbdl1"
+            );
+            if let Some(ref cur) = cursor {
+                query.push_str(&format!("&cursor={cur}"));
+            }
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/api/v1/training/grpo/stream".into(),
+                    query,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "batch_size={batch_size} page {pages} must return 200, not 413: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(
+                resp.body.len() <= 64 * 1024 * 1024,
+                "page {pages} exceeded 64 MiB wire cap"
+            );
+            let frames = decode_dlpack_stream_frames(&resp.body).unwrap();
+            assert!(!frames.is_empty(), "page {pages} must carry >= 1 frame");
+            let mut saw_final = false;
+            for f in &frames {
+                assert!(
+                    seen_seqs.insert(f.header.batch_seq),
+                    "duplicate batch_seq {} across pages",
+                    f.header.batch_seq
+                );
+                let (_, tok_tensor) = f.tensors.iter().find(|(n, _)| n == "token_ids").unwrap();
+                total_rollouts += tok_tensor.shape()[0] as usize;
+                if (f.header.flags & TDBDL1_FLAG_FINAL_FRAME) != 0 {
+                    saw_final = true;
+                }
+            }
+            let has_more_hdr = resp
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-has-more"))
+                .map(|(_, v)| v.as_str());
+            let next_cur = resp
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-cursor"))
+                .map(|(_, v)| v.clone());
+            if saw_final {
+                assert_eq!(has_more_hdr, Some("false"));
+                break;
+            }
+            assert_eq!(has_more_hdr, Some("true"));
+            assert!(
+                next_cur.is_some(),
+                "non-final page {pages} must return X-TrajectDB-Cursor"
+            );
+            assert_ne!(next_cur, cursor, "cursor must advance between pages");
+            cursor = next_cur;
+        }
+        assert!(pages >= 2, "69.2 MB stream must span >= 2 pages (batch_size={batch_size})");
+        assert_eq!(
+            total_rollouts,
+            31 * 8,
+            "paginated stream must deliver all 248 rollouts with zero loss (batch_size={batch_size})"
+        );
+    }
+
+    // Explicit max_batches on GET and POST, plus 400 on invalid max_batches=0.
+    let bad_mb = handle_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/training/grpo/stream".into(),
+            query: "tenant_id=*&rank=0&world_size=1&batch_size=4&max_batches=0&format=tdbdl1"
+                .into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(bad_mb.status, 400);
+
+    let post_p1 = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/training/grpo/stream".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"tenant_id":"*","rank":0,"world_size":1,"batch_size":4,"max_batches":2,"format":"tdbdl1"}"#.to_vec(),
+        },
+    );
+    assert_eq!(post_p1.status, 200);
+    let post_frames = decode_dlpack_stream_frames(&post_p1.body).unwrap();
+    assert_eq!(post_frames.len(), 2, "POST max_batches=2 must emit 2 frames");
+    assert_eq!(
+        post_frames.last().unwrap().header.flags & TDBDL1_FLAG_FINAL_FRAME,
+        0,
+        "non-final max_batches page must not set FINAL_FRAME"
+    );
+
+    // Single frame > 64 MiB (batch_size=30 groups = 240 rollouts * 31,000 * 9 B ~= 67.0 MB + overhead > 64 MiB)
+    // must still fail cleanly with 413.
+    let single_too_big = handle_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/training/grpo/stream".into(),
+            query: "tenant_id=*&rank=0&world_size=1&batch_size=31&paginate=1&format=tdbdl1".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(
+        single_too_big.status, 413,
+        "single frame exceeding 64 MiB must still return 413 even when paginate=1"
+    );
+    let single_err_txt = String::from_utf8_lossy(&single_too_big.body);
+    assert!(
+        single_err_txt.contains("single GRPO micro-batch frame exceeds"),
+        "single-frame 413 must report single-frame cap error, got: {single_err_txt}"
+    );
+
+    // JSON format with max_batches=2 paginates cleanly (200 + has_more + cursor_token).
+    let json_resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/training/grpo/stream".into(),
+            query: "tenant_id=*&rank=0&world_size=1&batch_size=4&max_batches=2&format=json".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(json_resp.status, 200, "JSON stream must paginate with 200, not 413");
+    let jv = json::parse(std::str::from_utf8(&json_resp.body).unwrap()).unwrap();
+    assert_eq!(jv.get("has_more").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(jv.get("batch_count").and_then(|v| v.as_i64()), Some(2));
+    assert!(
+        jv.get("cursor_token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty()),
+        "JSON page must return non-empty cursor_token"
+    );
+
+    // Python SDK TrajectIterableDataset multi-page HTTP iteration (both TDBDL1 and JSON).
+    let small_dir = std::env::temp_dir().join(format!(
+        "tdb_grpo_http_py_{}_{}",
+        std::process::id(),
+        V110_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&small_dir);
+    let small_db = TrajectDb::open(DbConfig::new(&small_dir)).unwrap();
+    for g in 0..6u32 {
+        for r in 0..4u32 {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0..4].copy_from_slice(&g.to_be_bytes());
+            tid_bytes[4..8].copy_from_slice(&r.to_be_bytes());
+            small_db
+                .put_rl_signal_for_tenant(
+                    "*",
+                    RlSignal {
+                        signal_id: format!("py_sig_{g}_{r}"),
+                        trace_id: TraceId(tid_bytes),
+                        rollout_group_id: format!("py_grp_{g:02}"),
+                        generation_id: "g1".into(),
+                        policy_version: 1,
+                        outcome_reward: Some(if r < 2 { 1.0 } else { 0.0 }),
+                        token_ids: vec![11, 22, 33, 44],
+                        ..RlSignal::default()
+                    },
+                )
+                .unwrap();
+        }
+    }
+    // Collect exact 3 binary pages + 3 JSON pages (batch_size=1, max_batches=2 -> 6 total batches).
+    let page_dir = small_dir.join("pages");
+    fs::create_dir_all(&page_dir).unwrap();
+    for fmt in ["tdbdl1", "json"] {
+        let mut cur: Option<String> = None;
+        let mut p_idx = 0usize;
+        loop {
+            let mut q = format!(
+                "tenant_id=*&rank=0&world_size=1&batch_size=1&max_batches=2&format={fmt}"
+            );
+            if let Some(ref c) = cur {
+                q.push_str(&format!("&cursor={c}"));
+            }
+            let r = handle_request(
+                &small_db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/api/v1/training/grpo/stream".into(),
+                    query: q,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                },
+            );
+            assert_eq!(r.status, 200);
+            let next_cur = r
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-cursor"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let has_more = r
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-has-more"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| "false".into());
+            fs::write(page_dir.join(format!("{fmt}_{p_idx}.body")), &r.body).unwrap();
+            fs::write(
+                page_dir.join(format!("{fmt}_{p_idx}.meta")),
+                format!("{}\n{}\n{}\n", cur.as_deref().unwrap_or(""), next_cur, has_more),
+            )
+            .unwrap();
+            p_idx += 1;
+            if has_more != "true" {
+                break;
+            }
+            cur = Some(next_cur);
+        }
+        assert_eq!(p_idx, 3, "6 batches with max_batches=2 must take 3 pages for {fmt}");
+    }
+
+    if Command::new("python3").arg("--version").output().is_ok() {
+        let python_exe = "python3";
+        let sdk_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sdk/python");
+        let py_script = r#"
+import http.server, os, sys, threading, urllib.parse
+sdk_dir, page_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, sdk_dir)
+import trajectdb_dlpack as td
+
+pages = {"tdbdl1": {}, "json": {}}
+for fmt in ("tdbdl1", "json"):
+    for idx in range(3):
+        meta = open(os.path.join(page_dir, f"{fmt}_{idx}.meta"), "r").read().splitlines()
+        req_cur, next_cur, has_more = meta[0], meta[1], meta[2]
+        body = open(os.path.join(page_dir, f"{fmt}_{idx}.body"), "rb").read()
+        pages[fmt][req_cur] = (body, next_cur, has_more)
+
+req_counts = {"tdbdl1": 0, "json": 0}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        q = dict(urllib.parse.parse_qsl(parsed.query))
+        assert q.get("paginate") == "1", f"expected paginate=1 opt-in, got {q}"
+        assert self.headers.get("X-TrajectDB-Paginate") == "1", "missing X-TrajectDB-Paginate header"
+        assert "cursor_token" not in q, f"stale cursor_token must be stripped from paginated requests: {q}"
+        mode = q.get("mode", "")
+        if mode == "concat_tdbdl1":
+            # Two joined rank exports (batch_seq 0,1 followed by 0,1) in one final response.
+            b0 = pages["tdbdl1"][""][0]
+            body = b0 + b0
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "false")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "concat_tdbdl1_static":
+            # Static-file style HTTP response (no X-TrajectDB-Has-More header, two joined final rank exports).
+            b_final = open(os.path.join(page_dir, "tdbdl1_2.body"), "rb").read()
+            body = b_final + b_final
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "concat_json":
+            import json as _json
+            body = _json.dumps([
+                {"batch_seq": 0, "rank": 0},
+                {"batch_seq": 1, "rank": 0},
+                {"batch_seq": 0, "rank": 1},
+                {"batch_seq": 1, "rank": 1},
+            ]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "false")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "tdbdl1_missing_cursor":
+            # Strip cursor tokens by sending a non-final page with has_more=true and no cursor header,
+            # repeating the exact same cursor when queried again.
+            body = pages["tdbdl1"][""][0]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "true")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "json_missing_cursor":
+            import json as _json
+            body = _json.dumps({
+                "batches": [{"batch_seq": 0}, {"batch_seq": 1}],
+                "has_more": True,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-TrajectDB-Has-More", "true")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        fmt = q.get("format", "tdbdl1")
+        cur = q.get("cursor", "")
+        req_counts[fmt] += 1
+        body, next_cur, has_more = pages[fmt][cur]
+        self.send_response(200)
+        ctype = "application/octet-stream" if fmt == "tdbdl1" else "application/json"
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-TrajectDB-Has-More", has_more)
+        if next_cur:
+            self.send_header("X-TrajectDB-Cursor", next_cur)
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    ds_bin = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?format=tdbdl1",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    bin_seqs = []
+    for b in ds_bin:
+        bin_seqs.append(b.batch_seq)
+        b.release()
+    assert bin_seqs == [0, 1, 2, 3, 4, 5], f"tdbdl1 seqs mismatch: {bin_seqs}"
+    assert req_counts["tdbdl1"] == 3, f"expected 3 tdbdl1 HTTP pages, got {req_counts['tdbdl1']}"
+
+    ds_json = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?format=json",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    json_seqs = [rec["batch_seq"] for rec in ds_json]
+    assert json_seqs == [0, 1, 2, 3, 4, 5], f"json seqs mismatch: {json_seqs}"
+    assert req_counts["json"] == 3, f"expected 3 json HTTP pages, got {req_counts['json']}"
+
+    # Resuming via ?cursor_token=<token> must advance past page 1 without looping on cursor_token.
+    page1_next = open(os.path.join(page_dir, "json_0.meta"), "r").read().splitlines()[1]
+    assert page1_next, "expected non-empty page 1 cursor"
+    req_counts["json"] = 0
+    ds_resume = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?format=json&cursor_token={urllib.parse.quote(page1_next)}",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    resume_seqs = [rec["batch_seq"] for rec in ds_resume]
+    assert resume_seqs == [2, 3, 4, 5], f"cursor_token resume seqs mismatch: {resume_seqs}"
+    assert req_counts["json"] == 2, f"expected 2 resume pages, got {req_counts['json']}"
+
+    # Concatenated multi-rank TDBDL1 and JSON exports in one response must not drop batches
+    # whose batch_seq resets to 0 within the same page.
+    ds_concat_bin = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=concat_tdbdl1",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    concat_bin_seqs = []
+    for b in ds_concat_bin:
+        concat_bin_seqs.append(b.batch_seq)
+        b.release()
+    assert concat_bin_seqs == [0, 1, 0, 1], f"concatenated tdbdl1 dropped batches: {concat_bin_seqs}"
+
+    ds_concat_static = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=concat_tdbdl1_static",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    concat_static_seqs = []
+    for b in ds_concat_static:
+        concat_static_seqs.append(b.batch_seq)
+        b.release()
+    assert concat_static_seqs == [4, 5, 4, 5], f"static concatenated tdbdl1 dropped batches: {concat_static_seqs}"
+
+    ds_concat_json = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=concat_json",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    concat_json_seqs = [rec["batch_seq"] for rec in ds_concat_json]
+    assert concat_json_seqs == [0, 1, 0, 1], f"concatenated json dropped batches: {concat_json_seqs}"
+
+    # When has_more=true without a new cursor (JSON or TDBDL1), raise RuntimeError instead of silently ending.
+    ds_json_err = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=json_missing_cursor",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    try:
+        list(ds_json_err)
+        raise AssertionError("expected RuntimeError when JSON has_more=true lacks cursor")
+    except RuntimeError:
+        pass
+
+    ds_bin_err = td.TrajectDbRlvrIterableDataset(
+        endpoint=f"http://127.0.0.1:{port}/api/v1/training/grpo/stream?mode=tdbdl1_missing_cursor",
+        tenant_id="*",
+        rank=0,
+        world_size=1,
+        epoch=0,
+        framework=None,
+    )
+    try:
+        for b in ds_bin_err:
+            b.release()
+        raise AssertionError("expected RuntimeError when TDBDL1 has_more=true repeats stale cursor")
+    except RuntimeError:
+        pass
+    print("PYTHON_GRPO_HTTP_MULTIPAGE_OK")
+finally:
+    srv.shutdown()
+"#;
+        let out = Command::new(python_exe)
+            .arg("-c")
+            .arg(py_script)
+            .arg(&sdk_dir)
+            .arg(&page_dir)
+            .output()
+            .expect("spawn python3");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("PYTHON_GRPO_HTTP_MULTIPAGE_OK"),
+            "Python GRPO HTTP multi-page test failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+    } else {
+        crate::require::require_or_skip(
+            crate::require::Capability::Python3,
+            "Python GRPO HTTP multi-page test requires python3",
+        );
+    }
+
+    drop(small_db);
+    let _ = fs::remove_dir_all(&small_dir);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

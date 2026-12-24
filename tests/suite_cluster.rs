@@ -14,6 +14,12 @@ mod distributed_cluster;
 mod dst_fault_injection;
 #[path = "e2e_apply_level_2_adoption.rs"]
 mod e2e_apply_level_2_adoption;
+#[path = "e2e_apply_level_3_rolling_upgrade.rs"]
+mod e2e_apply_level_3_rolling_upgrade;
+#[path = "e2e_compaction_limits_and_apply_parity.rs"]
+mod e2e_compaction_limits_and_apply_parity;
+#[path = "e2e_multiraft_legacy_alter_action_index.rs"]
+mod e2e_multiraft_legacy_alter_action_index;
 #[path = "e2e_cdc_live_tra250.rs"]
 mod e2e_cdc_live_tra250;
 #[path = "e2e_cdc_live_tra251.rs"]
@@ -133,3 +139,7 @@ mod e2e_v181_lww_dedup_marker_and_replication;
 mod e2e_partial_span_merge_and_raft_sql_insert;
 #[path = "enterprise_protocols_cdc_rls.rs"]
 mod enterprise_protocols_cdc_rls;
+#[path = "e2e_derived_attrs_string_limit_by_and_coordinator.rs"]
+mod e2e_derived_attrs_string_limit_by_and_coordinator;
+#[path = "e2e_coordinator_cross_shard_dml_subquery.rs"]
+mod e2e_coordinator_cross_shard_dml_subquery;
