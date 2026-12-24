@@ -5975,22 +5975,32 @@ pub(crate) fn span_satisfies_rls_policies(span: &Span, policies: &[RlsPolicy]) -
     row_satisfies_rls(&span_to_row(span), policies)
 }
 
-pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
-    policies.iter().all(|pol| {
-        row.get(&pol.filter_column)
-            .or_else(|| {
-                row.get("attributes")
-                    .and_then(|a| a.as_object())
-                    .and_then(|m| {
-                        m.get(&pol.filter_column).or_else(|| {
-                            m.iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
-                                .map(|(_, v)| v)
-                        })
-                    })
-            })
-            .is_some_and(|v| rls_value_matches(v, &pol.filter_value))
+#[inline]
+fn is_cdc_attr_placeholder(v: &JsonValue) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+            || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
     })
+}
+
+fn rls_policy_cell<'a>(row: &'a BTreeMap<String, JsonValue>, pol: &RlsPolicy) -> Option<&'a JsonValue> {
+    row.get(&pol.filter_column).or_else(|| {
+        row.get("attributes")
+            .and_then(|a| a.as_object())
+            .and_then(|m| {
+                m.get(&pol.filter_column).or_else(|| {
+                    m.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&pol.filter_column))
+                        .map(|(_, v)| v)
+                })
+            })
+    })
+}
+
+pub(crate) fn row_satisfies_rls(row: &BTreeMap<String, JsonValue>, policies: &[RlsPolicy]) -> bool {
+    policies
+        .iter()
+        .all(|pol| rls_policy_cell(row, pol).is_some_and(|v| rls_value_matches(v, &pol.filter_value)))
 }
 
 /// Keep each policy before the query's own predicate, including when the
@@ -6037,6 +6047,48 @@ fn visible_and_matches(
     row_satisfies_rls(row, policies) && terms.iter().all(|term| eval_bool(term, row, ctx))
 }
 
+/// Evaluate row policies ahead of caller `WHERE` pre-filter conjuncts on spans so rows excluded by
+/// row-level security never trigger expression evaluation errors before visibility filtering.
+/// When a policy value is not yet hydrated or last-write-wins version deduplication is active,
+/// evaluates the conjunct on an isolated probe context and keeps the span on probe errors so the
+/// post-dedup / post-hydration visibility check determines the final outcome.
+#[allow(clippy::too_many_arguments)]
+fn span_prefilter_keeps(
+    sp: &Span,
+    row: &RowMap,
+    pred: &Expr,
+    policies: &[RlsPolicy],
+    extensions: &[BuiltinColumnExtension],
+    lww_active: bool,
+    ctx: &EvalContext,
+    probe: &mut Option<EvalContext>,
+) -> bool {
+    if policies.is_empty() {
+        return eval_bool(pred, row, ctx);
+    }
+    if ctx.has_eval_error() {
+        return false;
+    }
+    let policy_unread = deferred_policy_value(sp, policies, extensions)
+        || policies.iter().any(|pol| {
+            is_core_payload_col_name(&pol.filter_column.to_ascii_lowercase())
+                || rls_policy_cell(row, pol).is_some_and(is_cdc_attr_placeholder)
+        });
+    if !policy_unread && !row_satisfies_rls(row, policies) {
+        return false;
+    }
+    if policy_unread || lww_active {
+        let pctx = probe.get_or_insert_with(|| ctx.for_prefilter_probe());
+        let matched = eval_bool(pred, row, pctx);
+        if pctx.has_prefilter_probe_error() {
+            pctx.clear_prefilter_probe_errors();
+            return true;
+        }
+        return matched;
+    }
+    eval_bool(pred, row, ctx)
+}
+
 thread_local! {
     /// Worker-side copy of whether the calling thread keeps legacy (apply-level-1) `TRAJECTORY`
     /// evaluation semantics during replicated apply, forwarded exclusively for this gate by
@@ -6077,10 +6129,15 @@ fn deferred_policy_value(
     extensions: &[BuiltinColumnExtension],
 ) -> bool {
     let deferred = |name: &str| {
-        sp.attributes.get(name).and_then(JsonValue::as_str).is_some_and(|v| {
-            v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
-                || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
-        })
+        sp.attributes
+            .get(name)
+            .or_else(|| {
+                sp.attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })
+            .is_some_and(is_cdc_attr_placeholder)
     };
     policies.iter().any(|p| {
         deferred(&p.filter_column)
@@ -19797,6 +19854,63 @@ impl EvalContext {
     #[inline]
     fn has_eval_error(&self) -> bool {
         self.eval_failed.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots
+    /// and empty subquery/hit maps so probe errors never propagate to the main query context.
+    fn for_prefilter_probe(&self) -> Self {
+        let mut probe = Self {
+            fulltext_hits: HashMap::new(),
+            fulltext_traces: HashMap::new(),
+            vector_hits: HashMap::new(),
+            vector_traces: HashMap::new(),
+            trajectory_traces: HashMap::new(),
+            in_subqueries: HashMap::new(),
+            tuple_in_subqueries: HashMap::new(),
+            exists_flags: HashMap::new(),
+            scalar_subqueries: HashMap::new(),
+            has_correlated_subqueries: self.has_correlated_subqueries,
+            normalize_otel_trace_id: self.normalize_otel_trace_id,
+            comparison_sources: self.comparison_sources.clone(),
+            dictionaries: self.dictionaries.clone(),
+            caller_tenant: self.caller_tenant.clone(),
+            is_admin: self.is_admin,
+            is_superuser: self.is_superuser,
+            dict_access: self.dict_access.clone(),
+            permission_error: Arc::new(std::sync::OnceLock::new()),
+            eval_error: Arc::new(std::sync::Mutex::new(None)),
+            eval_failed: Arc::new(AtomicBool::new(false)),
+            db: self.db.clone(),
+            active_role: self.active_role.clone(),
+            extras: self.extras.clone(),
+            join_exact_int_agg_legacy: self.join_exact_int_agg_legacy,
+        };
+        if let Some(ref mut extras) = probe.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        probe
+    }
+
+    #[inline]
+    fn has_prefilter_probe_error(&self) -> bool {
+        self.has_eval_error()
+            || self.permission_error.get().is_some()
+            || self
+                .extras
+                .as_deref()
+                .is_some_and(|e| e.scalar_subquery_error.get().is_some())
+    }
+
+    fn clear_prefilter_probe_errors(&mut self) {
+        let _ = self.take_eval_error();
+        if self.permission_error.get().is_some() {
+            self.permission_error = Arc::new(std::sync::OnceLock::new());
+        }
+        if let Some(ref mut extras) = self.extras
+            && extras.scalar_subquery_error.get().is_some()
+        {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
     }
 
     #[inline]
@@ -44133,9 +44247,28 @@ fn execute_select_leaf_inner(
             } else {
                 None
             };
+            let legacy_span_prefilter =
+                crate::cluster::apply_level::legacy_span_policy_before_prefilter_active();
+            let prefilter_probe: std::cell::RefCell<Option<EvalContext>> =
+                std::cell::RefCell::new(None);
             let passes_pre_where = |sp: &Span| {
                 pre_where_core.as_ref().is_none_or(|w| {
-                    eval_bool(w, &span_to_row_with_exts(sp, &span_extensions), &ctx)
+                    let row = span_to_row_with_exts(sp, &span_extensions);
+                    if legacy_span_prefilter {
+                        eval_bool(w, &row, &ctx)
+                    } else {
+                        let mut probe = prefilter_probe.borrow_mut();
+                        span_prefilter_keeps(
+                            sp,
+                            &row,
+                            w,
+                            &rls_policies,
+                            &span_extensions,
+                            lww_active,
+                            &ctx,
+                            &mut probe,
+                        )
+                    }
                 })
             };
 
@@ -134997,6 +135130,164 @@ mod tests {
             let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_eq!(eval_has(), JsonValue::Bool(false), "migration outside Raft keeps legacy comparison");
         }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_prefilter_row_policy_follows_apply_level_and_worker_pool() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_SPAN_POLICY_BEFORE_PREFILTER,
+        };
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = test_temp_dir("apply_level_span_prefilter_policy");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "scoped_dml".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".to_string(), "t".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.query("CREATE POLICY p_alpha ON spans FOR scoped_dml USING (project_id = 'alpha')")
+            .unwrap();
+        db.query_as_role(
+            "CREATE TABLE t (id String) ENGINE = MergeTree ORDER BY id",
+            Some("scoped_dml"),
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO t VALUES ('keep-1')", Some("scoped_dml"))
+            .unwrap();
+
+        let mk_span = |n: u8, project: &str, model: &str, user_id: &str| {
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(n);
+            let mut sp = Span {
+                trace_id: TraceId([n; 16]),
+                span_id: SpanId([n; 8]),
+                start_ns,
+                end_ns: start_ns + 1,
+                name: format!("s-{n}"),
+                model: model.into(),
+                user_id: user_id.into(),
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String(project.into()));
+            sp
+        };
+        db.ingest_spans(vec![
+            mk_span(1, "alpha", "7", "user-1"),
+            mk_span(2, "beta", "gpt-4o", "user-beta@example.com"),
+        ])
+        .unwrap();
+
+        let dml_ts = "DELETE FROM t WHERE id IN (SELECT s.user_id FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id)";
+        let dml_num = "DELETE FROM t WHERE id IN (SELECT s.user_id FROM spans AS s WHERE s.model > 5)";
+
+        // Direct DML runs at level 3: 0 rows deleted, no error.
+        let res_direct = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+        assert_eq!(res_direct.rows[0][1], JsonValue::Int(0));
+
+        // Standalone single-node migration outside Multi-Raft also runs at level 3.
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            let res_mig = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+            assert_eq!(res_mig.rows[0][1], JsonValue::Int(0));
+        }
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
+            // Level 1: preserves v1.13.2 behavior (22P02 on numeric comparison) on main + pool worker.
+            {
+                let _l1 = ApplyLevelScope::enter(1);
+                let err_main = db
+                    .query_as_role(dml_num, Some("scoped_dml"))
+                    .expect_err("level 1 must keep v1.13.2 pre-filter behavior");
+                assert!(
+                    err_main.to_string().contains("22P02"),
+                    "level 1 main expected 22P02, got {err_main}"
+                );
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        let err_w = db
+                            .query_as_role(dml_num, Some("scoped_dml"))
+                            .expect_err("level 1 worker must keep v1.13.2 pre-filter behavior");
+                        assert!(
+                            err_w.to_string().contains("22P02"),
+                            "level 1 worker expected 22P02, got {err_w}"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+
+            // Level 2: preserves exact v1.13.2 timestamp error text on main + pool worker.
+            {
+                let _l2 = ApplyLevelScope::enter(2);
+                let err_main = db
+                    .query_as_role(dml_ts, Some("scoped_dml"))
+                    .expect_err("level 2 must keep v1.13.2 pre-filter behavior");
+                assert!(
+                    err_main
+                        .to_string()
+                        .contains("invalid input syntax for type timestamp: 'user-beta@example.com'"),
+                    "level 2 main unexpected error: {err_main}"
+                );
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        let err_w = db
+                            .query_as_role(dml_ts, Some("scoped_dml"))
+                            .expect_err("level 2 worker must keep v1.13.2 pre-filter behavior");
+                        assert!(
+                            err_w.to_string().contains(
+                                "invalid input syntax for type timestamp: 'user-beta@example.com'"
+                            ),
+                            "level 2 worker unexpected error: {err_w}"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+
+            // Level 3: row policy runs before pre-filter on main + pool worker; 0 rows deleted.
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_POLICY_BEFORE_PREFILTER);
+                let res_main = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+                assert_eq!(res_main.rows[0][1], JsonValue::Int(0));
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        let res_w = db.query_as_role(dml_ts, Some("scoped_dml")).unwrap();
+                        assert_eq!(res_w.rows[0][1], JsonValue::Int(0));
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+        });
+
+        assert_eq!(
+            db.query("SELECT count() FROM t").unwrap().rows[0][0],
+            JsonValue::Int(1)
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

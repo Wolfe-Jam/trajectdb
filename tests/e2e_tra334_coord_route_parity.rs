@@ -2065,3 +2065,125 @@ fn media_track_appends_by_a_writer_reach_the_owning_shard_through_any_coordinato
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// Through a coordinator over two keyed shards, a restricted role querying `spans` with an alias
+/// evaluates its row policy before the caller's `WHERE` pre-filter on every shard, including when
+/// a non-matching span with non-numeric column values resides on the other shard.
+#[test]
+fn coord_span_prefilter_applies_row_policy_before_where_across_shards() {
+    let dir = make_temp_dir("coord_span_rls_prefilter");
+    let admin_key = "coord_rls_prefilter_admin_key";
+    let scoped_key = "coord_rls_prefilter_scoped_key";
+    let shard_keys = dir.join("shard_keys.txt");
+    std::fs::write(&shard_keys, format!("admin:{admin_key}\nscoped:{scoped_key}\n")).unwrap();
+    let coord_keys = dir.join("coord_keys.json");
+    std::fs::write(
+        &coord_keys,
+        format!(
+            r#"[
+  {{"role":"admin","api_key":"{admin_key}","is_admin":true,"can_write":true}},
+  {{"role":"scoped","api_key":"{scoped_key}","is_admin":false,"can_write":false,"tenant_scopes":{{"project_id":["alpha"]}}}}
+]"#
+        ),
+    )
+    .unwrap();
+    let (_s0, a0) = spawn_keyed_shard(&dir, "s0", &shard_keys);
+    let (_s1, a1) = spawn_keyed_shard(&dir, "s1", &shard_keys);
+    let shards = [a0.clone(), a1.clone()];
+    let keys_arg = coord_keys.to_str().unwrap().to_string();
+    let coord_args = ["--api-keys-file", keys_arg.as_str()];
+    let (_coord, coord_addr) = spawn_coordinator(&shards, &coord_args);
+    let admin = format!("Bearer {admin_key}");
+    let scoped = format!("Bearer {scoped_key}");
+
+    // Configure role and row policy on both shards.
+    for shard_addr in [&a0, &a1] {
+        for sql in [
+            "GRANT SELECT ON spans TO scoped",
+            "CREATE POLICY p_alpha ON spans FOR scoped USING (project_id = 'alpha')",
+        ] {
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                trajectdb::codec::json::JsonValue::String(sql.into()).to_canonical_string()
+            );
+            let (st, resp) = request_with_key(shard_addr, "POST", "/api/v1/query", &admin, &body);
+            assert_eq!(st, 200, "setup '{sql}' on {shard_addr} failed: {resp}");
+        }
+    }
+
+    // Pick one trace_id routing to shard 0 (visible alpha span) and one routing to shard 1
+    // (filtered-out beta span with non-numeric user_id and model).
+    let ring =
+        trajectdb::cluster::coordinator::parse_shard_spec(&format!("0=http://{a0},1=http://{a1}"))
+            .unwrap();
+    let shard_of = |key: &str| {
+        ring.route(&trajectdb::cluster::sharding::canonical_shard_key(key))
+            .map(|sg| sg.shard_id)
+            .unwrap()
+    };
+    let trace_s0 = (1u128..)
+        .map(|n| format!("{:032x}", 0x7a00_0000_0000_0000_0000_0000_0000_0000u128 + n))
+        .find(|t| shard_of(t) == 0)
+        .unwrap();
+    let trace_s1 = (1u128..)
+        .map(|n| format!("{:032x}", 0x7a00_0000_0000_0000_0000_0000_0000_0000u128 + n))
+        .find(|t| shard_of(t) == 1)
+        .unwrap();
+
+    let ingest_body = format!(
+        r#"{{"spans":[
+  {{"trace_id":"{trace_s0}","span_id":"0000000000000001","name":"s-alpha","model":"7","user_id":"user-1","start_ns":1700000000000000001,"end_ns":1700000000000000002,"attributes":{{"project_id":"alpha"}}}},
+  {{"trace_id":"{trace_s1}","span_id":"0000000000000002","name":"s-beta","model":"gpt-4o","user_id":"user-beta@example.com","start_ns":1700000000000000003,"end_ns":1700000000000000004,"attributes":{{"project_id":"beta"}}}}
+]}}"#
+    );
+    let (st, resp) = request_with_key(&coord_addr, "POST", "/api/v1/spans", &admin, &ingest_body);
+    assert!((200..300).contains(&st), "ingest spans via coordinator: {st} {resp}");
+
+    // Confirm the two spans actually landed on distinct shards.
+    for (shard_addr, expected_cnt) in [(&a0, "1"), (&a1, "1")] {
+        let (st_c, resp_c) = request_with_key(
+            shard_addr,
+            "POST",
+            "/api/v1/query",
+            &admin,
+            r#"{"query":"SELECT count() AS c FROM spans"}"#,
+        );
+        assert_eq!(st_c, 200, "shard count on {shard_addr}: {resp_c}");
+        assert_eq!(query_rows(&resp_c), vec![vec![expected_cnt.to_string()]]);
+    }
+
+    // Query through the coordinator as `scoped`: both aliased predicates succeed cleanly.
+    let (st1, body1) = request_with_key(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &scoped,
+        r#"{"query":"SELECT count(*) AS c FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id"}"#,
+    );
+    assert_eq!(st1, 200, "coordinator aliased timestamp predicate failed: {body1}");
+    assert_eq!(query_rows(&body1), vec![vec!["0".to_string()]]);
+
+    let (st2, body2) = request_with_key(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &scoped,
+        r#"{"query":"SELECT count() AS c FROM spans AS s WHERE s.model > 5"}"#,
+    );
+    assert_eq!(st2, 200, "coordinator aliased numeric predicate failed: {body2}");
+    assert_eq!(query_rows(&body2), vec![vec!["1".to_string()]]);
+
+    // Positive control: unrestricted admin sees the non-numeric model on shard 1 and gets 22P02.
+    let (st_adm, body_adm) = request_with_key(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &admin,
+        r#"{"query":"SELECT count() AS c FROM spans AS s WHERE s.model > 5"}"#,
+    );
+    assert_ne!(st_adm, 200, "unrestricted admin should fail on non-numeric model: {body_adm}");
+    assert!(body_adm.contains("22P02"), "expected 22P02 for admin, got {body_adm}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
