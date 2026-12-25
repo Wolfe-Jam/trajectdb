@@ -1630,9 +1630,18 @@ fn left_join_date_timestamp_literal() {
         ("where_r_d_eq_plain_date", "r.d = '2026-01-05'", true, 1, Some(10)),
         ("where_r_d32_ge_plain_date", "r.d32 >= '2026-01-05'", true, 1, Some(10)),
         ("where_l_d_ge_plain_date", "l.d >= '2026-01-05'", true, 1, Some(10)),
-        // Slow-path fallbacks: timezone suffix, leading/trailing spaces, hour 24, invalid date/time, non-date
-        ("where_r_d_ge_iso_tz", "r.d >= '2026-01-05T00:00:00Z'", false, 1, Some(10)),
+        // Trailing UTC 'Z' and post-2262 non-midnight bounds stay on the fast path
+        ("where_r_d_ge_iso_utc_z", "r.d >= '2026-01-05T00:00:00Z'", true, 1, Some(10)),
+        ("where_r_d_eq_iso_utc_frac_z", "r.d = '2026-01-05T00:00:00.000Z'", true, 1, Some(10)),
+        ("where_r_d_gt_iso_utc_noon_z", "r.d > '2026-01-04T12:00:00Z'", true, 1, Some(10)),
+        ("where_r_d_gt_iso_utc_noon_none_z", "r.d > '2026-01-05T12:00:00Z'", true, 0, None),
+        ("where_r_d_le_9999_eod", "r.d <= '9999-12-31 23:59:59'", true, 2, Some(30)),
+        ("where_r_d_le_2299_eod", "r.d <= '2299-12-31 23:59:59'", true, 2, Some(30)),
+        ("where_r_d_le_9999_eod_z", "r.d <= '9999-12-31T23:59:59Z'", true, 2, Some(30)),
+        // Slow-path fallbacks: numeric TZ offset, double Z / bare date Z, leading/trailing spaces, hour 24, invalid date/time, non-date
         ("where_r_d_ge_tz_offset", "r.d >= '2026-01-05 00:00:00+02:00'", false, 1, Some(10)),
+        ("where_r_d_lt_double_z", "r.d < '2026-01-05T00:00:00ZZ'", false, 2, Some(30)),
+        ("where_r_d_lt_bare_date_z", "r.d < '2026-01-05Z'", false, 2, Some(30)),
         ("where_r_d_ge_leading_space", "r.d >= ' 2026-01-05'", false, 1, Some(10)),
         ("where_r_d_ge_trailing_space", "r.d >= '2026-01-05 '", false, 1, Some(10)),
         ("where_r_d_ge_hour24", "r.d >= '2026-01-05 24:00:00'", false, 0, None),
@@ -1651,7 +1660,9 @@ fn left_join_date_timestamp_literal() {
         ("on_l_d32_ge_ts", "l.d32 >= '2026-01-05 00:00:00'", true, 1),
         ("on_l_d_le_end_of_day", "l.d <= '2026-01-05 23:59:59'", true, 2),
         ("on_l_d_gt_noon", "l.d > '2026-01-04 12:00:00'", true, 1),
-        ("on_l_d_ge_iso_tz", "l.d >= '2026-01-05T00:00:00Z'", false, 1),
+        ("on_l_d_ge_iso_utc_z", "l.d >= '2026-01-05T00:00:00Z'", true, 1),
+        ("on_l_d_le_9999_eod", "l.d <= '9999-12-31 23:59:59'", true, 2),
+        ("on_l_d_ge_tz_offset", "l.d >= '2026-01-05 00:00:00+02:00'", false, 1),
         ("on_l_d_ge_plain_date", "l.d >= '2026-01-05'", true, 1),
         ("on_r_d_ge_plain_date", "r.d >= '2026-01-05'", true, 1),
     ];
@@ -1743,45 +1754,46 @@ fn left_join_date_stored_numeric_days() {
         .insert_rows("r_int", make_int_rows(100))
         .unwrap();
 
-    // Table pair 2: Dictionary-encoded LowCardinality(Date) & plain Date with mixed/non-plain cells.
+    // Table pair 2: Pure-string Date & LowCardinality(Date) with few distinct values (dictionary-encoded on flush),
+    // including a non-plain timestamp cell '2026-01-05 00:00:00' so CtTypedCol::DictStr / CtJoinTileCol::DictStr
+    // fallback checks are directly exercised.
     db.query(
-        "CREATE TABLE l_mix (id Int64, d Date, ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+        "CREATE TABLE l_dict (id Int64, d Date, ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
     db.query(
-        "CREATE TABLE r_mix (id Int64, d Date, ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+        "CREATE TABLE r_dict (id Int64, d Date, ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
     )
     .unwrap();
-    // Mix integer day count 20458 (2026-01-05) with plain ISO date strings so flushed segments
-    // serialize as DictStr (LowCardinality(Date)) and PlainStr/DictStr (Date) containing non-YYYY-MM-DD cells.
-    let make_mix_rows = |mult: i64| {
+    let make_dict_rows = |mult: i64| {
         let mut rows = Vec::new();
-        for (id, d_val) in [
-            (1i64, JsonValue::Int(20458)),
-            (2, JsonValue::String("2026-01-04".into())),
-            (3, JsonValue::String("2026-01-06".into())),
-            (4, JsonValue::Int(20458)),
-            (5, JsonValue::String("2026-01-04".into())),
-            (6, JsonValue::String("2026-01-06".into())),
+        for (id, d_str) in [
+            (1i64, "2026-01-05 00:00:00"),
+            (2, "2026-01-04"),
+            (3, "2026-01-06"),
+            (4, "2026-01-05 00:00:00"),
+            (5, "2026-01-04"),
+            (6, "2026-01-06"),
         ] {
             let mut row = CustomRow::new();
             row.insert("id".into(), JsonValue::Int(id));
-            row.insert("d".into(), d_val.clone());
-            row.insert("ld".into(), d_val);
+            row.insert("d".into(), JsonValue::String(d_str.into()));
+            row.insert("ld".into(), JsonValue::String(d_str.into()));
             row.insert("val".into(), JsonValue::Int(id * mult));
             rows.push(row);
         }
         rows
     };
     db.custom_tables()
-        .insert_rows("l_mix", make_mix_rows(10))
+        .insert_rows("l_dict", make_dict_rows(10))
         .unwrap();
     db.custom_tables()
-        .insert_rows("r_mix", make_mix_rows(100))
+        .insert_rows("r_dict", make_dict_rows(100))
         .unwrap();
 
-    // Table pair 3: High-cardinality plain string Date (many distinct dates + one integer day count)
-    // to exercise PlainStr / Bytes (non-dict) scanning on flush.
+    // Table pair 3: Pure-string high-cardinality Date (many distinct plain dates + one '2026-01-05 00:00:00')
+    // so flushed segments stay plain-encoded (CtTypedCol::PlainStr / CtJoinTileCol::Bytes) and directly
+    // exercise the non-plain cell scan.
     db.query(
         "CREATE TABLE l_plain (id Int64, d Date, val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
     )
@@ -1792,7 +1804,7 @@ fn left_join_date_stored_numeric_days() {
     .unwrap();
     let make_plain_rows = |mult: i64| {
         let mut rows = Vec::new();
-        // 300 distinct dates in 2025 + row 301 as integer day count 20458 (2026-01-05)
+        // 300 distinct plain dates in 2025 + row 301 as timestamp-formatted string '2026-01-05 00:00:00'
         for i in 0..300i64 {
             let m = (i / 28) + 1;
             let day = (i % 28) + 1;
@@ -1805,7 +1817,7 @@ fn left_join_date_stored_numeric_days() {
         }
         let mut special = CustomRow::new();
         special.insert("id".into(), JsonValue::Int(301));
-        special.insert("d".into(), JsonValue::Int(20458));
+        special.insert("d".into(), JsonValue::String("2026-01-05 00:00:00".into()));
         special.insert("val".into(), JsonValue::Int(mult * 10));
         rows.push(special);
         rows
@@ -1819,7 +1831,7 @@ fn left_join_date_stored_numeric_days() {
 
     for phase in ["memtable", "flushed"] {
         if phase == "flushed" {
-            for t in ["l_int", "r_int", "l_mix", "r_mix", "l_plain", "r_plain"] {
+            for t in ["l_int", "r_int", "l_dict", "r_dict", "l_plain", "r_plain"] {
                 db.custom_tables().flush_table(t).unwrap();
             }
         }
@@ -1858,17 +1870,20 @@ fn left_join_date_stored_numeric_days() {
         let rows = run_left_join_parity_case(&db, &format!("{phase}_int_on_l_d_ge"), on_fast, on_cte, false);
         assert_eq!(rows, vec![vec![JsonValue::Int(2)]], "{phase}_int_on_l_d_ge_expected");
 
-        // 2. Dictionary-encoded LowCardinality(Date) & mixed Date (ids 1,3,4,6 -> count=4, sum=140)
-        for (name, pred) in [
-            ("mix_r_d_ge", "r.d >= '2026-01-05'"),
-            ("mix_r_ld_ge", "r.ld >= '2026-01-05'"),
-            ("mix_not_l_ld_lt", "NOT (l.ld < '2026-01-05')"),
+        // 2. Pure-string dictionary-encoded Date / LowCardinality(Date) with '2026-01-05 00:00:00':
+        //    '=' and '<=' would mis-compare under raw byte order if fast path did not fall back.
+        for (name, pred, exp_cnt, exp_sum) in [
+            ("dict_r_d_eq", "r.d = '2026-01-05'", 2i64, 50i64),
+            ("dict_r_ld_eq", "r.ld = '2026-01-05'", 2, 50),
+            ("dict_r_ld_le", "r.ld <= '2026-01-05'", 4, 120),
+            ("dict_r_ld_ge", "r.ld >= '2026-01-05'", 4, 140),
+            ("dict_not_l_ld_gt", "NOT (l.ld > '2026-01-05')", 4, 120),
         ] {
             let fast_sql = format!(
-                "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l_mix AS l LEFT JOIN r_mix AS r ON l.id = r.id WHERE {pred}"
+                "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l_dict AS l LEFT JOIN r_dict AS r ON l.id = r.id WHERE {pred}"
             );
             let cte_sql = format!(
-                "WITH lx AS (SELECT * FROM l_mix), lr AS (SELECT * FROM r_mix)                  SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+                "WITH lx AS (SELECT * FROM l_dict), lr AS (SELECT * FROM r_dict)                  SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
             );
             let rows = run_left_join_parity_case(
                 &db,
@@ -1879,15 +1894,17 @@ fn left_join_date_stored_numeric_days() {
             );
             assert_eq!(
                 rows,
-                vec![vec![JsonValue::Int(4), JsonValue::Int(140)]],
+                vec![vec![JsonValue::Int(exp_cnt), JsonValue::Int(exp_sum)]],
                 "{phase}_{name}_expected"
             );
         }
 
-        // 3. Plain (high-cardinality non-dict) Date containing an integer day count (row 301 -> count=1, sum=10)
-        for (name, pred) in [
-            ("plain_r_d_ge", "r.d >= '2026-01-05'"),
-            ("plain_not_l_d_lt", "NOT (l.d < '2026-01-05')"),
+        // 3. Pure-string high-cardinality plain Date with one '2026-01-05 00:00:00' cell:
+        //    '=' would find 0 rows under raw byte order if fast path did not fall back.
+        for (name, pred, exp_cnt, exp_sum) in [
+            ("plain_r_d_eq", "r.d = '2026-01-05'", 1i64, 10i64),
+            ("plain_r_d_ge", "r.d >= '2026-01-05'", 1, 10),
+            ("plain_not_l_d_lt", "NOT (l.d < '2026-01-05')", 1, 10),
         ] {
             let fast_sql = format!(
                 "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l_plain AS l LEFT JOIN r_plain AS r ON l.id = r.id WHERE {pred}"
@@ -1904,7 +1921,7 @@ fn left_join_date_stored_numeric_days() {
             );
             assert_eq!(
                 rows,
-                vec![vec![JsonValue::Int(1), JsonValue::Int(10)]],
+                vec![vec![JsonValue::Int(exp_cnt), JsonValue::Int(exp_sum)]],
                 "{phase}_{name}_expected"
             );
         }

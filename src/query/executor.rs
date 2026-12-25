@@ -96362,10 +96362,11 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     }
 
     fn normalize_date_str_lit(s: &str) -> Option<String> {
-        let b = s.as_bytes();
-        if b.len() == 10 {
-            return is_plain_iso_date_bytes(b).then(|| s.to_string());
+        if s.len() == 10 {
+            return is_plain_iso_date_bytes(s.as_bytes()).then(|| s.to_string());
         }
+        let core = s.strip_suffix('Z').unwrap_or(s);
+        let b = core.as_bytes();
         if b.len() < 19 || !is_plain_iso_date_bytes(&b[..10]) {
             return None;
         }
@@ -96404,11 +96405,11 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 false
             }
         };
-        parse_iso_str_to_unix_ns_signed(s)?;
         if is_midnight {
-            Some(s[..10].to_string())
+            parse_iso_str_to_unix_ns_signed(core)?;
+            Some(core[..10].to_string())
         } else {
-            Some(s.to_string())
+            Some(core.to_string())
         }
     }
 
@@ -97891,6 +97892,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             .as_ref()
             .and_then(|_| qctx.effective_spill_threshold_bytes())
     };
+    const LJ_FALLBACK_SENTINEL: &str = "__lj_fast_path_fallback__";
     let fall_back = std::sync::atomic::AtomicBool::new(false);
     let fall_back_ref = &fall_back;
     let num_cmp_left_ref = num_cmp_left_cols.as_slice();
@@ -97904,16 +97906,17 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let pool: Mutex<Vec<LjWorkerState>> = Mutex::new(Vec::new());
     let left_col_refs: Vec<&str> = needed_cols[0].iter().map(String::as_str).collect();
 
-    let streamed = db.custom_tables().scan_segment_tiles_for_join(
+    let streamed = match db.custom_tables().scan_segment_tiles_for_join(
         left_actual,
         left_apply_final,
         &left_preds,
         &left_col_refs,
         |tile| {
             qctx.check()?;
-            if tile.row_count == 0
-                || fall_back_ref.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DbError::QueryExec(LJ_FALLBACK_SENTINEL.to_string()));
+            }
+            if tile.row_count == 0 {
                 return Ok(());
             }
             for &ci in num_cmp_left_ref {
@@ -97928,7 +97931,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 };
                 if has_non_null_text {
                     fall_back_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(());
+                    return Err(DbError::QueryExec(LJ_FALLBACK_SENTINEL.to_string()));
                 }
             }
             for &ci in date_str_cmp_left_ref {
@@ -97964,7 +97967,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 };
                 if has_non_plain_date {
                     fall_back_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(());
+                    return Err(DbError::QueryExec(LJ_FALLBACK_SENTINEL.to_string()));
                 }
             }
             let mut state = {
@@ -98101,12 +98104,19 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             }
 
+            if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DbError::QueryExec(LJ_FALLBACK_SENTINEL.to_string()));
+            }
             pool.lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?
                 .push(state);
             Ok(())
         },
-    )?;
+    ) {
+        Ok(s) => s,
+        Err(DbError::QueryExec(ref msg)) if msg == LJ_FALLBACK_SENTINEL => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if !streamed || fall_back.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
