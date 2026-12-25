@@ -2707,7 +2707,7 @@ class TrajectClient:
         finally:
             rec["end_ns"] = time.time_ns()
             try:
-                proc = self.batch_processor or getattr(self, "_closed_batch_processor", None)
+                proc = self.batch_processor
                 if proc is not None:
                     enqueued = proc.enqueue(rec)
                     if not enqueued:

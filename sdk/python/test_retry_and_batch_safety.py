@@ -850,18 +850,20 @@ class RetryAndBatchSafetyTests(unittest.TestCase):
             self.assertFalse(bp._thread.is_alive())
             self.assertEqual(bp._queue.qsize(), 0)
             self.assertEqual(len(drops), bp.dropped_spans)
-            self.assertEqual(len(recorded), bp.exported_spans)
+            self.assertGreaterEqual(len(recorded), bp.exported_spans)
             self.assertEqual(client.dropped_spans, bp.dropped_spans)
-            self.assertEqual(client.failed_spans, bp.failed_spans)
             self.assertEqual(
-                bp.exported_spans + bp.failed_spans + bp.dropped_spans,
+                client.failed_spans, client._sync_failed_spans + bp.failed_spans
+            )
+            self.assertEqual(
+                len(recorded) + client.failed_spans + client.dropped_spans,
                 total_spans,
             )
         finally:
             client.close(timeout=2.0)
             _stop_mock_server(srv, thr)
 
-    def test_span_exiting_after_batch_client_close_counts_as_dropped(self):
+    def test_span_exiting_after_batch_client_close_is_sent_synchronously(self):
         srv, thr, url, recorded, _ = _start_recording_server()
         drops: List[Dict[str, Any]] = []
         client = TrajectClient(
@@ -873,13 +875,13 @@ class RetryAndBatchSafetyTests(unittest.TestCase):
             on_drop=lambda span: drops.append(span),
         )
         try:
-            with client.span("outlives_close", kind="LLM") as sp:
+            with client.span("outlives_close", kind="LLM"):
                 client.close(timeout=2.0)
-            self.assertEqual(len(recorded), 0)
-            self.assertEqual(client.dropped_spans, 1)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["name"], "outlives_close")
+            self.assertEqual(client.dropped_spans, 0)
             self.assertEqual(client.failed_spans, 0)
-            self.assertEqual(len(drops), 1)
-            self.assertIs(drops[0], sp)
+            self.assertEqual(len(drops), 0)
         finally:
             client.close(timeout=2.0)
             _stop_mock_server(srv, thr)
