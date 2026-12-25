@@ -8297,8 +8297,8 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 }
                 return broadcast_write_all_shards(state, req, &fwd_hdrs);
             }
-            // Routes with a declared routing class (keyed, split, scatter, node-local, reference
-            // or refused); see `crate::cluster::route_classes`.
+            // Routes with a declared routing class (keyed, split, scatter, node-local, reference,
+            // per-shard catalog or refused); see `crate::cluster::route_classes`.
             if let Some(rule) =
                 crate::cluster::route_classes::classify(&req.method, &req.path, &req.body)
             {
@@ -8335,10 +8335,29 @@ fn dispatch_route_class(
     rule: crate::cluster::route_classes::RouteRule,
 ) -> HttpResponse {
     use crate::cluster::route_classes::{Access, KeySource, Merger, RouteClass, Splitter};
+    if state.multi_raft_router.is_some()
+        && req.method == "POST"
+        && req.path.trim_end_matches('/') == "/api/v1/streaming/sources"
+    {
+        let mut out = BTreeMap::new();
+        out.insert(
+            "error".into(),
+            JsonValue::String(format!(
+                "{} {} is not served on Multi-Raft shards: direct stream consumers are disabled on Multi-Raft replicas so all writes replicate through Raft consensus; send the messages to this coordinator's ingest API, for example `/v1/traces`",
+                req.method, req.path
+            )),
+        );
+        out.insert("route_class".into(), JsonValue::String("refused".into()));
+        return HttpResponse::json(501, JsonValue::Object(out).to_canonical_string());
+    }
     match rule.class {
         RouteClass::Reference => match rule.access {
             Access::Read => forward_read_to_first_shard_leader_first(state, req, fwd_hdrs),
             Access::Write => broadcast_write_all_shards(state, req, fwd_hdrs),
+        },
+        RouteClass::PerShardCatalog => match rule.access {
+            Access::Read => list_per_shard_stream_sources(state, req, fwd_hdrs),
+            Access::Write => delete_per_shard_stream_source(state, req, fwd_hdrs),
         },
         RouteClass::NodeLocalAdmin => node_local_admin_fanout(state, req, fwd_hdrs, rule.access),
         RouteClass::Keyed(KeySource::CoordinatorTraceId) => {
@@ -8359,7 +8378,14 @@ fn dispatch_route_class(
         RouteClass::Refused {
             reason,
             single_shard_ok,
-        } => refuse_or_forward_to_single_shard(state, req, fwd_hdrs, reason, single_shard_ok),
+        } => refuse_or_forward_to_single_shard(
+            state,
+            req,
+            fwd_hdrs,
+            reason,
+            single_shard_ok,
+            rule.access,
+        ),
     }
 }
 
@@ -8478,15 +8504,69 @@ fn forward_read_to_first_shard_leader_first(
     forward_read_to_endpoints(state, req, fwd_hdrs, &endpoints)
 }
 
-/// A refused route answers `501` with its reason. A coordinator with exactly one shard forwards
-/// the read to it instead when `single_shard_ok`, since that shard's answer is the cluster answer.
+/// A refused route answers `501` with its reason. When `single_shard_ok` and the ring has
+/// exactly one shard, a read is forwarded to that shard and a write is forwarded to it through
+/// [`send_shard_write`] unless a shard is being added (`409`).
 fn refuse_or_forward_to_single_shard(
     state: &CoordinatorState,
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
     reason: &str,
     single_shard_ok: bool,
+    access: crate::cluster::route_classes::Access,
 ) -> HttpResponse {
+    use crate::cluster::route_classes::Access;
+    if access == Access::Write {
+        let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::error_json(500, &e),
+        };
+        let mut shards: Vec<(u32, Vec<String>)> = ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect();
+        shards.sort_by_key(|(sid, _)| *sid);
+        if shards.is_empty() {
+            return HttpResponse::error_json(503, "coordinator has no shards configured");
+        }
+        if !single_shard_ok || shards.len() != 1 {
+            return HttpResponse::bytes(
+                501,
+                "application/json; charset=utf-8",
+                crate::cluster::route_classes::refused_body(&req.method, &req.path, reason)
+                    .into_bytes(),
+            );
+        }
+        if dual_write_target.is_some() || state.has_active_migration_in_flight() {
+            return HttpResponse::error_json(
+                409,
+                &format!(
+                    "{} {} is refused while a shard is being added",
+                    req.method, req.path
+                ),
+            );
+        }
+        let (sid, endpoints) = &shards[0];
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, *sid);
+        return match send_shard_write(
+            state,
+            *sid,
+            endpoints,
+            &req.method,
+            &full_target_path(req),
+            &req.body,
+            &sh_hdrs,
+        ) {
+            Ok((status, body)) => {
+                if (200..300).contains(&status) {
+                    state.routed_writes.fetch_add(1, Ordering::Relaxed);
+                }
+                HttpResponse::bytes(status, "application/json; charset=utf-8", body)
+            }
+            Err(e) => shard_send_error_response(e),
+        };
+    }
     let shards = match sorted_ring_shards(state) {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -8501,6 +8581,210 @@ fn refuse_or_forward_to_single_shard(
         "application/json; charset=utf-8",
         crate::cluster::route_classes::refused_body(&req.method, &req.path, reason).into_bytes(),
     )
+}
+
+/// `GET /api/v1/streaming/sources` through a coordinator.
+///
+/// A one-shard coordinator forwards directly to its shard, keeping the single-node answer.
+/// With more than one shard, every shard is read via [`leader_first_read_endpoints`]; each
+/// returned source entry is tagged with `shard_id` and `count` is summed across shards. Any
+/// non-2xx shard reply is passed through, and a transport error returns `502` naming the shard.
+fn list_per_shard_stream_sources(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if shards.len() == 1 {
+        let (sid, configured) = &shards[0];
+        let endpoints = leader_first_read_endpoints(state, *sid, configured);
+        return forward_read_to_endpoints(state, req, fwd_hdrs, &endpoints);
+    }
+    let path = full_target_path(req);
+    let mut merged_sources: Vec<JsonValue> = Vec::new();
+    let mut total_count: i64 = 0;
+    for (sid, configured) in &shards {
+        let endpoints = leader_first_read_endpoints(state, *sid, configured);
+        match send_with_safe_failover(
+            state,
+            &endpoints,
+            "GET",
+            &path,
+            &[],
+            fwd_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let parsed = std::str::from_utf8(&body)
+                    .ok()
+                    .and_then(|s| json::parse(s).ok());
+                let Some(sources) = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("sources"))
+                    .and_then(JsonValue::as_array)
+                else {
+                    return HttpResponse::error_json(
+                        502,
+                        &format!(
+                            "shard {sid} returned a stream sources response without a 'sources' array"
+                        ),
+                    );
+                };
+                let shard_count = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("count"))
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(sources.len() as i64);
+                total_count = total_count.saturating_add(shard_count);
+                for entry in sources {
+                    let mut tagged = entry.clone();
+                    if let JsonValue::Object(ref mut fields) = tagged {
+                        fields.insert("shard_id".into(), JsonValue::Int(*sid as i64));
+                    }
+                    merged_sources.push(tagged);
+                }
+            }
+            Ok((status, body)) => {
+                return HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    502,
+                    &format!("shard {sid} stream sources unreachable: {e}"),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    out.insert("count".into(), JsonValue::Int(total_count));
+    out.insert("sources".into(), JsonValue::Array(merged_sources));
+    HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+}
+
+/// `DELETE /api/v1/streaming/sources/<id>` through a coordinator.
+///
+/// With `--multi-raft-shards`, keeps the existing all-shard broadcast. Without Multi-Raft, visits
+/// every shard in the ring plus any rebalance dual-write target or pending-prune source shard even
+/// after an error so leftover consumers on later shards are still stopped. Returns the first
+/// failure (`502` on transport error, or any status other than `2xx` and `404`); otherwise any
+/// `2xx` answers `200` with `dropped: true` if any shard dropped the source, and all `404` answers
+/// `404`.
+fn delete_per_shard_stream_source(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    if state.multi_raft_router.is_some() {
+        return broadcast_write_all_shards(state, req, fwd_hdrs);
+    }
+    let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(500, &e),
+    };
+    let mut shards: Vec<(u32, Vec<String>)> = ring
+        .all_shards()
+        .into_iter()
+        .map(|s| (s.shard_id, s.endpoints.clone()))
+        .collect();
+    if let Some((new_sid, new_eps, _)) = dual_write_target
+        && !shards.iter().any(|(sid, _)| *sid == new_sid)
+    {
+        shards.push((new_sid, new_eps));
+    }
+    for (psid, peps) in state.pending_prune_source_shards() {
+        if !shards.iter().any(|(sid, _)| *sid == psid) {
+            shards.push((psid, peps));
+        }
+    }
+    shards.sort_by_key(|(sid, _)| *sid);
+    if shards.is_empty() {
+        return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+    let path = full_target_path(req);
+    let mut first_failure: Option<HttpResponse> = None;
+    let mut any_ok = false;
+    let mut any_dropped = false;
+    let mut first_ok_source_id: Option<String> = None;
+    let mut first_not_found: Option<Vec<u8>> = None;
+    for (sid, eps) in shards {
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
+        match send_shard_write(
+            state,
+            sid,
+            &eps,
+            &req.method,
+            &path,
+            &req.body,
+            &sh_hdrs,
+        ) {
+            Ok((status, resp_body)) if (200..300).contains(&status) => {
+                any_ok = true;
+                if let Ok(s) = std::str::from_utf8(&resp_body)
+                    && let Ok(v) = json::parse(s)
+                {
+                    if v.get("dropped").and_then(JsonValue::as_bool) == Some(true) {
+                        any_dropped = true;
+                    }
+                    if first_ok_source_id.is_none() {
+                        first_ok_source_id = v
+                            .get("source_id")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string);
+                    }
+                }
+            }
+            Ok((404, resp_body)) => {
+                if first_not_found.is_none() {
+                    first_not_found = Some(resp_body);
+                }
+            }
+            Ok((status, resp_body)) => {
+                if first_failure.is_none() {
+                    first_failure = Some(HttpResponse::bytes(
+                        status,
+                        "application/json; charset=utf-8",
+                        resp_body,
+                    ));
+                }
+            }
+            Err(e) => {
+                if first_failure.is_none() {
+                    first_failure = Some(HttpResponse::error_json(
+                        502,
+                        &format!("shard {sid} stream source delete unreachable: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(err_resp) = first_failure {
+        return err_resp;
+    }
+    if any_ok {
+        state.routed_writes.fetch_add(1, Ordering::Relaxed);
+        let source_id = first_ok_source_id.unwrap_or_else(|| {
+            req.path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(crate::server::routes::url_decode_path_segment)
+                .unwrap_or_default()
+        });
+        let mut out = BTreeMap::new();
+        out.insert("status".into(), JsonValue::String("ok".into()));
+        out.insert("source_id".into(), JsonValue::String(source_id));
+        out.insert("dropped".into(), JsonValue::Bool(any_dropped));
+        return HttpResponse::json(200, JsonValue::Object(out).to_canonical_string());
+    }
+    if let Some(body) = first_not_found {
+        HttpResponse::bytes(404, "application/json; charset=utf-8", body)
+    } else {
+        HttpResponse::error_json(404, "stream source not found")
+    }
 }
 
 /// A route keyed by a body field: the shard that owns the key answers a read, and a write goes
@@ -14105,6 +14389,290 @@ mod shard_fanout_routing_tests {
         assert_eq!(resp.status, 502, "an unreadable ledger must not answer 200");
         let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(doc.get("valid").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn single_shard_stream_source_post_refused_during_dual_write() {
+        let (a0, seen0) = spawn_http_stub(|line, _body| {
+            if line.starts_with("POST /api/v1/streaming/sources") {
+                (201, r#"{"status":"registered"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let (a1, seen1) = spawn_http_stub(|line, _body| {
+            if line.starts_with("POST /api/v1/streaming/sources") {
+                (201, r#"{"status":"registered"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let coord = coordinator_over(&[a0.as_str()]);
+        let st = coord.state();
+
+        let make_post = |body: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/streaming/sources".into(),
+            query: String::new(),
+            headers: HashMap::from([("idempotency-key".into(), "src-idem-1".into())]),
+            body: body.as_bytes().to_vec(),
+        };
+        let enabled_body = r#"{"source_id":"s1","enabled":true}"#;
+
+        // One-shard coordinator without an active migration forwards the write and counts routed_writes.
+        let writes_before = st.routed_writes.load(Ordering::Relaxed);
+        let ok_resp = dispatch_coordinator(st, &make_post(enabled_body));
+        assert_eq!(
+            ok_resp.status,
+            201,
+            "single-shard POST sources must succeed: {}",
+            String::from_utf8_lossy(&ok_resp.body)
+        );
+        assert_eq!(
+            st.routed_writes.load(Ordering::Relaxed),
+            writes_before + 1,
+            "single-shard POST sources must increment routed_writes"
+        );
+        assert!(
+            seen0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("POST /api/v1/streaming/sources")),
+            "shard 0 must receive the forwarded POST"
+        );
+
+        // Activate dual-write adding shard 1 to the one-shard ring: POST must be refused with 409
+        // and neither stub may receive the POST.
+        seen0.lock().unwrap().clear();
+        seen1.lock().unwrap().clear();
+        let target_ring =
+            parse_shard_spec(&format!("0=http://{a0},1=http://{a1}")).unwrap();
+        {
+            let mut mig = ActiveMigration::new(1, vec![format!("http://{a1}")], target_ring.clone());
+            mig.dual_write_active = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+        }
+        let dw_resp = dispatch_coordinator(st, &make_post(enabled_body));
+        let dw_text = String::from_utf8_lossy(&dw_resp.body).into_owned();
+        assert_eq!(dw_resp.status, 409, "dual-write must refuse POST sources with 409: {dw_text}");
+        assert!(
+            dw_text.contains("a shard is being added"),
+            "409 body must explain a shard is being added: {dw_text}"
+        );
+        assert!(
+            !seen0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("POST /api/v1/streaming/sources")),
+            "shard 0 must not receive POST during dual-write"
+        );
+        assert!(
+            !seen1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("POST /api/v1/streaming/sources")),
+            "shard 1 must not receive POST during dual-write"
+        );
+
+        // Even before dual_write_active turns on, an in-flight migration (Preparing) also refuses with 409.
+        {
+            let mig = ActiveMigration::new(1, vec![format!("http://{a1}")], target_ring);
+            *st.active_migration.write().unwrap() = Some(mig);
+        }
+        let prep_resp = dispatch_coordinator(st, &make_post(enabled_body));
+        assert_eq!(
+            prep_resp.status,
+            409,
+            "in-flight Preparing migration must also refuse POST sources with 409: {}",
+            String::from_utf8_lossy(&prep_resp.body)
+        );
+
+        // With Multi-Raft attached, even a one-shard coordinator refuses every POST sources
+        // (including enabled:false pausing) with 501 without contacting any shard.
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{a0}"),
+                "127.0.0.1:9",
+            )],
+        );
+        let router = Arc::new(crate::cluster::multi_raft::ShardLeaderRouter::with_replicas(
+            replicas,
+            None,
+            "localhost",
+        ));
+        let mut mr_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        mr_cfg.shard_connect_timeout_ms = 500;
+        let mr_coord = spawn_coordinator_with_config(
+            parse_shard_spec(&format!("0=http://{a0}")).unwrap(),
+            mr_cfg,
+        )
+        .unwrap();
+        seen0.lock().unwrap().clear();
+        for body in [enabled_body, r#"{"source_id":"s1","enabled":false}"#] {
+            let mr_resp = dispatch_coordinator(mr_coord.state(), &make_post(body));
+            assert_eq!(
+                mr_resp.status,
+                501,
+                "Multi-Raft coordinator must refuse POST sources ({body}) with 501: {}",
+                String::from_utf8_lossy(&mr_resp.body)
+            );
+        }
+        assert!(
+            !seen0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("POST /api/v1/streaming/sources")),
+            "Multi-Raft refusal must not contact shards"
+        );
+    }
+
+    #[test]
+    fn per_shard_stream_source_list_and_delete_across_shards() {
+        let del_req = || HttpRequest {
+            method: "DELETE".into(),
+            path: "/api/v1/streaming/sources/s1".into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: Vec::new(),
+        };
+
+        // 1. DELETE 404 on shard 0 + 200 dropped:true on shard 1 => 200 dropped:true, both visited.
+        let (a0, seen0) = spawn_http_stub(|line, _| {
+            if line.starts_with("DELETE /api/v1/streaming/sources/") {
+                (404, r#"{"error":"stream source s1 not found"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let (a1, seen1) = spawn_http_stub(|line, _| {
+            if line.starts_with("DELETE /api/v1/streaming/sources/") {
+                (200, r#"{"dropped":true,"source_id":"s1","status":"ok"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let coord = coordinator_over(&[a0.as_str(), a1.as_str()]);
+        let resp = dispatch_coordinator(coord.state(), &del_req());
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 200, "404+200 DELETE must return 200: {text}");
+        let doc = json::parse(&text).unwrap();
+        assert_eq!(doc.get("dropped").and_then(|v| v.as_bool()), Some(true));
+        assert!(seen0.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/v1/streaming/sources/")));
+        assert!(seen1.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/v1/streaming/sources/")));
+        drop(coord);
+
+        // 2. DELETE 503 on shard 0 + 200 on shard 1 => 503, AND shard 1 is still visited.
+        let (b0, b_seen0) = spawn_http_stub(|line, _| {
+            if line.starts_with("DELETE /api/v1/streaming/sources/") {
+                (503, r#"{"error":"busy"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let (b1, b_seen1) = spawn_http_stub(|line, _| {
+            if line.starts_with("DELETE /api/v1/streaming/sources/") {
+                (200, r#"{"dropped":true,"source_id":"s1","status":"ok"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let coord = coordinator_over(&[b0.as_str(), b1.as_str()]);
+        let resp = dispatch_coordinator(coord.state(), &del_req());
+        assert_eq!(resp.status, 503, "503+200 DELETE must return 503");
+        assert!(b_seen0.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/v1/streaming/sources/")));
+        assert!(
+            b_seen1.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/v1/streaming/sources/")),
+            "shard 1 must still be visited after shard 0 returned 503"
+        );
+        drop(coord);
+
+        // 3. DELETE 404 on both shards => 404.
+        let (c0, _) = spawn_http_stub(|line, _| {
+            if line.starts_with("DELETE /api/v1/streaming/sources/") {
+                (404, r#"{"error":"not found"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let (c1, _) = spawn_http_stub(|line, _| {
+            if line.starts_with("DELETE /api/v1/streaming/sources/") {
+                (404, r#"{"error":"not found"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let coord = coordinator_over(&[c0.as_str(), c1.as_str()]);
+        let resp = dispatch_coordinator(coord.state(), &del_req());
+        assert_eq!(resp.status, 404, "all-404 DELETE must return 404");
+        drop(coord);
+
+        // 4. GET joins sources with shard_id and sums count; down shard 1 returns 502 naming shard 1.
+        let (g0, _) = spawn_http_stub(|line, _| {
+            if line.starts_with("GET /api/v1/streaming/sources") {
+                (200, r#"{"count":1,"sources":[{"source_id":"src_a"}]}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let (g1, _) = spawn_http_stub(|line, _| {
+            if line.starts_with("GET /api/v1/streaming/sources") {
+                (200, r#"{"count":2,"sources":[{"source_id":"src_b"},{"source_id":"src_c"}]}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let coord = coordinator_over(&[g0.as_str(), g1.as_str()]);
+        let resp = dispatch_coordinator(coord.state(), &get_request("/api/v1/streaming/sources", ""));
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 200, "GET sources must succeed: {text}");
+        let doc = json::parse(&text).unwrap();
+        assert_eq!(doc.get("count").and_then(|v| v.as_i64()), Some(3));
+        let sources = doc.get("sources").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(sources.len(), 3);
+        let pairs: Vec<(&str, i64)> = sources
+            .iter()
+            .map(|e| {
+                (
+                    e.get("source_id").and_then(|v| v.as_str()).unwrap(),
+                    e.get("shard_id").and_then(|v| v.as_i64()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(pairs, vec![("src_a", 0), ("src_b", 1), ("src_c", 1)]);
+        drop(coord);
+
+        // Down shard 1 => 502 naming shard 1.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_addr = format!("127.0.0.1:{dead_port}");
+        let coord = coordinator_over(&[g0.as_str(), dead_addr.as_str()]);
+        let resp = dispatch_coordinator(coord.state(), &get_request("/api/v1/streaming/sources", ""));
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 502, "down shard 1 must give 502: {text}");
+        assert!(text.contains("shard 1"), "502 error must name shard 1: {text}");
+        drop(coord);
+
+        // Non-2xx reply from shard 1 (e.g. 403) is passed through.
+        let (f1, _) = spawn_http_stub(|line, _| {
+            if line.starts_with("GET /api/v1/streaming/sources") {
+                (403, r#"{"error":"forbidden: superuser privilege required"}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let coord = coordinator_over(&[g0.as_str(), f1.as_str()]);
+        let resp = dispatch_coordinator(coord.state(), &get_request("/api/v1/streaming/sources", ""));
+        assert_eq!(resp.status, 403, "non-2xx reply from shard 1 must be passed through");
     }
 }
 
