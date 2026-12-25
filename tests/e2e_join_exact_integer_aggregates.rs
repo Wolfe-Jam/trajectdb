@@ -1960,3 +1960,64 @@ fn vectorized_ctseg_join_case_mixed_uint64_sum_and_sum_if_match_generic_path() {
 
     drop(db);
 }
+
+#[test]
+fn test_left_join_float_where_int_http_and_native_tcp() {
+    let dir = make_temp_dir("lj_float_int_wire");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    db.query("CREATE TABLE l (id Int64, v1 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("CREATE TABLE r (id Int64, v2 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+        .unwrap();
+    db.query("INSERT INTO l VALUES (1, 60.0), (2, 70.0)")
+        .unwrap();
+    db.query("INSERT INTO r VALUES (1, 100.0), (2, 200.0)")
+        .unwrap();
+
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0"))
+        .expect("spawn http");
+    let tcp = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).expect("spawn tcp");
+    let http_addr = http.addr.clone();
+    let tcp_addr = tcp.addr;
+
+    let int_sql = "SELECT COUNT(*) AS n, SUM(l.v1) AS s \
+                   FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE r.v2 > 50";
+    let float_sql = "SELECT COUNT(*) AS n, SUM(l.v1) AS s \
+                     FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE r.v2 > 50.0";
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        let (_, _, tsv_int) = query_tsv_with_types(&http_addr, int_sql);
+        let (_, _, tsv_flt) = query_tsv_with_types(&http_addr, float_sql);
+        assert_eq!(tsv_int, tsv_flt, "{phase}: HTTP TSV int vs float literal mismatch");
+        assert_eq!(tsv_int.len(), 1, "{phase}: HTTP TSV row count");
+        assert_eq!(tsv_int[0][0], "2", "{phase}: HTTP TSV count");
+        let s_tsv: f64 = tsv_int[0][1].parse().expect("parse HTTP TSV sum");
+        assert!((s_tsv - 130.0).abs() < 1e-9, "{phase}: HTTP TSV sum={s_tsv}");
+
+        let (_, json_int) = query_http_json(&http_addr, int_sql);
+        let (_, json_flt) = query_http_json(&http_addr, float_sql);
+        assert_eq!(json_int, json_flt, "{phase}: HTTP JSON int vs float literal mismatch");
+        assert_eq!(json_int.len(), 1, "{phase}: HTTP JSON row count");
+        assert_eq!(json_cell_exact_str(&json_int[0]["n"]), "2", "{phase}: HTTP JSON count");
+
+        let mut client = MinimalNativeTcpClient::connect(tcp_addr);
+        let (_, tcp_int) = client.select(int_sql);
+        let (_, tcp_flt) = client.select(float_sql);
+        assert_eq!(tcp_int, tcp_flt, "{phase}: Native TCP int vs float literal mismatch");
+        assert_eq!(tcp_int.len(), 1, "{phase}: Native TCP row count");
+        assert_eq!(tcp_int[0][0], "2", "{phase}: Native TCP count");
+        let s_tcp: f64 = tcp_int[0][1].parse().expect("parse Native TCP sum");
+        assert!((s_tcp - 130.0).abs() < 1e-9, "{phase}: Native TCP sum={s_tcp}");
+    }
+
+    drop(tcp);
+    drop(http);
+    drop(db);
+}

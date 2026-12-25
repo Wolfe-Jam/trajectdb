@@ -95933,7 +95933,8 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{
-        CtColPred, CtJoinTileBatch, CtTypedColumnarTable, CustomTableEngine, CustomTableSchema,
+        CtColPred, CtJoinTileBatch, CtJoinTileCol, CtTypedCol, CtTypedColumnarTable,
+        CustomTableEngine, CustomTableSchema,
     };
     use std::sync::Mutex;
 
@@ -96394,10 +96395,22 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         BinOp::Ge => VjCmpOp::Ge,
                         _ => unreachable!(),
                     };
+                    let lit_fits_kind = |vlit: &VjLit, kind: u8| {
+                        matches!(
+                            (vlit, kind),
+                            (VjLit::Null, _)
+                                | (VjLit::Int(_) | VjLit::Float(_), 1 | 2)
+                                | (VjLit::Bool(_), 3)
+                                | (VjLit::Str(_), 4)
+                        )
+                    };
                     match (left.as_ref(), right.as_ref()) {
                         (Expr::Column(c), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
+                            if !lit_fits_kind(&vlit, kind) {
+                                return None;
+                            }
                             Some(LjBoolExpr::CmpColLit {
                                 col: add_col(ri, &cn, kind),
                                 op: cmp,
@@ -96407,6 +96420,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         (Expr::Literal(lit), Expr::Column(c)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
+                            if !lit_fits_kind(&vlit, kind) {
+                                return None;
+                            }
                             let rev = match cmp {
                                 VjCmpOp::Eq => VjCmpOp::Eq,
                                 VjCmpOp::Neq => VjCmpOp::Neq,
@@ -96589,19 +96605,28 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 Self::CmpColLit { col, op, lit } => match lit {
                     VjLit::Null => None,
                     VjLit::Int(rhs) => {
-                        let lhs = if col.rel == 0 {
-                            tile.cols[col.col].i64_at(lr)?
+                        let int_lhs = if col.rel == 0 {
+                            tile.cols[col.col].i64_at(lr)
                         } else {
-                            rtbl.cols[col.col].int_at(rr?)?
+                            rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
                         };
-                        Some(match op {
-                            VjCmpOp::Eq => lhs == *rhs,
-                            VjCmpOp::Neq => lhs != *rhs,
-                            VjCmpOp::Lt => lhs < *rhs,
-                            VjCmpOp::Le => lhs <= *rhs,
-                            VjCmpOp::Gt => lhs > *rhs,
-                            VjCmpOp::Ge => lhs >= *rhs,
-                        })
+                        if let Some(lhs) = int_lhs {
+                            Some(op.matches_ord(lhs.cmp(rhs)))
+                        } else {
+                            let f = if col.rel == 0 {
+                                tile.cols[col.col].f64_at(lr)?
+                            } else {
+                                rtbl.cols[col.col].f64_at(rr?)?
+                            };
+                            if f.is_nan() {
+                                Some(*op == VjCmpOp::Neq)
+                            } else {
+                                Some(op.matches_ord(crate::query::spill::cmp_json_total(
+                                    &JsonValue::Float(f),
+                                    &JsonValue::Int(*rhs),
+                                )))
+                            }
+                        }
                     }
                     VjLit::Float(rhs) => {
                         let lhs = if col.rel == 0 {
@@ -96750,6 +96775,41 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             };
             where_residuals.push(b);
         }
+    }
+
+    fn collect_num_lit_cmp_cols(
+        expr: &LjBoolExpr,
+        left_cols: &mut Vec<usize>,
+        right_cols: &mut Vec<usize>,
+    ) {
+        match expr {
+            LjBoolExpr::Not(inner) => collect_num_lit_cmp_cols(inner, left_cols, right_cols),
+            LjBoolExpr::And(xs) | LjBoolExpr::Or(xs) => {
+                for x in xs {
+                    collect_num_lit_cmp_cols(x, left_cols, right_cols);
+                }
+            }
+            LjBoolExpr::CmpColLit {
+                col,
+                lit: VjLit::Int(_) | VjLit::Float(_),
+                ..
+            } => {
+                let dst = if col.rel == 0 { left_cols } else { right_cols };
+                if !dst.contains(&col.col) {
+                    dst.push(col.col);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut num_cmp_left_cols: Vec<usize> = Vec::new();
+    let mut num_cmp_right_cols: Vec<usize> = Vec::new();
+    for expr in on_right_residuals
+        .iter()
+        .chain(on_match_residuals.iter())
+        .chain(where_residuals.iter())
+    {
+        collect_num_lit_cmp_cols(expr, &mut num_cmp_left_cols, &mut num_cmp_right_cols);
     }
 
     // Parse GROUP BY columns.
@@ -97571,6 +97631,21 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         return Ok(None);
     };
 
+    for &ci in &num_cmp_right_cols {
+        let has_non_null_text = match &right_tbl.cols[ci] {
+            CtTypedCol::DictStr { codes, .. } => codes.iter().any(|&c| c != u32::MAX),
+            CtTypedCol::PlainStr { nulls, .. } => match nulls {
+                None => right_tbl.row_count > 0,
+                Some(bm) => (0..right_tbl.row_count)
+                    .any(|r| (bm[r >> 3] & (1u8 << (r & 7))) == 0),
+            },
+            _ => false,
+        };
+        if has_non_null_text {
+            return Ok(None);
+        }
+    }
+
     let right_lookup: Option<CtJoinLookup> = if right_tbl.row_count == 0 {
         None
     } else {
@@ -97619,8 +97694,9 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             .as_ref()
             .and_then(|_| qctx.effective_spill_threshold_bytes())
     };
-    let exceeded_spill = std::sync::atomic::AtomicBool::new(false);
-    let exceeded_spill_ref = &exceeded_spill;
+    let fall_back = std::sync::atomic::AtomicBool::new(false);
+    let fall_back_ref = &fall_back;
+    let num_cmp_left_ref = num_cmp_left_cols.as_slice();
     let agg_specs_ref = agg_specs.as_slice();
     let group_cols_ref = group_cols.as_slice();
     let on_match_ref = on_match_residuals.as_slice();
@@ -97638,9 +97714,24 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         |tile| {
             qctx.check()?;
             if tile.row_count == 0
-                || exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed)
+                || fall_back_ref.load(std::sync::atomic::Ordering::Relaxed)
             {
                 return Ok(());
+            }
+            for &ci in num_cmp_left_ref {
+                let has_non_null_text = match &tile.cols[ci] {
+                    CtJoinTileCol::DictStr { codes, .. } => codes.iter().any(|&c| c != u32::MAX),
+                    CtJoinTileCol::Bytes { nulls, .. } => match nulls {
+                        None => tile.row_count > 0,
+                        Some(bm) => (0..tile.row_count)
+                            .any(|r| (bm[r >> 3] & (1u8 << (r & 7))) == 0),
+                    },
+                    _ => false,
+                };
+                if has_non_null_text {
+                    fall_back_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
             }
             let mut state = {
                 let mut g = pool
@@ -97660,7 +97751,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             let mut single_buf = [0u32; 1];
             let mut gkey_buf: Vec<VjGroupKey> = Vec::with_capacity(group_cols_ref.len());
             let mut emit_pair = |lr: usize, rr: Option<usize>| {
-                if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 if !where_ref.is_empty()
@@ -97713,7 +97804,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                             if let Some(st) = spill_thresh_opt
                                 && map.len().saturating_add(1).saturating_mul(128) >= st
                             {
-                                exceeded_spill_ref
+                                fall_back_ref
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                                 return;
                             }
@@ -97730,7 +97821,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             if let Some(lkp) = right_lkp_ref {
                 if lkp.is_unique() && on_match_ref.is_empty() {
                     for lr in 0..tile.row_count {
-                        if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         let dr = lkp.probe_unique_tile_col(&tile.cols[lk_ref.col], lr);
@@ -97738,7 +97829,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 } else {
                     for lr in 0..tile.row_count {
-                        if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         let matches =
@@ -97769,7 +97860,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             } else {
                 for lr in 0..tile.row_count {
-                    if exceeded_spill_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    if fall_back_ref.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
                     emit_pair(lr, None);
@@ -97782,7 +97873,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             Ok(())
         },
     )?;
-    if !streamed || exceeded_spill.load(std::sync::atomic::Ordering::Relaxed) {
+    if !streamed || fall_back.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
 
@@ -148397,6 +148488,51 @@ mod tests {
                 ),
                 "unexpected error for `{ts_sql}`: {scoped_ts_err:?}"
             );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn left_join_int_literal_replicated_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_lj_int_lit_rep_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::engine::DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE l (id Int64, v1 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+            .unwrap();
+        db.query("CREATE TABLE r (id Int64, v2 Float64) ENGINE = MergeTree() ORDER BY tuple()")
+            .unwrap();
+        db.query("INSERT INTO l VALUES (1, 60.0), (2, 70.0)")
+            .unwrap();
+        db.query("INSERT INTO r VALUES (1, 100.0), (2, 200.0)")
+            .unwrap();
+        db.custom_tables().flush_table("l").unwrap();
+        db.custom_tables().flush_table("r").unwrap();
+
+        let sql = "SELECT COUNT(*) AS n, SUM(l.v1) AS s \
+                   FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE r.v2 > 50";
+        for (idx, level) in [(901u64, 1u32), (902, 2), (903, 3)] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, idx, || {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                let before = vectorized_perf_path_hits();
+                let res = db.query(sql).unwrap();
+                let after = vectorized_perf_path_hits();
+                assert_eq!(
+                    after.ct_left_join_agg_hits, before.ct_left_join_agg_hits,
+                    "replicated apply at level {level} must decline LEFT JOIN aggregate fast path"
+                );
+                assert_eq!(
+                    res.rows,
+                    vec![vec![JsonValue::Int(2), JsonValue::Float(130.0)]],
+                    "replicated apply at level {level} must return exact row-path totals"
+                );
+            });
         }
 
         drop(db);
