@@ -2390,5 +2390,480 @@ class TestHumanScoreMigrationPreservation(unittest.TestCase):
         )
 
 
+
+class TestEmptyTraceScoreMigration(unittest.TestCase):
+    """Verify score/annotation handling when trace_id and session_id are missing or all zeros."""
+
+    @staticmethod
+    def _make_ch(
+        table_partitions: Dict[str, Dict[str, List[Dict[str, Any]]]],
+    ) -> mig.ClickHouseClient:
+        class FakeScoresCH(mig.ClickHouseClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+
+            def discover_partitions(
+                self,
+                table: str,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+            ) -> Tuple[str, List[Tuple[str, int]]]:
+                parts = table_partitions.get(table, {})
+                return ("partition_id", [(pk, len(rows)) for pk, rows in parts.items()])
+
+            def fetch_batch_keyset(
+                self,
+                table: str,
+                partition_mode: str,
+                partition_key: str,
+                batch_size: int,
+                last_ts: str = "",
+                last_id: str = "",
+                batch_offset: int = 0,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+                custom_keyset_col: str = "",
+                custom_order_cols: Sequence[str] = (),
+                custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
+                custom_order_col_types: Optional[Dict[str, str]] = None,
+                span_start_time_type: str = "",
+            ) -> List[Dict[str, Any]]:
+                rows = sorted(
+                    table_partitions.get(table, {}).get(partition_key, []),
+                    key=lambda r: str(r.get("id") or ""),
+                )
+                if last_id:
+                    rows = [r for r in rows if str(r.get("id") or "") > last_id]
+                return rows[:batch_size]
+
+        return FakeScoresCH()
+
+    @staticmethod
+    def _make_strict_tdb(
+        initial_live_ids: Optional[Sequence[str]] = None,
+        fail_batch_once_at_offset: Optional[int] = None,
+    ) -> mig.TrajectDbClient:
+        """Fake target enforcing TrajectDB server validation rules for /api/v1/scores and /api/v1/annotations."""
+
+        class StrictServerFakeTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.score_batches: List[Tuple[str, List[Dict[str, Any]]]] = []
+                self.annotations: List[Tuple[str, Dict[str, Any]]] = []
+                self.sql_queries: List[str] = []
+                self.live_scores: Dict[str, Dict[str, Any]] = {
+                    sid: {"score_id": sid} for sid in (initial_live_ids or ())
+                }
+                self._failed_once = False
+
+            def put_scores_batch(
+                self, scores: List[Dict[str, Any]], idempotency_key: str
+            ) -> Dict[str, Any]:
+                if (
+                    fail_batch_once_at_offset is not None
+                    and not self._failed_once
+                    and f":{fail_batch_once_at_offset}:" in idempotency_key
+                ):
+                    self._failed_once = True
+                    raise RuntimeError("injected transient failure on batch")
+                # Enforce server rule (src/model/eval.rs): reject entire batch if any row lacks trace_id & session_id
+                for sc in scores:
+                    has_trace = not mig._is_nil_or_zero_hex(sc.get("trace_id"))
+                    sess = sc.get("session_id")
+                    if sess is None or str(sess).strip() == "":
+                        sess = sc.get("trace_session_id")
+                    has_sess = not mig._is_nil_or_zero_hex(sess)
+                    if not (has_trace or has_sess):
+                        raise RuntimeError(
+                            "TrajectDB POST /api/v1/scores HTTP 400: score missing trace_id (or session_id)"
+                        )
+                self.score_batches.append((idempotency_key, list(scores)))
+                for sc in scores:
+                    sid = str(sc.get("score_id") or "")
+                    if sid:
+                        if bool(sc.get("is_deleted")) or bool(sc.get("_peerdb_is_deleted")):
+                            self.live_scores.pop(sid, None)
+                        else:
+                            self.live_scores[sid] = dict(sc)
+                return {"ingested": len(scores)}
+
+            def post_annotation(
+                self, annotation: Dict[str, Any], idempotency_key: str
+            ) -> Dict[str, Any]:
+                # Enforce server rule (src/server/routes.rs): reject empty trace_id
+                tid = str(annotation.get("trace_id") or "").strip()
+                if not tid:
+                    raise RuntimeError(
+                        "TrajectDB POST /api/v1/annotations HTTP 400: missing trace_id"
+                    )
+                self.annotations.append((idempotency_key, dict(annotation)))
+                sid = str(annotation.get("annotation_id") or annotation.get("score_id") or "")
+                if sid:
+                    self.live_scores[sid] = dict(annotation)
+                return {"annotation_id": sid or "ann_gen"}
+
+            def query_sql(self, sql: str) -> List[Dict[str, Any]]:
+                self.sql_queries.append(sql)
+                m = re.search(
+                    r"WHERE\s+score_id\s+IN\s*\((.*)\)",
+                    sql,
+                    re.IGNORECASE | re.DOTALL,
+                )
+                if not m:
+                    return []
+                literals = re.findall(r"'((?:''|[^'])*)'", m.group(1))
+                queried = [lit.replace("''", "'") for lit in literals]
+                return [{"score_id": sid} for sid in queried if sid in self.live_scores]
+
+        return StrictServerFakeTDB()
+
+    def test_has_trace_or_session_helper(self):
+        self.assertFalse(mig._has_trace_or_session({}))
+        self.assertFalse(mig._has_trace_or_session({"trace_id": None, "session_id": None}))
+        self.assertFalse(mig._has_trace_or_session({"trace_id": "", "session_id": ""}))
+        self.assertFalse(mig._has_trace_or_session({"trace_id": "0" * 32, "session_id": "0000"}))
+        self.assertFalse(
+            mig._has_trace_or_session(
+                {"trace_id": "00000000-0000-0000-0000-000000000000", "session_id": ""}
+            )
+        )
+        self.assertTrue(mig._has_trace_or_session({"trace_id": "0" * 31 + "1"}))
+        self.assertTrue(mig._has_trace_or_session({"trace_id": "", "session_id": "sess_1"}))
+        self.assertTrue(
+            mig._has_trace_or_session({"trace_id": "0" * 32, "trace_session_id": "sess_2"})
+        )
+
+    def test_matrix_missing_trace_routes_counts_and_session_override(self):
+        trace_variants: List[Tuple[str, Any]] = [
+            ("null", None),
+            ("empty", ""),
+            ("zeros32", "0" * 32),
+            ("nil_uuid", "00000000-0000-0000-0000-000000000000"),
+        ]
+        kind_variants: List[Tuple[str, Dict[str, Any], bool]] = [
+            ("human", {"source": "human", "label": "good"}, True),
+            ("only_annotator_id", {"annotator_id": "alice", "label": "good"}, True),
+            ("source_annotator", {"source": "annotator", "label": "good"}, True),
+            ("machine", {"source": "llm_judge", "value_num": 0.9}, False),
+        ]
+        delete_variants: List[Tuple[str, Dict[str, Any], bool]] = [
+            ("live", {"is_deleted": 0, "_peerdb_is_deleted": 0}, False),
+            ("is_deleted", {"is_deleted": 1, "_peerdb_is_deleted": 0}, True),
+            ("peerdb_deleted", {"is_deleted": 0, "_peerdb_is_deleted": 1}, True),
+        ]
+
+        # 1. Without a session: verify exact route, counts, and status for every combination
+        for t_label, t_val in trace_variants:
+            for k_label, k_fields, is_human in kind_variants:
+                for d_label, d_fields, is_del in delete_variants:
+                    sid = f"row_{t_label}_{k_label}_{d_label}"
+                    row: Dict[str, Any] = {
+                        "id": sid,
+                        "trace_id": t_val,
+                        "name": "eval_metric",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "_version": 1,
+                        **k_fields,
+                        **d_fields,
+                    }
+                    ch = self._make_ch({"scores": {"20260101": [row]}})
+                    tdb = self._make_strict_tdb()
+                    with tempfile.TemporaryDirectory() as td:
+                        journal = mig.CheckpointJournal(str(Path(td) / "ckpt.sqlite"))
+                        try:
+                            report = mig.run_migration(
+                                ch=ch,
+                                tdb=tdb,
+                                journal=journal,
+                                tables=["scores"],
+                                batch_size=10,
+                                workers=1,
+                                resume=False,
+                            )
+                        finally:
+                            journal.close()
+
+                    ctx = f"trace={t_label} kind={k_label} del={d_label}"
+                    if is_del:
+                        self.assertEqual(len(tdb.score_batches), 0, ctx)
+                        self.assertEqual(len(tdb.annotations), 0, ctx)
+                        self.assertEqual(len(tdb.sql_queries), 1, ctx)
+                        self.assertEqual(report["rows_migrated"], 0, ctx)
+                        self.assertEqual(report["left_out_deleted"], 1, ctx)
+                        self.assertEqual(report["left_out_live"], 0, ctx)
+                        self.assertEqual(report["status"], "ok", ctx)
+                    elif is_human:
+                        self.assertEqual(len(tdb.score_batches), 0, ctx)
+                        self.assertEqual(len(tdb.annotations), 1, ctx)
+                        ann = tdb.annotations[0][1]
+                        self.assertEqual(ann["trace_id"], "0" * 32, ctx)
+                        self.assertEqual(ann["annotation_id"], sid, ctx)
+                        if k_label == "only_annotator_id":
+                            self.assertEqual(ann["annotator"], "alice", ctx)
+                        self.assertEqual(report["rows_migrated"], 1, ctx)
+                        self.assertEqual(report["left_out_deleted"], 0, ctx)
+                        self.assertEqual(report["left_out_live"], 0, ctx)
+                        self.assertEqual(report["status"], "ok", ctx)
+                    else:
+                        self.assertEqual(len(tdb.score_batches), 0, ctx)
+                        self.assertEqual(len(tdb.annotations), 0, ctx)
+                        self.assertEqual(report["rows_migrated"], 0, ctx)
+                        self.assertEqual(report["left_out_deleted"], 0, ctx)
+                        self.assertEqual(report["left_out_live"], 1, ctx)
+                        self.assertEqual(report["tables"]["scores"]["left_out_live"], 1, ctx)
+                        self.assertEqual(report["status"], "incomplete", ctx)
+
+                    # Deleted row whose score_id is ALREADY live in target -> left_out_live = 1, incomplete
+                    if is_del:
+                        tdb_live = self._make_strict_tdb(initial_live_ids=[sid])
+                        with tempfile.TemporaryDirectory() as td:
+                            journal = mig.CheckpointJournal(str(Path(td) / "ckpt_live.sqlite"))
+                            try:
+                                rep_live = mig.run_migration(
+                                    ch=ch,
+                                    tdb=tdb_live,
+                                    journal=journal,
+                                    tables=["scores"],
+                                    batch_size=10,
+                                    workers=1,
+                                    resume=False,
+                                )
+                            finally:
+                                journal.close()
+                        self.assertEqual(len(tdb_live.score_batches), 0, ctx)
+                        self.assertEqual(len(tdb_live.annotations), 0, ctx)
+                        self.assertEqual(rep_live["rows_migrated"], 0, ctx)
+                        self.assertEqual(rep_live["left_out_live"], 1, ctx)
+                        self.assertEqual(rep_live["left_out_deleted"], 0, ctx)
+                        self.assertEqual(rep_live["status"], "incomplete", ctx)
+
+        # 2. With a session: EVERY combination is sent via /api/v1/scores
+        session_rows: List[Dict[str, Any]] = []
+        idx = 0
+        for t_label, t_val in trace_variants:
+            for k_label, k_fields, _ in kind_variants:
+                for d_label, d_fields, _ in delete_variants:
+                    idx += 1
+                    session_rows.append(
+                        {
+                            "id": f"sess_{idx:03d}_{t_label}_{k_label}_{d_label}",
+                            "trace_id": t_val,
+                            "session_id": "sess_active_1",
+                            "name": "eval_metric",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "_version": 1,
+                            **k_fields,
+                            **d_fields,
+                        }
+                    )
+        ch_sess = self._make_ch({"scores": {"20260101": session_rows}})
+        tdb_sess = self._make_strict_tdb()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "ckpt_sess.sqlite"))
+            try:
+                rep_sess = mig.run_migration(
+                    ch=ch_sess,
+                    tdb=tdb_sess,
+                    journal=journal,
+                    tables=["scores"],
+                    batch_size=100,
+                    workers=1,
+                    resume=False,
+                )
+            finally:
+                journal.close()
+        sent_scores = [sc for _, batch in tdb_sess.score_batches for sc in batch]
+        self.assertEqual(len(sent_scores), len(session_rows))
+        self.assertEqual(len(tdb_sess.annotations), 0)
+        self.assertEqual(rep_sess["rows_migrated"], len(session_rows))
+        self.assertEqual(rep_sess["left_out_live"], 0)
+        self.assertEqual(rep_sess["left_out_deleted"], 0)
+        self.assertEqual(rep_sess["status"], "ok")
+
+    def test_resume_after_all_deleted_first_batch_and_failed_second_batch(self):
+        rows = [
+            {
+                "id": "r1",
+                "trace_id": None,
+                "name": "quality",
+                "source": "human",
+                "is_deleted": 1,
+                "created_at": "2026-01-01T00:00:00Z",
+                "_version": 1,
+            },
+            {
+                "id": "r2",
+                "trace_id": None,
+                "name": "quality",
+                "source": "llm_judge",
+                "_peerdb_is_deleted": 1,
+                "created_at": "2026-01-01T00:00:00Z",
+                "_version": 1,
+            },
+            {
+                "id": "r3",
+                "trace_id": "00000000000000000000000000001234",
+                "name": "quality",
+                "source": "llm_judge",
+                "value_num": 0.8,
+                "is_deleted": 0,
+                "created_at": "2026-01-01T00:00:00Z",
+                "_version": 1,
+            },
+            {
+                "id": "r4",
+                "trace_id": "00000000000000000000000000001234",
+                "name": "quality",
+                "source": "human",
+                "label": "good",
+                "is_deleted": 0,
+                "created_at": "2026-01-01T00:00:00Z",
+                "_version": 1,
+            },
+        ]
+        ch = self._make_ch({"scores": {"20260101": rows}})
+        tdb = self._make_strict_tdb(fail_batch_once_at_offset=2)
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "resume_deleted_batch1.sqlite")
+            journal = mig.CheckpointJournal(db_path)
+            try:
+                # Run 1: batch 1 (r1, r2) completes with 0 sent rows and left_out_deleted=2;
+                # batch 2 (r3, r4) fails once.
+                with self.assertRaises(RuntimeError):
+                    mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=2,
+                        workers=1,
+                        resume=False,
+                    )
+                # Critical invariant: batch 1 checkpoints.rows_migrated MUST stay 2 (next offset), NOT 0!
+                b0 = journal.get_batch("scores", "20260101", 0)
+                self.assertIsNotNone(b0)
+                self.assertEqual(b0[0], "completed")
+                self.assertEqual(b0[1], 2)
+                self.assertEqual(journal.left_out_counts("scores"), (0, 2))
+
+                # Run 2 (--resume): skips batch 1, advances to offset 2, stores r3 & r4, preserves left_out_deleted=2
+                report = mig.run_migration(
+                    ch=ch,
+                    tdb=tdb,
+                    journal=journal,
+                    tables=["scores"],
+                    batch_size=2,
+                    workers=1,
+                    resume=True,
+                )
+            finally:
+                journal.close()
+
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["rows_migrated"], 2)
+        self.assertEqual(report["left_out_deleted"], 2)
+        self.assertEqual(report["left_out_live"], 0)
+        self.assertEqual(report["tables"]["scores"]["left_out_deleted"], 2)
+        self.assertEqual(sorted(tdb.live_scores.keys()), ["r3", "r4"])
+
+    def test_checkpoint_schema_migration_and_log_cap_20_ids(self):
+        # 1. Existing checkpoint DB without left_out_live / left_out_deleted columns migrates cleanly
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "legacy_schema.sqlite")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE checkpoint_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);
+                CREATE TABLE checkpoints (
+                    table_name TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    batch_offset INTEGER NOT NULL,
+                    rows_migrated INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    sha256_batch TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT NOT NULL DEFAULT '',
+                    last_ts TEXT NOT NULL DEFAULT '',
+                    last_id TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (table_name, partition_key, batch_offset)
+                );
+                CREATE TABLE partition_state (
+                    table_name TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    total_rows INTEGER NOT NULL DEFAULT 0,
+                    rows_migrated INTEGER NOT NULL DEFAULT 0,
+                    last_ts TEXT NOT NULL DEFAULT '',
+                    last_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (table_name, partition_key)
+                );
+                INSERT INTO checkpoints
+                    (table_name, partition_key, batch_offset, rows_migrated, status, updated_at)
+                VALUES ('scores', '20260101', 0, 5, 'completed', '2026-01-01T00:00:00Z');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            journal = mig.CheckpointJournal(db_path)
+            try:
+                self.assertEqual(journal.left_out_counts("scores"), (0, 0))
+                journal.record_batch(
+                    "scores",
+                    "20260101",
+                    5,
+                    2,
+                    "completed",
+                    "sha",
+                    "chmig2:scores:20260101:5:sha",
+                    left_out_live=1,
+                    left_out_deleted=1,
+                )
+                self.assertEqual(journal.left_out_counts("scores"), (1, 1))
+            finally:
+                journal.close()
+
+        # 2. Batch with 25 left-out live rows logs first 20 IDs only
+        many_rows = [
+            {
+                "id": f"m_{i:02d}",
+                "trace_id": "",
+                "name": "judge",
+                "source": "llm_judge",
+                "value_num": 0.5,
+                "is_deleted": 0,
+                "created_at": "2026-01-01T00:00:00Z",
+                "_version": 1,
+            }
+            for i in range(25)
+        ]
+        ch = self._make_ch({"scores": {"20260101": many_rows}})
+        tdb = self._make_strict_tdb()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "log_cap.sqlite"))
+            try:
+                with self.assertLogs(mig.LOG, level="WARNING") as cm:
+                    rep = mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=50,
+                        workers=1,
+                        resume=False,
+                    )
+            finally:
+                journal.close()
+        self.assertEqual(rep["status"], "incomplete")
+        self.assertEqual(rep["left_out_live"], 25)
+        joined = "\n".join(cm.output)
+        self.assertIn("m_00", joined)
+        self.assertIn("m_19", joined)
+        self.assertNotIn("m_20", joined)
+        self.assertNotIn("m_24", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

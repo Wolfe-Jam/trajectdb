@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("clickhouse_to_trajectdb")
 
@@ -852,16 +852,22 @@ def _is_nil_or_zero_hex(val: Any) -> bool:
     return bool(cleaned) and all(ch == "0" for ch in cleaned)
 
 
-def _needs_zero_trace_annotation_route(mapped: Dict[str, Any]) -> bool:
-    tid = str(mapped.get("trace_id") or "").strip()
-    if not tid or not _is_nil_or_zero_hex(tid):
-        return False
-    return _is_nil_or_zero_hex(mapped.get("session_id"))
+ZERO_TRACE_ID = "0" * 32
+
+
+def _has_trace_or_session(mapped: Dict[str, Any]) -> bool:
+    """Return True iff mapped score/annotation has a non-empty, non-zero trace_id or session_id."""
+    if not _is_nil_or_zero_hex(mapped.get("trace_id")):
+        return True
+    sess = mapped.get("session_id")
+    if sess is None or str(sess).strip() == "":
+        sess = mapped.get("trace_session_id")
+    return not _is_nil_or_zero_hex(sess)
 
 
 def _zero_trace_annotation_payload(mapped: Dict[str, Any]) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
-        "trace_id": mapped["trace_id"],
+        "trace_id": ZERO_TRACE_ID,
         "name": mapped.get("name") or "annotation",
         "annotator": mapped.get("evaluator_version") or "human",
         "comment": mapped.get("rationale") or "",
@@ -1124,17 +1130,19 @@ class CheckpointJournal:
                 );
 
                 CREATE TABLE IF NOT EXISTS checkpoints (
-                    table_name      TEXT NOT NULL,
-                    partition_key   TEXT NOT NULL,
-                    batch_offset    INTEGER NOT NULL,
-                    rows_migrated   INTEGER NOT NULL DEFAULT 0,
-                    status          TEXT NOT NULL,
-                    sha256_batch    TEXT NOT NULL DEFAULT '',
-                    idempotency_key TEXT NOT NULL DEFAULT '',
-                    last_ts         TEXT NOT NULL DEFAULT '',
-                    last_id         TEXT NOT NULL DEFAULT '',
-                    error_message   TEXT NOT NULL DEFAULT '',
-                    updated_at      TEXT NOT NULL,
+                    table_name       TEXT NOT NULL,
+                    partition_key    TEXT NOT NULL,
+                    batch_offset     INTEGER NOT NULL,
+                    rows_migrated    INTEGER NOT NULL DEFAULT 0,
+                    status           TEXT NOT NULL,
+                    sha256_batch     TEXT NOT NULL DEFAULT '',
+                    idempotency_key  TEXT NOT NULL DEFAULT '',
+                    last_ts          TEXT NOT NULL DEFAULT '',
+                    last_id          TEXT NOT NULL DEFAULT '',
+                    error_message    TEXT NOT NULL DEFAULT '',
+                    left_out_live    INTEGER NOT NULL DEFAULT 0,
+                    left_out_deleted INTEGER NOT NULL DEFAULT 0,
+                    updated_at       TEXT NOT NULL,
                     PRIMARY KEY (table_name, partition_key, batch_offset)
                 );
 
@@ -1154,7 +1162,7 @@ class CheckpointJournal:
                     ON checkpoints (table_name, partition_key, status);
                 """
             )
-            # Backwards-compatible migration for existing checkpoint DBs without keyset columns
+            # Backwards-compatible migration for existing checkpoint DBs without keyset or left-out columns
             for tbl in ("checkpoints", "partition_state"):
                 cols = {
                     r[1] for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()
@@ -1163,6 +1171,15 @@ class CheckpointJournal:
                     self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN last_ts TEXT NOT NULL DEFAULT ''")
                 if "last_id" not in cols:
                     self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN last_id TEXT NOT NULL DEFAULT ''")
+                if tbl == "checkpoints":
+                    if "left_out_live" not in cols:
+                        self._conn.execute(
+                            "ALTER TABLE checkpoints ADD COLUMN left_out_live INTEGER NOT NULL DEFAULT 0"
+                        )
+                    if "left_out_deleted" not in cols:
+                        self._conn.execute(
+                            "ALTER TABLE checkpoints ADD COLUMN left_out_deleted INTEGER NOT NULL DEFAULT 0"
+                        )
             self._conn.commit()
 
     def close(self) -> None:
@@ -1377,14 +1394,17 @@ class CheckpointJournal:
         last_ts: str = "",
         last_id: str = "",
         error_message: str = "",
+        left_out_live: int = 0,
+        left_out_deleted: int = 0,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO checkpoints
                     (table_name, partition_key, batch_offset, rows_migrated, status,
-                     sha256_batch, idempotency_key, last_ts, last_id, error_message, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     sha256_batch, idempotency_key, last_ts, last_id, error_message,
+                     left_out_live, left_out_deleted, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(table_name, partition_key, batch_offset) DO UPDATE SET
                     rows_migrated = excluded.rows_migrated,
                     status = excluded.status,
@@ -1393,6 +1413,8 @@ class CheckpointJournal:
                     last_ts = excluded.last_ts,
                     last_id = excluded.last_id,
                     error_message = excluded.error_message,
+                    left_out_live = excluded.left_out_live,
+                    left_out_deleted = excluded.left_out_deleted,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -1406,20 +1428,39 @@ class CheckpointJournal:
                     last_ts,
                     last_id,
                     sanitize_error_body(error_message, max_len=300),
+                    int(left_out_live),
+                    int(left_out_deleted),
                     utc_now_iso(),
                 ),
             )
             self._conn.commit()
 
+    def left_out_counts(self, table_name: str) -> Tuple[int, int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(left_out_live), 0), COALESCE(SUM(left_out_deleted), 0) "
+                "FROM checkpoints WHERE table_name = ? AND status = 'completed'",
+                (table_name,),
+            ).fetchone()
+        if not row:
+            return (0, 0)
+        return (int(row[0]), int(row[1]))
+
     def summary(self) -> Dict[str, Any]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT table_name, status, COUNT(*), COALESCE(SUM(rows_migrated), 0) "
+                "SELECT table_name, status, COUNT(*), COALESCE(SUM(rows_migrated), 0), "
+                "COALESCE(SUM(left_out_live), 0), COALESCE(SUM(left_out_deleted), 0) "
                 "FROM checkpoints GROUP BY table_name, status"
             ).fetchall()
         out: Dict[str, Any] = {}
-        for tbl, st, cnt, migrated in rows:
-            out.setdefault(tbl, {})[st] = {"batches": int(cnt), "rows": int(migrated)}
+        for tbl, st, cnt, migrated, lo_live, lo_del in rows:
+            out.setdefault(tbl, {})[st] = {
+                "batches": int(cnt),
+                "rows": int(migrated),
+                "left_out_live": int(lo_live),
+                "left_out_deleted": int(lo_del),
+            }
         return out
 
 
@@ -2304,6 +2345,7 @@ def migrate_partition(
             prev_cursor_id=cursor_id,
         )
 
+        sent_rows = len(raw_rows)
         if kind == "spans":
             mapped = [map_clickhouse_span(r) for r in raw_rows]
             canonical = json.dumps(mapped, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -2347,23 +2389,49 @@ def migrate_partition(
                 last_ts=next_ts,
                 last_id=next_id,
             )
+            sent_rows = len(mapped)
         elif kind in ("scores", "annotations"):
             has_human = False
             score_batch: List[Dict[str, Any]] = []
             zero_trace_ann: List[Tuple[int, Dict[str, Any]]] = []
+            deleted_no_trace_ids: List[str] = []
+            batch_left_out_live = 0
+            batch_left_out_deleted = 0
+            left_out_live_ids: List[str] = []
+            left_out_deleted_ids: List[str] = []
+
             for idx, r in enumerate(raw_rows):
-                if _is_human_score_row(kind, r):
+                is_human_row = _is_human_score_row(kind, r)
+                if is_human_row:
                     has_human = True
-                    mapped = map_clickhouse_annotation(r)
-                    is_deleted = bool(mapped.get("is_deleted")) or bool(
-                        mapped.get("_peerdb_is_deleted")
-                    )
-                    if not is_deleted and _needs_zero_trace_annotation_route(mapped):
-                        zero_trace_ann.append((idx, _zero_trace_annotation_payload(mapped)))
-                    else:
-                        score_batch.append(mapped)
+                mapped = map_clickhouse_annotation(r) if is_human_row else map_clickhouse_score(r)
+                is_deleted = bool(mapped.get("is_deleted")) or bool(
+                    mapped.get("_peerdb_is_deleted")
+                )
+                if _has_trace_or_session(mapped):
+                    score_batch.append(mapped)
+                    continue
+
+                row_id = str(
+                    mapped.get("score_id")
+                    or r.get("score_id")
+                    or r.get("id")
+                    or r.get("annotation_id")
+                    or ""
+                ).strip()
+                if is_deleted:
+                    deleted_no_trace_ids.append(row_id)
+                elif is_human_row or (
+                    str(mapped.get("source") or "").strip().lower()
+                    in ("human", "annotator", "annotation")
+                ):
+                    has_human = True
+                    ann_mapped = mapped if is_human_row else map_clickhouse_annotation(r)
+                    zero_trace_ann.append((idx, _zero_trace_annotation_payload(ann_mapped)))
                 else:
-                    score_batch.append(map_clickhouse_score(r))
+                    batch_left_out_live += 1
+                    if len(left_out_live_ids) < 20:
+                        left_out_live_ids.append(row_id or f"<offset:{batch_offset + idx}>")
 
             if resume and has_human:
                 prev_batch = journal.get_batch_idempotency_key(table, partition_key, batch_offset)
@@ -2384,6 +2452,54 @@ def migrate_partition(
                         "an all-zero trace_id cannot be deleted via /api/v1/scores and require "
                         "reloading into an empty target)."
                     )
+
+            if deleted_no_trace_ids:
+                live_target_ids: Set[str] = set()
+                unique_deleted_ids = sorted({sid for sid in deleted_no_trace_ids if sid})
+                for chunk_start in range(0, len(unique_deleted_ids), 200):
+                    chunk = unique_deleted_ids[chunk_start : chunk_start + 200]
+                    in_list = ", ".join(f"'{escape_tdb_sql_literal(sid)}'" for sid in chunk)
+                    found_rows = tdb.query_sql(
+                        f"SELECT score_id FROM scores WHERE score_id IN ({in_list})"
+                    )
+                    for rf in found_rows:
+                        found_id = rf.get("score_id")
+                        if found_id is not None and str(found_id) != "":
+                            live_target_ids.add(str(found_id))
+                for del_idx, sid in enumerate(deleted_no_trace_ids):
+                    if sid and sid in live_target_ids:
+                        batch_left_out_live += 1
+                        if len(left_out_live_ids) < 20:
+                            left_out_live_ids.append(sid)
+                    else:
+                        batch_left_out_deleted += 1
+                        if len(left_out_deleted_ids) < 20:
+                            left_out_deleted_ids.append(
+                                sid or f"<deleted:{batch_offset + del_idx}>"
+                            )
+
+            if batch_left_out_live > 0:
+                LOG.warning(
+                    "Table '%s' partition '%s' offset=%d: left out %d live score/annotation "
+                    "row(s) without trace_id or session_id (first %d ID(s): %s)",
+                    table,
+                    partition_key,
+                    batch_offset,
+                    batch_left_out_live,
+                    len(left_out_live_ids),
+                    ", ".join(left_out_live_ids),
+                )
+            if batch_left_out_deleted > 0:
+                LOG.info(
+                    "Table '%s' partition '%s' offset=%d: left out %d deleted score/annotation "
+                    "row(s) without trace_id or session_id not live in target (first %d ID(s): %s)",
+                    table,
+                    partition_key,
+                    batch_offset,
+                    batch_left_out_deleted,
+                    len(left_out_deleted_ids),
+                    ", ".join(left_out_deleted_ids),
+                )
 
             canonical_payload: Any = (
                 score_batch
@@ -2438,7 +2554,10 @@ def migrate_partition(
                 batch_idem,
                 last_ts=next_ts,
                 last_id=next_id,
+                left_out_live=batch_left_out_live,
+                left_out_deleted=batch_left_out_deleted,
             )
+            sent_rows = len(score_batch) + len(zero_trace_ann)
         elif kind == "custom":
             payload_text = format_jsoneachrow_insert(table, raw_rows)
             sha_hex = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
@@ -2486,7 +2605,7 @@ def migrate_partition(
         else:
             raise ValueError(f"unsupported table: {table}")
 
-        stats["rows_migrated"] += len(raw_rows)
+        stats["rows_migrated"] += sent_rows
         stats["batches_completed"] += 1
         cursor_ts = next_ts
         cursor_id = next_id
@@ -2526,6 +2645,8 @@ def run_migration(
     total_batches_completed = 0
     total_batches_skipped = 0
     total_legacy_batches = 0
+    total_left_out_live = 0
+    total_left_out_deleted = 0
 
     for table in tables:
         validate_sql_ident(table, "table")
@@ -2672,6 +2793,7 @@ def run_migration(
                 t_legacy_batches,
             )
 
+        t_left_out_live, t_left_out_deleted = journal.left_out_counts(table)
         table_reports[table] = {
             "kind": kind,
             "partition_mode": partition_mode,
@@ -2681,16 +2803,20 @@ def run_migration(
             "batches_completed": t_batches_done,
             "batches_skipped": t_batches_skip,
             "legacy_batches": t_legacy_batches,
+            "left_out_live": t_left_out_live,
+            "left_out_deleted": t_left_out_deleted,
         }
         total_rows_migrated += t_rows_mig
         total_rows_skipped += t_rows_skip
         total_batches_completed += t_batches_done
         total_batches_skipped += t_batches_skip
         total_legacy_batches += t_legacy_batches
+        total_left_out_live += t_left_out_live
+        total_left_out_deleted += t_left_out_deleted
 
     report: Dict[str, Any] = {
         "mode": "migrate",
-        "status": "ok",
+        "status": "incomplete" if total_left_out_live > 0 else "ok",
         "resume": resume,
         "checkpoint_db": journal.db_path,
         "tables": table_reports,
@@ -2699,6 +2825,8 @@ def run_migration(
         "batches_completed": total_batches_completed,
         "batches_skipped": total_batches_skipped,
         "legacy_batches": total_legacy_batches,
+        "left_out_live": total_left_out_live,
+        "left_out_deleted": total_left_out_deleted,
         "checkpoint_summary": journal.summary(),
         "elapsed_secs": round(time.monotonic() - started, 4),
     }
@@ -3439,7 +3567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.output_json:
         with open(args.output_json, "w", encoding="utf-8") as fh:
             fh.write(rendered + "\n")
-    return 0
+    return 2 if report.get("left_out_live", 0) > 0 else 0
 
 
 if __name__ == "__main__":
