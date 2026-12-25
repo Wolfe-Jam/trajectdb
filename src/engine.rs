@@ -79164,117 +79164,6 @@ mod tests {
     }
 
     #[test]
-    fn span_delete_promotion_preserves_other_tenant_tombstone_lsn() {
-        let dir = std::env::temp_dir().join(format!(
-            "trajectdb_promo_tenant_lsn_{}",
-            SpanId::new_random().to_hex()
-        ));
-        let tomb_bak = std::env::temp_dir().join(format!(
-            "trajectdb_promo_tenant_lsn_bak_{}",
-            SpanId::new_random().to_hex()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        fs::create_dir_all(&tomb_bak).unwrap();
-
-        let tid = "b234567890abcdef1234567890abcdef";
-        let sid = "b111222233334444";
-        let other_tid = "b999999990abcdef1234567890abcdef";
-        let other_sid = "b999222233334444";
-        let parse = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
-        let make_cfg = || {
-            let mut cfg = DbConfig::new(&dir);
-            cfg.auto_sketch_embeddings = false;
-            cfg.auto_cost_estimation = false;
-            cfg.async_secondary_indexing = false;
-            cfg.enable_query_cache = false;
-            cfg.span_memtable_flush_rows = 10_000_000;
-            cfg.span_memtable_flush_bytes = usize::MAX;
-            cfg
-        };
-        let b_tomb_key = parse(&format!(
-            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2,"attributes":{{"tenant_id":"tenant_b"}}}}"#
-        ))
-        .lww_key();
-
-        {
-            let db = TrajectDb::open(make_cfg()).unwrap();
-            // LSN 1: Tenant A Part 1 (status UNSET so the later status='OK' DELETE keeps it).
-            let a_p1 = parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a_part1","status":"UNSET","start_ns":1700000001000000000,"attributes":{{"tenant_id":"tenant_a"}}}}"#
-            ));
-            // LSN 2: Unrelated span so durable tombstone floor advances strictly past Part 1 LSN 1.
-            let unrelated = parse(&format!(
-                r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"unrelated","start_ns":1700000001000000000}}"#
-            ));
-            db.ingest_spans(vec![a_p1]).unwrap();
-            db.ingest_spans(vec![unrelated]).unwrap();
-        }
-
-        // Persist durable tombstone floor at LSN 2 (> Part 1 LSN 1) without flushing WAL.
-        fs::create_dir_all(dir.join("multi_raft")).unwrap();
-        {
-            let db = TrajectDb::open(make_cfg()).unwrap();
-            let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
-            for entry in fs::read_dir(&tomb_dir).unwrap() {
-                let entry = entry.unwrap();
-                fs::copy(entry.path(), tomb_bak.join(entry.file_name())).unwrap();
-            }
-
-            // LSN 3: Tenant A Part 2 (incomplete partial update; Part 1 moves to replay_older_parts).
-            let a_p2 = parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","end_ns":1700000005000000000,"attributes":{{"tenant_id":"tenant_a"}}}}"#
-            ));
-            db.ingest_spans(vec![a_p2]).unwrap();
-
-            // LSN 4: Tenant B tombstone sharing the same (trace_id, span_id) above tomb_persisted_lsn.
-            let b_tomb = parse(&format!(
-                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2,"attributes":{{"tenant_id":"tenant_b"}}}}"#
-            ));
-            db.ingest_spans(vec![b_tomb]).unwrap();
-
-            // LSN 5: Predicate DELETE removes ONLY Tenant A Part 2, promoting Tenant A Part 1 (LSN 1).
-            db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
-        }
-
-        // Restore durable tombstone manifest at floor LSN 2 to simulate crash before checkpoint.
-        let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
-        fs::remove_dir_all(&tomb_dir).unwrap();
-        fs::create_dir_all(&tomb_dir).unwrap();
-        for entry in fs::read_dir(&tomb_bak).unwrap() {
-            let entry = entry.unwrap();
-            fs::copy(entry.path(), tomb_dir.join(entry.file_name())).unwrap();
-        }
-
-        {
-            let reopened = TrajectDb::open(make_cfg()).unwrap();
-            let b_ver = reopened
-                .inner
-                .read()
-                .unwrap()
-                .lww_tombstones
-                .get(&b_tomb_key, None)
-                .unwrap();
-            assert_eq!(
-                b_ver,
-                Some(2),
-                "Tenant B tombstone at LSN 4 must not be dropped when Tenant A promotes Part 1 at LSN 1"
-            );
-            let a_rows = reopened
-                .query(&format!(
-                    "SELECT name, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
-                ))
-                .unwrap()
-                .rows;
-            assert_eq!(a_rows.len(), 1);
-            assert_eq!(a_rows[0][0].as_str(), Some("a_part1"));
-            assert_eq!(a_rows[0][1].as_str(), Some("UNSET"));
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&tomb_bak);
-    }
-
-    #[test]
     fn audio_pcm16_aliases_and_ceil_end_ms_gated_on_level_3() {
         use crate::cluster::apply_level::{
             ApplyLevelScope, LEVEL_AUDIO_CEIL_END_MS, LEVEL_AUDIO_PCM_ALIASES,
@@ -81659,6 +81548,117 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_delete_promotion_preserves_other_tenant_tombstone_lsn() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_promo_tenant_lsn_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tomb_bak = std::env::temp_dir().join(format!(
+            "trajectdb_promo_tenant_lsn_bak_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&tomb_bak).unwrap();
+
+        let tid = "b234567890abcdef1234567890abcdef";
+        let sid = "b111222233334444";
+        let other_tid = "b999999990abcdef1234567890abcdef";
+        let other_sid = "b999222233334444";
+        let parse = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+        let make_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+        let b_tomb_key = parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2,"attributes":{{"tenant_id":"tenant_b"}}}}"#
+        ))
+        .lww_key();
+
+        {
+            let db = TrajectDb::open(make_cfg()).unwrap();
+            // LSN 1: Tenant A Part 1 (status UNSET so the later status='OK' DELETE keeps it).
+            let a_p1 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"a_part1","status":"UNSET","start_ns":1700000001000000000,"attributes":{{"tenant_id":"tenant_a"}}}}"#
+            ));
+            // LSN 2: Unrelated span so durable tombstone floor advances strictly past Part 1 LSN 1.
+            let unrelated = parse(&format!(
+                r#"{{"trace_id":"{other_tid}","span_id":"{other_sid}","name":"unrelated","start_ns":1700000001000000000}}"#
+            ));
+            db.ingest_spans(vec![a_p1]).unwrap();
+            db.ingest_spans(vec![unrelated]).unwrap();
+        }
+
+        // Persist durable tombstone floor at LSN 2 (> Part 1 LSN 1) without flushing WAL.
+        fs::create_dir_all(dir.join("multi_raft")).unwrap();
+        {
+            let db = TrajectDb::open(make_cfg()).unwrap();
+            let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
+            for entry in fs::read_dir(&tomb_dir).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), tomb_bak.join(entry.file_name())).unwrap();
+            }
+
+            // LSN 3: Tenant A Part 2 (incomplete partial update; Part 1 moves to replay_older_parts).
+            let a_p2 = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","end_ns":1700000005000000000,"attributes":{{"tenant_id":"tenant_a"}}}}"#
+            ));
+            db.ingest_spans(vec![a_p2]).unwrap();
+
+            // LSN 4: Tenant B tombstone sharing the same (trace_id, span_id) above tomb_persisted_lsn.
+            let b_tomb = parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2,"attributes":{{"tenant_id":"tenant_b"}}}}"#
+            ));
+            db.ingest_spans(vec![b_tomb]).unwrap();
+
+            // LSN 5: Predicate DELETE removes ONLY Tenant A Part 2, promoting Tenant A Part 1 (LSN 1).
+            db.query("DELETE FROM spans WHERE status = 'OK'").unwrap();
+        }
+
+        // Restore durable tombstone manifest at floor LSN 2 to simulate crash before checkpoint.
+        let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
+        fs::remove_dir_all(&tomb_dir).unwrap();
+        fs::create_dir_all(&tomb_dir).unwrap();
+        for entry in fs::read_dir(&tomb_bak).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), tomb_dir.join(entry.file_name())).unwrap();
+        }
+
+        {
+            let reopened = TrajectDb::open(make_cfg()).unwrap();
+            let b_ver = reopened
+                .inner
+                .read()
+                .unwrap()
+                .lww_tombstones
+                .get(&b_tomb_key, None)
+                .unwrap();
+            assert_eq!(
+                b_ver,
+                Some(2),
+                "Tenant B tombstone at LSN 4 must not be dropped when Tenant A promotes Part 1 at LSN 1"
+            );
+            let a_rows = reopened
+                .query(&format!(
+                    "SELECT name, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(a_rows.len(), 1);
+            assert_eq!(a_rows[0][0].as_str(), Some("a_part1"));
+            assert_eq!(a_rows[0][1].as_str(), Some("UNSET"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tomb_bak);
     }
 
     #[test]

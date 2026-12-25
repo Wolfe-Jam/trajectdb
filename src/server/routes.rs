@@ -1601,7 +1601,7 @@ fn dispatch_http_route(
                 .unwrap_or_default();
             let is_modes_probe = db.is_stateless_s3()
                 && limit == 1
-                && export_id != "rebalance-preflight";
+                && export_id.as_str() != "rebalance-preflight";
             let spans_res = if is_modes_probe {
                 Ok(Vec::new())
             } else {

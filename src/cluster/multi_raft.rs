@@ -8326,6 +8326,7 @@ pub struct ShardRaftGroup {
     /// Dedicated lock serializing snapshot file generation off-lock so Raft writes NEVER stall!
     snapshot_io_lock: Arc<Mutex<()>>,
     bg_snapshot_running: Arc<AtomicBool>,
+    bg_snapshot_backoff_until: Arc<Mutex<Option<Instant>>>,
     /// Highest committed Raft log index at which a migration entry has started applying.
     /// Updated under `apply_lock` strictly before `apply_single_entry` runs so off-lock snapshot
     /// builders detect concurrent migrations and drop any staged snapshot spanning them.
@@ -8333,7 +8334,6 @@ pub struct ShardRaftGroup {
     /// Count of staged snapshots dropped because a migration at index `> target_idx` started
     /// while the snapshot was being built.
     dropped_migration_snapshots: Arc<AtomicU64>,
-    bg_snapshot_backoff_until: Arc<Mutex<Option<Instant>>>,
     runtime: Arc<Mutex<ShardRaftRuntime>>,
     pending_snapshot: Mutex<Option<PendingSnapshotAssembly>>,
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
@@ -8844,9 +8844,9 @@ impl ShardRaftGroup {
             apply_lock: Arc::new(Mutex::new(())),
             snapshot_io_lock: Arc::new(Mutex::new(())),
             bg_snapshot_running: Arc::new(AtomicBool::new(false)),
+            bg_snapshot_backoff_until: Arc::new(Mutex::new(None)),
             last_migration_index: Arc::new(AtomicU64::new(0)),
             dropped_migration_snapshots: Arc::new(AtomicU64::new(0)),
-            bg_snapshot_backoff_until: Arc::new(Mutex::new(None)),
             runtime: Arc::new(Mutex::new(rt)),
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
@@ -12774,9 +12774,9 @@ impl ShardRaftGroup {
             let runtime = self.runtime.clone();
             let snap_lock = self.snapshot_io_lock.clone();
             let bg_flag = self.bg_snapshot_running.clone();
+            let bg_backoff_until = self.bg_snapshot_backoff_until.clone();
             let last_migration_index = self.last_migration_index.clone();
             let dropped_migration_snapshots = self.dropped_migration_snapshots.clone();
-            let bg_backoff_until = self.bg_snapshot_backoff_until.clone();
             let shutdown = self.shutdown.clone();
             let election_timeout_ms = self.election_timeout_ms;
             let key_ring = self.key_ring.clone();
@@ -30165,26 +30165,6 @@ fn compact_snapshot_io(
             })
         })?;
 
-    // Acquire `apply_lock` briefly before promoting the staged snapshot so any migration that
-    // started while reading the store has updated `last_migration_index` (and completed its
-    // apply pass). If a migration above `target_idx` ran concurrently, drop the staged snapshot
-    // rather than publishing a mixed pre-/post-migration view; the next compaction will build a
-    // clean snapshot past the migration.
-    let migration_idx = {
-        let _apply_guard = apply_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        last_migration_index.load(Ordering::Acquire)
-    };
-    if migration_idx > target_idx {
-        dropped_migration_snapshots.fetch_add(1, Ordering::Relaxed);
-        eprintln!(
-            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] dropping staged snapshot at target_idx={target_idx} because migration at index={migration_idx} started while building (keeping snap_idx={snap_idx})"
-        );
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Ok(snap_idx);
-    }
-
     #[cfg(test)]
     let exported_pin_rows = if test_inject_row_count_mismatch.swap(false, Ordering::AcqRel) {
         exported_pin_rows.saturating_sub(1)
@@ -30204,6 +30184,26 @@ fn compact_snapshot_io(
         return Err(DbError::Storage(format!(
             "multi-raft shard {shard_id} snapshot span export row-count mismatch: exported {exported_pin_rows} (expected {expected_pin_rows}), staged owned {staged_chunk_spans} (expected {exported_owned_spans})"
         )));
+    }
+
+    // Acquire `apply_lock` briefly before promoting the staged snapshot so any migration that
+    // started while reading the store has updated `last_migration_index` (and completed its
+    // apply pass). If a migration above `target_idx` ran concurrently, drop the staged snapshot
+    // rather than publishing a mixed pre-/post-migration view; the next compaction will build a
+    // clean snapshot past the migration.
+    let migration_idx = {
+        let _apply_guard = apply_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        last_migration_index.load(Ordering::Acquire)
+    };
+    if migration_idx > target_idx {
+        dropped_migration_snapshots.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] dropping staged snapshot at target_idx={target_idx} because migration at index={migration_idx} started while building (keeping snap_idx={snap_idx})"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(snap_idx);
     }
 
     let chunks_dir = promote_snapshot_stream_dir(persist_dir, &tmp_dir, target_idx)?;
