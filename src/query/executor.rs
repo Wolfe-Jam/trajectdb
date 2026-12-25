@@ -96341,14 +96341,88 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         }
     }
 
-    fn is_plain_iso_date(s: &str) -> bool {
+    fn is_plain_iso_date_bytes(b: &[u8]) -> bool {
+        if b.len() != 10
+            || b[4] != b'-'
+            || b[7] != b'-'
+            || !b[..4].iter().all(u8::is_ascii_digit)
+            || !b[5..7].iter().all(u8::is_ascii_digit)
+            || !b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        let y = ((b[0] - b'0') as i64) * 1000
+            + ((b[1] - b'0') as i64) * 100
+            + ((b[2] - b'0') as i64) * 10
+            + ((b[3] - b'0') as i64);
+        let m = ((b[5] - b'0') as u32) * 10 + ((b[6] - b'0') as u32);
+        let d = ((b[8] - b'0') as u32) * 10 + ((b[9] - b'0') as u32);
+        let max_d = days_in_month(y, m);
+        max_d != 0 && d >= 1 && d <= max_d
+    }
+
+    fn normalize_date_str_lit(s: &str) -> Option<String> {
         let b = s.as_bytes();
-        b.len() == 10
-            && b[4] == b'-'
-            && b[7] == b'-'
-            && b[..4].iter().all(u8::is_ascii_digit)
-            && b[5..7].iter().all(u8::is_ascii_digit)
-            && b[8..10].iter().all(u8::is_ascii_digit)
+        if b.len() == 10 {
+            return is_plain_iso_date_bytes(b).then(|| s.to_string());
+        }
+        if b.len() < 19 || !is_plain_iso_date_bytes(&b[..10]) {
+            return None;
+        }
+        if !matches!(b[10], b' ' | b'T')
+            || b[13] != b':'
+            || b[16] != b':'
+            || !b[11..13].iter().all(u8::is_ascii_digit)
+            || !b[14..16].iter().all(u8::is_ascii_digit)
+            || !b[17..19].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let hh = (b[11] - b'0') * 10 + (b[12] - b'0');
+        let mm = (b[14] - b'0') * 10 + (b[15] - b'0');
+        let ss = (b[17] - b'0') * 10 + (b[18] - b'0');
+        if hh > 23 || mm > 59 || ss > 59 {
+            return None;
+        }
+        let tail = &b[19..];
+        let is_midnight = if tail.is_empty() {
+            hh == 0 && mm == 0 && ss == 0
+        } else {
+            if tail[0] != b'.' || tail.len() < 2 || !tail[1..].iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let frac = &tail[1..];
+            if hh == 0 && mm == 0 && ss == 0 {
+                if frac.iter().all(|&c| c == b'0') {
+                    true
+                } else if frac.iter().take(9).all(|&c| c == b'0') {
+                    return None;
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        parse_iso_str_to_unix_ns_signed(s)?;
+        if is_midnight {
+            Some(s[..10].to_string())
+        } else {
+            Some(s.to_string())
+        }
+    }
+
+    fn is_date_col_in_schema(schema: &CustomTableSchema, col_name: &str) -> bool {
+        schema
+            .columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .is_some_and(|c| {
+                matches!(
+                    unwrap_custom_col_type(&c.col_type),
+                    CustomColType::Date | CustomColType::Date32
+                )
+            })
     }
 
     fn compile_lj_bool(
@@ -96407,41 +96481,36 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         BinOp::Ge => VjCmpOp::Ge,
                         _ => unreachable!(),
                     };
-                    let lit_fits_col = |vlit: &VjLit, ri: usize, cn: &str, kind: u8| {
-                        let fits_kind = matches!(
-                            (vlit, kind),
-                            (VjLit::Null, _)
-                                | (VjLit::Int(_) | VjLit::Float(_), 1 | 2)
-                                | (VjLit::Bool(_), 3)
-                                | (VjLit::Str(_), 4)
-                        );
-                        if !fits_kind {
-                            return false;
-                        }
-                        if let VjLit::Str(s) = vlit {
-                            let is_date_col = schemas[ri]
-                                .columns
-                                .iter()
-                                .find(|c| c.name == cn)
-                                .is_some_and(|c| {
-                                    matches!(
-                                        unwrap_custom_col_type(&c.col_type),
-                                        CustomColType::Date | CustomColType::Date32
-                                    )
-                                });
-                            if is_date_col && !is_plain_iso_date(s) {
-                                return false;
+                    let normalize_lit_for_col =
+                        |lit: &Literal, ri: usize, cn: &str, kind: u8| -> Option<VjLit> {
+                            let is_date_col = is_date_col_in_schema(schemas[ri], cn);
+                            let vlit = VjLit::for_column(
+                                lit,
+                                kind,
+                                !is_date_col && is_timestamp_col_name(cn),
+                            )?;
+                            let fits_kind = matches!(
+                                (&vlit, kind),
+                                (VjLit::Null, _)
+                                    | (VjLit::Int(_) | VjLit::Float(_), 1 | 2)
+                                    | (VjLit::Bool(_), 3)
+                                    | (VjLit::Str(_), 4)
+                            );
+                            if !fits_kind {
+                                return None;
                             }
-                        }
-                        true
-                    };
+                            if let VjLit::Str(s) = vlit {
+                                if is_date_col {
+                                    return normalize_date_str_lit(&s).map(VjLit::Str);
+                                }
+                                return Some(VjLit::Str(s));
+                            }
+                            Some(vlit)
+                        };
                     match (left.as_ref(), right.as_ref()) {
                         (Expr::Column(c), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
-                            let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
-                            if !lit_fits_col(&vlit, ri, &cn, kind) {
-                                return None;
-                            }
+                            let vlit = normalize_lit_for_col(lit, ri, &cn, kind)?;
                             Some(LjBoolExpr::CmpColLit {
                                 col: add_col(ri, &cn, kind),
                                 op: cmp,
@@ -96450,10 +96519,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         }
                         (Expr::Literal(lit), Expr::Column(c)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
-                            let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
-                            if !lit_fits_col(&vlit, ri, &cn, kind) {
-                                return None;
-                            }
+                            let vlit = normalize_lit_for_col(lit, ri, &cn, kind)?;
                             let rev = match cmp {
                                 VjCmpOp::Eq => VjCmpOp::Eq,
                                 VjCmpOp::Neq => VjCmpOp::Neq,
@@ -96857,6 +96923,36 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         .chain(where_residuals.iter())
     {
         collect_num_lit_cmp_cols(expr, &mut num_cmp_left_cols, &mut num_cmp_right_cols);
+    }
+
+    fn collect_date_str_lit_cmp_cols(
+        expr: &LjBoolExpr,
+        schemas: [&CustomTableSchema; 2],
+        needed_cols: &[Vec<String>; 2],
+        left_cols: &mut Vec<usize>,
+        right_cols: &mut Vec<usize>,
+    ) {
+        match expr {
+            LjBoolExpr::Not(inner) => {
+                collect_date_str_lit_cmp_cols(inner, schemas, needed_cols, left_cols, right_cols);
+            }
+            LjBoolExpr::And(xs) | LjBoolExpr::Or(xs) => {
+                for x in xs {
+                    collect_date_str_lit_cmp_cols(x, schemas, needed_cols, left_cols, right_cols);
+                }
+            }
+            LjBoolExpr::CmpColLit {
+                col,
+                lit: VjLit::Str(_),
+                ..
+            } if is_date_col_in_schema(schemas[col.rel], &needed_cols[col.rel][col.col]) => {
+                let dst = if col.rel == 0 { left_cols } else { right_cols };
+                if !dst.contains(&col.col) {
+                    dst.push(col.col);
+                }
+            }
+            _ => {}
+        }
     }
 
     // Parse GROUP BY columns.
@@ -97666,6 +97762,22 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     }
     drop(add_col);
 
+    let mut date_str_cmp_left_cols: Vec<usize> = Vec::new();
+    let mut date_str_cmp_right_cols: Vec<usize> = Vec::new();
+    for expr in on_right_residuals
+        .iter()
+        .chain(on_match_residuals.iter())
+        .chain(where_residuals.iter())
+    {
+        collect_date_str_lit_cmp_cols(
+            expr,
+            schemas,
+            &needed_cols,
+            &mut date_str_cmp_left_cols,
+            &mut date_str_cmp_right_cols,
+        );
+    }
+
     // Load right table and build `CtJoinLookup`. Note: an empty right table is VALID for LEFT JOIN
     // (every left row still emits with NULL-padded right columns!).
     let Some(right_tbl) = db.custom_tables().load_typed_columns_filtered(
@@ -97689,6 +97801,44 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             _ => false,
         };
         if has_non_null_text {
+            return Ok(None);
+        }
+    }
+
+    for &ci in &date_str_cmp_right_cols {
+        let has_non_plain_date = if right_tbl.row_count == 0 {
+            false
+        } else {
+            match &right_tbl.cols[ci] {
+                CtTypedCol::DictStr { dict, codes } => {
+                    dict.iter().any(|s| !is_plain_iso_date_bytes(s.as_bytes()))
+                        && codes.iter().any(|&c| {
+                            c != u32::MAX
+                                && dict
+                                    .get(c as usize)
+                                    .is_none_or(|s| !is_plain_iso_date_bytes(s.as_bytes()))
+                        })
+                }
+                CtTypedCol::PlainStr {
+                    data,
+                    offsets,
+                    nulls,
+                } => (0..right_tbl.row_count).any(|r| {
+                    let is_null = nulls
+                        .as_ref()
+                        .is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0);
+                    !is_null && !is_plain_iso_date_bytes(&data[offsets[r]..offsets[r + 1]])
+                }),
+                CtTypedCol::Int64 { nulls, .. }
+                | CtTypedCol::Float64 { nulls, .. }
+                | CtTypedCol::Bool { nulls, .. } => match nulls {
+                    None => true,
+                    Some(bm) => (0..right_tbl.row_count)
+                        .any(|r| (bm[r >> 3] & (1u8 << (r & 7))) == 0),
+                },
+            }
+        };
+        if has_non_plain_date {
             return Ok(None);
         }
     }
@@ -97744,6 +97894,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     let fall_back = std::sync::atomic::AtomicBool::new(false);
     let fall_back_ref = &fall_back;
     let num_cmp_left_ref = num_cmp_left_cols.as_slice();
+    let date_str_cmp_left_ref = date_str_cmp_left_cols.as_slice();
     let agg_specs_ref = agg_specs.as_slice();
     let group_cols_ref = group_cols.as_slice();
     let on_match_ref = on_match_residuals.as_slice();
@@ -97776,6 +97927,42 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     _ => false,
                 };
                 if has_non_null_text {
+                    fall_back_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+            for &ci in date_str_cmp_left_ref {
+                let has_non_plain_date = match &tile.cols[ci] {
+                    CtJoinTileCol::DictStr { dict, codes } => {
+                        dict.iter().any(|s| !is_plain_iso_date_bytes(s))
+                            && codes.iter().any(|&c| {
+                                c != u32::MAX
+                                    && dict
+                                        .get(c as usize)
+                                        .is_none_or(|s| !is_plain_iso_date_bytes(s))
+                            })
+                    }
+                    CtJoinTileCol::Bytes {
+                        data,
+                        offsets,
+                        nulls,
+                    } => (0..tile.row_count).any(|r| {
+                        let is_null =
+                            nulls.is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0);
+                        !is_null
+                            && !is_plain_iso_date_bytes(
+                                &data[offsets[r] as usize..offsets[r + 1] as usize],
+                            )
+                    }),
+                    CtJoinTileCol::Int64 { nulls, .. }
+                    | CtJoinTileCol::Float64 { nulls, .. }
+                    | CtJoinTileCol::Bool { nulls, .. } => match nulls {
+                        None => tile.row_count > 0,
+                        Some(bm) => (0..tile.row_count)
+                            .any(|r| (bm[r >> 3] & (1u8 << (r & 7))) == 0),
+                    },
+                };
+                if has_non_plain_date {
                     fall_back_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Ok(());
                 }
