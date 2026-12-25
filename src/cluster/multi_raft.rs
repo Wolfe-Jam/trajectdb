@@ -14235,20 +14235,30 @@ impl ShardRaftGroup {
                     )));
                 }
             }
-            let ch_prepared = if is_clickhouse_sql {
+            let clickhouse_dialect = is_clickhouse_sql
+                || req.headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                        && v.trim().eq_ignore_ascii_case("clickhouse")
+                });
+            let prepared_sql = if is_clickhouse_sql {
                 crate::server::routes::clickhouse_http_request_sql(req).and_then(|(_, prep)| prep)
+            } else if let Some(ref db_name) = explicit_db
+                && !db_name.eq_ignore_ascii_case("default")
+            {
+                let qualified =
+                    crate::server::routes::qualify_create_table_with_database(trimmed_sql, db_name);
+                Some(crate::server::routes::replace_current_database_calls(
+                    &qualified,
+                    db_name,
+                    clickhouse_dialect,
+                ))
             } else {
                 None
             };
             let mut ddl_outcome = crate::query::executor::DdlPreCheckOutcome::Proceed;
-            let sql_to_parse = ch_prepared.as_deref().unwrap_or(trimmed_sql).trim();
+            let sql_to_parse = prepared_sql.as_deref().unwrap_or(trimmed_sql).trim();
             if !sql_to_parse.is_empty() {
-                let dialect = if is_clickhouse_sql
-                    || req.headers.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
-                            && v.trim().eq_ignore_ascii_case("clickhouse")
-                    })
-                {
+                let dialect = if clickhouse_dialect {
                     crate::query::lexer::SqlDialect::ClickHouse
                 } else {
                     crate::query::lexer::SqlDialect::Standard
@@ -14257,69 +14267,80 @@ impl ShardRaftGroup {
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
                     crate::query::parser::parse_query_with_dialect(sql_to_parse, dialect)
                 };
-                if let Ok(stmt) = parsed_stmt {
-                    if !crate::query::executor::is_read_only_sql_stmt(&stmt) {
-                        if req_read_only {
-                            return Err(DbError::PermissionDenied(
+                match parsed_stmt {
+                    Ok(stmt) => {
+                        if !crate::query::executor::is_read_only_sql_stmt(&stmt) {
+                            if req_read_only {
+                                return Err(DbError::PermissionDenied(
+                                    "read-only request: mutating SQL statements are not permitted"
+                                        .into(),
+                                ));
+                            }
+                            if !principal.can_write {
+                                return Err(DbError::PermissionDenied(
+                                    "forbidden: role lacks write privileges".into(),
+                                ));
+                            }
+                        }
+                        ddl_outcome = if stmt_uses_shard_level_for_ddl_auth(&stmt) {
+                            let _level =
+                                crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                            crate::query::executor::pre_check_ddl_authorization_at_level(
+                                &self.db,
+                                &stmt,
+                                principal.resolved_role.as_deref(),
+                                apply_level,
+                                explicit_db.as_deref(),
+                            )?
+                        } else {
+                            crate::query::executor::pre_check_ddl_authorization_at_level(
+                                &self.db,
+                                &stmt,
+                                principal.resolved_role.as_deref(),
+                                apply_level,
+                                explicit_db.as_deref(),
+                            )?
+                        };
+                        crate::query::executor::pre_check_rollup_view_create_with_db(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            dialect,
+                        )?;
+                        let principal_tenant = principal
+                            .tenant_scopes
+                            .iter()
+                            .find(|s| !s.starts_with("rls:") && !s.is_empty())
+                            .map(String::as_str);
+                        if self.pre_check_leader_sql_objects_at_level(
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            Some(principal.is_admin || principal.is_superuser),
+                            principal_tenant,
+                            explicit_db.as_deref(),
+                            dialect,
+                            apply_level,
+                        )? {
+                            analyze_prechecked = true;
+                        }
+                    }
+                    Err(parse_err) => {
+                        if (req_read_only || !principal.can_write)
+                            && !crate::query::executor::is_read_only_sql_allow_parse_err(
+                                sql_to_parse,
+                            )
+                        {
+                            return Err(DbError::PermissionDenied(if req_read_only {
                                 "read-only request: mutating SQL statements are not permitted"
-                                    .into(),
-                            ));
+                                    .into()
+                            } else {
+                                "forbidden: role lacks write privileges".into()
+                            }));
                         }
-                        if !principal.can_write {
-                            return Err(DbError::PermissionDenied(
-                                "forbidden: role lacks write privileges".into(),
-                            ));
+                        if path == "/api/v1/query" {
+                            return Err(DbError::InvalidArgument(parse_err.to_string()));
                         }
                     }
-                    ddl_outcome = if stmt_uses_shard_level_for_ddl_auth(&stmt) {
-                        let _level =
-                            crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
-                        crate::query::executor::pre_check_ddl_authorization_at_level(
-                            &self.db,
-                            &stmt,
-                            principal.resolved_role.as_deref(),
-                            apply_level,
-                            explicit_db.as_deref(),
-                        )?
-                    } else {
-                        crate::query::executor::pre_check_ddl_authorization_at_level(
-                            &self.db,
-                            &stmt,
-                            principal.resolved_role.as_deref(),
-                            apply_level,
-                            explicit_db.as_deref(),
-                        )?
-                    };
-                    crate::query::executor::pre_check_rollup_view_create_with_db(
-                        &self.db,
-                        &stmt,
-                        principal.resolved_role.as_deref(),
-                        dialect,
-                    )?;
-                    let principal_tenant = principal
-                        .tenant_scopes
-                        .iter()
-                        .find(|s| !s.starts_with("rls:") && !s.is_empty())
-                        .map(String::as_str);
-                    if self.pre_check_leader_sql_objects_at_level(
-                        &stmt,
-                        principal.resolved_role.as_deref(),
-                        Some(principal.is_admin || principal.is_superuser),
-                        principal_tenant,
-                        explicit_db.as_deref(),
-                        dialect,
-                        apply_level,
-                    )? {
-                        analyze_prechecked = true;
-                    }
-                } else if (req_read_only || !principal.can_write)
-                    && !crate::query::executor::is_read_only_sql_allow_parse_err(sql_to_parse)
-                {
-                    return Err(DbError::PermissionDenied(if req_read_only {
-                        "read-only request: mutating SQL statements are not permitted".into()
-                    } else {
-                        "forbidden: role lacks write privileges".into()
-                    }));
                 }
             }
             // ClickHouse `POST /` inserts: reject a table that is missing on this leader before
@@ -44213,12 +44234,28 @@ mod tests {
             leader.propose_cmd_local(admin_http_post(token, "/api/v1/query", &query_body), None),
             "replayed POST /api/v1/query",
         );
+        // `/api/v1/query` executes one statement and refuses multi-statement text as a parse
+        // error before the log; multi-statement batches on `/api/v1/admin/migrations/record`
+        // still hit the correlation check.
+        match leader.propose_cmd_local(
+            admin_http_post(token, "/api/v1/query", &create_then_correlated),
+            None,
+        ) {
+            Err(DbError::InvalidArgument(m)) if m.contains("Query parse error") => {}
+            other => panic!(
+                "replayed POST /api/v1/query with CREATE then DELETE must be refused before the log: {other:?}"
+            ),
+        }
         expect_correlated(
             leader.propose_cmd_local(
-                admin_http_post(token, "/api/v1/query", &create_then_correlated),
+                admin_http_post(
+                    token,
+                    "/api/v1/admin/migrations/record",
+                    &format!(r#"{{"version":"v8","sql":"{create}; {correlated}"}}"#),
+                ),
                 None,
             ),
-            "replayed POST /api/v1/query with CREATE then DELETE",
+            "replayed migration with CREATE then DELETE",
         );
         leader
             .propose_cmd_local(MultiRaftCmd::execute_ddl(0, uncorrelated.into(), None), None)
@@ -60277,6 +60314,169 @@ mod tests {
         );
 
         drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_query_parse_error_answered_before_log_with_auth_db_rewrites_and_apply_level() {
+        let dir = temp_dir("sql_parse_before_log");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        db.query("CREATE DATABASE analytics").unwrap();
+        db.query("CREATE DATABASE `my-db`").unwrap();
+        db.query("CREATE TABLE ch_t (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("leader_raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        leader.trigger_election().unwrap();
+        leader
+            .propose_cmd_local(MultiRaftCmd::Noop, None)
+            .unwrap()
+            .unwrap();
+        leader.apply_committed().unwrap();
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            auth_method: "open_dev".into(),
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+        }
+        .into_principal();
+        let read_only = ReplicatedPrincipal {
+            actor: "reader".into(),
+            resolved_role: Some("reader_role".into()),
+            auth_method: "api_key".into(),
+            is_admin: false,
+            is_superuser: false,
+            can_write: false,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+        }
+        .into_principal();
+
+        let query_req = |sql: &str, query: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: query.into(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String(sql.into()).to_canonical_string()
+            )
+            .into_bytes(),
+        };
+
+        // Unparseable SQL on `/api/v1/query` returns InvalidArgument before entering the log.
+        let bad_req = query_req("'read-only replica'", "");
+        assert!(
+            matches!(
+                leader.pre_authorize_local_http_write(&bad_req, &admin),
+                Err(DbError::InvalidArgument(_))
+            ),
+            "admin unparseable /api/v1/query must return InvalidArgument"
+        );
+        assert!(
+            matches!(
+                leader.pre_authorize_local_http_write(&bad_req, &read_only),
+                Err(DbError::InvalidArgument(_))
+            ),
+            "read-only unparseable /api/v1/query must return InvalidArgument"
+        );
+
+        // Existing 403 check still runs before the parse-error 400 for mutating prefixes.
+        let bad_mutating = query_req("DROP TABLE ch_t 'bad'", "");
+        assert!(
+            matches!(
+                leader.pre_authorize_local_http_write(&bad_mutating, &read_only),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "read-only mutating unparseable SQL must stay PermissionDenied (403)"
+        );
+
+        // Proposing the unparseable query leaves commit_index and apply state unchanged.
+        let commit_before = leader.status().unwrap().commit_index;
+        let bad_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(&bad_req.body),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        assert!(
+            matches!(
+                leader.propose_cmd_local(bad_cmd, None),
+                Err(DbError::InvalidArgument(_))
+            ),
+            "leader propose must reject unparseable /api/v1/query before the log"
+        );
+        let st_after = leader.status().unwrap();
+        assert_eq!(st_after.commit_index, commit_before);
+        assert_eq!(st_after.apply_error_count, 0);
+        assert!(st_after.last_apply_error.is_none());
+
+        // Named-database rewrites: `currentDatabase()` is rewritten before parsing, and
+        // `CREATE TABLE` under a hyphenated database follows the shard's apply level.
+        let cur_db_req = query_req(
+            "CREATE TABLE t_db (db String DEFAULT currentDatabase()) ENGINE = MergeTree ORDER BY db",
+            "database=analytics",
+        );
+        leader
+            .pre_authorize_local_http_write(&cur_db_req, &admin)
+            .expect("named-database currentDatabase() rewrite must parse");
+
+        let hyphen_db_req = query_req(
+            "CREATE TABLE t_hyp (id Int64) ENGINE = MergeTree ORDER BY id",
+            "database=my-db",
+        );
+        leader
+            .pre_authorize_local_http_write(&hyphen_db_req, &admin)
+            .expect("hyphenated named-database CREATE TABLE rewrite must parse");
+
+        // Parsing follows the shard apply level via ApplyLevelScope::enter.
+        let widened_cast_req = query_req("SELECT CAST(1 AS pg_catalog.int4)", "");
+        let lvl_cast = crate::cluster::apply_level::LEVEL_CAST_TARGET_WIDENING;
+        assert!(
+            matches!(
+                leader.pre_authorize_local_http_write_at_level(
+                    &widened_cast_req,
+                    &admin,
+                    lvl_cast - 1
+                ),
+                Err(DbError::InvalidArgument(_))
+            ),
+            "pg_catalog cast target must fail to parse below LEVEL_CAST_TARGET_WIDENING"
+        );
+        leader
+            .pre_authorize_local_http_write_at_level(&widened_cast_req, &admin, lvl_cast)
+            .expect("pg_catalog cast target must parse at LEVEL_CAST_TARGET_WIDENING");
+
+        // ClickHouse `POST /` inserts with FORMAT payload stay unaffected by the `/api/v1/query` check.
+        let ch_insert = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT+INTO+ch_t+FORMAT+JSONEachRow".into(),
+            headers: HashMap::new(),
+            body: br#"{"id":1}"#.to_vec(),
+        };
+        leader
+            .pre_authorize_local_http_write(&ch_insert, &admin)
+            .expect("ClickHouse POST / FORMAT insert must not be rejected as a SQL parse error");
+
+        drop(leader);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
