@@ -817,7 +817,7 @@ def _score_name(row: Dict[str, Any], default: str) -> str:
         "custom_eval_config_id",
     ):
         val = row.get(key)
-        if val is not None:
+        if val:
             text = str(val).strip()
             if text:
                 return text
@@ -827,7 +827,7 @@ def _score_name(row: Dict[str, Any], default: str) -> str:
 def _first_non_empty_str(row: Dict[str, Any], keys: Sequence[str], default: str) -> str:
     for key in keys:
         val = row.get(key)
-        if val is not None:
+        if val:
             text = str(val).strip()
             if text:
                 return text
@@ -1058,11 +1058,18 @@ def map_clickhouse_score(row: Dict[str, Any]) -> Dict[str, Any]:
 
     ver, peerdb_ver, is_del, peerdb_del = _extract_lww_fields(row)
     effective_ver = ver if ver is not None else peerdb_ver
-    version_ns = parse_timestamp_to_ns(row.get("version_ns") or row.get("updated_at"))
-    if version_ns is not None:
-        payload["version_ns"] = version_ns
+    # Match server EvalScore version precedence: `version_ns` -> `_version`/`_peerdb_version` -> `updated_at`.
+    explicit_version_ns = parse_optional_u64(row.get("version_ns"))
+    if explicit_version_ns is None:
+        explicit_version_ns = parse_timestamp_to_ns(row.get("version_ns"))
+    if explicit_version_ns is not None:
+        payload["version_ns"] = explicit_version_ns
     elif effective_ver is not None:
         payload["version_ns"] = effective_ver
+    else:
+        updated_version_ns = parse_timestamp_to_ns(row.get("updated_at"))
+        if updated_version_ns is not None:
+            payload["version_ns"] = updated_version_ns
 
     if effective_ver is not None:
         payload["_version"] = effective_ver
@@ -1192,6 +1199,9 @@ class CheckpointJournal:
                     # pre-UTC completed day keys behind under the UTC marker.
                     self._conn.execute("DELETE FROM partition_state")
                     self._conn.execute("DELETE FROM checkpoints")
+                    self._conn.execute(
+                        "DELETE FROM checkpoint_meta WHERE meta_key LIKE 'legacy_unfinished:%'"
+                    )
                 self._conn.execute(
                     "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES ('ch_database', ?) "
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
@@ -1270,6 +1280,11 @@ class CheckpointJournal:
                 """,
                 (table_name, partition_key, total_rows, migrated, last_ts, last_id, status, utc_now_iso()),
             )
+            if status == "completed":
+                self._conn.execute(
+                    "DELETE FROM checkpoint_meta WHERE meta_key = ?",
+                    (f"legacy_unfinished:{table_name}:{partition_key}",),
+                )
             self._conn.commit()
 
     def get_batch(
@@ -1316,6 +1331,39 @@ class CheckpointJournal:
                     (table_name, partition_key),
                 ).fetchone()
             return int(row[0]) if row else 0
+
+    def has_or_mark_unfinished_legacy_partition(
+        self, table_name: str, partition_key: str
+    ) -> bool:
+        """Return True if this partition has (or previously had) an unfinished legacy `chmig:` batch.
+
+        Stamps a per-partition marker in `checkpoint_meta` so resuming with a smaller `--batch-size`
+        cannot overwrite the legacy row at an earlier offset and slip past the guard on later
+        offsets or subsequent `--resume` attempts. Cleared once the partition completes.
+        """
+        meta_key = f"legacy_unfinished:{table_name}:{partition_key}"
+        with self._lock:
+            marked = self._conn.execute(
+                "SELECT 1 FROM checkpoint_meta WHERE meta_key = ? LIMIT 1",
+                (meta_key,),
+            ).fetchone()
+            if marked is not None:
+                return True
+            row = self._conn.execute(
+                "SELECT 1 FROM checkpoints "
+                "WHERE table_name = ? AND partition_key = ? AND status != 'completed' "
+                "AND idempotency_key LIKE 'chmig:%' LIMIT 1",
+                (table_name, partition_key),
+            ).fetchone()
+            if row is not None:
+                self._conn.execute(
+                    "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES (?, '1') "
+                    "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '1'",
+                    (meta_key,),
+                )
+                self._conn.commit()
+                return True
+            return False
 
     def record_batch(
         self,
@@ -2177,6 +2225,11 @@ def migrate_partition(
         stats["batches_skipped"] = max(1, (total_rows + batch_size - 1) // batch_size)
         return stats
 
+    partition_has_unfinished_legacy = (
+        resume
+        and kind in ("scores", "annotations")
+        and journal.has_or_mark_unfinished_legacy_partition(table, partition_key)
+    )
     journal.upsert_partition(table, partition_key, total_rows, "in_progress")
     batch_offset = 0
     cursor_ts = ""
@@ -2314,17 +2367,22 @@ def migrate_partition(
 
             if resume and has_human:
                 prev_batch = journal.get_batch_idempotency_key(table, partition_key, batch_offset)
-                if (
+                unfinished_legacy_offset = (
                     prev_batch is not None
                     and prev_batch[0] != "completed"
                     and prev_batch[1].startswith("chmig:")
-                ):
+                )
+                if unfinished_legacy_offset or partition_has_unfinished_legacy:
+                    prev_key = prev_batch[1] if prev_batch is not None else "chmig:<earlier-offset>"
                     raise ValueError(
                         f"Cannot safely --resume unfinished legacy batch for table {table!r} "
                         f"partition {partition_key!r} offset={batch_offset}: batch contains human "
-                        f"rows and prior checkpoint key {prev_batch[1]!r} was written by an "
+                        f"rows and prior checkpoint state ({prev_key!r}) was written by an "
                         "earlier migrator that stored human annotations under generated 'ann_' IDs. "
-                        "Reload into an empty target or delete legacy 'ann_' rows before restarting."
+                        "Reload into an empty target, or delete the legacy 'ann_' rows and re-run "
+                        "the scores and annotations tables with a new --checkpoint-db (rows with "
+                        "an all-zero trace_id cannot be deleted via /api/v1/scores and require "
+                        "reloading into an empty target)."
                     )
 
             canonical_payload: Any = (
@@ -2606,7 +2664,10 @@ def run_migration(
             LOG.warning(
                 "Table '%s' has %d completed batch(es) written with legacy 'chmig:' checkpoint "
                 "keys; human annotations in those batches may have been stored under generated "
-                "'ann_' IDs and import timestamps.",
+                "'ann_' IDs and import timestamps. To replace them without resetting other tables, "
+                "delete the legacy 'ann_' rows and re-run the scores and annotations tables with a "
+                "new --checkpoint-db (rows with an all-zero trace_id or larger updated_at-derived "
+                "versions require reloading into an empty target).",
                 table,
                 t_legacy_batches,
             )

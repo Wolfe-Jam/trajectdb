@@ -2215,6 +2215,56 @@ class TestHumanScoreMigrationPreservation(unittest.TestCase):
         legacy_warns = [m for m in cm.output if "chmig:" in m or "legacy" in m.lower()]
         self.assertEqual(len(legacy_warns), 1, cm.output)
 
+        # 5. Resuming an unfinished legacy batch with a SMALLER `--batch-size` must STILL refuse
+        #    once a human row is reached at a later offset (even on repeated `--resume` attempts!).
+        ch_shrunk = self._make_score_ch({"scores": {"20260101": [eval_row, human_row]}})
+        tdb_shrunk = RecordingTDB()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "shrunk_batch.sqlite"))
+            try:
+                journal.bind_or_verify_scope("default", "", resume=False)
+                journal.upsert_partition("scores", "20260101", 2, "in_progress")
+                journal.record_batch(
+                    "scores",
+                    "20260101",
+                    0,
+                    0,
+                    "in_progress",
+                    "oldsha2",
+                    "chmig:scores:20260101:0:oldsha2",
+                )
+                with self.assertRaises(ValueError):
+                    mig.run_migration(
+                        ch=ch_shrunk,
+                        tdb=tdb_shrunk,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=1,
+                        workers=1,
+                        resume=True,
+                    )
+                # Even after offset 0 (eval-only) wrote a chmig2: batch, a second --resume MUST
+                # STILL refuse when offset 1 (human) is reached!
+                with self.assertRaises(ValueError):
+                    mig.run_migration(
+                        ch=ch_shrunk,
+                        tdb=tdb_shrunk,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=1,
+                        workers=1,
+                        resume=True,
+                    )
+            finally:
+                journal.close()
+        sent_human = [
+            s
+            for _, batch in tdb_shrunk.score_batches
+            for s in batch
+            if s.get("score_id") == "h1"
+        ]
+        self.assertEqual(sent_human, [])
+
     def test_human_mapping_fields(self):
         base = {
             "id": "ann_row_1",
@@ -2297,6 +2347,47 @@ class TestHumanScoreMigrationPreservation(unittest.TestCase):
         self.assertEqual(raw_cat["value_cat"], "positive")
         self.assertIs(raw_cat["value_bool"], True)
         self.assertNotIn("value", raw_cat)
+
+        # Numeric 0 must NOT be treated as a name or annotator (matches v1.13.2 falsy fallback)
+        zero_label_row = {
+            **base,
+            "label_id": 0,
+            "metric_name": "helpfulness",
+            "annotator_id": 0,
+            "author": "alice",
+        }
+        self.assertEqual(mig.map_clickhouse_score(zero_label_row)["name"], "helpfulness")
+        mapped_zero = mig.map_clickhouse_annotation(zero_label_row)
+        self.assertEqual(mapped_zero["name"], "helpfulness")
+        self.assertEqual(mapped_zero["evaluator_version"], "alice")
+
+        # Server version precedence: version_ns -> _version/_peerdb_version -> updated_at
+        ver_vs_updated = {
+            **base,
+            "_version": 8,
+            "updated_at": "2026-01-01T12:00:00Z",
+        }
+        self.assertEqual(mig.map_clickhouse_score(ver_vs_updated)["version_ns"], 8)
+        self.assertEqual(mig.map_clickhouse_annotation(ver_vs_updated)["version_ns"], 8)
+        peerdb_vs_updated = {
+            **{k: v for k, v in base.items() if k != "_version"},
+            "_peerdb_version": 12,
+            "updated_at": "2026-01-01T12:00:00Z",
+        }
+        self.assertEqual(mig.map_clickhouse_score(peerdb_vs_updated)["version_ns"], 12)
+        explicit_vns = {
+            **ver_vs_updated,
+            "version_ns": 99,
+        }
+        self.assertEqual(mig.map_clickhouse_score(explicit_vns)["version_ns"], 99)
+        updated_only = {
+            **{k: v for k, v in base.items() if k != "_version"},
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        self.assertEqual(
+            mig.map_clickhouse_score(updated_only)["version_ns"],
+            1_767_225_600_000_000_000,
+        )
 
 
 if __name__ == "__main__":

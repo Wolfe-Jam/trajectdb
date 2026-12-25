@@ -614,6 +614,7 @@ struct MockChScore {
     source: String,
     comment: String,
     created_at: String,
+    updated_at: String,
     is_deleted: u8,
     version: u64,
 }
@@ -631,6 +632,9 @@ impl MockChScore {
         m.insert("source".into(), JsonValue::String(self.source.clone()));
         m.insert("comment".into(), JsonValue::String(self.comment.clone()));
         m.insert("created_at".into(), JsonValue::String(self.created_at.clone()));
+        if !self.updated_at.is_empty() {
+            m.insert("updated_at".into(), JsonValue::String(self.updated_at.clone()));
+        }
         m.insert("is_deleted".into(), JsonValue::Int(self.is_deleted as i64));
         m.insert("_version".into(), JsonValue::Int(self.version as i64));
         JsonValue::Object(m).to_canonical_string()
@@ -1152,6 +1156,7 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
             source: if is_human { "human".into() } else { "llm_judge".into() },
             comment: format!("score rationale #{idx}"),
             created_at: "2026-03-01T10:00:00Z".into(),
+            updated_at: String::new(),
             is_deleted: 0,
             version: 1,
         });
@@ -1591,6 +1596,7 @@ fn sample_human_scores(is_deleted: u8, version: u64) -> Vec<MockChScore> {
             source: "human".into(),
             comment: "clear answer".into(),
             created_at: HUMAN_CREATED_AT.into(),
+            updated_at: String::new(),
             is_deleted,
             version,
         },
@@ -1605,6 +1611,7 @@ fn sample_human_scores(is_deleted: u8, version: u64) -> Vec<MockChScore> {
             source: "annotation".into(),
             comment: "partial answer".into(),
             created_at: HUMAN_CREATED_AT.into(),
+            updated_at: String::new(),
             is_deleted,
             version,
         },
@@ -2000,6 +2007,7 @@ fn human_score_zero_trace_loads() {
         source: "human".into(),
         comment: "zero trace fallback".into(),
         created_at: HUMAN_CREATED_AT.into(),
+        updated_at: String::new(),
         is_deleted: 0,
         version: 1,
     };
@@ -2075,20 +2083,169 @@ fn human_score_zero_trace_loads() {
 }
 
 #[test]
+fn human_score_version_order_matches_server_for_edit_and_delete() {
+    let script = mig_script_path();
+    for table in ["scores", "annotations"] {
+        for send_before_migration in [true, false] {
+            for is_delete in [false, true] {
+                let tag = format!(
+                    "ver_{table}_{}_{}",
+                    if send_before_migration { "before" } else { "after" },
+                    if is_delete { "del" } else { "edit" }
+                );
+                let dir = make_temp_dir(&tag);
+                let db = open_test_db(&dir.join("tdb"));
+                let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn server");
+
+                let src_row = MockChScore {
+                    id: "h_ver".into(),
+                    trace_id: HUMAN_TRACE_ID.into(),
+                    span_id: HUMAN_SPAN_ID.into(),
+                    project_id: "p1".into(),
+                    name: "human_quality".into(),
+                    value_num: 0.25,
+                    label: "bad".into(),
+                    source: "human".into(),
+                    comment: "initial v8".into(),
+                    created_at: HUMAN_CREATED_AT.into(),
+                    updated_at: "2026-01-01T12:00:00Z".into(),
+                    is_deleted: 0,
+                    version: 8,
+                };
+                let (ch_addr, ch_sd, ch_join) = spawn_score_mock_ch(vec![src_row]);
+
+                let v9_body = if is_delete {
+                    format!(
+                        "[{{\"score_id\":\"h_ver\",\"trace_id\":\"{HUMAN_TRACE_ID}\",\"span_id\":\"{HUMAN_SPAN_ID}\",\
+                         \"name\":\"human_quality\",\"project_id\":\"p1\",\"source\":\"HUMAN\",\
+                         \"created_ns\":{HUMAN_CREATED_NS},\"_version\":9,\"is_deleted\":true}}]"
+                    )
+                } else {
+                    format!(
+                        "[{{\"score_id\":\"h_ver\",\"trace_id\":\"{HUMAN_TRACE_ID}\",\"span_id\":\"{HUMAN_SPAN_ID}\",\
+                         \"name\":\"human_quality\",\"project_id\":\"p1\",\"source\":\"HUMAN\",\
+                         \"value_cat\":\"good\",\"value_bool\":true,\"value_num\":0.95,\
+                         \"rationale\":\"edited v9\",\"created_ns\":{HUMAN_CREATED_NS},\"_version\":9}}]"
+                    )
+                };
+
+                let run_mig = || {
+                    let out = Command::new("python3")
+                        .arg(&script)
+                        .args([
+                            "--ch-url",
+                            &format!("http://{ch_addr}"),
+                            "--tdb-url",
+                            &format!("http://{}", srv.addr),
+                            "--checkpoint-db",
+                            dir.join("ckpt.sqlite").to_str().unwrap(),
+                            "--tables",
+                            table,
+                            "--workers",
+                            "1",
+                        ])
+                        .output()
+                        .expect("run migrator");
+                    assert!(
+                        out.status.success(),
+                        "{tag} migration failed:\nstdout: {}\nstderr: {}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                };
+
+                let send_v9 = || {
+                    let (st, resp) =
+                        http_post_json(&srv.addr.to_string(), "/api/v1/scores", &v9_body);
+                    assert!(st == 200 || st == 201, "{tag} v9 write failed ({st}): {resp}");
+                };
+
+                if send_before_migration {
+                    send_v9();
+                    run_mig();
+                } else {
+                    run_mig();
+                    // Verify migrated row itself stored version_ns = 8 (from _version, NOT updated_at)
+                    let pre = db
+                        .query("SELECT version_ns, value_cat FROM scores WHERE score_id = 'h_ver'")
+                        .expect("select migrated v8");
+                    assert_eq!(pre.rows.len(), 1, "{tag}: expected 1 migrated row");
+                    assert_eq!(pre.rows[0][0].as_i64(), Some(8), "{tag}: migrated version_ns must be 8");
+                    assert_eq!(pre.rows[0][1].as_str(), Some("bad"), "{tag}");
+                    send_v9();
+                }
+
+                let qr = db
+                    .query("SELECT score_id, value_cat, version_ns FROM scores WHERE score_id = 'h_ver'")
+                    .expect("select final score");
+                if is_delete {
+                    assert_eq!(
+                        qr.rows.len(),
+                        0,
+                        "{tag}: v9 delete MUST beat migrated v8 row even with updated_at"
+                    );
+                } else {
+                    assert_eq!(qr.rows.len(), 1, "{tag}: expected edited row");
+                    assert_eq!(
+                        qr.rows[0][1].as_str(),
+                        Some("good"),
+                        "{tag}: v9 edit MUST beat migrated v8 row even with updated_at"
+                    );
+                    assert_eq!(qr.rows[0][2].as_i64(), Some(9), "{tag}: version_ns must be 9");
+                }
+
+                ch_sd.store(true, Ordering::Release);
+                let _ = ch_join.join();
+                srv.stop();
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+#[test]
 fn human_scores_keep_id_and_date_and_replay_via_two_shard_coordinator() {
     let script = mig_script_path();
+
+    // Pick two trace IDs that deterministically route to shard 0 and shard 1 on a 2-shard ring.
+    let mut probe_ring = ConsistentHashRing::new(128);
+    probe_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+    probe_ring.add_shard(1, vec!["http://127.0.0.1:2".into()]);
+    let mut tid_s0 = None;
+    let mut tid_s1 = None;
+    for candidate in 1u128..1000 {
+        let hex = format!("{candidate:032x}");
+        let shard = probe_ring.route(&hex).map(|g| g.shard_id);
+        if shard == Some(0) && tid_s0.is_none() {
+            tid_s0 = Some(hex);
+        } else if shard == Some(1) && tid_s1.is_none() {
+            tid_s1 = Some(hex);
+        }
+        if tid_s0.is_some() && tid_s1.is_some() {
+            break;
+        }
+    }
+    let tid_s0 = tid_s0.expect("find trace_id routing to shard 0");
+    let tid_s1 = tid_s1.expect("find trace_id routing to shard 1");
+
+    let mut two_shard_rows = sample_human_scores(0, 1);
+    two_shard_rows[0].trace_id = tid_s0;
+    two_shard_rows[0].updated_at = "2026-01-01T12:00:00Z".into();
+    two_shard_rows[1].trace_id = tid_s1;
+    two_shard_rows[1].updated_at = "2026-01-01T12:00:00Z".into();
+
     for table in ["scores", "annotations"] {
         let dir = make_temp_dir(&format!("human_coord_{table}"));
         let s0_dir = dir.join("s0");
         let s1_dir = dir.join("s1");
-        let (ch_addr, ch_sd, ch_join) = spawn_score_mock_ch(sample_human_scores(0, 1));
+        let (ch_addr, ch_sd, ch_join) = spawn_score_mock_ch(two_shard_rows.clone());
 
         // Run 1 through two-shard coordinator
         {
             let db0 = open_test_db(&s0_dir);
             let db1 = open_test_db(&s1_dir);
-            let h0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn shard 0");
-            let h1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn shard 1");
+            let h0 = spawn_server(db0.clone(), "127.0.0.1:0", 4).expect("spawn shard 0");
+            let h1 = spawn_server(db1.clone(), "127.0.0.1:0", 4).expect("spawn shard 1");
             let mut ring = ConsistentHashRing::new(128);
             ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
             ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
@@ -2117,17 +2274,31 @@ fn human_scores_keep_id_and_date_and_replay_via_two_shard_coordinator() {
                 String::from_utf8_lossy(&out1.stderr)
             );
 
+            // Confirm BOTH shards genuinely received their respective routed row!
+            assert_eq!(
+                db0.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(),
+                Some(1),
+                "coord table={table}: shard 0 must hold 1 row"
+            );
+            assert_eq!(
+                db1.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(),
+                Some(1),
+                "coord table={table}: shard 1 must hold 1 row"
+            );
+
             let rows = query_http_rows(
                 &coord.addr.to_string(),
-                "SELECT score_id, created_ns, source, project_id FROM scores ORDER BY score_id",
+                "SELECT score_id, created_ns, version_ns, source, project_id FROM scores ORDER BY score_id",
             );
             assert_eq!(rows.len(), 2, "coord table={table}: expected 2 rows after run1");
             assert_eq!(rows[0].get("score_id").and_then(|v| v.as_str()), Some("h1"));
             assert_eq!(rows[0].get("created_ns").and_then(|v| v.as_i64()), Some(HUMAN_CREATED_NS));
+            assert_eq!(rows[0].get("version_ns").and_then(|v| v.as_i64()), Some(1));
             assert_eq!(rows[0].get("source").and_then(|v| v.as_str()), Some("HUMAN"));
             assert_eq!(rows[0].get("project_id").and_then(|v| v.as_str()), Some("p1"));
             assert_eq!(rows[1].get("score_id").and_then(|v| v.as_str()), Some("h2"));
             assert_eq!(rows[1].get("created_ns").and_then(|v| v.as_i64()), Some(HUMAN_CREATED_NS));
+            assert_eq!(rows[1].get("version_ns").and_then(|v| v.as_i64()), Some(1));
             assert_eq!(rows[1].get("source").and_then(|v| v.as_str()), Some("HUMAN"));
             assert_eq!(rows[1].get("project_id").and_then(|v| v.as_str()), Some("p1"));
 
@@ -2139,8 +2310,8 @@ fn human_scores_keep_id_and_date_and_replay_via_two_shard_coordinator() {
         // Restart both shards + coordinator and re-migrate with fresh checkpoint DB
         let db0 = open_test_db(&s0_dir);
         let db1 = open_test_db(&s1_dir);
-        let h0 = spawn_server(db0, "127.0.0.1:0", 4).expect("respawn shard 0");
-        let h1 = spawn_server(db1, "127.0.0.1:0", 4).expect("respawn shard 1");
+        let h0 = spawn_server(db0.clone(), "127.0.0.1:0", 4).expect("respawn shard 0");
+        let h1 = spawn_server(db1.clone(), "127.0.0.1:0", 4).expect("respawn shard 1");
         let mut ring = ConsistentHashRing::new(128);
         ring.add_shard(0, vec![format!("http://{}", h0.addr)]);
         ring.add_shard(1, vec![format!("http://{}", h1.addr)]);
@@ -2164,9 +2335,20 @@ fn human_scores_keep_id_and_date_and_replay_via_two_shard_coordinator() {
             .expect("coord run 2");
         assert!(out2.status.success(), "coord table={table} run2 failed");
 
+        assert_eq!(
+            db0.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "coord table={table}: shard 0 must still hold 1 row after replay"
+        );
+        assert_eq!(
+            db1.query("SELECT COUNT(*) FROM scores").unwrap().rows[0][0].as_i64(),
+            Some(1),
+            "coord table={table}: shard 1 must still hold 1 row after replay"
+        );
+
         let rows2 = query_http_rows(
             &coord.addr.to_string(),
-            "SELECT score_id, created_ns, source, project_id FROM scores ORDER BY score_id",
+            "SELECT score_id, created_ns, version_ns, source, project_id FROM scores ORDER BY score_id",
         );
         assert_eq!(
             rows2.len(),
@@ -2174,7 +2356,9 @@ fn human_scores_keep_id_and_date_and_replay_via_two_shard_coordinator() {
             "coord table={table}: replay after restart must keep exactly 2 rows"
         );
         assert_eq!(rows2[0].get("score_id").and_then(|v| v.as_str()), Some("h1"));
+        assert_eq!(rows2[0].get("version_ns").and_then(|v| v.as_i64()), Some(1));
         assert_eq!(rows2[1].get("score_id").and_then(|v| v.as_str()), Some("h2"));
+        assert_eq!(rows2[1].get("version_ns").and_then(|v| v.as_i64()), Some(1));
 
         ch_sd.store(true, Ordering::Release);
         let _ = ch_join.join();
