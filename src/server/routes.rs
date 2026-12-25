@@ -1589,18 +1589,19 @@ fn dispatch_http_route(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(500)
                 .clamp(1, 2_000);
-            let export_id = parse_query_param(&req.query, "export_id");
+            // Missing/blank `export_id` serves `offset=0` unpinned and returns HTTP 400 for
+            // `offset > 0`; a missing/evicted pin for `offset > 0` returns HTTP 409 so callers
+            // restart from offset 0.
+            let export_id = parse_query_param(&req.query, "export_id")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             let is_modes_probe = db.is_stateless_s3()
                 && limit == 1
-                && export_id.as_deref().map(str::trim) != Some("rebalance-preflight");
+                && export_id.as_str() != "rebalance-preflight";
             let spans_res = if is_modes_probe {
                 Ok(Vec::new())
-            } else if let Some(ref eid) = export_id
-                && !eid.trim().is_empty()
-            {
-                db.export_rebalanced_spans_page_for_key(eid, offset, limit)
             } else {
-                db.export_rebalanced_spans_page(offset, limit)
+                db.export_rebalanced_spans_page_for_key(&export_id, offset, limit)
             };
             match spans_res {
                 Ok(spans) => {

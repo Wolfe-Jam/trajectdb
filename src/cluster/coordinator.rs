@@ -1268,6 +1268,9 @@ pub struct CoordinatorState {
     /// Monotonic counter incremented on every delete/purge/update during an active migration so
     /// backfill pages invalidate any pre-delete export snapshot (`TRA-18`).
     migration_delete_seq: AtomicU64,
+    /// Monotonic counter minted for every rebalance export pass and retry so distinct passes and
+    /// retries never reuse a stale `export_id` on another replica.
+    migration_export_seq: AtomicU64,
     /// Single-flight latch for background post-cutover roll-forward retries (`TRA-18`).
     roll_forward_in_progress: AtomicBool,
     /// Set (under `active_migration.write()`) while a rebalance publishes its Raft cutover
@@ -3674,6 +3677,7 @@ pub fn spawn_coordinator_with_config(
         retained_exclusions: RwLock::new(recovered_retained),
         migration_mutation_lock: Mutex::new(()),
         migration_delete_seq: AtomicU64::new(0),
+        migration_export_seq: AtomicU64::new(0),
         roll_forward_in_progress: AtomicBool::new(false),
         rebalance_cutover_started: AtomicBool::new(false),
         roll_forward_hdrs: RwLock::new(
@@ -44217,7 +44221,9 @@ fn probe_shard_spans_clear_modes(
     rebalance_epoch: u64,
     del_seq: u64,
 ) -> std::result::Result<Option<BTreeMap<String, crate::engine::SpansClearMode>>, (u16, String)> {
-    let export_id = format!("rebalance-{rebalance_epoch}-modes-s{shard_id}-d{del_seq}");
+    let probe_seq = state.migration_export_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let export_id =
+        format!("rebalance-{rebalance_epoch}-modes-s{shard_id}-d{del_seq}-p{probe_seq}");
     let path = format!("/api/v1/internal/shard/export?offset=0&limit=1&export_id={export_id}");
     let (code, body) = send_with_safe_failover(
         state,
@@ -44294,10 +44300,19 @@ fn backfill_pass_for_migration(
         dst_clear_modes_seq,
     )?;
 
+    const MAX_EXPORT_CONFLICT_RESTARTS: u32 = 3;
+
     for (src_sid, src_eps) in source_shards {
+        let pass_seq = state.migration_export_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut current_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
-        let mut export_id = format!("rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}");
+        let mut export_attempt = 1u32;
+        let mut conflict_restarts = 0u32;
+        let mut export_id = format!(
+            "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+        );
         let mut offset = 0usize;
+        let mut src_migrated_traces: HashSet<String> = HashSet::new();
+        let mut src_imported_count = 0u64;
         loop {
             if state
                 .active_migration
@@ -44318,8 +44333,13 @@ fn backfill_pass_for_migration(
             let observed_del_seq = state.migration_delete_seq.load(Ordering::Acquire);
             if observed_del_seq != current_del_seq {
                 current_del_seq = observed_del_seq;
-                export_id = format!("rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}");
+                export_attempt += 1;
+                export_id = format!(
+                    "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+                );
                 offset = 0;
+                src_migrated_traces.clear();
+                src_imported_count = 0;
             }
             if observed_del_seq != dst_clear_modes_seq {
                 dst_clear_modes_seq = observed_del_seq;
@@ -44360,8 +44380,35 @@ fn backfill_pass_for_migration(
                 return Err((409, "migration aborted during backfill".into()));
             }
 
+            if code == 409 && offset > 0 {
+                if conflict_restarts < MAX_EXPORT_CONFLICT_RESTARTS {
+                    conflict_restarts += 1;
+                    export_attempt += 1;
+                    eprintln!(
+                        "[trajectdb][coordinator] backfill export from shard {src_sid} (export_id={export_id}) received HTTP 409 at offset {offset}; restarting from offset 0 ({conflict_restarts}/{MAX_EXPORT_CONFLICT_RESTARTS})"
+                    );
+                    export_id = format!(
+                        "rebalance-{rebalance_epoch}-{src_sid}-d{current_del_seq}-p{pass_seq}-t{export_attempt}"
+                    );
+                    offset = 0;
+                    src_migrated_traces.clear();
+                    src_imported_count = 0;
+                    continue;
+                }
+                return Err((
+                    409,
+                    format!(
+                        "export from shard {src_sid} HTTP 409 after {MAX_EXPORT_CONFLICT_RESTARTS} restarts: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
             if !(200..300).contains(&code) {
-                let err_code = if code == 401 || code == 403 { code } else { 502 };
+                let err_code = if matches!(code, 401 | 403 | 409) {
+                    code
+                } else {
+                    502
+                };
                 return Err((
                     err_code,
                     format!(
@@ -44402,10 +44449,7 @@ fn backfill_pass_for_migration(
                 if let Some(tid_raw) = sp.get("trace_id").and_then(|v| v.as_str()) {
                     let key = canonical_shard_key(tid_raw);
                     if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id) {
-                        migrated_by_source
-                            .entry(*src_sid)
-                            .or_default()
-                            .insert(tid_raw.to_string());
+                        src_migrated_traces.insert(tid_raw.to_string());
                         to_transfer.push(sp);
                     }
                 }
@@ -44457,7 +44501,8 @@ fn backfill_pass_for_migration(
                     ));
                 }
                 if let Ok(iv) = json::parse(&String::from_utf8_lossy(&imp_body)) {
-                    imported_count += iv.get("ingested").and_then(|x| x.as_u64()).unwrap_or(0);
+                    src_imported_count +=
+                        iv.get("ingested").and_then(|x| x.as_u64()).unwrap_or(0);
                 }
             }
 
@@ -44466,6 +44511,11 @@ fn backfill_pass_for_migration(
                 break;
             }
         }
+        migrated_by_source
+            .entry(*src_sid)
+            .or_default()
+            .extend(src_migrated_traces);
+        imported_count += src_imported_count;
 
         // Also export & migrate eval scores belonging to traces routed to `new_shard_id`
         // (serialized under `migration_mutation_lock` so deleted scores cannot resurrect!).
@@ -56373,4 +56423,427 @@ mod route_fence_cutover_tests {
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
     }
 
+    /// Spawn a real `TrajectDb`-backed HTTP shard listener for coordinator backfill tests.
+    /// If `stop_after_first_export` is true, the listener shuts down immediately after serving its
+    /// first `GET /api/v1/internal/shard/export` response so the next page fails over to a peer.
+    fn spawn_real_db_shard_http(
+        db: Arc<crate::engine::TrajectDb>,
+        stop_after_first_export: bool,
+    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let _ = thread::spawn(move || {
+            let mut export_hits = 0usize;
+            while !stop_t.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let head_end = loop {
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break Some(p + 4);
+                                    }
+                                }
+                            }
+                        };
+                        let Some(head_end) = head_end else { continue };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                        let mut headers = HashMap::new();
+                        let mut lines = head.lines();
+                        let req_line = lines.next().unwrap_or_default().to_string();
+                        for l in lines {
+                            if let Some((k, v)) = l.split_once(':') {
+                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        let body_len = headers
+                            .get("content-length")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        while buf.len() < head_end + body_len {
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let parts: Vec<&str> = req_line.split_whitespace().collect();
+                        let method = parts.first().copied().unwrap_or("GET").to_string();
+                        let raw_target = parts.get(1).copied().unwrap_or("/");
+                        let (path, query) = raw_target
+                            .split_once('?')
+                            .map(|(p, q)| (p.to_string(), q.to_string()))
+                            .unwrap_or_else(|| (raw_target.to_string(), String::new()));
+                        if let Ok(mut g) = seen_t.lock() {
+                            g.push(req_line.clone());
+                        }
+                        let resp = crate::server::routes::handle_request(
+                            &db,
+                            &crate::server::http::HttpRequest {
+                                method,
+                                path: path.clone(),
+                                query,
+                                headers,
+                                body: buf[head_end..head_end + body_len].to_vec(),
+                            },
+                        );
+                        let raw_resp = format!(
+                            "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp.status,
+                            resp.body.len()
+                        );
+                        let _ = s.write_all(raw_resp.as_bytes());
+                        let _ = s.write_all(&resp.body);
+                        let _ = s.flush();
+                        if path == "/api/v1/internal/shard/export" {
+                            export_hits += 1;
+                            if stop_after_first_export && export_hits >= 1 {
+                                stop_t.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, seen, stop)
+    }
+
+    #[test]
+    fn coordinator_backfill_restarts_from_offset_zero_on_409_across_two_source_replicas() {
+        use std::collections::BTreeSet;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "tdb_coord_backfill_409_failover_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        let _ = std::fs::create_dir_all(&base);
+
+        let open_db = |sub: &str| {
+            let mut cfg = crate::DbConfig::new(base.join(sub));
+            cfg.api_keys = vec!["coord-admin-key".into()];
+            Arc::new(crate::engine::TrajectDb::open(cfg).unwrap())
+        };
+        let db_src_a = open_db("src_a");
+        let db_src_b = open_db("src_b");
+        let db_dst = open_db("dst");
+
+        // Build >2,000 identical spans across both source replicas so page 1 has 2,000 rows and
+        // page 2 (offset=2000) fails over to replica B after replica A stops!
+        let mut all_spans = Vec::with_capacity(2_150);
+        for i in 0..2_150usize {
+            let tid = crate::TraceId::new_random();
+            let sid = crate::SpanId::new_random();
+            let start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1000;
+            all_spans.push(crate::Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("coord_failover_{i}"),
+                start_ns,
+                end_ns: start_ns + 100,
+                ..crate::Span::default()
+            });
+        }
+        db_src_a.ingest_spans(all_spans.clone()).unwrap();
+        db_src_a.flush().unwrap();
+        db_src_b.ingest_spans(all_spans.clone()).unwrap();
+        db_src_b.flush().unwrap();
+
+        let (addr_a, seen_a, stop_a) = spawn_real_db_shard_http(db_src_a.clone(), true);
+        let (addr_b, seen_b, stop_b) = spawn_real_db_shard_http(db_src_b.clone(), false);
+        let (addr_dst, _seen_dst, stop_dst) = spawn_real_db_shard_http(db_dst.clone(), false);
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![addr_a.clone(), addr_b.clone()]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(1, vec![addr_dst.clone()]);
+
+        let expected_dst_keys: BTreeSet<(crate::TraceId, crate::SpanId)> = all_spans
+            .iter()
+            .filter(|sp| {
+                let key = canonical_shard_key(&sp.trace_id.to_hex());
+                target_ring.route(&key).map(|s| s.shard_id) == Some(1)
+            })
+            .map(|sp| (sp.trace_id, sp.span_id))
+            .collect();
+        assert!(
+            !expected_dst_keys.is_empty(),
+            "expected non-empty set of spans routing to new shard 1"
+        );
+
+        let coord = spawn_coordinator_with_config(
+            source_ring,
+            CoordinatorConfig::new("127.0.0.1:0"),
+        )
+        .unwrap();
+        let hdrs = vec![("authorization".to_string(), "Bearer coord-admin-key".to_string())];
+        let mut migrated = HashMap::new();
+        let imported = backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![addr_a.clone(), addr_b.clone()])],
+            1,
+            std::slice::from_ref(&addr_dst),
+            &target_ring,
+            &hdrs,
+            7,
+            &mut migrated,
+        )
+        .expect("backfill must recover from 409 on replica B and complete");
+        assert!(imported > 0, "expected imported spans > 0");
+        let expected_dst_traces: HashSet<String> = expected_dst_keys
+            .iter()
+            .map(|(tid, _)| tid.to_hex())
+            .collect();
+        assert_eq!(
+            migrated.get(&0).cloned().unwrap_or_default(),
+            expected_dst_traces,
+            "migrated trace set must match exact traces routed to shard 1"
+        );
+
+        // Verify replica A served page 1, then replica B saw offset=2000 (409) and a fresh
+        // export_id restarted from offset=0 through offset=2000!
+        let a_reqs = seen_a.lock().unwrap().clone();
+        let b_reqs = seen_b.lock().unwrap().clone();
+        assert!(
+            a_reqs.iter().any(|r| r.contains("offset=0&limit=2000")),
+            "replica A must have served initial page 1: {a_reqs:?}"
+        );
+        assert!(
+            b_reqs.iter().any(|r| r.contains("offset=2000&limit=2000") && r.contains("-t1")),
+            "replica B must have received failed-over page 2 (-t1 -> 409): {b_reqs:?}"
+        );
+        assert!(
+            b_reqs.iter().any(|r| r.contains("offset=0&limit=2000") && r.contains("-t2")),
+            "replica B must have received fresh export_id (-t2) restarted at offset=0: {b_reqs:?}"
+        );
+        assert!(
+            b_reqs.iter().any(|r| r.contains("offset=2000&limit=2000") && r.contains("-t2")),
+            "replica B must have served final page 2 under restarted export_id (-t2): {b_reqs:?}"
+        );
+
+        // Verify destination shard received the EXACT set of routed spans (zero dropped spans!).
+        let mut actual_dst_keys = BTreeSet::new();
+        let mut off = 0usize;
+        loop {
+            let pg = db_dst
+                .export_hydrated_spans_page_for("verify-coord-dst", off, 500)
+                .unwrap();
+            let n = pg.len();
+            for sp in pg {
+                actual_dst_keys.insert((sp.trace_id, sp.span_id));
+            }
+            if n < 500 {
+                break;
+            }
+            off += n;
+        }
+        assert_eq!(
+            actual_dst_keys, expected_dst_keys,
+            "all spans routed to shard 1 must arrive intact after 409 restart"
+        );
+
+        // Second pass on the same epoch MUST mint a strictly distinct pass sequence (`-p`) export_id!
+        let mut migrated_pass2 = HashMap::new();
+        backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![addr_b.clone()])],
+            1,
+            std::slice::from_ref(&addr_dst),
+            &target_ring,
+            &hdrs,
+            7,
+            &mut migrated_pass2,
+        )
+        .expect("second pass must succeed");
+        let b_reqs_all = seen_b.lock().unwrap().clone();
+        let export_ids: HashSet<String> = b_reqs_all
+            .iter()
+            .filter_map(|r| {
+                r.split("export_id=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        assert!(
+            export_ids.len() >= 3,
+            "expected distinct export_ids across pass1-t1, pass1-t2, and pass2: {export_ids:?}"
+        );
+
+        stop_a.store(true, Ordering::Release);
+        stop_b.store(true, Ordering::Release);
+        stop_dst.store(true, Ordering::Release);
+        coord.stop();
+        drop((db_src_a, db_src_b, db_dst));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn coordinator_backfill_fails_closed_after_three_409_restarts() {
+        // Mock source shard: always serves a full 2,000-row page on offset=0, always returns 409
+        // on offset > 0. Destination shard accepts probes & imports with 200.
+        let one_span = crate::Span {
+            trace_id: crate::TraceId::new_random(),
+            span_id: crate::SpanId::new_random(),
+            name: "stub".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            ..crate::Span::default()
+        }
+        .to_internal_json();
+        let page0_spans = vec![one_span; 2_000];
+        let mut page0_obj = BTreeMap::new();
+        page0_obj.insert("count".into(), JsonValue::Int(2_000));
+        page0_obj.insert("spans_clear_modes".into(), JsonValue::Object(BTreeMap::new()));
+        page0_obj.insert("spans".into(), JsonValue::Array(page0_spans));
+        let page0_body = JsonValue::Object(page0_obj).to_canonical_string();
+        let conflict_body = r#"{"error":"pin invalidated"}"#.to_string();
+        let empty_probe_body =
+            r#"{"count":0,"spans_clear_modes":{},"spans":[]}"#.to_string();
+        let import_ok_body = r#"{"ingested":0}"#.to_string();
+
+        let spawn_mock = |page0_b: String, conflict_b: String, empty_b: String, imp_b: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_t = seen.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_t = stop.clone();
+            let _ = thread::spawn(move || {
+                while !stop_t.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let head_end = loop {
+                                match s.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break None,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if let Some(p) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            break Some(p + 4);
+                                        }
+                                    }
+                                }
+                            };
+                            let Some(head_end) = head_end else { continue };
+                            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                            let req_line = head.lines().next().unwrap_or_default().to_string();
+                            let body_len = head
+                                .to_ascii_lowercase()
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("content-length:").map(str::to_string)
+                                })
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            while buf.len() < head_end + body_len {
+                                match s.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                            if let Ok(mut g) = seen_t.lock() {
+                                g.push(req_line.clone());
+                            }
+                            let (status, body) = if req_line.contains("/internal/shard/import") {
+                                (200u16, imp_b.as_str())
+                            } else if req_line.contains("limit=1&") {
+                                (200u16, empty_b.as_str())
+                            } else if req_line.contains("offset=0&") {
+                                (200u16, page0_b.as_str())
+                            } else {
+                                (409u16, conflict_b.as_str())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, seen, stop)
+        };
+
+        let (src_addr, src_seen, stop_src) =
+            spawn_mock(page0_body, conflict_body, empty_probe_body.clone(), import_ok_body.clone());
+        let (dst_addr, _dst_seen, stop_dst) = spawn_mock(
+            empty_probe_body.clone(),
+            empty_probe_body.clone(),
+            empty_probe_body,
+            import_ok_body,
+        );
+
+        let mut source_ring = ConsistentHashRing::new(16);
+        source_ring.add_shard(0, vec![src_addr.clone()]);
+        let mut target_ring = source_ring.clone();
+        target_ring.add_shard(1, vec![dst_addr.clone()]);
+
+        let coord = spawn_coordinator_with_config(
+            source_ring,
+            CoordinatorConfig::new("127.0.0.1:0"),
+        )
+        .unwrap();
+        let mut migrated = HashMap::new();
+        let err = backfill_pass_for_migration(
+            coord.state(),
+            &[(0, vec![src_addr])],
+            1,
+            &[dst_addr],
+            &target_ring,
+            &[],
+            9,
+            &mut migrated,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 409, "exhausted 409 restarts must fail closed with HTTP 409: {err:?}");
+
+        let reqs = src_seen.lock().unwrap().clone();
+        let offset0_reqs: Vec<&String> = reqs.iter().filter(|r| r.contains("offset=0&")).collect();
+        let offset2000_reqs: Vec<&String> =
+            reqs.iter().filter(|r| r.contains("offset=2000&")).collect();
+        assert_eq!(
+            offset0_reqs.len(),
+            4,
+            "expected initial try + 3 restarts (4 total offset=0 requests): {reqs:?}"
+        );
+        assert_eq!(
+            offset2000_reqs.len(),
+            4,
+            "expected 4 offset=2000 attempts before failing closed: {reqs:?}"
+        );
+
+        stop_src.store(true, Ordering::Release);
+        stop_dst.store(true, Ordering::Release);
+        coord.stop();
+    }
 }
