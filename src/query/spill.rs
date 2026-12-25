@@ -1421,8 +1421,13 @@ impl SpillAcc {
                 }
             }
             (Self::MinJson(a), Self::MinJson(b)) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if skip_nan && matches!(a.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) {
+                    *a = None;
+                }
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
+                    && !(skip_nan && matches!(bv, JsonValue::Float(f) if f.is_nan()))
                 {
                     match a {
                         None => *a = Some(bv),
@@ -1437,8 +1442,13 @@ impl SpillAcc {
                 }
             }
             (Self::MaxJson(a), Self::MaxJson(b)) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if skip_nan && matches!(a.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) {
+                    *a = None;
+                }
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
+                    && !(skip_nan && matches!(bv, JsonValue::Float(f) if f.is_nan()))
                 {
                     match a {
                         None => *a = Some(bv),
@@ -4652,14 +4662,20 @@ impl SpillGroupAcc {
                 acc
             }
             AggInput::Min(v) => {
-                if matches!(v, JsonValue::Null) {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if matches!(v, JsonValue::Null)
+                    || (skip_nan && matches!(v, JsonValue::Float(f) if f.is_nan()))
+                {
                     Self::Min(None)
                 } else {
                     Self::Min(Some(v))
                 }
             }
             AggInput::Max(v) => {
-                if matches!(v, JsonValue::Null) {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if matches!(v, JsonValue::Null)
+                    || (skip_nan && matches!(v, JsonValue::Float(f) if f.is_nan()))
+                {
                     Self::Max(None)
                 } else {
                     Self::Max(Some(v))
@@ -4734,7 +4750,13 @@ impl SpillGroupAcc {
                 0
             }
             (Self::Min(cur), AggInput::Min(v)) => {
-                if matches!(v, JsonValue::Null) {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if skip_nan && matches!(cur.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) {
+                    *cur = None;
+                }
+                if matches!(v, JsonValue::Null)
+                    || (skip_nan && matches!(v, JsonValue::Float(f) if f.is_nan()))
+                {
                     return 0;
                 }
                 match cur {
@@ -4744,7 +4766,9 @@ impl SpillGroupAcc {
                         added
                     }
                     Some(existing) => {
-                        if cmp_json_total(&v, existing) == Ordering::Less {
+                        if matches!(existing, JsonValue::Null)
+                            || cmp_json_total(&v, existing) == Ordering::Less
+                        {
                             let old_b = estimate_json_bytes(existing);
                             let new_b = estimate_json_bytes(&v);
                             *existing = v;
@@ -4756,7 +4780,13 @@ impl SpillGroupAcc {
                 }
             }
             (Self::Max(cur), AggInput::Max(v)) => {
-                if matches!(v, JsonValue::Null) {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if skip_nan && matches!(cur.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) {
+                    *cur = None;
+                }
+                if matches!(v, JsonValue::Null)
+                    || (skip_nan && matches!(v, JsonValue::Float(f) if f.is_nan()))
+                {
                     return 0;
                 }
                 match cur {
@@ -4766,7 +4796,9 @@ impl SpillGroupAcc {
                         added
                     }
                     Some(existing) => {
-                        if cmp_json_total(&v, existing) == Ordering::Greater {
+                        if matches!(existing, JsonValue::Null)
+                            || cmp_json_total(&v, existing) == Ordering::Greater
+                        {
                             let old_b = estimate_json_bytes(existing);
                             let new_b = estimate_json_bytes(&v);
                             *existing = v;
@@ -4851,8 +4883,13 @@ impl SpillGroupAcc {
                 0
             }
             (Self::Min(a), Self::Min(b)) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if skip_nan && matches!(a.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) {
+                    *a = None;
+                }
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
+                    && !(skip_nan && matches!(bv, JsonValue::Float(f) if f.is_nan()))
                 {
                     match a {
                         None => {
@@ -4861,7 +4898,9 @@ impl SpillGroupAcc {
                             return added;
                         }
                         Some(av) => {
-                            if cmp_json_total(&bv, av) == Ordering::Less {
+                            if matches!(av, JsonValue::Null)
+                                || cmp_json_total(&bv, av) == Ordering::Less
+                            {
                                 let old_b = estimate_json_bytes(av);
                                 let new_b = estimate_json_bytes(&bv);
                                 *av = bv;
@@ -4873,8 +4912,13 @@ impl SpillGroupAcc {
                 0
             }
             (Self::Max(a), Self::Max(b)) => {
+                let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                if skip_nan && matches!(a.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) {
+                    *a = None;
+                }
                 if let Some(bv) = b
                     && !matches!(bv, JsonValue::Null)
+                    && !(skip_nan && matches!(bv, JsonValue::Float(f) if f.is_nan()))
                 {
                     match a {
                         None => {
@@ -4883,7 +4927,9 @@ impl SpillGroupAcc {
                             return added;
                         }
                         Some(av) => {
-                            if cmp_json_total(&bv, av) == Ordering::Greater {
+                            if matches!(av, JsonValue::Null)
+                                || cmp_json_total(&bv, av) == Ordering::Greater
+                            {
                                 let old_b = estimate_json_bytes(av);
                                 let new_b = estimate_json_bytes(&bv);
                                 *av = bv;
@@ -4959,7 +5005,16 @@ impl SpillGroupAcc {
                     JsonValue::Float(int_sum as f64)
                 }
             }
-            Self::Min(v) | Self::Max(v) | Self::AnyValue(v) => v.unwrap_or(JsonValue::Null),
+            Self::Min(v) | Self::Max(v) => match v {
+                Some(JsonValue::Float(f))
+                    if f.is_nan()
+                        && !crate::cluster::apply_level::legacy_minmax_skip_nan_active() =>
+                {
+                    JsonValue::Null
+                }
+                other => other.unwrap_or(JsonValue::Null),
+            },
+            Self::AnyValue(v) => v.unwrap_or(JsonValue::Null),
             Self::Avg {
                 int_sum,
                 float_sum,
@@ -5480,7 +5535,7 @@ impl ExternalSpillGroupBy {
     pub fn push_partial(
         &mut self,
         group_key: Vec<JsonValue>,
-        accs: Vec<SpillGroupAcc>,
+        mut accs: Vec<SpillGroupAcc>,
     ) -> Result<()> {
         self.total_input_rows = self.total_input_rows.saturating_add(1);
         let ckey: Vec<CanonicalValue> = group_key.iter().map(CanonicalValue::from_json).collect();
@@ -5492,6 +5547,18 @@ impl ExternalSpillGroupBy {
             }
             self.in_mem_bytes = self.in_mem_bytes.saturating_add(added);
         } else {
+            if !crate::cluster::apply_level::legacy_minmax_skip_nan_active() {
+                for acc in &mut accs {
+                    match acc {
+                        SpillGroupAcc::Min(slot) | SpillGroupAcc::Max(slot)
+                            if matches!(slot.as_ref(), Some(JsonValue::Float(f)) if f.is_nan()) =>
+                        {
+                            *slot = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let est = 72
                 + ckey.iter().map(CanonicalValue::est_bytes).sum::<usize>()
                 + accs.iter().map(SpillGroupAcc::est_bytes).sum::<usize>();
@@ -7479,4 +7546,256 @@ mod tests {
             Ordering::Greater
         );
     }
+
+    #[test]
+    fn spill_group_acc_and_external_group_by_nan_min_max_level3_vs_level2() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let is_nan_json = |v: &JsonValue| matches!(v, JsonValue::Float(f) if f.is_nan());
+
+        // ── Apply level 3 (skip NaN in MIN/MAX) ─────────────────────────────
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+
+            // 1. Direct SpillGroupAcc: NaN-first + finite later, finite-first + NaN later, all-NaN
+            let mut min_nf = SpillGroupAcc::from_input(AggInput::Min(JsonValue::Float(f64::NAN)));
+            let mut max_nf = SpillGroupAcc::from_input(AggInput::Max(JsonValue::Float(f64::NAN)));
+            assert!(matches!(min_nf, SpillGroupAcc::Min(None)));
+            assert!(matches!(max_nf, SpillGroupAcc::Max(None)));
+            min_nf.update(AggInput::Min(JsonValue::Float(10.0)));
+            min_nf.update(AggInput::Min(JsonValue::Float(99.0)));
+            max_nf.update(AggInput::Max(JsonValue::Float(10.0)));
+            max_nf.update(AggInput::Max(JsonValue::Float(99.0)));
+            assert_eq!(min_nf.finalize(), JsonValue::Float(10.0));
+            assert_eq!(max_nf.finalize(), JsonValue::Float(99.0));
+
+            let mut min_fn = SpillGroupAcc::from_input(AggInput::Min(JsonValue::Float(10.0)));
+            let mut max_fn = SpillGroupAcc::from_input(AggInput::Max(JsonValue::Float(10.0)));
+            min_fn.update(AggInput::Min(JsonValue::Float(f64::NAN)));
+            min_fn.update(AggInput::Min(JsonValue::Float(99.0)));
+            max_fn.update(AggInput::Max(JsonValue::Float(f64::NAN)));
+            max_fn.update(AggInput::Max(JsonValue::Float(99.0)));
+            assert_eq!(min_fn.finalize(), JsonValue::Float(10.0));
+            assert_eq!(max_fn.finalize(), JsonValue::Float(99.0));
+
+            let mut min_all = SpillGroupAcc::from_input(AggInput::Min(JsonValue::Float(f64::NAN)));
+            let mut max_all = SpillGroupAcc::from_input(AggInput::Max(JsonValue::Float(f64::NAN)));
+            min_all.update(AggInput::Min(JsonValue::Float(f64::NAN)));
+            max_all.update(AggInput::Max(JsonValue::Float(f64::NAN)));
+            assert_eq!(min_all.finalize(), JsonValue::Null);
+            assert_eq!(max_all.finalize(), JsonValue::Null);
+
+            // Pre-seeded Some(Float(NaN)) accumulator updated or merged must also ignore NaN at L3
+            let mut pre_min = SpillGroupAcc::Min(Some(JsonValue::Float(f64::NAN)));
+            pre_min.update(AggInput::Min(JsonValue::Float(42.0)));
+            assert_eq!(pre_min.finalize(), JsonValue::Float(42.0));
+
+            let mut pre_max = SpillGroupAcc::Max(Some(JsonValue::Float(f64::NAN)));
+            pre_max.update(AggInput::Max(JsonValue::Float(99.0)));
+            assert_eq!(pre_max.finalize(), JsonValue::Float(99.0));
+
+            let mut m_min = SpillGroupAcc::Min(Some(JsonValue::Float(f64::NAN)));
+            m_min.merge(SpillGroupAcc::Min(Some(JsonValue::Float(10.0))));
+            assert_eq!(m_min.finalize(), JsonValue::Float(10.0));
+
+            let mut m_max = SpillGroupAcc::Max(Some(JsonValue::Float(f64::NAN)));
+            m_max.merge(SpillGroupAcc::Max(Some(JsonValue::Float(99.0))));
+            assert_eq!(m_max.finalize(), JsonValue::Float(99.0));
+
+            let mut m_nan_only = SpillGroupAcc::Max(Some(JsonValue::Float(f64::NAN)));
+            m_nan_only.merge(SpillGroupAcc::Max(None));
+            assert_eq!(m_nan_only.finalize(), JsonValue::Null);
+
+            // 2. ExternalSpillGroupBy push + push_partial (including NaN-seeded partials)
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_spill_nan_l3_{}",
+                crate::model::ids::SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut gb = ExternalSpillGroupBy::new(&dir, 64 * 1024);
+            // Group "nan_first": [NaN, 10.0, 99.0]
+            for val in [f64::NAN, 10.0, 99.0] {
+                gb.push(
+                    vec![JsonValue::String("nan_first".into())],
+                    vec![
+                        AggInput::Min(JsonValue::Float(val)),
+                        AggInput::Max(JsonValue::Float(val)),
+                    ],
+                )
+                .unwrap();
+            }
+            // Group "finite_first": [10.0, NaN, 99.0]
+            for val in [10.0, f64::NAN, 99.0] {
+                gb.push(
+                    vec![JsonValue::String("finite_first".into())],
+                    vec![
+                        AggInput::Min(JsonValue::Float(val)),
+                        AggInput::Max(JsonValue::Float(val)),
+                    ],
+                )
+                .unwrap();
+            }
+            // Group "all_nan": [NaN, NaN]
+            for val in [f64::NAN, f64::NAN] {
+                gb.push(
+                    vec![JsonValue::String("all_nan".into())],
+                    vec![
+                        AggInput::Min(JsonValue::Float(val)),
+                        AggInput::Max(JsonValue::Float(val)),
+                    ],
+                )
+                .unwrap();
+            }
+            // Group "partial_nan_then_finite": push_partial(NaN) then push_partial(99.0)
+            gb.push_partial(
+                vec![JsonValue::String("partial_nan_then_finite".into())],
+                vec![
+                    SpillGroupAcc::Min(Some(JsonValue::Float(f64::NAN))),
+                    SpillGroupAcc::Max(Some(JsonValue::Float(f64::NAN))),
+                ],
+            )
+            .unwrap();
+            gb.push_partial(
+                vec![JsonValue::String("partial_nan_then_finite".into())],
+                vec![
+                    SpillGroupAcc::Min(Some(JsonValue::Float(10.0))),
+                    SpillGroupAcc::Max(Some(JsonValue::Float(99.0))),
+                ],
+            )
+            .unwrap();
+            // Group "partial_all_nan": single NaN partial only
+            gb.push_partial(
+                vec![JsonValue::String("partial_all_nan".into())],
+                vec![
+                    SpillGroupAcc::Min(Some(JsonValue::Float(f64::NAN))),
+                    SpillGroupAcc::Max(Some(JsonValue::Float(f64::NAN))),
+                ],
+            )
+            .unwrap();
+
+            let (rows, _) = gb.finish().unwrap();
+            let by_key: HashMap<String, Vec<JsonValue>> = rows
+                .into_iter()
+                .map(|(k, v)| (k[0].as_str().unwrap().to_string(), v))
+                .collect();
+            assert_eq!(
+                by_key["nan_first"],
+                vec![JsonValue::Float(10.0), JsonValue::Float(99.0)]
+            );
+            assert_eq!(
+                by_key["finite_first"],
+                vec![JsonValue::Float(10.0), JsonValue::Float(99.0)]
+            );
+            assert_eq!(by_key["all_nan"], vec![JsonValue::Null, JsonValue::Null]);
+            assert_eq!(
+                by_key["partial_nan_then_finite"],
+                vec![JsonValue::Float(10.0), JsonValue::Float(99.0)]
+            );
+            assert_eq!(
+                by_key["partial_all_nan"],
+                vec![JsonValue::Null, JsonValue::Null]
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // 3. SpillAcc::MinJson / MaxJson at L3
+            let mut s_min = SpillAcc::MinJson(Some(JsonValue::Float(f64::NAN)));
+            s_min.merge(SpillAcc::MinJson(Some(JsonValue::Float(10.0))));
+            s_min.merge(SpillAcc::MinJson(Some(JsonValue::Float(99.0))));
+            assert!(matches!(s_min, SpillAcc::MinJson(Some(JsonValue::Float(v))) if v == 10.0));
+
+            let mut s_max = SpillAcc::MaxJson(Some(JsonValue::Float(f64::NAN)));
+            s_max.merge(SpillAcc::MaxJson(Some(JsonValue::Float(10.0))));
+            s_max.merge(SpillAcc::MaxJson(Some(JsonValue::Float(99.0))));
+            assert!(matches!(s_max, SpillAcc::MaxJson(Some(JsonValue::Float(v))) if v == 99.0));
+
+            let mut s_all_nan = SpillAcc::MaxJson(Some(JsonValue::Float(f64::NAN)));
+            s_all_nan.merge(SpillAcc::MaxJson(Some(JsonValue::Float(f64::NAN))));
+            assert!(matches!(s_all_nan, SpillAcc::MaxJson(None)));
+        }
+
+        // ── Apply level 2 (legacy NaN propagation preserved) ────────────────
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+
+            let mut min_nf = SpillGroupAcc::from_input(AggInput::Min(JsonValue::Float(f64::NAN)));
+            let mut max_nf = SpillGroupAcc::from_input(AggInput::Max(JsonValue::Float(f64::NAN)));
+            assert!(matches!(min_nf, SpillGroupAcc::Min(Some(JsonValue::Float(f))) if f.is_nan()));
+            assert!(matches!(max_nf, SpillGroupAcc::Max(Some(JsonValue::Float(f))) if f.is_nan()));
+            min_nf.update(AggInput::Min(JsonValue::Float(10.0)));
+            min_nf.update(AggInput::Min(JsonValue::Float(99.0)));
+            max_nf.update(AggInput::Max(JsonValue::Float(10.0)));
+            max_nf.update(AggInput::Max(JsonValue::Float(99.0)));
+            assert_eq!(min_nf.finalize(), JsonValue::Float(10.0));
+            assert!(is_nan_json(&max_nf.finalize()));
+
+            let mut min_all = SpillGroupAcc::from_input(AggInput::Min(JsonValue::Float(f64::NAN)));
+            let mut max_all = SpillGroupAcc::from_input(AggInput::Max(JsonValue::Float(f64::NAN)));
+            min_all.update(AggInput::Min(JsonValue::Float(f64::NAN)));
+            max_all.update(AggInput::Max(JsonValue::Float(f64::NAN)));
+            assert!(is_nan_json(&min_all.finalize()));
+            assert!(is_nan_json(&max_all.finalize()));
+
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_spill_nan_l2_{}",
+                crate::model::ids::SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut gb = ExternalSpillGroupBy::new(&dir, 64 * 1024);
+            for val in [f64::NAN, 10.0, 99.0] {
+                gb.push(
+                    vec![JsonValue::String("nan_first".into())],
+                    vec![
+                        AggInput::Min(JsonValue::Float(val)),
+                        AggInput::Max(JsonValue::Float(val)),
+                    ],
+                )
+                .unwrap();
+            }
+            for val in [10.0, f64::NAN, 99.0] {
+                gb.push(
+                    vec![JsonValue::String("finite_first".into())],
+                    vec![
+                        AggInput::Min(JsonValue::Float(val)),
+                        AggInput::Max(JsonValue::Float(val)),
+                    ],
+                )
+                .unwrap();
+            }
+            gb.push_partial(
+                vec![JsonValue::String("partial_nan".into())],
+                vec![
+                    SpillGroupAcc::Min(Some(JsonValue::Float(f64::NAN))),
+                    SpillGroupAcc::Max(Some(JsonValue::Float(f64::NAN))),
+                ],
+            )
+            .unwrap();
+            gb.push_partial(
+                vec![JsonValue::String("partial_nan".into())],
+                vec![
+                    SpillGroupAcc::Min(Some(JsonValue::Float(10.0))),
+                    SpillGroupAcc::Max(Some(JsonValue::Float(99.0))),
+                ],
+            )
+            .unwrap();
+            let (rows, _) = gb.finish().unwrap();
+            let by_key: HashMap<String, Vec<JsonValue>> = rows
+                .into_iter()
+                .map(|(k, v)| (k[0].as_str().unwrap().to_string(), v))
+                .collect();
+            assert_eq!(by_key["nan_first"][0], JsonValue::Float(10.0));
+            assert!(is_nan_json(&by_key["nan_first"][1]));
+            assert_eq!(by_key["finite_first"][0], JsonValue::Float(10.0));
+            assert!(is_nan_json(&by_key["finite_first"][1]));
+            assert_eq!(by_key["partial_nan"][0], JsonValue::Float(10.0));
+            assert!(is_nan_json(&by_key["partial_nan"][1]));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // SpillAcc::MinJson / MaxJson at L2
+            let mut s_max = SpillAcc::MaxJson(Some(JsonValue::Float(10.0)));
+            s_max.merge(SpillAcc::MaxJson(Some(JsonValue::Float(f64::NAN))));
+            s_max.merge(SpillAcc::MaxJson(Some(JsonValue::Float(99.0))));
+            assert!(matches!(s_max, SpillAcc::MaxJson(Some(JsonValue::Float(v))) if v.is_nan()));
+        }
+    }
+
 }

@@ -642,6 +642,9 @@ impl AggAcc {
             }
             (Self::MinFloat(opt), AggSpec::Min { num_idx, .. }) => {
                 let v = f64::from_bits(num_vals[num_idx]);
+                if v.is_nan() {
+                    return;
+                }
                 *opt = Some(match *opt {
                     Some(cur)
                         if compare_json_total(&JsonValue::Float(cur), &JsonValue::Float(v))
@@ -654,6 +657,9 @@ impl AggAcc {
             }
             (Self::MaxFloat(opt), AggSpec::Max { num_idx, .. }) => {
                 let v = f64::from_bits(num_vals[num_idx]);
+                if v.is_nan() {
+                    return;
+                }
                 *opt = Some(match *opt {
                     Some(cur)
                         if compare_json_total(&JsonValue::Float(cur), &JsonValue::Float(v))
