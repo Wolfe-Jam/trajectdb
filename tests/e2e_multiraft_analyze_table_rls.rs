@@ -1103,14 +1103,7 @@ fn multiraft_analyze_table_rolling_upgrade_level_1_and_level_2_parity() {
         let raft_dir = dir.join("raft_follower");
         let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open follower db"));
         let peers = HashMap::from([(1u64, "127.0.0.1:1".to_string())]);
-        let mut scfg = ShardRaftConfig::new(
-            0,
-            2,
-            "127.0.0.1:0",
-            peers,
-            &raft_dir,
-            Arc::clone(&db),
-        );
+        let mut scfg = ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, &raft_dir, Arc::clone(&db));
         scfg.apply_level_max_override = Some(level);
         scfg.preserve_downgrade = level == 1;
         let follower = ShardRaftGroup::open(scfg).expect("open follower shard group");
@@ -2149,4 +2142,395 @@ fn multiraft_level1_leader_keeps_kill_query_rls_refusal_while_scoping_analyze_an
     }
     dbs.clear();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execute_refusal() {
+    let dir = make_temp_dir("mig_l3_view_after_create_and_exec");
+    let root_key = "root-mig-fu-key";
+    let ops_key = "ops-mig-fu-key";
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(3), false);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(12));
+
+    commit_ddl(&nodes, "CREATE DATABASE sales");
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE payroll (id Int64, salary Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO payroll VALUES (1, 500000)");
+
+    // Pre-existing view `v_existing` whose underlying table `sales.orders_recreate` is dropped
+    // before the migration recreates it and runs `ANALYZE TABLE v_existing`.
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE sales.orders_recreate (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE VIEW v_existing AS SELECT id FROM sales.orders_recreate",
+    );
+    commit_ddl(&nodes, "DROP TABLE sales.orders_recreate");
+
+    // Pre-existing view `v_renamed` whose target table `sales.orders_renamed` is produced via
+    // `RENAME TABLE` earlier in the migration.
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE sales.orders_renamed_src (id Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(&nodes, "INSERT INTO sales.orders_renamed_src VALUES (42)");
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE sales.orders_renamed (id Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE VIEW v_renamed AS SELECT id FROM sales.orders_renamed",
+    );
+    commit_ddl(&nodes, "DROP TABLE sales.orders_renamed");
+
+    // Pre-existing view `v_existing_deny` referencing both a dropped table `sales.orders_perm2`
+    // and ungranted `payroll`, used as a negative control for non-superuser `ops_admin`.
+    commit_ddl(
+        &nodes,
+        "CREATE TABLE sales.orders_perm2 (id Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_ddl(
+        &nodes,
+        "CREATE VIEW v_existing_deny AS SELECT o.id, p.salary FROM sales.orders_perm2 o JOIN payroll p ON o.id = p.id",
+    );
+    commit_ddl(&nodes, "DROP TABLE sales.orders_perm2");
+
+    for db in dbs.iter().flatten() {
+        db.create_role(RoleDef {
+            role_name: "root_su".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some(root_key.into()),
+            created_ns: 1,
+        })
+        .expect("create root_su");
+        db.create_role(RoleDef {
+            role_name: "ops_admin".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from([
+                "orders_perm".to_string(),
+                "orders_perm2".to_string(),
+                "v_deny_join".to_string(),
+                "v_existing_deny".to_string(),
+                "sneaky_v".to_string(),
+                "dummy_t".to_string(),
+            ]),
+            api_key: Some(ops_key.into()),
+            created_ns: 1,
+        })
+        .expect("create ops_admin");
+    }
+
+    // 1a. Single migration creating `sales.orders`, a view `v_new` over it, and analyzing `v_new`
+    //     must succeed at level 3 (matching prior-release behavior).
+    commit_cmd(
+        &nodes,
+        migration_http_cmd_with_token(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"m_create_sales_orders_and_view","statements":["CREATE TABLE sales.orders (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id","INSERT INTO sales.orders VALUES (1, 100), (2, 200)","CREATE VIEW v_new AS SELECT id FROM sales.orders","ANALYZE TABLE v_new"]}"#,
+            superuser_principal(),
+            Some(root_key),
+        ),
+    );
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert!(
+            table_stats_count_for(db, "v_new") > 0,
+            "node {i}: migration creating sales.orders + view v_new must populate table_stats"
+        );
+    }
+
+    // 1b. Existing view `v_existing` whose missing table `sales.orders_recreate` is recreated in
+    //     the migration before `ANALYZE TABLE v_existing` must succeed at level 3.
+    commit_cmd(
+        &nodes,
+        migration_http_cmd_with_token(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"m_recreate_existing_view_table","statements":["CREATE TABLE sales.orders_recreate (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id","INSERT INTO sales.orders_recreate VALUES (10, 500)","ANALYZE TABLE v_existing"]}"#,
+            superuser_principal(),
+            Some(root_key),
+        ),
+    );
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert!(
+            table_stats_count_for(db, "v_existing") > 0,
+            "node {i}: migration recreating missing table for existing view must populate table_stats"
+        );
+    }
+
+    // 1c. Existing view `v_renamed` whose missing target table is provided by `RENAME TABLE`
+    //     earlier in the migration must also succeed at level 3.
+    commit_cmd(
+        &nodes,
+        migration_http_cmd_with_token(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"m_rename_existing_view_table","statements":["RENAME TABLE sales.orders_renamed_src TO sales.orders_renamed","ANALYZE TABLE v_renamed"]}"#,
+            superuser_principal(),
+            Some(root_key),
+        ),
+    );
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert!(
+            table_stats_count_for(db, "v_renamed") > 0,
+            "node {i}: migration renaming table for existing view must populate table_stats"
+        );
+    }
+
+    let (leader_idx, _) = wait_for_leader(&nodes, Duration::from_secs(6));
+    let leader_group = nodes[leader_idx]
+        .as_ref()
+        .unwrap()
+        .shard_group(0)
+        .expect("leader group");
+
+    // Negative controls for (1): missing permission on `payroll` MUST still be refused on the
+    // leader even after an earlier `CREATE TABLE` in the same migration (both for a newly created
+    // view and for an already-existing view).
+    let err_new_view_perm = leader_group
+        .propose_cmd_local(
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m_deny_new_view_perm","statements":["CREATE TABLE sales.orders_perm (id Int64) ENGINE = MergeTree ORDER BY id","CREATE VIEW v_deny_join AS SELECT o.id, p.salary FROM sales.orders_perm o JOIN payroll p ON o.id = p.id","ANALYZE TABLE v_deny_join"]}"#,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("leader must still refuse new view referencing ungranted payroll after CREATE TABLE");
+    assert!(
+        matches!(
+            err_new_view_perm,
+            DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+        ),
+        "expected permission refusal for v_deny_join, got {err_new_view_perm:?}"
+    );
+
+    let err_existing_view_perm = leader_group
+        .propose_cmd_local(
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m_deny_existing_view_perm","statements":["CREATE TABLE sales.orders_perm2 (id Int64) ENGINE = MergeTree ORDER BY id","ANALYZE TABLE v_existing_deny"]}"#,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("leader must still refuse existing view referencing ungranted payroll after CREATE TABLE");
+    assert!(
+        matches!(
+            err_existing_view_perm,
+            DbError::PermissionDenied(_) | DbError::InvalidArgument(_)
+        ),
+        "expected permission refusal for v_existing_deny, got {err_existing_view_perm:?}"
+    );
+
+    // 2. For an admin role that is NOT superuser (`ops_admin`), keep refusing an unknown
+    //    `ANALYZE TABLE` target even after `EXECUTE` (and even if an earlier statement also
+    //    created another table) so an ungranted view created via `EXECUTE` cannot enter the log
+    //    and halt followers on apply.
+    let err_non_su_exec = leader_group
+        .propose_cmd_local(
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m_deny_non_su_execute","statements":["PREPARE p_sneaky AS CREATE VIEW sneaky_v AS SELECT * FROM payroll","EXECUTE p_sneaky","ANALYZE TABLE sneaky_v"]}"#,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("non-superuser admin must keep target refusal after EXECUTE");
+    assert!(
+        matches!(err_non_su_exec, DbError::NotFound(_)),
+        "expected NotFound refusal for non-superuser admin after EXECUTE, got {err_non_su_exec:?}"
+    );
+
+    let err_non_su_create_then_exec = leader_group
+        .propose_cmd_local(
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m_deny_non_su_create_exec","statements":["CREATE TABLE dummy_t (id Int64) ENGINE = MergeTree ORDER BY id","PREPARE p_sneaky2 AS CREATE VIEW sneaky_v AS SELECT * FROM payroll","EXECUTE p_sneaky2","ANALYZE TABLE sneaky_v"]}"#,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            None,
+        )
+        .expect_err("non-superuser admin must keep target refusal after CREATE TABLE + EXECUTE");
+    assert!(
+        matches!(err_non_su_create_then_exec, DbError::NotFound(_)),
+        "expected NotFound refusal for non-superuser admin after CREATE + EXECUTE, got {err_non_su_create_then_exec:?}"
+    );
+
+    // Positive control for (2): a superuser migration using `EXECUTE` before `ANALYZE TABLE`
+    // continues to succeed at level 3.
+    commit_cmd(
+        &nodes,
+        migration_http_cmd_with_token(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"m_allow_su_execute","statements":["PREPARE p_su_hid AS CREATE TABLE su_hid_tbl (id Int64) ENGINE = MergeTree ORDER BY id","EXECUTE p_su_hid","INSERT INTO su_hid_tbl VALUES (7)","ANALYZE TABLE su_hid_tbl"]}"#,
+            superuser_principal(),
+            Some(root_key),
+        ),
+    );
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert!(
+            table_stats_count_for(db, "su_hid_tbl") > 0,
+            "node {i}: superuser EXECUTE + ANALYZE TABLE migration must populate table_stats"
+        );
+    }
+
+    for (i, n) in nodes.iter().flatten().enumerate() {
+        let st = n.shard_status(0).expect("status");
+        assert!(
+            st.last_apply_error.is_none() && st.apply_error_count == 0,
+            "node {i} must stay healthy with zero apply errors: {st:?}"
+        );
+    }
+
+    for n in nodes.drain(..).flatten() {
+        n.stop();
+    }
+    dbs.clear();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiraft_analyze_table_single_quoted_ident_levels_1_and_2_parser_branch() {
+    // Directly guards the level-1/2 branch in `Parser::parse_statement` for `ANALYZE TABLE`
+    // (`parse_db_and_table_ident` vs `parse_db_and_table_ident_strict`): single-quoted string
+    // literals are accepted at apply levels 1 and 2 (matching v1.13.2) and rejected with
+    // `QueryParse` at level 3 and on single-server queries.
+    for level in [1u32, 2u32] {
+        {
+            let _scope = ApplyLevelScope::enter(level);
+            let parsed = trajectdb::query::parser::parse_query("ANALYZE TABLE 'sq_tbl'")
+                .unwrap_or_else(|e| {
+                    panic!("level={level}: single-quoted ANALYZE TABLE must parse: {e}")
+                });
+            assert!(
+                matches!(
+                    parsed,
+                    trajectdb::query::ast::Statement::AnalyzeTable {
+                        database: None,
+                        ref table_name,
+                    } if table_name == "sq_tbl"
+                ),
+                "level={level}: unexpected AST {parsed:?}"
+            );
+            let parsed_qual =
+                trajectdb::query::parser::parse_query("ANALYZE TABLE 'default'.'sq_tbl'")
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "level={level}: qualified single-quoted ANALYZE TABLE must parse: {e}"
+                        )
+                    });
+            assert!(
+                matches!(
+                    parsed_qual,
+                    trajectdb::query::ast::Statement::AnalyzeTable {
+                        database: Some(ref db_name),
+                        ref table_name,
+                    } if db_name == "default" && table_name == "sq_tbl"
+                ),
+                "level={level}: unexpected qualified AST {parsed_qual:?}"
+            );
+        }
+
+        let dir = make_temp_dir(&format!("sq_analyze_level_{level}"));
+        let db_dir = dir.join("db_follower");
+        let raft_dir = dir.join("raft_follower");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open follower db"));
+        let peers = HashMap::from([(1u64, "127.0.0.1:1".to_string())]);
+        let mut scfg = ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, &raft_dir, Arc::clone(&db));
+        scfg.apply_level_max_override = Some(level);
+        scfg.preserve_downgrade = level == 1;
+        let follower = ShardRaftGroup::open(scfg).expect("open follower shard group");
+
+        let term = 1u64;
+        let mut idx = 0u64;
+        if level == 2 {
+            append_and_apply_on_follower(
+                &follower,
+                term,
+                &mut idx,
+                &MultiRaftCmd::AdoptApplyLevel { level: 2 },
+                Some(1),
+            );
+        }
+        assert_eq!(follower.status().unwrap().apply_level, level);
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE sq_tbl (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                None,
+            ),
+            Some(level),
+        );
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(0, "INSERT INTO sq_tbl VALUES (1), (2)".into(), None),
+            Some(level),
+        );
+        assert_eq!(
+            table_stats_count_for(&db, "sq_tbl"),
+            0,
+            "level={level}: sq_tbl must start unanalyzed"
+        );
+
+        append_and_apply_on_follower(
+            &follower,
+            term,
+            &mut idx,
+            &MultiRaftCmd::execute_ddl(0, "ANALYZE TABLE 'sq_tbl'".into(), None),
+            Some(level),
+        );
+        let st = follower.status().expect("follower status");
+        assert!(
+            st.last_apply_error.is_none() && st.apply_error_count == 0,
+            "level={level}: follower must apply single-quoted ANALYZE TABLE without error: {st:?}"
+        );
+        assert!(
+            table_stats_count_for(&db, "sq_tbl") > 0,
+            "level={level}: single-quoted ANALYZE TABLE 'sq_tbl' must populate table_stats"
+        );
+
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    {
+        let _scope = ApplyLevelScope::enter(3);
+        let err = trajectdb::query::parser::parse_query("ANALYZE TABLE 'sq_tbl'")
+            .expect_err("level=3: single-quoted ANALYZE TABLE must be refused by strict parser");
+        assert!(
+            matches!(err, DbError::QueryParse(_)),
+            "level=3: expected QueryParse, got {err:?}"
+        );
+    }
+    let single_err = trajectdb::query::parser::parse_query("ANALYZE TABLE 'sq_tbl'")
+        .expect_err("single-server: single-quoted ANALYZE TABLE must be refused by strict parser");
+    assert!(
+        matches!(single_err, DbError::QueryParse(_)),
+        "single-server: expected QueryParse, got {single_err:?}"
+    );
 }
