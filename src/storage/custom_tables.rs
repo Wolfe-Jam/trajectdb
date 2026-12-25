@@ -51697,6 +51697,66 @@ fn ctseg_zone_map_payload_len(zone_map: Option<&ZoneMapRange>) -> usize {
     }
 }
 
+const CTSEG_LONG_TYPE_MARKER_PREFIX: &str = "Dynamic('long-type:";
+const CTSEG_LONG_TYPE_MARKER_SUFFIX: &str = "')";
+
+#[inline]
+fn is_json_shred_col_id(col_id: u32) -> bool {
+    (ct_json_shred::JSON_SHRED_COL_ID_START..ct_json_shred::JSON_SHRED_COL_ID_END).contains(&col_id)
+}
+
+fn ctseg_long_type_hash_hex(type_str: &str) -> String {
+    let digest = crate::crypto::blake3::hash(type_str.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn parse_ctseg_long_type_marker(type_str: &str) -> Option<&str> {
+    let hash = type_str
+        .strip_prefix(CTSEG_LONG_TYPE_MARKER_PREFIX)?
+        .strip_suffix(CTSEG_LONG_TYPE_MARKER_SUFFIX)?;
+    if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Directory type string for a `.ctseg` entry. Types whose ClickHouse text fits in `u16` are
+/// written verbatim; longer types are encoded as `Dynamic('long-type:<64-hex-blake3>')` so
+/// both older readers (`CustomColType::Dynamic`) and schema-aware readers can open the segment.
+fn ctseg_dir_type_str(col_type: &CustomColType) -> String {
+    let type_s = col_type.to_ch_type_str();
+    if type_s.len() > u16::MAX as usize {
+        format!(
+            "{CTSEG_LONG_TYPE_MARKER_PREFIX}{}{CTSEG_LONG_TYPE_MARKER_SUFFIX}",
+            ctseg_long_type_hash_hex(&type_s)
+        )
+    } else {
+        type_s
+    }
+}
+
+/// Directory column name for a `.ctseg` entry. Regular columns are looked up by `col_id`, so
+/// names longer than `u16::MAX` outside the shredded sub-column range are truncated at a UTF-8
+/// character boundary; shredded sub-column names are returned unchanged so encoding refuses any
+/// over-limit entry.
+fn ctseg_dir_col_name(col_id: u32, col_name: &str) -> &str {
+    let max_len = u16::MAX as usize;
+    if col_name.len() <= max_len || is_json_shred_col_id(col_id) {
+        return col_name;
+    }
+    let mut end = max_len;
+    while end > 0 && !col_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &col_name[..end]
+}
+
 /// Length of `encode_ctseg_directory(entries)` without building it.
 fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     // Fixed part of an entry: col_id(4) + name_len(2) + type_len(2) + non_null(4) + offset(8)
@@ -51705,8 +51765,8 @@ fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     let mut len = 4usize;
     for e in entries {
         let entry_len = FIXED_ENTRY_BYTES
-            + e.col_name.len()
-            + e.col_type.to_ch_type_str().len()
+            + ctseg_dir_col_name(e.col_id, &e.col_name).len()
+            + ctseg_dir_type_str(&e.col_type).len()
             + ctseg_zone_map_payload_len(e.zone_map.as_ref());
         len = len.saturating_add(entry_len);
     }
@@ -51747,17 +51807,33 @@ fn fit_ctseg_directory_zone_maps(entries: &mut [CtsegColEntry], limit: usize) {
     }
 }
 
-fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
+fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(4 + entries.len() * 64);
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
         buf.extend_from_slice(&e.col_id.to_le_bytes());
-        let name_b = e.col_name.as_bytes();
-        buf.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        let name_b = ctseg_dir_col_name(e.col_id, &e.col_name).as_bytes();
+        let name_len = u16::try_from(name_b.len()).map_err(|_| {
+            DbError::InvalidArgument(format!(
+                ".ctseg column id {} name length {} exceeds {}-byte directory limit",
+                e.col_id,
+                name_b.len(),
+                u16::MAX
+            ))
+        })?;
+        buf.extend_from_slice(&name_len.to_le_bytes());
         buf.extend_from_slice(name_b);
-        let type_s = e.col_type.to_ch_type_str();
+        let type_s = ctseg_dir_type_str(&e.col_type);
         let type_b = type_s.as_bytes();
-        buf.extend_from_slice(&(type_b.len() as u16).to_le_bytes());
+        let type_len = u16::try_from(type_b.len()).map_err(|_| {
+            DbError::InvalidArgument(format!(
+                ".ctseg column id {} type length {} exceeds {}-byte directory limit",
+                e.col_id,
+                type_b.len(),
+                u16::MAX
+            ))
+        })?;
+        buf.extend_from_slice(&type_len.to_le_bytes());
         buf.extend_from_slice(type_b);
         buf.extend_from_slice(&e.non_null_count.to_le_bytes());
         buf.extend_from_slice(&e.offset.to_le_bytes());
@@ -51792,7 +51868,7 @@ fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Vec<u8> {
             }
         }
     }
-    buf
+    Ok(buf)
 }
 
 fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
@@ -51803,6 +51879,13 @@ fn decode_ctseg_directory(raw: &[u8]) -> Result<Vec<CtsegColEntry>> {
 /// occupy. Bytes after the last entry (the optional tile-index trailer) are not inspected here,
 /// which is also how every earlier reader of this format treats them.
 fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usize)> {
+    decode_ctseg_directory_entries_with_schema(raw, None)
+}
+
+fn decode_ctseg_directory_entries_with_schema(
+    raw: &[u8],
+    schema: Option<&CustomTableSchema>,
+) -> Result<(Vec<CtsegColEntry>, usize)> {
     if raw.len() < 4 {
         return Err(DbError::Corruption("truncated .ctseg directory".into()));
     }
@@ -51842,7 +51925,19 @@ fn decode_ctseg_directory_entries(raw: &[u8]) -> Result<(Vec<CtsegColEntry>, usi
         }
         let type_str = std::str::from_utf8(&raw[pos..pos + type_len])
             .map_err(|e| DbError::Corruption(e.to_string()))?;
-        let col_type = CustomColType::parse_ch_type(type_str)?;
+        let col_type = if let Some(expected_hash) = parse_ctseg_long_type_marker(type_str) {
+            schema
+                .and_then(|s| s.columns.iter().find(|c| c.col_id == col_id))
+                .and_then(|col| {
+                    let full = col.col_type.to_ch_type_str();
+                    (full.len() > u16::MAX as usize
+                        && ctseg_long_type_hash_hex(&full) == expected_hash)
+                        .then(|| col.col_type.clone())
+                })
+                .unwrap_or(CustomColType::Dynamic)
+        } else {
+            CustomColType::parse_ch_type(type_str)?
+        };
         pos += type_len;
 
         let non_null_count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
@@ -55237,8 +55332,8 @@ mod ctseg_tile_index_tests {
         assert_eq!(&dir_bytes[used..used + 4], CTSEG_TILE_INDEX_MAGIC);
         let with_trailer = decode_ctseg_directory(dir_bytes).unwrap();
         let without_trailer = decode_ctseg_directory(&dir_bytes[..used]).unwrap();
-        assert_eq!(encode_ctseg_directory(&with_trailer), encode_ctseg_directory(&entries));
-        assert_eq!(encode_ctseg_directory(&without_trailer), dir_bytes[..used].to_vec());
+        assert_eq!(encode_ctseg_directory(&with_trailer).unwrap(), encode_ctseg_directory(&entries).unwrap());
+        assert_eq!(encode_ctseg_directory(&without_trailer).unwrap(), dir_bytes[..used].to_vec());
         // The statistics held after the write are exactly those of the trailer on disk.
         let ctx_slice = parse_ctseg_directory_trailers(&dir_bytes[used..])
             .0
@@ -55374,7 +55469,7 @@ mod ctseg_tile_index_tests {
             e.offset = off;
             off += b.len() as u64;
         }
-        let mut dir = encode_ctseg_directory(&entries);
+        let mut dir = encode_ctseg_directory(&entries).unwrap();
         assert_eq!(dir.len(), used);
         dir.extend_from_slice(&trailer);
         let mut out = bytes[..60].to_vec();
@@ -55641,10 +55736,63 @@ mod ctseg_tile_index_tests {
         // nor changes any entry.
         let old = base_tree_decode_ctseg_directory(dir_bytes)
             .expect("the base-tree decoder accepts a directory with a trailer");
-        assert_eq!(encode_ctseg_directory(&old), encode_ctseg_directory(&entries));
-        assert_eq!(encode_ctseg_directory(&old), dir_bytes[..used].to_vec());
+        assert_eq!(encode_ctseg_directory(&old).unwrap(), encode_ctseg_directory(&entries).unwrap());
+        assert_eq!(encode_ctseg_directory(&old).unwrap(), dir_bytes[..used].to_vec());
         let old_plain = base_tree_decode_ctseg_directory(&dir_bytes[..used]).unwrap();
-        assert_eq!(encode_ctseg_directory(&old_plain), encode_ctseg_directory(&old));
+        assert_eq!(encode_ctseg_directory(&old_plain).unwrap(), encode_ctseg_directory(&old).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_tree_decoder_reads_long_type() {
+        let dir = tmp_dir("basedec_long_type");
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("label_{i:08}"), i))
+            .collect();
+        let long_enum = CustomColType::Enum16(enum_entries);
+        assert!(
+            long_enum.to_ch_type_str().len() > u16::MAX as usize,
+            "test precondition: Enum16 type string must exceed u16::MAX"
+        );
+        let seg_path = {
+            let store = open_fast_store(&dir);
+            let schema = CustomTableSchema::new(
+                "tz_long_enum",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    "tz_long_enum",
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("e".into(), JsonValue::String("label_00000042".into())),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table("tz_long_enum").unwrap();
+            let g = store.tables.get("tz_long_enum").unwrap();
+            g.segments[0].path.clone()
+        };
+        let bytes = fs::read(&seg_path).unwrap();
+        let dir_len = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let dir_bytes = &bytes[CTSEG_HEADER_LEN..CTSEG_HEADER_LEN + dir_len];
+        let old = base_tree_decode_ctseg_directory(dir_bytes)
+            .expect("base-tree decoder must read a segment carrying a long-type marker");
+        let e_entry = old
+            .iter()
+            .find(|e| e.col_name == "e")
+            .expect("column e must be present in directory");
+        assert_eq!(
+            e_entry.col_type,
+            CustomColType::Dynamic,
+            "base-tree decoder must see long-type marker as Dynamic"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -56361,6 +56509,23 @@ fn write_ctseg_from_encoded_blocks_full(
             )));
         }
     }
+    // Validate shredded sub-column directory names and clear zone maps on over-long types
+    // (which serialize with a `Dynamic('long-type:...')` marker while keeping their exact
+    // `entry.col_type` in memory).
+    for entry in &mut entries {
+        if is_json_shred_col_id(entry.col_id) && entry.col_name.len() > u16::MAX as usize {
+            return Err(DbError::InvalidArgument(format!(
+                ".ctseg shredded column id {} name length {} exceeds {}-byte directory limit",
+                entry.col_id,
+                entry.col_name.len(),
+                u16::MAX
+            )));
+        }
+        if entry.col_type.to_ch_type_str().len() > u16::MAX as usize {
+            entry.zone_map = None;
+            entry.temporal_zm_mode = TemporalZmMode::Legacy;
+        }
+    }
     // Keep the directory under the reader's cap (large string zone maps are dropped). Under
     // Whole-DB TDE the directory is sealed, so leave room for the envelope.
     let dir_key_ring = key_ring.filter(|k| k.has_master_key());
@@ -56372,7 +56537,7 @@ fn write_ctseg_from_encoded_blocks_full(
     fit_ctseg_directory_zone_maps(&mut entries, dir_limit);
     // Compute exact (plaintext or AEAD-encrypted under Whole-DB TDE) directory length
     // & fill exact block offsets before writing the final directory bytes.
-    let mut dir_placeholder = encode_ctseg_directory(&entries);
+    let mut dir_placeholder = encode_ctseg_directory(&entries)?;
     // Optional per-tile index trailer: opt-in per table, plaintext segments only (never under a
     // master key or with an encrypted `__write_seq` block). It holds block-relative offsets only,
     // so the same bytes stay valid after the absolute block offsets are assigned below.
@@ -56415,7 +56580,7 @@ fn write_ctseg_from_encoded_blocks_full(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let mut plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries)?;
         plain_dir.extend_from_slice(&int_stats_trailer);
         debug_assert_eq!(plain_dir.len(), dir_placeholder.len());
         let enc_dir = kr.encrypt(dir_aad.as_bytes(), &plain_dir)?;
@@ -56435,7 +56600,7 @@ fn write_ctseg_from_encoded_blocks_full(
             entry.offset = cur_offset;
             cur_offset += entry.compressed_len as u64;
         }
-        let mut plain_dir = encode_ctseg_directory(&entries);
+        let mut plain_dir = encode_ctseg_directory(&entries)?;
         plain_dir.extend_from_slice(&tile_trailer);
         plain_dir.extend_from_slice(&int_stats_trailer);
         debug_assert_eq!(plain_dir.len(), plain_dir_len);
@@ -58078,6 +58243,7 @@ fn open_ctseg_meta(
         CtsegSource::Local(path.to_path_buf()),
         file_len,
         table_name,
+        schema,
         expected_seg_id,
         key_ring,
     )?;
@@ -58201,6 +58367,7 @@ fn open_ctseg_meta_remote(
                 source,
                 actual_len,
                 table_name,
+                schema,
                 expected_seg_id,
                 key_ring,
             );
@@ -58241,6 +58408,7 @@ fn open_ctseg_meta_remote(
             source,
             actual_len,
             table_name,
+            schema,
             expected_seg_id,
             key_ring,
         )?;
@@ -58310,12 +58478,14 @@ fn open_ctseg_meta_remote(
     Ok(meta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_ctseg_meta_from_reader(
     reader: &mut CtsegReader,
     path: PathBuf,
     source: CtsegSource,
     file_len: u64,
     table_name: &str,
+    schema: &CustomTableSchema,
     expected_seg_id: u64,
     key_ring: Option<&KeyRing>,
 ) -> Result<CtsegMeta> {
@@ -58445,7 +58615,8 @@ fn open_ctseg_meta_from_reader(
         (dir_bytes, false)
     };
 
-    let (entries, dir_entries_len) = decode_ctseg_directory_entries(&plain_dir_bytes)?;
+    let (entries, dir_entries_len) =
+        decode_ctseg_directory_entries_with_schema(&plain_dir_bytes, Some(schema))?;
     // Parse optional sequential directory trailers after the column entries:
     //   - `CTX1`: per-tile index trailer (plaintext V2 segments only)
     //   - `CTS1`: exact per-column integer stats trailer (plaintext & TDE V2 segments)
@@ -135043,13 +135214,13 @@ mod tests {
             ct_dir_entry(6, "nóte", nullable, None),
         ];
         let full_len = ctseg_directory_len(&entries);
-        assert_eq!(full_len, encode_ctseg_directory(&entries).len());
+        assert_eq!(full_len, encode_ctseg_directory(&entries).unwrap().len());
         assert!(full_len > MAX_CTSEG_DIR_BYTES, "the directory must start over the reader cap");
 
         for limit in [MAX_CTSEG_DIR_BYTES, MAX_CTSEG_DIR_WRITE_BYTES] {
             let mut fitted = entries.clone();
             fit_ctseg_directory_zone_maps(&mut fitted, limit);
-            let encoded = encode_ctseg_directory(&fitted);
+            let encoded = encode_ctseg_directory(&fitted).unwrap();
             assert_eq!(ctseg_directory_len(&fitted), encoded.len());
             assert!(encoded.len() <= limit, "{} > {limit}", encoded.len());
             // Only the largest zone map goes; the 9 MiB one and the rest still fit.
@@ -135087,7 +135258,7 @@ mod tests {
         });
         let dir_len = ctseg_directory_len(&entries);
         assert_eq!(dir_len, target);
-        assert_eq!(dir_len, encode_ctseg_directory(&entries).len());
+        assert_eq!(dir_len, encode_ctseg_directory(&entries).unwrap().len());
         assert!(dir_len > MAX_CTSEG_DIR_WRITE_BYTES);
         assert!(dir_len <= MAX_CTSEG_DIR_BYTES);
 
@@ -135100,7 +135271,7 @@ mod tests {
         let mut sealed = entries.clone();
         fit_ctseg_directory_zone_maps(&mut sealed, MAX_CTSEG_DIR_WRITE_BYTES);
         assert!(sealed[0].zone_map.is_none());
-        assert!(encode_ctseg_directory(&sealed).len() <= MAX_CTSEG_DIR_WRITE_BYTES);
+        assert!(encode_ctseg_directory(&sealed).unwrap().len() <= MAX_CTSEG_DIR_WRITE_BYTES);
     }
 
     #[test]
@@ -135184,6 +135355,478 @@ mod tests {
         assert!(texts.iter().copied().max() == Some(big_max.as_str()), "scanned MAX(t)");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_long_enum16(count: usize) -> CustomColType {
+        let entries: Vec<(String, i16)> = (0..count)
+            .map(|i| (format!("lbl_{i:010}"), i as i16))
+            .collect();
+        let ty = CustomColType::Enum16(entries);
+        assert!(
+            ty.to_ch_type_str().len() > u16::MAX as usize,
+            "long Enum16 type text must exceed u16::MAX"
+        );
+        ty
+    }
+
+    #[test]
+    fn long_enum16_survives_restart() {
+        let dir = temp_test_dir("long_enum16_restart");
+        let table = "long_enum16_tbl";
+        let long_enum = make_long_enum16(5_000);
+        let long_col_name = "c".repeat(70_000);
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum.clone()),
+                    CustomColDef::new(long_col_name.clone(), CustomColType::Int64),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                            (long_col_name.clone(), JsonValue::Int(10)),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("e".into(), JsonValue::String("lbl_0000004500".into())),
+                            (long_col_name.clone(), JsonValue::Int(20)),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(3)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                            (long_col_name.clone(), JsonValue::Int(30)),
+                        ]),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            assert_eq!(st.segments.len(), 1);
+            let enum_col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&enum_col_id].col_type,
+                long_enum,
+                "reopened segment must restore exact Enum16 schema type"
+            );
+            assert!(
+                st.segments[0].cols_by_id[&enum_col_id].zone_map.is_none(),
+                "over-long type entry must clear zone_map"
+            );
+        }
+
+        // Filter on Enum16 column.
+        let filtered = store
+            .scan_rows_filtered(
+                table,
+                false,
+                &[CustomScanPredicate::eq(
+                    "e",
+                    JsonValue::String("lbl_0000004500".into()),
+                )],
+                None,
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].get("id"), Some(&JsonValue::Int(2)));
+        assert_eq!(filtered[0].get(&long_col_name), Some(&JsonValue::Int(20)));
+
+        // GROUP BY on Enum16 column.
+        let mut grouped = store
+            .aggregate_columnar_fast_multi_topk(
+                table,
+                false,
+                &[],
+                &["e".into()],
+                &[CustomFastAgg::CountStar, CustomFastAgg::SumCol(long_col_name.clone())],
+                None,
+            )
+            .unwrap()
+            .expect("GROUP BY e must succeed");
+        grouped.sort_by(|a, b| format!("{:?}", a.0).cmp(&format!("{:?}", b.0)));
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, vec![JsonValue::String("lbl_0000000100".into())]);
+        assert_eq!(grouped[0].1[0], JsonValue::Int(2));
+        assert_eq!(grouped[0].1[1], JsonValue::Int(40));
+        assert_eq!(grouped[1].0, vec![JsonValue::String("lbl_0000004500".into())]);
+        assert_eq!(grouped[1].1[0], JsonValue::Int(1));
+        assert_eq!(grouped[1].1[1], JsonValue::Int(20));
+
+        // MIN / MAX on Enum16 column.
+        let minmax = store
+            .aggregate_columnar_fast_multi_topk(
+                table,
+                false,
+                &[],
+                &[],
+                &[
+                    CustomFastAgg::MinCol("e".into()),
+                    CustomFastAgg::MaxCol("e".into()),
+                ],
+                None,
+            )
+            .unwrap()
+            .expect("MIN/MAX(e) must succeed");
+        assert_eq!(
+            minmax[0].1,
+            vec![
+                JsonValue::String("lbl_0000000100".into()),
+                JsonValue::String("lbl_0000004500".into()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_json_path_boundary() {
+        let dir = temp_test_dir("long_json_path_boundary");
+        let table = "t_json_boundary";
+        let exact_key;
+        let over_key;
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            let j_col_id = {
+                let guard = store.tables.read().unwrap();
+                guard.get(table).unwrap().schema.columns[1].col_id
+            };
+            let prefix_len = format!("__jshred:{j_col_id}:0:").len();
+            let max_key_len = (u16::MAX as usize) - prefix_len;
+            exact_key = "k".repeat(max_key_len);
+            over_key = "m".repeat(max_key_len + 1);
+            assert_eq!(prefix_len + exact_key.len(), u16::MAX as usize);
+            assert_eq!(prefix_len + over_key.len(), (u16::MAX as usize) + 1);
+
+            let mut j_map = BTreeMap::new();
+            j_map.insert(exact_key.clone(), JsonValue::Int(42));
+            j_map.insert(over_key.clone(), JsonValue::Int(99));
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("j".into(), JsonValue::Object(j_map)),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert!(
+            store.resolve_json_subcol(table, "j", &exact_key).is_some(),
+            "65,535-byte full shredded directory name must be promoted"
+        );
+        assert!(
+            store.resolve_json_subcol(table, "j", &over_key).is_none(),
+            "65,536-byte full shredded directory name must stay in residual JSON"
+        );
+        {
+            let guard = store.tables.read().unwrap();
+            let seg = &guard.get(table).unwrap().segments[0];
+            assert!(
+                seg.cols_by_id
+                    .values()
+                    .any(|e| is_json_shred_col_id(e.col_id) && e.col_name.len() == u16::MAX as usize),
+                "segment directory must contain the exact 65,535-byte promoted entry"
+            );
+        }
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let j_obj = rows[0].get("j").unwrap().as_object().unwrap();
+        assert_eq!(j_obj.get(&exact_key), Some(&JsonValue::Int(42)));
+        assert_eq!(j_obj.get(&over_key), Some(&JsonValue::Int(99)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_json_path_over_limit() {
+        let dir = temp_test_dir("nested_json_path_over_limit");
+        let table = "t_nested_json";
+        let keys: Vec<String> = (0..8u8)
+            .map(|i| std::iter::repeat_n((b'a' + i) as char, 9_000).collect())
+            .collect();
+        let joined_path = keys.join(".");
+        assert!(joined_path.len() > u16::MAX as usize);
+
+        let mut nested = JsonValue::Int(777);
+        for k in keys.iter().rev() {
+            let mut m = BTreeMap::new();
+            m.insert(k.clone(), nested);
+            nested = JsonValue::Object(m);
+        }
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("j".into(), nested.clone()),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert!(
+            store.resolve_json_subcol(table, "j", &joined_path).is_none(),
+            "joined nested path > 65,535 bytes must remain in residual JSON"
+        );
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let mut cur = rows[0].get("j").unwrap();
+        for k in &keys {
+            cur = cur.as_object().unwrap().get(k).unwrap();
+        }
+        assert_eq!(cur, &JsonValue::Int(777));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_keeps_exact_decimal() {
+        let dir = temp_test_dir("long_type_exact_decimal");
+        let table = "t_tuple_enum_dec";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let tuple_ty = CustomColType::Tuple(vec![
+            CustomColType::Enum16(enum_entries),
+            CustomColType::Decimal {
+                precision: 38,
+                scale: 10,
+            },
+        ]);
+        assert!(tuple_ty.to_ch_type_str().len() > u16::MAX as usize);
+        let exact_dec = "12345678901234567890.1234567891";
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("v", tuple_ty.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        (
+                            "v".into(),
+                            JsonValue::Array(vec![
+                                JsonValue::String("lbl_0000001234".into()),
+                                JsonValue::String(exact_dec.into()),
+                            ]),
+                        ),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        // Reopen after flush, check exact decimal digits, then compact (OPTIMIZE) and reopen again.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("v"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("lbl_0000001234".into()),
+                    JsonValue::String(exact_dec.into()),
+                ]))
+            );
+            store.compact_table(table).unwrap();
+        }
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get("v"),
+                Some(&JsonValue::Array(vec![
+                    JsonValue::String("lbl_0000001234".into()),
+                    JsonValue::String(exact_dec.into()),
+                ]))
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_modified_then_reopened() {
+        let dir = temp_test_dir("long_type_modified_reopen");
+        let table = "t_enum_mod_str";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let long_enum = CustomColType::Enum16(enum_entries);
+        assert!(long_enum.to_ch_type_str().len() > u16::MAX as usize);
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("e", long_enum),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("e".into(), JsonValue::String("lbl_0000000100".into())),
+                        ]),
+                        CustomRow::from([
+                            ("id".into(), JsonValue::Int(2)),
+                            ("e".into(), JsonValue::String("lbl_0000004500".into())),
+                        ]),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+            store
+                .modify_column(
+                    table,
+                    "e",
+                    CustomColType::String,
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            let col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&col_id].col_type,
+                CustomColType::Dynamic,
+                "after MODIFY COLUMN to String, mismatched long-type hash must decode as Dynamic"
+            );
+        }
+        let mut rows = store.scan_rows(table, false).unwrap();
+        rows.sort_by_key(|r| r.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("e"), Some(&JsonValue::String("lbl_0000000100".into())));
+        assert_eq!(rows[1].get("e"), Some(&JsonValue::String("lbl_0000004500".into())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_key_levels_and_wal() {
+        let big_key = "a".repeat(70_000);
+        let mut expected_j = BTreeMap::new();
+        expected_j.insert(big_key.clone(), JsonValue::Int(1));
+        let expected_j = JsonValue::Object(expected_j);
+
+        for level in [1u32, 2u32] {
+            let dir = temp_test_dir(&format!("long_key_lvl_{level}_wal_tde"));
+            let table = "t_wal_lvl";
+            let kr = KeyRing::new(1, [73 + level as u8; 32]);
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+
+            // Step 1: write row to WAL without flushing, then drop.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+                let schema = CustomTableSchema::new(
+                    table,
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("j", CustomColType::Json),
+                    ],
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                );
+                store.create_table(schema, false).unwrap();
+                store
+                    .insert_rows(
+                        table,
+                        vec![CustomRow::from([
+                            ("id".into(), JsonValue::Int(1)),
+                            ("j".into(), expected_j.clone()),
+                        ])],
+                    )
+                    .unwrap();
+            }
+
+            // Step 2: reopen to replay from WAL, verify row, then flush to TDE-sealed .ctseg.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+                let wal_rows = store.scan_rows(table, false).unwrap();
+                assert_eq!(wal_rows.len(), 1);
+                assert_eq!(wal_rows[0].get("id"), Some(&JsonValue::Int(1)));
+                assert_eq!(wal_rows[0].get("j"), Some(&expected_j));
+                store.flush_table(table).unwrap();
+            }
+
+            // Step 3: reopen from TDE-sealed .ctseg and verify row is intact.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
+                let seg_rows = store.scan_rows(table, false).unwrap();
+                assert_eq!(seg_rows.len(), 1);
+                assert_eq!(seg_rows[0].get("id"), Some(&JsonValue::Int(1)));
+                assert_eq!(seg_rows[0].get("j"), Some(&expected_j));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// A later release may add keys to a custom table's catalog entry, for example a per-table
@@ -156902,7 +157545,7 @@ mod ctseg_cts1_stats_and_bloom_tests {
             e.offset = off;
             off += b.len() as u64;
         }
-        let new_dir = encode_ctseg_directory(&entries);
+        let new_dir = encode_ctseg_directory(&entries).unwrap();
         assert_eq!(new_dir.len(), used);
 
         let mut out = bytes[..56].to_vec();

@@ -97,7 +97,7 @@ Click **Servers** in the top bar to save multiple TrajectDB targets (Local, Stag
 ### Power-User SQL Workbench
 
 - **Multi-Tab Editor** with live line numbers, `Tab` indentation, SQL formatter, **Catalog Autocomplete** (`Ctrl+Space` for tables, columns, SQL keywords and TrajectDB functions such as `BM25_SCORE`, `COSINE_DISTANCE` and `RRF`), and **8 built-in Power Templates**.
-- **Execution Telemetry Strip:** Shows server execution latency (`ms`), row count, and **`segments_scanned` vs `segments_pruned` (%)** so you can verify PGM / zone-map pruning on every query.
+- **Execution Telemetry Strip:** Shows server execution latency (`ms`), row count, and **`segments_scanned` vs `segments_pruned` (%)** so superusers and admin roles without row policies can verify PGM / zone-map pruning on every query (other roles receive `0` for scan counters).
 - **4 Result Views & 1-Click Exports:**
     - **Data Grid:** Click headers to sort, instant client-side row filter, click any row to open the **JSON / Vector Row Inspector**.
     - **SVG Charts:** Pick X/Y columns to chart aggregations right inside the result pane. Rows whose Y value is `NULL` or not a finite number are left out of the chart rather than drawn as `0`, and a `NULL` X value is labelled `NULL`.

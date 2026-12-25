@@ -6363,7 +6363,29 @@ impl ExternalIcebergScanner {
                     raw.len() as u64,
                     self.policy.max_scan_bytes,
                 )?;
-                let text = std::str::from_utf8(&raw).map_err(|e| {
+                let meta_name = meta_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let max_decoded = self
+                    .policy
+                    .max_scan_bytes
+                    .saturating_sub(bytes_counter.load(AtomicOrdering::Relaxed))
+                    .saturating_add(raw.len() as u64)
+                    .min(self.policy.max_single_file_bytes);
+                let decoded = crate::storage::iceberg::decode_iceberg_metadata_bytes(
+                    meta_name,
+                    &raw,
+                    max_decoded,
+                )?;
+                if decoded.len() > raw.len() {
+                    charge_scan_bytes(
+                        bytes_counter,
+                        (decoded.len() - raw.len()) as u64,
+                        self.policy.max_scan_bytes,
+                    )?;
+                }
+                let text = std::str::from_utf8(&decoded).map_err(|e| {
                     DbError::Corruption(format!("Iceberg metadata.json UTF-8 error: {e}"))
                 })?;
                 let meta = json::parse(text)?;
@@ -6411,7 +6433,25 @@ impl ExternalIcebergScanner {
                     raw.len() as u64,
                     self.policy.max_scan_bytes,
                 )?;
-                let text = std::str::from_utf8(&raw).map_err(|e| {
+                let max_decoded = self
+                    .policy
+                    .max_scan_bytes
+                    .saturating_sub(bytes_counter.load(AtomicOrdering::Relaxed))
+                    .saturating_add(raw.len() as u64)
+                    .min(self.policy.max_single_file_bytes);
+                let decoded = crate::storage::iceberg::decode_iceberg_metadata_bytes(
+                    &meta_logical_key,
+                    &raw,
+                    max_decoded,
+                )?;
+                if decoded.len() > raw.len() {
+                    charge_scan_bytes(
+                        bytes_counter,
+                        (decoded.len() - raw.len()) as u64,
+                        self.policy.max_scan_bytes,
+                    )?;
+                }
+                let text = std::str::from_utf8(&decoded).map_err(|e| {
                     DbError::Corruption(format!("Iceberg metadata.json UTF-8 error: {e}"))
                 })?;
                 let meta = json::parse(text)?;

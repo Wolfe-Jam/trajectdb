@@ -87,8 +87,11 @@ fn bounded_point_lookup_and_autocomplete() -> Result<()> {
         let peak = PEAK.load(Relaxed).saturating_sub(baseline);
         assert_eq!(lookup.rows, control.rows);
         assert!(peak < 32 * 1024 * 1024, "lookup grew heap by {peak} bytes");
-        assert_eq!(lookup.segments_scanned, 1);
-        assert!(lookup.segments_pruned >= 20);
+        assert_eq!(lookup.segments_scanned, 0);
+        assert_eq!(lookup.segments_pruned, 0);
+        let lookup_log = db.recent_queries(1)?;
+        assert_eq!(lookup_log[0].segments_scanned, 1);
+        assert!(lookup_log[0].segments_pruned >= 20);
         if let Some(segments) = segments {
             let reads = store.take_reads();
             assert!(!reads.is_empty(), "cold tenant lookup fetched no segment objects");
@@ -102,6 +105,9 @@ fn bounded_point_lookup_and_autocomplete() -> Result<()> {
         assert!(empty.rows.is_empty());
         assert_eq!(empty.segments_scanned, 0);
         assert_eq!(empty.segments_pruned, 0);
+        let empty_log = db.recent_queries(1)?;
+        assert_eq!(empty_log[0].segments_scanned, 0);
+        assert_eq!(empty_log[0].segments_pruned, 0);
         assert!(store.take_reads().is_empty());
         let own = autocomplete(&db, "ll");
         assert_eq!(own.status, 200);

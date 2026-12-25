@@ -1740,3 +1740,113 @@ fn vector_search_reports_its_index_and_require_index_refuses_hnsw_answers() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn vector_stats_hide_other_tenants() {
+    use std::collections::HashSet;
+    use trajectdb::security::RoleDef;
+
+    let dir = std::env::temp_dir().join(format!(
+        "vector_stats_scoped_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.vector_dim = 4;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let sp_acme = Span::from_json(
+        &json::parse(
+            r#"{"trace_id":"000000000000000000000000000000a1","span_id":"00000000000000a1","name":"a","kind":"LLM","attributes":{"project_id":"acme"},"embedding":[1.0,0.0,0.0,0.0]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let sp_beta = Span::from_json(
+        &json::parse(
+            r#"{"trace_id":"000000000000000000000000000000b2","span_id":"00000000000000b2","name":"b","kind":"LLM","attributes":{"project_id":"beta"},"embedding":[1.0,0.0,0.0,0.0]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    db.ingest_spans(vec![sp_acme, sp_beta]).unwrap();
+    db.flush().unwrap();
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'adm'").unwrap();
+    for sql in [
+        "CREATE ROLE acme_reader API_KEY 'k_acme'",
+        "GRANT SELECT ON spans TO acme_reader",
+        "CREATE POLICY acme_spans ON spans FOR acme_reader USING (project_id = 'acme')",
+    ] {
+        db.query_as_role(sql, Some("owner_su")).unwrap();
+    }
+    db.create_role(RoleDef {
+        role_name: "ops".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: Some("k_ops".into()),
+        created_ns: 1,
+    })
+    .unwrap();
+
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let addr = srv.addr.to_string();
+
+    // Policy-bound caller gets the matching acme hit with zeroed stats (tenant_filtered_out == 0).
+    let (st, body) = http_request_with_headers(
+        &addr,
+        "POST",
+        "/api/v1/vectors/search",
+        r#"{"vector":[1,0,0,0],"k":5}"#,
+        &[("X-API-Key", "k_acme")],
+    );
+    assert_eq!(st, 200, "acme_reader vector search: {body}");
+    let v = json::parse(&body).unwrap();
+    let hits = v.get("hits").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(hits.len(), 1, "expected 1 acme hit: {body}");
+    assert_eq!(
+        hits[0].get("span_id").and_then(JsonValue::as_str),
+        Some("00000000000000a1")
+    );
+    let stats = v.get("stats").and_then(JsonValue::as_object).unwrap();
+    assert_eq!(
+        stats.get("tenant_filtered_out").and_then(JsonValue::as_i64),
+        Some(0),
+        "scoped caller must see zeroed tenant_filtered_out: {body}"
+    );
+    assert_eq!(
+        stats.get("candidates_scanned").and_then(JsonValue::as_i64),
+        Some(0),
+        "scoped caller must see zeroed candidates_scanned: {body}"
+    );
+
+    // Positive controls: superuser and unscoped admin still see real tenant_filtered_out == 1.
+    for (label, key) in [("owner_su", "adm"), ("ops", "k_ops")] {
+        let (st_adm, body_adm) = http_request_with_headers(
+            &addr,
+            "POST",
+            "/api/v1/vectors/search",
+            r#"{"vector":[1,0,0,0],"k":5,"tenant_id":"acme"}"#,
+            &[("X-API-Key", key)],
+        );
+        assert_eq!(st_adm, 200, "{label} vector search: {body_adm}");
+        let v_adm = json::parse(&body_adm).unwrap();
+        let hits_adm = v_adm.get("hits").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(hits_adm.len(), 1, "{label} expected 1 acme hit: {body_adm}");
+        assert_eq!(
+            v_adm
+                .get("stats")
+                .and_then(|s| s.get("tenant_filtered_out"))
+                .and_then(JsonValue::as_i64),
+            Some(1),
+            "{label} should retain real tenant_filtered_out: {body_adm}"
+        );
+    }
+
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}

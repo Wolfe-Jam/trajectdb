@@ -1492,10 +1492,125 @@ fn existing_store_location(
 
 const MAX_ICEBERG_ARTIFACT_READ_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Returns `true` when an Iceberg metadata filename uses gzip compression
+/// (`<stem>.gz.metadata.json`, written when `write.metadata.compression-codec=gzip`).
+pub(crate) fn is_gzip_metadata_filename(name: &str) -> bool {
+    name.ends_with(".gz.metadata.json")
+}
+
+fn is_known_compression_codec_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "gz" | "gzip"
+            | "zst"
+            | "zstd"
+            | "bz2"
+            | "bzip2"
+            | "lz4"
+            | "xz"
+            | "snappy"
+            | "br"
+            | "deflate"
+            | "zlib"
+            | "lzo"
+            | "lzma"
+    )
+}
+
+fn is_v_or_uuid_versioned_stem(base: &str) -> bool {
+    if let Some(rest) = base.strip_prefix('v')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some((prefix, rest)) = base.split_once('-')
+        && !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+        && is_uuid_like(rest)
+    {
+        return true;
+    }
+    false
+}
+
+/// Split an Iceberg metadata filename or path into `(base_stem, Option<compression_codec>)`.
+/// Below [`LEVEL_ICEBERG_GZIP_METADATA`] during replicated apply, compression suffixes are not
+/// stripped so metadata selection and errors match `v1.13.2` identically.
+fn split_metadata_stem_and_codec(name: &str) -> Option<(&str, Option<&str>)> {
+    let base_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = base_name.strip_suffix(".metadata.json")?;
+    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        return Some((stem, None));
+    }
+    if let Some((base, ext)) = stem.rsplit_once('.')
+        && !base.is_empty()
+        && !ext.is_empty()
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (is_known_compression_codec_ext(ext) || is_v_or_uuid_versioned_stem(base))
+    {
+        return Some((base, Some(ext)));
+    }
+    Some((stem, None))
+}
+
+fn strip_metadata_json_suffix(name: &str) -> Option<&str> {
+    split_metadata_stem_and_codec(name).map(|(stem, _)| stem)
+}
+
+fn gzip_sibling_metadata_name(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".metadata.json")?;
+    if stem.ends_with(".gz") {
+        None
+    } else {
+        Some(format!("{stem}.gz.metadata.json"))
+    }
+}
+
+/// Decode raw Iceberg metadata file bytes, transparently gunzip-decompressing `.gz.metadata.json`
+/// payloads within `max_decompressed_bytes` and returning a clear error for any other compressed
+/// metadata codec (such as `.zst.metadata.json`). During replicated apply below
+/// [`LEVEL_ICEBERG_GZIP_METADATA`], choice and errors are exactly those of `v1.13.2`.
+pub(crate) fn decode_iceberg_metadata_bytes<'a>(
+    meta_name: &str,
+    raw: &'a [u8],
+    max_decompressed_bytes: u64,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
+    let Some((_, Some(codec))) = split_metadata_stem_and_codec(meta_name) else {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    };
+    if codec != "gz" {
+        return Err(DbError::Corruption(format!(
+            "compressed metadata is not supported for '{meta_name}' (codec '.{codec}')"
+        )));
+    }
+    if raw.len() < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+        return Err(DbError::Corruption(format!(
+            "Iceberg gzip metadata '{meta_name}' is missing a valid gzip header"
+        )));
+    }
+    use std::io::Read as _;
+    let decoder = flate2::read::MultiGzDecoder::new(raw);
+    let mut out = Vec::new();
+    decoder
+        .take(max_decompressed_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| DbError::Corruption(format!("Iceberg gzip metadata decode error: {e}")))?;
+    if (out.len() as u64) > max_decompressed_bytes {
+        return Err(DbError::PayloadTooLarge(format!(
+            "decompressed Iceberg metadata '{meta_name}' exceeds {max_decompressed_bytes} byte limit"
+        )));
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 // The metadata file version can advance without a new snapshot sequence,
 // e.g. a metadata-only change or a branch/tag update.
 pub(crate) fn metadata_file_version(name: &str) -> Option<i64> {
-    let stem = name.strip_prefix('v')?.strip_suffix(".metadata.json")?;
+    let stem = strip_metadata_json_suffix(name)?.strip_prefix('v')?;
     let numeric = stem.split_once("-ref-").map_or(stem, |(v, _)| v);
     numeric.parse::<i64>().ok().filter(|v| *v >= 0)
 }
@@ -1515,7 +1630,7 @@ fn is_uuid_like(s: &str) -> bool {
 }
 
 fn parse_uuid_metadata_version(name: &str) -> Option<i64> {
-    let stem = name.strip_suffix(".metadata.json")?;
+    let stem = strip_metadata_json_suffix(name)?;
     let (prefix, rest) = stem.split_once('-')?;
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1526,9 +1641,43 @@ fn parse_uuid_metadata_version(name: &str) -> Option<i64> {
     prefix.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
+/// Exact `v1.13.2` metadata filename selection used during replicated apply below
+/// [`LEVEL_ICEBERG_GZIP_METADATA`]: choose the highest `N` where the entire text between `v` and
+/// `.metadata.json` parses as `i64` (ignoring `.gz` and UUID-numbered filenames), else take the
+/// last `.metadata.json` filename in lexical order.
+fn v1132_metadata_filename(names: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut best_num: Option<(i64, String)> = None;
+    let mut best_lex: Option<String> = None;
+
+    for fname in names {
+        if fname.is_empty() || fname.starts_with('.') || !fname.ends_with(".metadata.json") {
+            continue;
+        }
+        if let Some(num) = fname
+            .strip_prefix('v')
+            .and_then(|s| s.strip_suffix(".metadata.json"))
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            if best_num
+                .as_ref()
+                .is_none_or(|(b_num, b_name)| num > *b_num || (num == *b_num && fname < *b_name))
+            {
+                best_num = Some((num, fname));
+            }
+        } else if best_lex.as_ref().is_none_or(|b| fname > *b) {
+            best_lex = Some(fname);
+        }
+    }
+
+    best_num.map(|(_, n)| n).or(best_lex)
+}
+
 pub(crate) fn pick_latest_metadata_filename(
     names: impl IntoIterator<Item = String>,
 ) -> Option<String> {
+    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        return v1132_metadata_filename(names);
+    }
     let mut best_num: Option<(i64, bool, String)> = None;
     let mut best_lex: Option<String> = None;
 
@@ -1556,6 +1705,9 @@ pub(crate) fn pick_latest_metadata_filename(
 }
 
 fn list_local_latest_metadata_name(meta_dir: &Path) -> Result<Option<String>> {
+    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        return Ok(None);
+    }
     if !meta_dir.try_exists()? {
         return Ok(None);
     }
@@ -1584,6 +1736,9 @@ fn list_object_store_latest_metadata_name(
     store: &Arc<dyn ObjectStore>,
     meta_dir: &str,
 ) -> Result<Option<String>> {
+    if crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        return Ok(None);
+    }
     let trimmed_dir = meta_dir.trim_matches('/');
     let prefix = format!("{trimmed_dir}/");
     let keys = store.list(&prefix)?;
@@ -1610,7 +1765,9 @@ fn next_metadata_version(name: &Path, sequence: i64) -> Result<i64> {
             .checked_add(1)
             .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()));
     }
-    if let Some(previous) = parse_uuid_metadata_version(fname) {
+    if !crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active()
+        && let Some(previous) = parse_uuid_metadata_version(fname)
+    {
         let next = previous
             .checked_add(1)
             .ok_or_else(|| DbError::Corruption("Iceberg metadata version overflow".into()))?;
@@ -1627,6 +1784,7 @@ pub(crate) fn latest_iceberg_metadata_name(
     hint: Option<&str>,
     mut exists: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Option<String>> {
+    let probe_gzip = !crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active();
     let mut selected = None;
     if let Some(h) = hint.map(str::trim)
         && !h.is_empty()
@@ -1634,32 +1792,52 @@ pub(crate) fn latest_iceberg_metadata_name(
         && !h.contains('\\')
         && !h.contains("..")
     {
-        let name = if let Ok(version) = h.parse::<i64>() {
-            format!("v{version}.metadata.json")
+        if let Ok(version) = h.parse::<i64>() {
+            let plain = format!("v{version}.metadata.json");
+            let gzip = format!("v{version}.gz.metadata.json");
+            if exists(&plain)? {
+                selected = Some(plain);
+            } else if probe_gzip && exists(&gzip)? {
+                selected = Some(gzip);
+            }
         } else if h.ends_with(".metadata.json") {
-            h.to_owned()
+            if exists(h)? {
+                selected = Some(h.to_owned());
+            }
         } else {
-            format!("{h}.metadata.json")
-        };
-        if exists(&name)? {
-            selected = Some(name);
+            let plain = format!("{h}.metadata.json");
+            let gzip = format!("{h}.gz.metadata.json");
+            if exists(&plain)? {
+                selected = Some(plain);
+            } else if probe_gzip && exists(&gzip)? {
+                selected = Some(gzip);
+            }
         }
     }
     let mut name = if let Some(name) = selected {
         name
     } else if exists("v1.metadata.json")? {
         "v1.metadata.json".to_owned()
+    } else if probe_gzip && exists("v1.gz.metadata.json")? {
+        "v1.gz.metadata.json".to_owned()
     } else if exists("v0.metadata.json")? {
         "v0.metadata.json".to_owned()
+    } else if probe_gzip && exists("v0.gz.metadata.json")? {
+        "v0.gz.metadata.json".to_owned()
     } else {
         return Ok(None);
     };
     if let Some(mut version) = metadata_file_version(&name) {
         while let Some(next) = version.checked_add(1) {
-            let candidate = format!("v{next}.metadata.json");
-            if !exists(&candidate)? {
+            let plain = format!("v{next}.metadata.json");
+            let gzip = format!("v{next}.gz.metadata.json");
+            let candidate = if exists(&plain)? {
+                plain
+            } else if probe_gzip && exists(&gzip)? {
+                gzip
+            } else {
                 break;
-            }
+            };
             name = candidate;
             version = next;
         }
@@ -1720,8 +1898,18 @@ fn resolve_writer_metadata(
     Ok(file)
 }
 
-fn parse_existing_metadata(bytes: &[u8]) -> Result<JsonValue> {
-    let text = std::str::from_utf8(bytes)
+fn parse_existing_metadata(meta_name: &str, bytes: &[u8]) -> Result<JsonValue> {
+    if !crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active() {
+        let base_name = meta_name.rsplit(['/', '\\']).next().unwrap_or(meta_name);
+        if is_gzip_metadata_filename(base_name) && metadata_file_version(base_name).is_some() {
+            return Err(DbError::InvalidArgument(format!(
+                "refusing Iceberg export into gzip-compressed versioned metadata table '{base_name}': writing an uncompressed vN.metadata.json would not serialize with concurrent compressed writers"
+            )));
+        }
+    }
+    let decoded =
+        decode_iceberg_metadata_bytes(meta_name, bytes, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let text = std::str::from_utf8(&decoded)
         .map_err(|e| DbError::Corruption(format!("Iceberg metadata UTF-8 error: {e}")))?;
     json::parse(text).map_err(|e| DbError::Corruption(format!("invalid Iceberg metadata: {e}")))
 }
@@ -2280,7 +2468,8 @@ fn append_iceberg_v2_data_local_impl(
         dir,
         MAX_ICEBERG_ARTIFACT_READ_BYTES,
     )?;
-    let mut existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let mut existing_meta =
+        parse_existing_metadata(&prev_meta_path.to_string_lossy(), &prev_meta_bytes)?;
     if widen_schema {
         maybe_widen_schema_for_scheduled_rows(&mut existing_meta, columns, rows)?;
     }
@@ -2527,7 +2716,7 @@ fn append_iceberg_v2_data_object_store_impl(
         );
     };
     let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
-    let mut existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let mut existing_meta = parse_existing_metadata(&prev_meta_key, &prev_meta_bytes)?;
     let location = existing_store_location(store, &table_prefix, &existing_meta)?;
     if widen_schema {
         maybe_widen_schema_for_scheduled_rows(&mut existing_meta, columns, rows)?;
@@ -2735,7 +2924,8 @@ pub fn write_iceberg_v2_position_deletes_local(
         dir,
         MAX_ICEBERG_ARTIFACT_READ_BYTES,
     )?;
-    let existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let existing_meta =
+        parse_existing_metadata(&prev_meta_path.to_string_lossy(), &prev_meta_bytes)?;
     let schema = current_schema(&existing_meta)?;
     let schema_json_str = schema.to_canonical_string();
 
@@ -2955,7 +3145,7 @@ pub fn write_iceberg_v2_position_deletes_object_store(
     let prev_meta_key = resolve_object_store_latest_metadata_key(store, &table_prefix)?
         .ok_or_else(|| DbError::NotFound("Iceberg delete requires an existing table".into()))?;
     let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
-    let existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let existing_meta = parse_existing_metadata(&prev_meta_key, &prev_meta_bytes)?;
     let location = existing_store_location(store, &table_prefix, &existing_meta)?;
     let schema = current_schema(&existing_meta)?;
     let schema_json_str = schema.to_canonical_string();
@@ -3163,7 +3353,8 @@ pub fn write_iceberg_v2_equality_deletes_local(
         dir,
         MAX_ICEBERG_ARTIFACT_READ_BYTES,
     )?;
-    let existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let existing_meta =
+        parse_existing_metadata(&prev_meta_path.to_string_lossy(), &prev_meta_bytes)?;
     let (schema_json_str, schema_cols) = current_schema_json_and_fields(&existing_meta)?;
 
     let mut eq_col_specs = Vec::with_capacity(equality_columns.len());
@@ -3384,7 +3575,7 @@ pub fn write_iceberg_v2_equality_deletes_object_store(
     let prev_meta_key = resolve_object_store_latest_metadata_key(store, &table_prefix)?
         .ok_or_else(|| DbError::NotFound("Iceberg delete requires an existing table".into()))?;
     let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
-    let existing_meta = parse_existing_metadata(&prev_meta_bytes)?;
+    let existing_meta = parse_existing_metadata(&prev_meta_key, &prev_meta_bytes)?;
     let location = existing_store_location(store, &table_prefix, &existing_meta)?;
     let (schema_json_str, schema_cols) = current_schema_json_and_fields(&existing_meta)?;
 
@@ -3620,6 +3811,17 @@ fn commit_local_snapshot<P: AsRef<Path>, B: AsRef<[u8]>>(
     if path.try_exists()? {
         return Err(commit_conflict(&path.to_string_lossy()));
     }
+    if !crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active()
+        && let Some(gz_name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(gzip_sibling_metadata_name)
+    {
+        let gz_path = path.with_file_name(gz_name);
+        if gz_path.try_exists()? {
+            return Err(commit_conflict(&gz_path.to_string_lossy()));
+        }
+    }
     for (artifact, data) in artifacts {
         create_local(artifact.as_ref(), data.as_ref())?;
     }
@@ -3642,6 +3844,12 @@ fn commit_object_snapshot<K: AsRef<str>, B: AsRef<[u8]>>(
 ) -> Result<()> {
     if store.exists(key)? {
         return Err(commit_conflict(key));
+    }
+    if !crate::cluster::apply_level::legacy_iceberg_gzip_metadata_active()
+        && let Some(gz_key) = gzip_sibling_metadata_name(key)
+        && store.exists(&gz_key)?
+    {
+        return Err(commit_conflict(&gz_key));
     }
     for (artifact, data) in artifacts {
         create_object(store, artifact.as_ref(), data.as_ref())?;
@@ -4948,4 +5156,884 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn build_catalog_table_with_plain_v4_and_gzip_v5(dir: &Path) {
+        let cols = vec!["id".to_string(), "label".to_string()];
+        let mut meta_bytes: Vec<Vec<u8>> = Vec::new();
+        for seq in 1..=5i64 {
+            let rows = vec![vec![
+                JsonValue::Int(seq),
+                JsonValue::String(format!("row_v{seq}")),
+            ]];
+            let rep = if seq == 1 {
+                export_iceberg_v2_local(dir, "gzip_events", &cols, &rows).unwrap()
+            } else {
+                append_iceberg_v2_data_local(dir, "gzip_events", &cols, &rows).unwrap()
+            };
+            meta_bytes.push(fs::read(&rep.metadata_path).unwrap());
+        }
+
+        let meta_dir = dir.join("metadata");
+        let _ = fs::remove_file(meta_dir.join("version-hint.text"));
+        for seq in 1..=5i64 {
+            let _ = fs::remove_file(meta_dir.join(format!("v{seq}.metadata.json")));
+        }
+
+        // Write 00000..=00004 as plain UUID metadata files (up to snapshot 4).
+        fs::write(
+            meta_dir.join("00000-11111111-2222-3333-4444-555555555550.metadata.json"),
+            &meta_bytes[0],
+        )
+        .unwrap();
+        for idx in 1..=4usize {
+            fs::write(
+                meta_dir.join(format!(
+                    "0000{idx}-11111111-2222-3333-4444-55555555555{idx}.metadata.json"
+                )),
+                &meta_bytes[idx - 1],
+            )
+            .unwrap();
+        }
+        // Write 00005 as gzip-compressed metadata (.gz.metadata.json) holding snapshot 5.
+        fs::write(
+            meta_dir.join("00005-11111111-2222-3333-4444-555555555555.gz.metadata.json"),
+            gzip_bytes(&meta_bytes[4]),
+        )
+        .unwrap();
+    }
+
+    fn build_object_store_table_with_plain_v4_and_gzip_v5(
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+    ) {
+        let cols = vec!["id".to_string(), "label".to_string()];
+        let mut meta_bytes: Vec<Vec<u8>> = Vec::new();
+        for seq in 1..=5i64 {
+            let rows = vec![vec![
+                JsonValue::Int(seq),
+                JsonValue::String(format!("remote_v{seq}")),
+            ]];
+            if seq == 1 {
+                export_iceberg_v2_object_store(store, prefix, "gzip_events", &cols, &rows).unwrap();
+            } else {
+                append_iceberg_v2_data_object_store(store, prefix, "gzip_events", &cols, &rows)
+                    .unwrap();
+            }
+            let key = format!("{prefix}/iceberg/gzip_events/metadata/v{seq}.metadata.json");
+            meta_bytes.push(store.get_bounded(&key, MAX_ICEBERG_ARTIFACT_READ_BYTES).unwrap());
+        }
+
+        let meta_pfx = format!("{prefix}/iceberg/gzip_events/metadata");
+        let _ = store.delete(&format!("{meta_pfx}/version-hint.text"));
+        for seq in 1..=5i64 {
+            let _ = store.delete(&format!("{meta_pfx}/v{seq}.metadata.json"));
+        }
+
+        store
+            .put(
+                &format!("{meta_pfx}/00000-11111111-2222-3333-4444-555555555550.metadata.json"),
+                &meta_bytes[0],
+            )
+            .unwrap();
+        for idx in 1..=4usize {
+            store
+                .put(
+                    &format!(
+                        "{meta_pfx}/0000{idx}-11111111-2222-3333-4444-55555555555{idx}.metadata.json"
+                    ),
+                    &meta_bytes[idx - 1],
+                )
+                .unwrap();
+        }
+        store
+            .put(
+                &format!("{meta_pfx}/00005-11111111-2222-3333-4444-555555555555.gz.metadata.json"),
+                &gzip_bytes(&meta_bytes[4]),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_pick_latest_metadata_filename_selects_higher_version_gzip_metadata() {
+        let names = vec![
+            "00000-11111111-2222-3333-4444-555555555550.metadata.json".to_string(),
+            "00001-11111111-2222-3333-4444-555555555551.metadata.json".to_string(),
+            "00002-11111111-2222-3333-4444-555555555552.metadata.json".to_string(),
+            "00003-11111111-2222-3333-4444-555555555553.metadata.json".to_string(),
+            "00004-11111111-2222-3333-4444-555555555554.metadata.json".to_string(),
+            "00005-11111111-2222-3333-4444-555555555555.gz.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(names),
+            Some("00005-11111111-2222-3333-4444-555555555555.gz.metadata.json".to_string()),
+            "higher-numbered .gz.metadata.json must win over older plain metadata"
+        );
+
+        let ten_gz = vec![
+            "00009-ffffffff-2222-3333-4444-555555555555.metadata.json".to_string(),
+            "00010-00000000-2222-3333-4444-555555555555.gz.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(ten_gz),
+            Some("00010-00000000-2222-3333-4444-555555555555.gz.metadata.json".to_string())
+        );
+
+        let v_names = vec![
+            "v4.metadata.json".to_string(),
+            "v5.gz.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(v_names),
+            Some("v5.gz.metadata.json".to_string()),
+            "higher-numbered vN.gz.metadata.json must win over older plain vN"
+        );
+
+        // Pure UUID with leading digits and .gz suffix must still NOT be misparsed as a version.
+        assert_eq!(
+            parse_uuid_metadata_version("12345678-1111-2222-3333-444444444444.gz.metadata.json"),
+            None
+        );
+
+        // Consecutive vN probing in latest_iceberg_metadata_name must advance into vN.gz directly
+        // and at apply level 3, while preserving pre-level-3 plain probing at apply level 2.
+        let v_files: HashSet<&str> = [
+            "v1.metadata.json",
+            "v2.metadata.json",
+            "v3.metadata.json",
+            "v4.metadata.json",
+            "v5.gz.metadata.json",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            latest_iceberg_metadata_name(None, |n| Ok(v_files.contains(n))).unwrap(),
+            Some("v5.gz.metadata.json".to_string())
+        );
+        assert_eq!(
+            latest_iceberg_metadata_name(Some("4"), |n| Ok(v_files.contains(n))).unwrap(),
+            Some("v5.gz.metadata.json".to_string())
+        );
+        assert_eq!(
+            latest_iceberg_metadata_name(Some("5"), |n| Ok(v_files.contains(n))).unwrap(),
+            Some("v5.gz.metadata.json".to_string())
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 203, || {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ICEBERG_GZIP_METADATA - 1,
+            );
+            assert_eq!(
+                latest_iceberg_metadata_name(Some("4"), |n| Ok(v_files.contains(n))).unwrap(),
+                Some("v4.metadata.json".to_string())
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 204, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ICEBERG_GZIP_METADATA,
+            );
+            assert_eq!(
+                latest_iceberg_metadata_name(Some("4"), |n| Ok(v_files.contains(n))).unwrap(),
+                Some("v5.gz.metadata.json".to_string())
+            );
+        });
+
+        // Bounded decompression limit and malformed gzip header checks.
+        let large_payload = vec![b'a'; 64 * 1024];
+        let gz_large = gzip_bytes(&large_payload);
+        assert!(matches!(
+            decode_iceberg_metadata_bytes("00005-test.gz.metadata.json", &gz_large, 4096),
+            Err(DbError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            decode_iceberg_metadata_bytes("00005-test.gz.metadata.json", b"not-gzip", 4096),
+            Err(DbError::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn test_iceberg_gzip_v5_read_and_export_never_downgrade_to_plain_v4() {
+        let root = std::env::temp_dir().join(format!(
+            "iceberg_gzip_v5_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let tbl_dir = root.join("tbl");
+        fs::create_dir_all(&tbl_dir).unwrap();
+        build_catalog_table_with_plain_v4_and_gzip_v5(&tbl_dir);
+
+        // 1. SQL SELECT * FROM iceberg('<dir>') via external_lake must read v5 (5 rows), never stale v4.
+        let db_dir = root.join("db");
+        let db = crate::engine::TrajectDb::open(
+            crate::engine::DbConfig::new(&db_dir).with_external_access_policy(
+                crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&root),
+            ),
+        )
+        .unwrap();
+        let sql_res = db
+            .query(&format!(
+                "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                local_file_uri(&tbl_dir)
+            ))
+            .expect("SELECT * FROM iceberg(...) must read v5 gzip metadata cleanly");
+        assert_eq!(
+            sql_res.rows.len(),
+            5,
+            "directory read must see v5 row from .gz.metadata.json, not stale v4"
+        );
+        assert_eq!(sql_res.rows[4][0], JsonValue::Int(5));
+        assert_eq!(sql_res.rows[4][1], JsonValue::String("row_v5".into()));
+
+        // 2. Catalog reader (iceberg_catalog.rs) must also read v5 (5 rows).
+        let (_, cat_rows) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+            &local_file_uri(&tbl_dir),
+            &root,
+            None,
+            None,
+        )
+        .expect("read_iceberg_table_to_rows must read v5 gzip metadata cleanly");
+        assert_eq!(cat_rows.len(), 5);
+        assert!(cat_rows.iter().any(|r| r.get("id") == Some(&JsonValue::Int(5))));
+
+        // 3. Apply-level parity: at levels 1 and 2, replicated apply matches v1.13.2 identically
+        //    (lexical selection picks `00005-<uuid>.gz.metadata.json` -> UTF-8 Corruption); at
+        //    level 3, replicated apply selects and decodes `00005-<uuid>.gz.metadata.json` cleanly.
+        for legacy_level in [1u32, 2u32] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 200 + u64::from(legacy_level), || {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(legacy_level);
+                let err = db
+                    .query(&format!(
+                        "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                        local_file_uri(&tbl_dir)
+                    ))
+                    .expect_err("below level 3, replicated apply must match v1.13.2 Corruption on 00005.gz");
+                assert!(
+                    matches!(err, DbError::Corruption(ref m) if m.contains("UTF-8")),
+                    "level-{legacy_level} replicated apply must fail with UTF-8 corruption matching v1.13.2, got {err:?}"
+                );
+                let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+                    &local_file_uri(&tbl_dir),
+                    &root,
+                    None,
+                    None,
+                )
+                .expect_err("below level 3, catalog read must match v1.13.2 Corruption on 00005.gz");
+                assert!(matches!(cat_err, DbError::Corruption(_)));
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 203, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ICEBERG_GZIP_METADATA,
+            );
+            let l3_res = db
+                .query(&format!(
+                    "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                    local_file_uri(&tbl_dir)
+                ))
+                .expect("level-3 replicated apply must decode gzip metadata cleanly");
+            assert_eq!(l3_res.rows.len(), 5);
+            assert_eq!(l3_res.rows[4][0], JsonValue::Int(5));
+        });
+
+        // 4. Export append must build on v5 (writing v6.metadata.json, NEVER v5.metadata.json).
+        let cols = vec!["id".to_string(), "label".to_string()];
+        let v6_rows = vec![vec![JsonValue::Int(6), JsonValue::String("row_v6".into())]];
+        let rep6 = append_iceberg_v2_data_local(&tbl_dir, "gzip_events", &cols, &v6_rows)
+            .expect("append onto gzip v5 table must advance cleanly to v6");
+        assert!(
+            rep6.metadata_path.ends_with("v6.metadata.json"),
+            "export must write v6.metadata.json, not overwrite/fork v5 (got {})",
+            rep6.metadata_path
+        );
+        assert!(
+            !tbl_dir.join("metadata/v5.metadata.json").exists(),
+            "export must never write v5.metadata.json when 00005-<uuid>.gz.metadata.json exists"
+        );
+        let after_append = db
+            .query(&format!(
+                "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                local_file_uri(&tbl_dir)
+            ))
+            .unwrap();
+        assert_eq!(
+            after_append.rows.len(),
+            6,
+            "read after append must preserve all v5 gzip rows plus v6 appended row"
+        );
+        assert_eq!(after_append.rows[4][0], JsonValue::Int(5));
+        assert_eq!(after_append.rows[5][0], JsonValue::Int(6));
+
+        // 5. Corrupt 00005.gz on top of valid 00004 plain must fail closed on both read & export.
+        let corrupt_dir = root.join("corrupt_tbl");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        build_catalog_table_with_plain_v4_and_gzip_v5(&corrupt_dir);
+        fs::write(
+            corrupt_dir.join("metadata/00005-11111111-2222-3333-4444-555555555555.gz.metadata.json"),
+            b"\x1f\x8bcorrupt-gzip-payload",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                db.query(&format!("SELECT * FROM iceberg('{}')", local_file_uri(&corrupt_dir))),
+                Err(DbError::Corruption(_))
+            ),
+            "corrupt v5 gzip metadata must error rather than falling back to stale v4"
+        );
+        assert!(
+            matches!(
+                append_iceberg_v2_data_local(&corrupt_dir, "gzip_events", &cols, &v6_rows),
+                Err(DbError::Corruption(_))
+            ),
+            "export over corrupt v5 gzip metadata must error rather than appending onto stale v4"
+        );
+        assert!(!corrupt_dir.join("metadata/v5.metadata.json").exists());
+        assert!(!corrupt_dir.join("metadata/v6.metadata.json").exists());
+
+        // 6. Hadoop vN layout with v1..v4 plain and v5.gz.metadata.json (no hint / stale hint).
+        let v_dir = root.join("hadoop_v5_gz");
+        fs::create_dir_all(&v_dir).unwrap();
+        for seq in 1..=5i64 {
+            let rows = vec![vec![
+                JsonValue::Int(seq),
+                JsonValue::String(format!("h_v{seq}")),
+            ]];
+            if seq == 1 {
+                export_iceberg_v2_local(&v_dir, "hadoop_events", &cols, &rows).unwrap();
+            } else {
+                append_iceberg_v2_data_local(&v_dir, "hadoop_events", &cols, &rows).unwrap();
+            }
+        }
+        let v5_raw = fs::read(v_dir.join("metadata/v5.metadata.json")).unwrap();
+        fs::remove_file(v_dir.join("metadata/v5.metadata.json")).unwrap();
+        fs::write(v_dir.join("metadata/v5.gz.metadata.json"), gzip_bytes(&v5_raw)).unwrap();
+        fs::write(v_dir.join("metadata/version-hint.text"), b"4").unwrap();
+        let h_sql = db
+            .query(&format!(
+                "SELECT id, label FROM iceberg('{}') ORDER BY id ASC",
+                local_file_uri(&v_dir)
+            ))
+            .expect("Hadoop table with v5.gz.metadata.json must read v5 even with stale hint 4");
+        assert_eq!(h_sql.rows.len(), 5);
+        assert_eq!(h_sql.rows[4][1], JsonValue::String("h_v5".into()));
+        let h_err = append_iceberg_v2_data_local(&v_dir, "hadoop_events", &cols, &v6_rows)
+            .expect_err("export into v5.gz.metadata.json table must be refused to prevent filename-mismatch races");
+        assert!(
+            matches!(h_err, DbError::InvalidArgument(ref m) if m.contains("v5.gz.metadata.json")),
+            "expected clear InvalidArgument refusal for v5.gz export, got {h_err:?}"
+        );
+        assert!(!v_dir.join("metadata/v5.metadata.json").exists());
+        assert!(!v_dir.join("metadata/v6.metadata.json").exists());
+
+        // 7. Object-store (remote) table with 00000..=00004 plain and 00005 gzip.
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        build_object_store_table_with_plain_v4_and_gzip_v5(&store, "warehouse");
+
+        let remote_db_dir = root.join("remote_db");
+        let remote_db = crate::engine::TrajectDb::open(
+            crate::engine::DbConfig::new(&remote_db_dir).with_external_access_policy(
+                crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&root)
+                    .mount_object_store(
+                        crate::storage::external_lake::ExternalScheme::S3,
+                        "warehouse",
+                        crate::storage::external_lake::ObjectStoreMount::include_bucket(Arc::clone(
+                            &store,
+                        )),
+                    ),
+            ),
+        )
+        .unwrap();
+        let remote_sql = remote_db
+            .query("SELECT id, label FROM iceberg('s3://warehouse/iceberg/gzip_events') ORDER BY id ASC")
+            .expect("remote SELECT * FROM iceberg(...) must decode v5 gzip metadata");
+        assert_eq!(remote_sql.rows.len(), 5);
+        assert_eq!(remote_sql.rows[4][0], JsonValue::Int(5));
+        assert_eq!(remote_sql.rows[4][1], JsonValue::String("remote_v5".into()));
+
+        let (_, remote_rows) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+            "s3://warehouse/iceberg/gzip_events",
+            &root,
+            Some(&store),
+            None,
+        )
+        .expect("remote catalog read must decode v5 gzip metadata");
+        assert_eq!(remote_rows.len(), 5);
+        assert!(remote_rows.iter().any(|r| r.get("id") == Some(&JsonValue::Int(5))));
+
+        let remote_rep6 = append_iceberg_v2_data_object_store(
+            &store,
+            "warehouse",
+            "gzip_events",
+            &cols,
+            &v6_rows,
+        )
+        .expect("remote export append onto gzip v5 table must advance cleanly to v6");
+        assert!(
+            remote_rep6.metadata_path.ends_with("v6.metadata.json"),
+            "remote export must write v6.metadata.json, got {}",
+            remote_rep6.metadata_path
+        );
+        assert!(
+            !store
+                .exists("warehouse/iceberg/gzip_events/metadata/v5.metadata.json")
+                .unwrap(),
+            "remote export must never write v5.metadata.json over 00005 gzip"
+        );
+        let (_, remote_after) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+            "s3://warehouse/iceberg/gzip_events",
+            &root,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+        assert_eq!(remote_after.len(), 6);
+        let remote_sql_after = remote_db
+            .query("SELECT id, label FROM iceberg('s3://warehouse/iceberg/gzip_events') ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(remote_sql_after.rows.len(), 6);
+        assert_eq!(remote_sql_after.rows[4][0], JsonValue::Int(5));
+        assert_eq!(remote_sql_after.rows[5][0], JsonValue::Int(6));
+        drop(remote_db);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_iceberg_other_compressed_codecs_never_downgrade_and_error_clearly() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_iceberg_zst_test_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Version selection preserves numeric version across other codecs (zst, bz2, lz4, vN.zst)
+        //    so higher-numbered compressed files always beat older plain files.
+        let zst_names = vec![
+            "00000-11111111-2222-3333-4444-555555555550.metadata.json".to_string(),
+            "00004-11111111-2222-3333-4444-555555555554.metadata.json".to_string(),
+            "00005-11111111-2222-3333-4444-555555555555.zst.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(zst_names),
+            Some("00005-11111111-2222-3333-4444-555555555555.zst.metadata.json".to_string())
+        );
+        let bz2_names = vec![
+            "v4.metadata.json".to_string(),
+            "v5.bz2.metadata.json".to_string(),
+        ];
+        assert_eq!(
+            pick_latest_metadata_filename(bz2_names),
+            Some("v5.bz2.metadata.json".to_string())
+        );
+        // Uncompressed ref names with dots must remain uncompressed.
+        assert_eq!(
+            split_metadata_stem_and_codec("v5-ref-release.1.metadata.json"),
+            Some(("v5-ref-release.1", None))
+        );
+
+        // 2. End-to-end read & export on a table whose latest metadata is 00005-<uuid>.zst.metadata.json
+        //    must return a clear "compressed metadata is not supported" error (never stale v4).
+        let tbl_dir = root.join("zst_tbl");
+        fs::create_dir_all(&tbl_dir).unwrap();
+        build_catalog_table_with_plain_v4_and_gzip_v5(&tbl_dir);
+        fs::remove_file(
+            tbl_dir.join("metadata/00005-11111111-2222-3333-4444-555555555555.gz.metadata.json"),
+        )
+        .unwrap();
+        fs::write(
+            tbl_dir.join("metadata/00005-11111111-2222-3333-4444-555555555555.zst.metadata.json"),
+            b"\x28\xb5\x2f\xfdnot-plain-json",
+        )
+        .unwrap();
+
+        let db = crate::engine::TrajectDb::open(
+            crate::engine::DbConfig::new(root.join("db")).with_external_access_policy(
+                crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&root),
+            ),
+        )
+        .unwrap();
+        let sql_err = db
+            .query(&format!("SELECT * FROM iceberg('{}')", local_file_uri(&tbl_dir)))
+            .expect_err("zst metadata must fail with unsupported-codec error, never downgrade to v4");
+        assert!(
+            matches!(sql_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
+            "expected 'compressed metadata is not supported', got {sql_err:?}"
+        );
+        let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+            &local_file_uri(&tbl_dir),
+            &root,
+            None,
+            None,
+        )
+        .expect_err("catalog read of zst metadata must fail cleanly");
+        assert!(
+            matches!(cat_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
+            "expected 'compressed metadata is not supported', got {cat_err:?}"
+        );
+        let cols = vec!["id".to_string(), "label".to_string()];
+        let v6_rows = vec![vec![JsonValue::Int(6), JsonValue::String("row_v6".into())]];
+        let exp_err = append_iceberg_v2_data_local(&tbl_dir, "gzip_events", &cols, &v6_rows)
+            .expect_err("export over zst metadata must fail cleanly");
+        assert!(
+            matches!(exp_err, DbError::Corruption(ref m) if m.contains("compressed metadata is not supported")),
+            "expected 'compressed metadata is not supported', got {exp_err:?}"
+        );
+        assert!(!tbl_dir.join("metadata/v5.metadata.json").exists());
+        assert!(!tbl_dir.join("metadata/v6.metadata.json").exists());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_iceberg_below_level3_exact_v1132_parity_local_and_object_store() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_iceberg_v1132_parity_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let cols = vec!["id".to_string(), "label".to_string()];
+
+        // Helper to create a 5-version local table and return raw metadata bytes for v1..=v5.
+        let seed_local_table = |dir: &Path| -> Vec<Vec<u8>> {
+            fs::create_dir_all(dir).unwrap();
+            let mut metas = Vec::new();
+            for seq in 1..=5i64 {
+                let rows = vec![vec![
+                    JsonValue::Int(seq),
+                    JsonValue::String(format!("row_v{seq}")),
+                ]];
+                let rep = if seq == 1 {
+                    export_iceberg_v2_local(dir, "parity_events", &cols, &rows).unwrap()
+                } else {
+                    append_iceberg_v2_data_local(dir, "parity_events", &cols, &rows).unwrap()
+                };
+                metas.push(fs::read(&rep.metadata_path).unwrap());
+            }
+            let meta_dir = dir.join("metadata");
+            let _ = fs::remove_file(meta_dir.join("version-hint.text"));
+            for seq in 1..=5i64 {
+                let _ = fs::remove_file(meta_dir.join(format!("v{seq}.metadata.json")));
+            }
+            metas
+        };
+
+        // Folder 1 (local): 00000..=00004-<uuid>.metadata.json plain + 00005-<uuid>.gz.metadata.json
+        let f1_local = root.join("folder1_uuid_gzip");
+        fs::create_dir_all(&f1_local).unwrap();
+        build_catalog_table_with_plain_v4_and_gzip_v5(&f1_local);
+
+        // Folder 2 (local): v3.metadata.json plain (3 rows) + 00005-<uuid>.gz.metadata.json (5 rows)
+        let f2_local = root.join("folder2_v3_and_uuid_gzip");
+        let f2_metas = seed_local_table(&f2_local);
+        fs::write(f2_local.join("metadata/v3.metadata.json"), &f2_metas[2]).unwrap();
+        fs::write(
+            f2_local.join("metadata/00005-11111111-2222-3333-4444-555555555555.gz.metadata.json"),
+            gzip_bytes(&f2_metas[4]),
+        )
+        .unwrap();
+
+        // Folder 3 (local): v3.metadata.json plain (3 rows) + 00005-<uuid>.metadata.json plain (5 rows)
+        let f3_local = root.join("folder3_v3_and_uuid_plain");
+        let f3_metas = seed_local_table(&f3_local);
+        fs::write(f3_local.join("metadata/v3.metadata.json"), &f3_metas[2]).unwrap();
+        fs::write(
+            f3_local.join("metadata/00005-11111111-2222-3333-4444-555555555555.metadata.json"),
+            &f3_metas[4],
+        )
+        .unwrap();
+
+        // Same 3 folders on an ObjectStore.
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let seed_remote_table = |prefix: &str| -> Vec<Vec<u8>> {
+            let mut metas = Vec::new();
+            for seq in 1..=5i64 {
+                let rows = vec![vec![
+                    JsonValue::Int(seq),
+                    JsonValue::String(format!("remote_v{seq}")),
+                ]];
+                if seq == 1 {
+                    export_iceberg_v2_object_store(&store, prefix, "parity_events", &cols, &rows)
+                        .unwrap();
+                } else {
+                    append_iceberg_v2_data_object_store(
+                        &store,
+                        prefix,
+                        "parity_events",
+                        &cols,
+                        &rows,
+                    )
+                    .unwrap();
+                }
+                let key = format!("{prefix}/iceberg/parity_events/metadata/v{seq}.metadata.json");
+                metas.push(store.get_bounded(&key, MAX_ICEBERG_ARTIFACT_READ_BYTES).unwrap());
+            }
+            let meta_pfx = format!("{prefix}/iceberg/parity_events/metadata");
+            let _ = store.delete(&format!("{meta_pfx}/version-hint.text"));
+            for seq in 1..=5i64 {
+                let _ = store.delete(&format!("{meta_pfx}/v{seq}.metadata.json"));
+            }
+            metas
+        };
+
+        // Folder 1 (object store)
+        build_object_store_table_with_plain_v4_and_gzip_v5(&store, "bucket-f1");
+        let f1_uri = "s3://bucket-f1/iceberg/gzip_events";
+
+        // Folder 2 (object store)
+        let f2_rmetas = seed_remote_table("bucket-f2");
+        store
+            .put("bucket-f2/iceberg/parity_events/metadata/v3.metadata.json", &f2_rmetas[2])
+            .unwrap();
+        store
+            .put(
+                "bucket-f2/iceberg/parity_events/metadata/00005-11111111-2222-3333-4444-555555555555.gz.metadata.json",
+                &gzip_bytes(&f2_rmetas[4]),
+            )
+            .unwrap();
+        let f2_uri = "s3://bucket-f2/iceberg/parity_events";
+
+        // Folder 3 (object store)
+        let f3_rmetas = seed_remote_table("bucket-f3");
+        store
+            .put("bucket-f3/iceberg/parity_events/metadata/v3.metadata.json", &f3_rmetas[2])
+            .unwrap();
+        store
+            .put(
+                "bucket-f3/iceberg/parity_events/metadata/00005-11111111-2222-3333-4444-555555555555.metadata.json",
+                &f3_rmetas[4],
+            )
+            .unwrap();
+        let f3_uri = "s3://bucket-f3/iceberg/parity_events";
+
+        let db = crate::engine::TrajectDb::open(
+            crate::engine::DbConfig::new(root.join("db"))
+                .with_external_access_policy(
+                    crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&root)
+                        .mount_object_store(
+                            crate::storage::external_lake::ExternalScheme::S3,
+                            "bucket-f1",
+                            crate::storage::external_lake::ObjectStoreMount::include_bucket(
+                                Arc::clone(&store),
+                            ),
+                        )
+                        .mount_object_store(
+                            crate::storage::external_lake::ExternalScheme::S3,
+                            "bucket-f2",
+                            crate::storage::external_lake::ObjectStoreMount::include_bucket(
+                                Arc::clone(&store),
+                            ),
+                        )
+                        .mount_object_store(
+                            crate::storage::external_lake::ExternalScheme::S3,
+                            "bucket-f3",
+                            crate::storage::external_lake::ObjectStoreMount::include_bucket(
+                                Arc::clone(&store),
+                            ),
+                        ),
+                ),
+        )
+        .unwrap();
+
+        // Verify all 3 folders at BOTH apply level 1 and apply level 2 through iceberg() AND catalog,
+        // on BOTH local filesystem AND object store.
+        for legacy_level in [1u32, 2u32] {
+            let exp_local = root.join(format!("f1_export_l{legacy_level}"));
+            fs::create_dir_all(&exp_local).unwrap();
+            build_catalog_table_with_plain_v4_and_gzip_v5(&exp_local);
+
+            let sched_local = root.join(format!("f1_sched_l{legacy_level}"));
+            fs::create_dir_all(&sched_local).unwrap();
+            build_catalog_table_with_plain_v4_and_gzip_v5(&sched_local);
+
+            let exp_pfx = format!("f1_exp_l{legacy_level}");
+            build_object_store_table_with_plain_v4_and_gzip_v5(&store, &exp_pfx);
+
+            let sched_pfx = format!("f1_sched_l{legacy_level}");
+            build_object_store_table_with_plain_v4_and_gzip_v5(&store, &sched_pfx);
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                300 + u64::from(legacy_level),
+                || {
+                    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(legacy_level);
+
+                    // Folder 1: 00000..00004 plain + 00005.gz -> lexical picks 00005.gz -> Corruption
+                    for target in [local_file_uri(&f1_local), f1_uri.to_string()] {
+                        let sql_err = db
+                            .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
+                            .expect_err("Folder 1 below level 3 must fail with Corruption");
+                        assert!(
+                            matches!(sql_err, DbError::Corruption(ref m) if m.contains("UTF-8")),
+                            "level-{legacy_level} iceberg('{target}') got {sql_err:?}"
+                        );
+                        let opt_store = target.starts_with("s3://").then_some(&store);
+                        let cat_err = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+                            &target, &root, opt_store, None,
+                        )
+                        .expect_err("Folder 1 catalog read below level 3 must fail with Corruption");
+                        assert!(
+                            matches!(cat_err, DbError::Corruption(_)),
+                            "level-{legacy_level} catalog('{target}') got {cat_err:?}"
+                        );
+                    }
+
+                    // Folder 2: v3 plain + 00005.gz -> v3 wins -> 3 rows cleanly
+                    for target in [local_file_uri(&f2_local), f2_uri.to_string()] {
+                        let sql_res = db
+                            .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
+                            .expect("Folder 2 below level 3 must read v3 cleanly");
+                        assert_eq!(sql_res.rows.len(), 3, "level-{legacy_level} iceberg('{target}')");
+                        let opt_store = target.starts_with("s3://").then_some(&store);
+                        let (_, cat_rows) =
+                            crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+                                &target, &root, opt_store, None,
+                            )
+                            .expect("Folder 2 catalog read below level 3 must read v3 cleanly");
+                        assert_eq!(cat_rows.len(), 3, "level-{legacy_level} catalog('{target}')");
+                    }
+
+                    // Folder 3: v3 plain + 00005 plain -> v3 wins -> 3 rows cleanly
+                    for target in [local_file_uri(&f3_local), f3_uri.to_string()] {
+                        let sql_res = db
+                            .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
+                            .expect("Folder 3 below level 3 must read v3 cleanly");
+                        assert_eq!(sql_res.rows.len(), 3, "level-{legacy_level} iceberg('{target}')");
+                        let opt_store = target.starts_with("s3://").then_some(&store);
+                        let (_, cat_rows) =
+                            crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+                                &target, &root, opt_store, None,
+                            )
+                            .expect("Folder 3 catalog read below level 3 must read v3 cleanly");
+                        assert_eq!(cat_rows.len(), 3, "level-{legacy_level} catalog('{target}')");
+                    }
+
+                    // Export and scheduled run into Folder 1 at levels 1 & 2 must write v1.metadata.json,
+                    // matching v1.13.2 (which never listed the metadata directory on export).
+                    let exp_rows = vec![vec![JsonValue::Int(99), JsonValue::String("legacy".into())]];
+
+                    let rep_exp = export_iceberg_v2_local(&exp_local, "gzip_events", &cols, &exp_rows)
+                        .expect("legacy export into Folder 1 must write v1.metadata.json");
+                    assert!(
+                        rep_exp.metadata_path.ends_with("v1.metadata.json"),
+                        "level-{legacy_level} export wrote {}",
+                        rep_exp.metadata_path
+                    );
+
+                    let rep_sched = append_iceberg_v2_scheduled_local(
+                        &sched_local,
+                        "gzip_events",
+                        &cols,
+                        &exp_rows,
+                        false,
+                    )
+                    .expect("legacy scheduled run into Folder 1 must write v1.metadata.json");
+                    assert!(
+                        rep_sched.metadata_path.ends_with("v1.metadata.json"),
+                        "level-{legacy_level} scheduled run wrote {}",
+                        rep_sched.metadata_path
+                    );
+
+                    let rep_rexp = export_iceberg_v2_object_store(
+                        &store,
+                        &exp_pfx,
+                        "gzip_events",
+                        &cols,
+                        &exp_rows,
+                    )
+                    .expect("legacy remote export into Folder 1 must write v1.metadata.json");
+                    assert!(
+                        rep_rexp.metadata_path.ends_with("v1.metadata.json"),
+                        "level-{legacy_level} remote export wrote {}",
+                        rep_rexp.metadata_path
+                    );
+
+                    let rep_rsched = append_iceberg_v2_scheduled_object_store(
+                        &store,
+                        &sched_pfx,
+                        "gzip_events",
+                        &cols,
+                        &exp_rows,
+                        false,
+                    )
+                    .expect("legacy remote scheduled run into Folder 1 must write v1.metadata.json");
+                    assert!(
+                        rep_rsched.metadata_path.ends_with("v1.metadata.json"),
+                        "level-{legacy_level} remote scheduled run wrote {}",
+                        rep_rsched.metadata_path
+                    );
+                },
+            );
+        }
+
+        // At level 3 and on direct reads, Folders 1, 2, and 3 ALL select and decode version 5 (5 rows)!
+        for target in [
+            local_file_uri(&f1_local),
+            local_file_uri(&f2_local),
+            local_file_uri(&f3_local),
+            f1_uri.to_string(),
+            f2_uri.to_string(),
+            f3_uri.to_string(),
+        ] {
+            let direct = db
+                .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
+                .expect("direct read must select version 5");
+            assert_eq!(direct.rows.len(), 5, "direct iceberg('{target}')");
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 305, || {
+                let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_ICEBERG_GZIP_METADATA,
+                );
+                let l3 = db
+                    .query(&format!("SELECT id FROM iceberg('{target}') ORDER BY id ASC"))
+                    .expect("level-3 read must select version 5");
+                assert_eq!(l3.rows.len(), 5, "level-3 iceberg('{target}')");
+            });
+        }
+
+        // Object-store v5.gz.metadata.json table: reads succeed (5 rows), export refuses cleanly.
+        let v_rmetas = seed_remote_table("v5gz_remote");
+        store
+            .put(
+                "v5gz_remote/iceberg/parity_events/metadata/v5.gz.metadata.json",
+                &gzip_bytes(&v_rmetas[4]),
+            )
+            .unwrap();
+        let (_, v5gz_rows) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
+            "s3://v5gz_remote/iceberg/parity_events",
+            &root,
+            Some(&store),
+            None,
+        )
+        .expect("remote v5.gz.metadata.json read must succeed");
+        assert_eq!(v5gz_rows.len(), 5);
+        let v5gz_err = append_iceberg_v2_data_object_store(
+            &store,
+            "v5gz_remote",
+            "parity_events",
+            &cols,
+            &[vec![JsonValue::Int(6), JsonValue::String("six".into())]],
+        )
+        .expect_err("remote export into v5.gz.metadata.json must be refused");
+        assert!(
+            matches!(v5gz_err, DbError::InvalidArgument(ref m) if m.contains("v5.gz.metadata.json")),
+            "expected clear refusal for remote v5.gz export, got {v5gz_err:?}"
+        );
+        assert!(
+            !store
+                .exists("v5gz_remote/iceberg/parity_events/metadata/v6.metadata.json")
+                .unwrap()
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
