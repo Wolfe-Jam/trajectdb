@@ -7696,6 +7696,145 @@ fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a s
     }
 }
 
+/// Returns `true` when `pre_check_ddl_authorization` should evaluate the statement under the
+/// shard's active apply level (`ANALYZE TABLE` and `LISTEN`, directly or under `EXPLAIN*`).
+/// Other admin checks such as `KILL QUERY`, `SHOW PROCESSES`, and `SHOW QUERIES` stay at the
+/// leader's normal authorization rules so level-1 shards never disable RLS-bound admin checks.
+fn stmt_uses_shard_level_for_ddl_auth(stmt: &crate::query::ast::Statement) -> bool {
+    let mut cur = stmt;
+    for _ in 0..=crate::query::executor::MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
+        match cur {
+            crate::query::ast::Statement::Explain(inner)
+            | crate::query::ast::Statement::ExplainAnalyze(inner)
+            | crate::query::ast::Statement::ExplainEstimate(inner) => cur = inner,
+            crate::query::ast::Statement::AnalyzeTable { .. }
+            | crate::query::ast::Statement::Listen { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_analyze_table_http_sql(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    active_role: Option<&str>,
+) -> bool {
+    let method = req.method.to_ascii_uppercase();
+    let path = req.path.trim_end_matches('/');
+    let is_clickhouse_sql = (method == "POST" || method == "GET") && path.is_empty();
+    let (sql, dialect) = if is_clickhouse_sql {
+        let ch_prepared =
+            crate::server::routes::clickhouse_http_request_sql(req).and_then(|(_, prep)| prep);
+        match ch_prepared {
+            Some(s) => (s, crate::query::lexer::SqlDialect::ClickHouse),
+            None => match extract_local_http_sql(req) {
+                Some(pair) => pair,
+                None => return false,
+            },
+        }
+    } else if method == "POST" && path == "/mcp" {
+        let Ok(body_text) = std::str::from_utf8(&req.body) else {
+            return false;
+        };
+        let Ok(body_json) = json::parse(body_text) else {
+            return false;
+        };
+        if body_json.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+            return false;
+        }
+        let params = body_json.get("params");
+        if params.and_then(|p| p.get("name")).and_then(|v| v.as_str())
+            != Some("trajectdb_query_sql")
+        {
+            return false;
+        }
+        let Some(sql) = params
+            .and_then(|p| p.get("arguments"))
+            .and_then(|a| a.get("query").or_else(|| a.get("sql")))
+            .and_then(|v| v.as_str())
+        else {
+            return false;
+        };
+        (sql.to_string(), crate::query::lexer::SqlDialect::Standard)
+    } else {
+        match extract_local_http_sql(req) {
+            Some(pair) => pair,
+            None => return false,
+        }
+    };
+    let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql.trim(), dialect) else {
+        return false;
+    };
+    crate::query::executor::resolve_analyze_table_stmt(db, &stmt, active_role)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn is_deterministic_analyze_table_http_permission_refusal(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    active_role: Option<&str>,
+    resp: &HttpResponse,
+    principal_is_superuser: bool,
+) -> bool {
+    if principal_is_superuser
+        || resp.status != 403
+        || !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+        )
+    {
+        return false;
+    }
+    let low = std::str::from_utf8(&resp.body)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if low.contains("keyring is locked")
+        || low.contains("key ring is locked")
+        || low.contains("read-only replica")
+        || low.contains("unknown role")
+        || low.contains("unknown caller_role")
+        || low.contains("does not exist")
+        || !low.contains("permission denied")
+    {
+        return false;
+    }
+    is_analyze_table_http_sql(db, req, active_role)
+}
+
+fn is_deterministic_analyze_table_ddl_permission_refusal(
+    db: &TrajectDb,
+    sql: &str,
+    effective_role: Option<&str>,
+    err: &DbError,
+) -> bool {
+    if effective_role.is_none()
+        || !matches!(err, DbError::PermissionDenied(_) | DbError::InvalidArgument(_))
+        || AppliedEntryError::is_transient_local_state_error(err)
+        || !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+        )
+    {
+        return false;
+    }
+    let low = err.to_string().to_ascii_lowercase();
+    if low.contains("unknown role")
+        || low.contains("unknown caller_role")
+        || low.contains("does not exist")
+        || !low.contains("permission denied")
+    {
+        return false;
+    }
+    let Ok(stmt) = crate::query::parser::parse_query(sql) else {
+        return false;
+    };
+    crate::query::executor::resolve_analyze_table_stmt(db, &stmt, effective_role)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 fn is_idempotent_http_ddl_replay_applied(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -12724,6 +12863,29 @@ impl ShardRaftGroup {
                             idempotency_replayed: false,
                         })
                     }
+                    Err(err)
+                        if is_deterministic_analyze_table_ddl_permission_refusal(
+                            &self.db,
+                            &sql,
+                            effective_role,
+                            &err,
+                        ) =>
+                    {
+                        let msg = match err {
+                            DbError::PermissionDenied(m) | DbError::InvalidArgument(m) => m,
+                            other => other.to_string(),
+                        };
+                        Ok(ApplyEntryOutcome {
+                            applied_count: 0,
+                            fence_bump: None,
+                            added_traces: Vec::new(),
+                            removed_trace: None,
+                            touched_keyed: Vec::new(),
+                            apply_error: Some(AppliedEntryError::PermissionDenied(msg)),
+                            http_response: None,
+                            idempotency_replayed: false,
+                        })
+                    }
                     Err(err) => Err(err),
                 }
             }
@@ -12841,6 +13003,7 @@ impl ShardRaftGroup {
                     body,
                 };
                 let principal_for_apply = rp.into_principal();
+                let principal_resolved_role = principal_for_apply.resolved_role.clone();
                 let principal_can_write = principal_for_apply.can_write;
                 let principal_is_admin = principal_for_apply.is_admin;
                 let principal_is_superuser = principal_for_apply.is_superuser;
@@ -12877,7 +13040,15 @@ impl ShardRaftGroup {
                             idempotency_replayed: false,
                         });
                     }
-                    return Err(err);
+                    if !is_deterministic_analyze_table_http_permission_refusal(
+                        &self.db,
+                        &local_req,
+                        principal_resolved_role.as_deref(),
+                        &resp,
+                        principal_is_superuser,
+                    ) {
+                        return Err(err);
+                    }
                 }
                 let added_traces = if (200..300).contains(&resp.status) {
                     extract_trace_ids_from_local_http_write(
@@ -13370,13 +13541,32 @@ impl ShardRaftGroup {
     /// to the Raft log so unauthorized callers (e.g. read-only keys calling
     /// `DELETE /api/v1/traces/<id>`, `/api/v1/datasets`, `/api/v1/query`, or admin routes)
     /// are rejected immediately without entering consensus.
+    #[cfg(test)]
     fn pre_authorize_local_http_write(
         &self,
         req: &HttpRequest,
         principal: &crate::engine::AuthenticatedPrincipal,
     ) -> Result<()> {
+        self.pre_authorize_local_http_write_at_level(
+            req,
+            principal,
+            self.effective_apply_level_snapshot(),
+        )
+        .map(|_| ())
+    }
+
+    /// Pre-authorize an `ApplyLocalHttpWrite` request at a snapshotted `apply_level`, returning
+    /// `Ok(true)` when a level-sensitive `ANALYZE TABLE` pre-check ran so the caller pins
+    /// `pre_check_apply_level` against concurrent apply-level adoption.
+    fn pre_authorize_local_http_write_at_level(
+        &self,
+        req: &HttpRequest,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        apply_level: u32,
+    ) -> Result<bool> {
         let method = req.method.as_str();
         let path = req.path.trim_end_matches('/');
+        let mut analyze_prechecked = false;
 
         let is_security_read_proof = (method == "GET" && path == "/api/v1/security/attestation-key")
             || (method == "POST"
@@ -13656,7 +13846,7 @@ impl ShardRaftGroup {
                     )));
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Non-admin role REST endpoint RBAC gate (mirrors routes.rs).
@@ -13880,9 +14070,11 @@ impl ShardRaftGroup {
                 } else {
                     crate::query::lexer::SqlDialect::Standard
                 };
-                if let Ok(stmt) =
+                let parsed_stmt = {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
                     crate::query::parser::parse_query_with_dialect(sql_to_parse, dialect)
-                {
+                };
+                if let Ok(stmt) = parsed_stmt {
                     if !crate::query::executor::is_read_only_sql_stmt(&stmt) {
                         if req_read_only {
                             return Err(DbError::PermissionDenied(
@@ -13896,24 +14088,37 @@ impl ShardRaftGroup {
                             ));
                         }
                     }
-                    crate::query::executor::pre_check_ddl_authorization(
-                        &self.db,
-                        &stmt,
-                        principal.resolved_role.as_deref(),
-                    )?;
+                    if stmt_uses_shard_level_for_ddl_auth(&stmt) {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                        crate::query::executor::pre_check_ddl_authorization(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                        )?;
+                    } else {
+                        crate::query::executor::pre_check_ddl_authorization(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                        )?;
+                    }
                     let principal_tenant = principal
                         .tenant_scopes
                         .iter()
                         .find(|s| !s.starts_with("rls:") && !s.is_empty())
                         .map(String::as_str);
-                    self.pre_check_leader_sql_objects(
+                    if self.pre_check_leader_sql_objects_at_level(
                         &stmt,
                         principal.resolved_role.as_deref(),
                         Some(principal.is_admin || principal.is_superuser),
                         principal_tenant,
                         explicit_db.as_deref(),
                         dialect,
-                    )?;
+                        apply_level,
+                    )? {
+                        analyze_prechecked = true;
+                    }
                 } else if (req_read_only || !principal.can_write)
                     && !crate::query::executor::is_read_only_sql_allow_parse_err(sql_to_parse)
                 {
@@ -13935,11 +14140,11 @@ impl ShardRaftGroup {
             if is_clickhouse_sql && method == "POST" && self.leader_ready_for_catalog_check()? {
                 crate::server::routes::precheck_clickhouse_http_insert_target(&self.db, req)?;
             }
-            return Ok(());
+            return Ok(analyze_prechecked);
         }
 
         // MCP `trajectdb_query_sql` executes SQL through the local request handler; pre-check
-        // dictionary lookups on the leader before proposing.
+        // dictionary lookups and `ANALYZE TABLE` targets on the leader before proposing.
         if method == "POST"
             && path == "/mcp"
             && let Ok(body_text) = std::str::from_utf8(&req.body)
@@ -13964,10 +14169,13 @@ impl ShardRaftGroup {
                     } else {
                         crate::query::lexer::SqlDialect::Standard
                     };
-                    if let Ok(stmt) =
+                    let parsed_stmt = {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
                         crate::query::parser::parse_query_with_dialect(trimmed, dialect)
-                    {
-                        let require_no_row_policies = self.apply_level()
+                    };
+                    if let Ok(stmt) = parsed_stmt {
+                        let require_no_row_policies = apply_level
                             < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
                         crate::query::executor::pre_check_statement_dict_reads_with_dialect(
                             &self.db,
@@ -13976,6 +14184,44 @@ impl ShardRaftGroup {
                             require_no_row_policies,
                             dialect,
                         )?;
+                        if matches!(
+                            stmt,
+                            crate::query::ast::Statement::AnalyzeTable { .. }
+                                | crate::query::ast::Statement::ExecutePrepared { .. }
+                                | crate::query::ast::Statement::Explain(_)
+                                | crate::query::ast::Statement::ExplainAnalyze(_)
+                                | crate::query::ast::Statement::ExplainEstimate(_)
+                        ) {
+                            let is_direct_analyze = matches!(
+                                stmt,
+                                crate::query::ast::Statement::AnalyzeTable { .. }
+                            );
+                            if is_direct_analyze {
+                                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                    apply_level,
+                                );
+                                crate::query::executor::pre_check_ddl_authorization(
+                                    &self.db,
+                                    &stmt,
+                                    principal.resolved_role.as_deref(),
+                                )?;
+                            }
+                            if self.leader_ready_for_catalog_check()? {
+                                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                    apply_level,
+                                );
+                                if crate::query::executor::pre_check_resolved_analyze_table(
+                                    &self.db,
+                                    &stmt,
+                                    None,
+                                    principal.resolved_role.as_deref(),
+                                )? {
+                                    analyze_prechecked = true;
+                                }
+                            } else if is_direct_analyze {
+                                analyze_prechecked = true;
+                            }
+                        }
                     }
                 }
             }
@@ -13990,17 +14236,13 @@ impl ShardRaftGroup {
                 path,
                 "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
             )
-        {
-            let effective_level = self
-                .runtime
-                .lock()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .effective_apply_level();
-            self.pre_check_migration_dict_reads(
+            && self.pre_check_migration_dict_reads(
                 req,
                 principal.resolved_role.as_deref(),
-                effective_level,
-            )?;
+                apply_level,
+            )?
+        {
+            analyze_prechecked = true;
         }
 
         // Any remaining mutating REST method/path requires `can_write`.
@@ -14046,7 +14288,7 @@ impl ShardRaftGroup {
             ));
         }
 
-        Ok(())
+        Ok(analyze_prechecked)
     }
 
     /// Wait up to `timeout` until this node is leader and has applied the no-op of its own term,
@@ -14198,6 +14440,7 @@ impl ShardRaftGroup {
 
     /// Pre-check object ownership (`DROP`/`ALTER`/`TRUNCATE`/`RENAME`) and missing target
     /// table/column existence on the leader BEFORE appending a SQL write/DDL to the Raft log.
+    #[cfg(test)]
     fn pre_check_leader_sql_objects(
         &self,
         stmt: &crate::query::ast::Statement,
@@ -14207,6 +14450,33 @@ impl ShardRaftGroup {
         active_database: Option<&str>,
         dialect: crate::query::lexer::SqlDialect,
     ) -> Result<()> {
+        self.pre_check_leader_sql_objects_at_level(
+            stmt,
+            active_role,
+            principal_is_admin,
+            principal_tenant,
+            active_database,
+            dialect,
+            self.effective_apply_level_snapshot(),
+        )
+        .map(|_| ())
+    }
+
+    /// Pre-check object ownership and target existence/access at a snapshotted `apply_level`,
+    /// returning `Ok(true)` when a level-sensitive `ANALYZE TABLE` pre-check ran (including via
+    /// `EXPLAIN*` or `EXECUTE <prepared>`).
+    #[allow(clippy::too_many_arguments)]
+    fn pre_check_leader_sql_objects_at_level(
+        &self,
+        stmt: &crate::query::ast::Statement,
+        active_role: Option<&str>,
+        principal_is_admin: Option<bool>,
+        principal_tenant: Option<&str>,
+        active_database: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
+        apply_level: u32,
+    ) -> Result<bool> {
+        let mut analyze_prechecked = false;
         use crate::query::ast::{AlterTableAction, Statement};
         let (is_admin, tenant_scope) = match (principal_is_admin, active_role) {
             (Some(true), _) | (None, None) => (true, None),
@@ -14273,6 +14543,26 @@ impl ShardRaftGroup {
         };
 
         match stmt {
+            Statement::AnalyzeTable { .. }
+            | Statement::ExecutePrepared { .. }
+            | Statement::Explain(_)
+            | Statement::ExplainAnalyze(_)
+            | Statement::ExplainEstimate(_) => {
+                let is_direct_analyze = matches!(stmt, Statement::AnalyzeTable { .. });
+                if self.leader_ready_for_catalog_check()? {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                    if crate::query::executor::pre_check_resolved_analyze_table(
+                        &self.db,
+                        stmt,
+                        active_database,
+                        active_role,
+                    )? {
+                        analyze_prechecked = true;
+                    }
+                } else if is_direct_analyze {
+                    analyze_prechecked = true;
+                }
+            }
             Statement::AlterTable {
                 database,
                 table,
@@ -14828,7 +15118,7 @@ impl ShardRaftGroup {
         // `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`, also refuse non-superuser writes referencing
         // row-policy-scoped dictionaries so level-1 legacy apply cannot bypass row policies.
         let require_no_row_policies =
-            self.apply_level() < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+            apply_level < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
         crate::query::executor::pre_check_statement_dict_reads_with_dialect(
             &self.db,
             stmt,
@@ -14836,7 +15126,7 @@ impl ShardRaftGroup {
             require_no_row_policies,
             dialect,
         )?;
-        Ok(())
+        Ok(analyze_prechecked)
     }
 
     /// Reject a proposal whose fencing `term` is stale. A stale caller alone does not retire a
@@ -15153,7 +15443,11 @@ impl ShardRaftGroup {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
             } => {
-                let stmt = crate::query::parser::parse_query(sql)?;
+                let kms_level = self.effective_apply_level_snapshot();
+                let stmt = {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                    crate::query::parser::parse_query(sql)?
+                };
                 file_dict_create = matches!(
                     stmt,
                     crate::query::ast::Statement::CreateDictionary {
@@ -15161,7 +15455,6 @@ impl ShardRaftGroup {
                         ..
                     }
                 );
-                let kms_level = self.effective_apply_level_snapshot();
                 if pre_check_replicated_kms_stmt(&stmt, kms_level)? {
                     pre_check_apply_level = Some(kms_level);
                 }
@@ -15193,11 +15486,20 @@ impl ShardRaftGroup {
                         "unknown caller_role '{role}' rejected for Multi-Raft ExecuteDdl"
                     )));
                 }
-                crate::query::executor::pre_check_ddl_authorization(
-                    &self.db,
-                    &stmt,
-                    caller_role.as_deref(),
-                )?;
+                if stmt_uses_shard_level_for_ddl_auth(&stmt) {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                    crate::query::executor::pre_check_ddl_authorization(
+                        &self.db,
+                        &stmt,
+                        caller_role.as_deref(),
+                    )?;
+                } else {
+                    crate::query::executor::pre_check_ddl_authorization(
+                        &self.db,
+                        &stmt,
+                        caller_role.as_deref(),
+                    )?;
+                }
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
                 // below does not materialize (e.g. in `DELETE ... WHERE`, or `today()`) would give
@@ -15236,14 +15538,17 @@ impl ShardRaftGroup {
                         crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG.into(),
                     ));
                 }
-                self.pre_check_leader_sql_objects(
+                if self.pre_check_leader_sql_objects_at_level(
                     &stmt,
                     caller_role.as_deref(),
                     None,
                     None,
                     None,
                     crate::query::lexer::SqlDialect::Standard,
-                )?;
+                    kms_level,
+                )? {
+                    pre_check_apply_level = Some(kms_level);
+                }
                 // TRA-308: refuse undecodable Array/Tuple/Map string literals before proposing.
                 crate::query::executor::pre_check_container_text(&self.db, &stmt)?;
                 // A wrong `Vector(N)` length visible in the statement is refused here; a computed
@@ -15566,12 +15871,14 @@ impl ShardRaftGroup {
                         };
                     }
                 };
-                self.pre_authorize_local_http_write(&auth_req, &verified)?;
-                let effective_level = self
-                    .runtime
-                    .lock()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                    .effective_apply_level();
+                let effective_level = self.effective_apply_level_snapshot();
+                if self.pre_authorize_local_http_write_at_level(
+                    &auth_req,
+                    &verified,
+                    effective_level,
+                )? {
+                    pre_check_apply_level = Some(effective_level);
+                }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
                         &self.db,
@@ -16364,7 +16671,13 @@ impl ShardRaftGroup {
                 if pre_check_http_write_kms_ddl(&req_copy, stamp_level)? {
                     pre_check_apply_level = Some(stamp_level);
                 }
-                self.pre_check_migration_dict_reads(&req_copy, role_copy.as_deref(), stamp_level)?;
+                if self.pre_check_migration_dict_reads(
+                    &req_copy,
+                    role_copy.as_deref(),
+                    stamp_level,
+                )? {
+                    pre_check_apply_level = Some(stamp_level);
+                }
                 let (new_erasure, new_unverified, new_compaction) = self
                     .pre_check_replicated_migration_http_write(
                         &req_copy,
@@ -16900,7 +17213,8 @@ impl ShardRaftGroup {
         req: &HttpRequest,
         resolved_role: Option<&str>,
         apply_level: u32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut analyze_prechecked = false;
         let method = req.method.to_ascii_uppercase();
         let path = req.path.as_str();
         if method == "POST"
@@ -16922,19 +17236,20 @@ impl ShardRaftGroup {
             if !already_applied {
                 let require_no_row_policies = apply_level
                     < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
-                let mut sql_pieces: Vec<String> = Vec::new();
+                let mut up_sql_pieces: Vec<String> = Vec::new();
+                let mut down_sql_pieces: Vec<String> = Vec::new();
                 if path == "/api/v1/admin/migrations/record" {
                     if let Some(arr) = body_json.get("statements").and_then(|v| v.as_array()) {
                         for item in arr {
                             if let Some(s) = item.as_str() {
                                 let t = s.trim();
                                 if !t.is_empty() {
-                                    sql_pieces.push(t.to_string());
+                                    up_sql_pieces.push(t.to_string());
                                 }
                             }
                         }
                     } else if let Some(sql) = body_json.get("sql").and_then(|v| v.as_str()) {
-                        sql_pieces.extend(crate::storage::migrations::split_migration_sql_at(
+                        up_sql_pieces.extend(crate::storage::migrations::split_migration_sql_at(
                             apply_level,
                             sql,
                         )?);
@@ -16944,7 +17259,7 @@ impl ShardRaftGroup {
                             if let Some(s) = item.as_str() {
                                 let t = s.trim();
                                 if !t.is_empty() {
-                                    sql_pieces.push(t.to_string());
+                                    down_sql_pieces.push(t.to_string());
                                 }
                             }
                         }
@@ -16956,27 +17271,67 @@ impl ShardRaftGroup {
                         if let Some(s) = item.as_str() {
                             let t = s.trim();
                             if !t.is_empty() {
-                                sql_pieces.push(t.to_string());
+                                down_sql_pieces.push(t.to_string());
                             }
                         }
                     }
                 }
-                let mut parsed_stmts = Vec::with_capacity(sql_pieces.len());
-                for sql in &sql_pieces {
-                    parsed_stmts.push(crate::query::parser::parse_query(sql)?);
-                }
+                let (up_stmts, down_stmts) = {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                    let mut up = Vec::with_capacity(up_sql_pieces.len());
+                    for sql in &up_sql_pieces {
+                        up.push(crate::query::parser::parse_query(sql)?);
+                    }
+                    let mut down = Vec::with_capacity(down_sql_pieces.len());
+                    for sql in &down_sql_pieces {
+                        down.push(crate::query::parser::parse_query(sql)?);
+                    }
+                    (up, down)
+                };
+                let mut all_stmts = Vec::with_capacity(up_stmts.len() + down_stmts.len());
+                all_stmts.extend(up_stmts.iter().cloned());
+                all_stmts.extend(down_stmts.iter().cloned());
                 crate::query::executor::pre_check_statements_dict_reads_batch(
                     &self.db,
-                    &parsed_stmts,
+                    &all_stmts,
                     resolved_role,
                     crate::query::executor::DictPrecheckMode::ReplicatedWrite {
                         require_no_row_policies,
                     },
                     crate::query::lexer::SqlDialect::Standard,
                 )?;
+                let has_analyze_candidate = all_stmts.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        crate::query::ast::Statement::AnalyzeTable { .. }
+                            | crate::query::ast::Statement::ExecutePrepared { .. }
+                            | crate::query::ast::Statement::Explain(_)
+                            | crate::query::ast::Statement::ExplainAnalyze(_)
+                            | crate::query::ast::Statement::ExplainEstimate(_)
+                    )
+                });
+                if has_analyze_candidate {
+                    if self.leader_ready_for_catalog_check()? {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+                        if crate::query::executor::pre_check_migration_analyze_table_batch(
+                            &self.db,
+                            &up_stmts,
+                            &down_stmts,
+                            resolved_role,
+                        )? {
+                            analyze_prechecked = true;
+                        }
+                    } else if all_stmts
+                        .iter()
+                        .any(|s| matches!(s, crate::query::ast::Statement::AnalyzeTable { .. }))
+                    {
+                        analyze_prechecked = true;
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(analyze_prechecked)
     }
 
     /// Run all leader-side migration SQL readers for `POST /api/v1/admin/migrations/record`
@@ -57556,6 +57911,156 @@ mod tests {
         follower
             .pre_authorize_local_http_write(&insert, &admin())
             .expect("a node that is not the leader skips the check");
+
+        drop(leader);
+        drop(follower);
+        drop(db);
+        drop(follower_db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_table_leader_precheck_requires_catalog_readiness_and_pins_apply_level() {
+        let dir = temp_dir("analyze_catalog_readiness");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        db.query("CREATE TABLE t_ready (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.prepare_statement("p_ready", "ANALYZE TABLE t_ready")
+            .unwrap();
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("leader_raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        leader.trigger_election().unwrap();
+        leader.propose_cmd_local(MultiRaftCmd::Noop, None).unwrap().unwrap();
+        leader.apply_committed().unwrap();
+
+        let admin = || {
+            ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                auth_method: "api_key".into(),
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+            }
+            .into_principal()
+        };
+        let rest_analyze = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"query":"ANALYZE TABLE t_ready"}"#.to_vec(),
+        };
+        let rest_exec = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"query":"EXECUTE p_ready"}"#.to_vec(),
+        };
+        let mcp_exec = HttpRequest {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"EXECUTE p_ready"}}}"#.to_vec(),
+        };
+
+        // Migration `down` statements containing unauthorized ANALYZE TABLE must also be refused
+        // directly by `pre_check_migration_dict_reads` at level 3.
+        db.query("CREATE TABLE payroll_mig (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE VIEW pay_view_mig AS SELECT * FROM payroll_mig")
+            .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "ops_mig".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["pay_view_mig".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        let mig_down_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: br#"{"version":"m_unit_down","statements":["SELECT 1"],"down":["ANALYZE TABLE pay_view_mig"]}"#.to_vec(),
+        };
+        let err_mig_down = leader
+            .pre_check_migration_dict_reads(&mig_down_req, Some("ops_mig"), 3)
+            .expect_err("migration down ANALYZE TABLE over ungranted view base must be refused");
+        assert!(
+            err_mig_down.to_string().to_ascii_lowercase().contains("permission denied"),
+            "expected permission denied for migration down ANALYZE TABLE, got {err_mig_down:?}"
+        );
+
+        // Caught-up leader checks ANALYZE TABLE / wrapped EXECUTE and signals level pinning.
+        for (label, req) in [
+            ("rest analyze", &rest_analyze),
+            ("rest execute", &rest_exec),
+            ("mcp execute", &mcp_exec),
+        ] {
+            let pinned = leader
+                .pre_authorize_local_http_write_at_level(req, &admin(), 3)
+                .unwrap_or_else(|e| panic!("{label}: expected Ok(true), got {e:?}"));
+            assert!(pinned, "{label}: must signal pre_check_apply_level pinning");
+        }
+
+        // Pending catalog change: leader refuses retryably instead of reading stale catalog.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.last_catalog_change_index = rt.persisted_applied_index + 1;
+        }
+        for (label, req) in [
+            ("rest analyze", &rest_analyze),
+            ("rest execute", &rest_exec),
+            ("mcp execute", &mcp_exec),
+        ] {
+            let err = leader
+                .pre_authorize_local_http_write_at_level(req, &admin(), 3)
+                .expect_err(&format!("{label}: must refuse when catalog change is unapplied"));
+            let DbError::ResourceExhausted(msg) = err else {
+                panic!("{label}: expected ResourceExhausted, got {err:?}");
+            };
+            assert!(msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG), "{label}: {msg}");
+        }
+
+        // Non-leader skips catalog check so propose path answers NotLeader cleanly.
+        let follower_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19986".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("follower_raft"),
+            follower_db.clone(),
+        ))
+        .unwrap();
+        {
+            let mut rt = follower.runtime.lock().unwrap();
+            assert_ne!(rt.node.role, RaftRole::Leader);
+            rt.last_catalog_change_index = rt.persisted_applied_index + 1;
+        }
+        for req in [&rest_analyze, &rest_exec, &mcp_exec] {
+            follower
+                .pre_authorize_local_http_write_at_level(req, &admin(), 3)
+                .expect("non-leader must skip catalog check");
+        }
 
         drop(leader);
         drop(follower);
