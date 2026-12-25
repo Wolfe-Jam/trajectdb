@@ -12,10 +12,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use trajectdb::cluster::coordinator::{
     CoordinatorApiKeyPolicy, CoordinatorConfig, parse_shard_spec, spawn_coordinator_with_config,
@@ -55,20 +55,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind free port");
-    l.local_addr().unwrap().port()
 }
 
 fn http_req(
@@ -125,33 +111,37 @@ fn sql_http(addr: &str, sql: &str, headers: &[(&str, &str)]) -> (u16, String) {
     http_req(addr, "POST", "/api/v1/query", headers, body.as_bytes())
 }
 
-fn wait_ready(addr: &str, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-            if s.write_all(req.as_bytes()).is_ok() {
-                let mut buf = String::new();
-                if s.read_to_string(&mut buf).is_ok() && buf.contains(" 200 ") {
-                    return;
-                }
+fn health_ok(addr: &str) -> bool {
+    if let Ok(mut s) = TcpStream::connect(addr) {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        if s.write_all(req.as_bytes()).is_ok() {
+            let mut buf = String::new();
+            if s.read_to_string(&mut buf).is_ok() && buf.contains(" 200 ") {
+                return true;
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for {addr} /health");
+    false
 }
 
-fn spawn_kms_shard(data_dir: &Path, bind: &str, kms_key_hex: &str) -> ChildGuard {
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let child = Command::new(bin)
-        .args([
+fn spawn_kms_shard_managed(
+    label: &str,
+    data_dir: &Path,
+    stderr_dir: &Path,
+    kms_key_hex: &str,
+) -> (String, crate::ports::ManagedChild) {
+    crate::ports::retry_on_addr_in_use(4, label, |attempt| {
+        let (port, listener) = crate::ports::reserve_bound_port();
+        let bind = format!("127.0.0.1:{port}");
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let mut cmd = Command::new(bin);
+        cmd.args([
             "serve",
             "--data",
             data_dir.to_str().unwrap(),
             "--bind",
-            bind,
+            &bind,
             "--workers",
             "4",
             "--drain-secs",
@@ -159,35 +149,119 @@ fn spawn_kms_shard(data_dir: &Path, bind: &str, kms_key_hex: &str) -> ChildGuard
             "--scrub-interval-secs",
             "0",
         ])
-        .env("TRAJECTDB_KMS_KEY_HEX", kms_key_hex)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn serve with kms key");
-    wait_ready(bind, Duration::from_secs(15));
-    ChildGuard(child)
+        .env("TRAJECTDB_KMS_KEY_HEX", kms_key_hex);
+        let stderr_path = stderr_dir.join(format!("{label}_attempt_{attempt}.stderr"));
+        drop(listener);
+        let child = crate::ports::ManagedChild::spawn(label, &mut cmd, stderr_path)
+            .expect("spawn serve with kms key");
+        let mut children = vec![child];
+        crate::ports::wait_ready_or_addr_in_use(
+            Duration::from_secs(15),
+            &format!("{label} ({bind}) /health"),
+            &mut children,
+            || health_ok(&bind),
+        )?;
+        Ok((bind, children.pop().unwrap()))
+    })
 }
 
-fn stop_sigterm(mut guard: ChildGuard) {
-    #[cfg(unix)]
-    {
-        let pid = guard.0.id().to_string();
-        let _ = Command::new("kill").args(["-TERM", &pid]).status();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = guard.0.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+fn spawn_kms_cluster_with_coordinator(
+    base_dir: &Path,
+    num_shards: usize,
+    kms_key_hex: &str,
+) -> (Vec<String>, String, Vec<crate::ports::ManagedChild>) {
+    crate::ports::retry_on_addr_in_use(4, "spawn kms shard(s) + coordinator", |attempt| {
+        let attempt_dir = base_dir.join(format!("attempt_{attempt}"));
+        fs::create_dir_all(&attempt_dir).expect("create attempt dir");
+
+        let mut reserved = crate::ports::reserve_bound_ports(num_shards + 1);
+        let (coord_port, coord_listener) = reserved.pop().unwrap();
+        let coord_addr = format!("127.0.0.1:{coord_port}");
+
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let mut children: Vec<crate::ports::ManagedChild> = Vec::with_capacity(num_shards + 1);
+        let mut shard_addrs: Vec<String> = Vec::with_capacity(num_shards);
+
+        for (idx, (port, listener)) in reserved.into_iter().enumerate() {
+            let bind = format!("127.0.0.1:{port}");
+            let shard_data = attempt_dir.join(format!("s{idx}"));
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "serve",
+                "--data",
+                shard_data.to_str().unwrap(),
+                "--bind",
+                &bind,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ])
+            .env("TRAJECTDB_KMS_KEY_HEX", kms_key_hex);
+            let stderr_path = attempt_dir.join(format!("s{idx}.stderr"));
+            drop(listener);
+            let child =
+                crate::ports::ManagedChild::spawn(format!("shard-{idx}"), &mut cmd, stderr_path)
+                    .expect("spawn serve with kms key");
+            children.push(child);
+            shard_addrs.push(bind);
         }
-    }
-    let _ = guard.0.kill();
-    let _ = guard.0.wait();
+
+        crate::ports::wait_ready_or_addr_in_use(
+            Duration::from_secs(15),
+            "kms shards /health",
+            &mut children,
+            || shard_addrs.iter().all(|a| health_ok(a)),
+        )?;
+
+        let shards_spec = shard_addrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("{i}=http://{a}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut coord_cmd = Command::new(bin);
+        coord_cmd.args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--shards",
+            &shards_spec,
+            "--coord-query-cache",
+            "--workers",
+            "4",
+            "--drain-secs",
+            "0",
+        ]);
+        let coord_stderr = attempt_dir.join("coordinator.stderr");
+        drop(coord_listener);
+        let coord_child =
+            crate::ports::ManagedChild::spawn("coordinator", &mut coord_cmd, coord_stderr)
+                .expect("spawn coordinator");
+        children.push(coord_child);
+
+        crate::ports::wait_ready_or_addr_in_use(
+            Duration::from_secs(15),
+            &format!("coordinator ({coord_addr}) /health"),
+            &mut children,
+            || health_ok(&coord_addr),
+        )?;
+
+        Ok((shard_addrs, coord_addr, children))
+    })
 }
 
-fn stop_sigkill(mut guard: ChildGuard) {
-    let _ = guard.0.kill();
-    let _ = guard.0.wait();
+fn stop_sigterm(mut guard: crate::ports::ManagedChild) {
+    #[cfg(unix)]
+    guard.stop_gracefully(Duration::from_secs(10));
+    #[cfg(not(unix))]
+    guard.stop_now();
+}
+
+fn stop_sigkill(mut guard: crate::ports::ManagedChild) {
+    guard.stop_now();
 }
 
 fn parse_metric_u64(metrics: &str, name: &str) -> u64 {
@@ -220,11 +294,11 @@ fn parse_rows(body: &str) -> Vec<JsonValue> {
 #[test]
 fn shred_encryption_key_unflushed_rows_flush_optimize_and_restart() {
     let dir = TempDirGuard::new("shred_restart");
+    let data_dir = dir.path().join("data");
+    let logs_dir = dir.path().join("logs");
     let kms_hex = "11".repeat(32);
-    let port = free_port();
-    let addr = format!("127.0.0.1:{port}");
 
-    let shard = spawn_kms_shard(dir.path(), &addr, &kms_hex);
+    let (addr, shard) = spawn_kms_shard_managed("shard-1", &data_dir, &logs_dir, &kms_hex);
 
     let (st, body) = sql_http(&addr, "CREATE ENCRYPTION KEY pii", &[]);
     assert_eq!(st, 200, "CREATE ENCRYPTION KEY pii failed: {body}");
@@ -272,7 +346,7 @@ fn shred_encryption_key_unflushed_rows_flush_optimize_and_restart() {
 
     // Graceful SIGTERM -> restart -> node MUST start cleanly and preserve unencrypted columns.
     stop_sigterm(shard);
-    let shard2 = spawn_kms_shard(dir.path(), &addr, &kms_hex);
+    let (addr, shard2) = spawn_kms_shard_managed("shard-2", &data_dir, &logs_dir, &kms_hex);
 
     let (st, body) = sql_http(
         &addr,
@@ -308,7 +382,7 @@ fn shred_encryption_key_unflushed_rows_flush_optimize_and_restart() {
     assert_eq!(st, 200, "SHRED ENCRYPTION KEY aux failed: {body}");
 
     stop_sigkill(shard2);
-    let _shard3 = spawn_kms_shard(dir.path(), &addr, &kms_hex);
+    let (addr, _shard3) = spawn_kms_shard_managed("shard-3", &data_dir, &logs_dir, &kms_hex);
 
     let (st, body) = sql_http(&addr, "SELECT id, note FROM enc_kill9 ORDER BY id", &[]);
     assert_eq!(st, 200, "SELECT enc_kill9 after kill -9 restart failed: {body}");
@@ -496,38 +570,10 @@ fn coordinator_broadcast_shred_and_coord_query_cache_invalidation() {
     let dir = TempDirGuard::new("coord_shred_broadcast");
     let kms_hex = "22".repeat(32);
 
-    let s0_port = free_port();
-    let s1_port = free_port();
-    let coord_port = free_port();
-    let s0_addr = format!("127.0.0.1:{s0_port}");
-    let s1_addr = format!("127.0.0.1:{s1_port}");
-    let coord_addr = format!("127.0.0.1:{coord_port}");
-
-    let _s0 = spawn_kms_shard(&dir.path().join("s0"), &s0_addr, &kms_hex);
-    let _s1 = spawn_kms_shard(&dir.path().join("s1"), &s1_addr, &kms_hex);
-
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let shards_spec = format!("0=http://{s0_addr},1=http://{s1_addr}");
-    let _coord = ChildGuard(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--shards",
-                &shards_spec,
-                "--coord-query-cache",
-                "--workers",
-                "4",
-                "--drain-secs",
-                "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn coordinator"),
-    );
-    wait_ready(&coord_addr, Duration::from_secs(15));
+    let (shard_addrs, coord_addr, _children) =
+        spawn_kms_cluster_with_coordinator(dir.path(), 2, &kms_hex);
+    let s0_addr = shard_addrs[0].clone();
+    let s1_addr = shard_addrs[1].clone();
 
     // Broadcast CREATE ENCRYPTION KEY + CREATE TABLE through the coordinator.
     let (st, body) = sql_http(&coord_addr, "CREATE ENCRYPTION KEY pii", &[]);
@@ -600,38 +646,10 @@ fn coordinator_query_cache_never_serves_stale_plaintext_after_shard_direct_shred
     let dir = TempDirGuard::new("coord_cache_oob_shred");
     let kms_hex = "33".repeat(32);
 
-    let s0_port = free_port();
-    let s1_port = free_port();
-    let coord_port = free_port();
-    let s0_addr = format!("127.0.0.1:{s0_port}");
-    let s1_addr = format!("127.0.0.1:{s1_port}");
-    let coord_addr = format!("127.0.0.1:{coord_port}");
-
-    let _s0 = spawn_kms_shard(&dir.path().join("s0"), &s0_addr, &kms_hex);
-    let _s1 = spawn_kms_shard(&dir.path().join("s1"), &s1_addr, &kms_hex);
-
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let shards_spec = format!("0=http://{s0_addr},1=http://{s1_addr}");
-    let _coord = ChildGuard(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--shards",
-                &shards_spec,
-                "--coord-query-cache",
-                "--workers",
-                "4",
-                "--drain-secs",
-                "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn coordinator"),
-    );
-    wait_ready(&coord_addr, Duration::from_secs(15));
+    let (shard_addrs, coord_addr, _children) =
+        spawn_kms_cluster_with_coordinator(dir.path(), 2, &kms_hex);
+    let s0_addr = shard_addrs[0].clone();
+    let s1_addr = shard_addrs[1].clone();
 
     // Create key + table on both shards directly (simulating out-of-band operator workflow).
     for shard in [&s0_addr, &s1_addr] {
@@ -1070,35 +1088,9 @@ fn coordinator_star_join_parallel_leaf_encrypted_col_never_cached() {
     let dir = TempDirGuard::new("coord_star_join_enc");
     let kms_hex = "44".repeat(32);
 
-    let s0_port = free_port();
-    let coord_port = free_port();
-    let s0_addr = format!("127.0.0.1:{s0_port}");
-    let coord_addr = format!("127.0.0.1:{coord_port}");
-
-    let _s0 = spawn_kms_shard(&dir.path().join("s0"), &s0_addr, &kms_hex);
-
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let shards_spec = format!("0=http://{s0_addr}");
-    let _coord = ChildGuard(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--shards",
-                &shards_spec,
-                "--coord-query-cache",
-                "--workers",
-                "4",
-                "--drain-secs",
-                "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn coordinator"),
-    );
-    wait_ready(&coord_addr, Duration::from_secs(15));
+    let (shard_addrs, coord_addr, _children) =
+        spawn_kms_cluster_with_coordinator(dir.path(), 1, &kms_hex);
+    let s0_addr = shard_addrs[0].clone();
 
     for q in [
         "CREATE ENCRYPTION KEY pii_join",
@@ -1973,4 +1965,140 @@ fn optimize_after_shred_preserves_undeclared_extra_columns() {
         assert_eq!(res.rows[2][2].as_str(), Some("z"));
         assert!(db.query("SELECT ssn FROM t_extra").is_err());
     }
+}
+
+
+#[test]
+fn coordinator_hides_scan_counters() {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir0 = TempDirGuard::new("coord_scan_counters_s0");
+    let dir1 = TempDirGuard::new("coord_scan_counters_s1");
+    let db0 = TrajectDb::open(DbConfig::new(dir0.path())).expect("open s0");
+    let db1 = TrajectDb::open(DbConfig::new(dir1.path())).expect("open s1");
+
+    let seed_shard = |db: &TrajectDb, tag: u8| {
+        let mut sp_acme = Span::from_json(
+            &json::parse(&format!(
+                r#"{{"trace_id":"{0:02x}000000000000000000000000000001","span_id":"{0:02x}00000000000001","name":"a","user_id":"acme@acme.test","attributes":{{"project_id":"acme"}}}}"#,
+                tag
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        sp_acme.cost_usd = 1.0;
+        let mut sp_globex = Span::from_json(
+            &json::parse(&format!(
+                r#"{{"trace_id":"{0:02x}000000000000000000000000000002","span_id":"{0:02x}00000000000002","name":"g","user_id":"alice@globex.com","attributes":{{"project_id":"globex"}}}}"#,
+                tag
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        sp_globex.cost_usd = 9.0;
+        db.ingest_spans(vec![sp_acme, sp_globex]).unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'").unwrap();
+        for sql in [
+            "CREATE ROLE tenant_reader API_KEY 'sk-acme'",
+            "GRANT SELECT ON * TO tenant_reader",
+            "CREATE POLICY tenant_spans ON spans FOR tenant_reader USING (project_id = 'acme')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+        db.create_role(RoleDef {
+            role_name: "ops".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some("sk-ops".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    };
+    seed_shard(&db0, 0x11);
+    seed_shard(&db1, 0x22);
+
+    let srv0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn s0");
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn s1");
+    let spec = format!("0=http://{},1=http://{}", srv0.addr, srv1.addr);
+    let ring = parse_shard_spec(&spec).expect("parse ring");
+
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_query_cache(true);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coord");
+    let coord_addr = coord.addr.to_string();
+
+    let present = "SELECT count(*) FROM spans WHERE user_id = 'alice@globex.com'";
+    let absent = "SELECT count(*) FROM spans WHERE user_id = 'nobody@x.test'";
+
+    // Warm coordinator cache with superuser first so scoped role verifies cache isolation too.
+    let (st_warm, body_warm) = sql_http(&coord_addr, present, &[("X-API-Key", "sk-su")]);
+    assert_eq!(st_warm, 200, "coord warm failed: {body_warm}");
+    assert_eq!(
+        json::parse(&body_warm)
+            .unwrap()
+            .get("segments_scanned")
+            .and_then(JsonValue::as_i64),
+        Some(2),
+        "coord warm scanned: {body_warm}"
+    );
+
+    // Policy-bound role sees 0/0 from coordinator on both queries (first run and cached repeat).
+    for (label, sql) in [
+        ("present", present),
+        ("present repeat", present),
+        ("absent", absent),
+        ("absent repeat", absent),
+    ] {
+        let (st, body) = sql_http(&coord_addr, sql, &[("X-API-Key", "sk-acme")]);
+        assert_eq!(st, 200, "coord {label} failed: {body}");
+        let v = json::parse(&body).expect("parse coord json");
+        let cnt = v
+            .get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|r| r.first())
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.values().next())
+            .and_then(JsonValue::as_i64);
+        assert_eq!(cnt, Some(0), "coord {label} count: {body}");
+        assert_eq!(
+            v.get("segments_scanned").and_then(JsonValue::as_i64),
+            Some(0),
+            "coord {label} scanned: {body}"
+        );
+        assert_eq!(
+            v.get("segments_pruned").and_then(JsonValue::as_i64),
+            Some(0),
+            "coord {label} pruned: {body}"
+        );
+    }
+
+    // Positive controls: superuser and unscoped admin still receive summed shard counters (2, then 0).
+    for (label, key) in [("owner_su", "sk-su"), ("ops", "sk-ops")] {
+        let (st_p, body_p) = sql_http(&coord_addr, present, &[("X-API-Key", key)]);
+        assert_eq!(st_p, 200, "{label} present: {body_p}");
+        let vp = json::parse(&body_p).unwrap();
+        assert_eq!(
+            vp.get("segments_scanned").and_then(JsonValue::as_i64),
+            Some(2),
+            "{label} present scanned: {body_p}"
+        );
+
+        let (st_a, body_a) = sql_http(&coord_addr, absent, &[("X-API-Key", key)]);
+        assert_eq!(st_a, 200, "{label} absent: {body_a}");
+        let va = json::parse(&body_a).unwrap();
+        assert_eq!(
+            va.get("segments_scanned").and_then(JsonValue::as_i64),
+            Some(0),
+            "{label} absent scanned: {body_a}"
+        );
+    }
+
+    coord.stop();
+    srv0.stop();
+    srv1.stop();
 }

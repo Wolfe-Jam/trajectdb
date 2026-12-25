@@ -168,10 +168,18 @@ pub fn tokenize_query(input: &str) -> Result<Vec<Token>> {
 }
 
 pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<Vec<Token>> {
+    tokenize_query_with_dialect_with_double_quotes(input, dialect).map(|(tokens, _)| tokens)
+}
+
+pub(crate) fn tokenize_query_with_dialect_with_double_quotes(
+    input: &str,
+    dialect: SqlDialect,
+) -> Result<(Vec<Token>, Vec<usize>)> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
+    let mut double_quoted_positions = Vec::new();
     // Earlier ClickHouse escape rules while a replicated entry is applied (`TRA-21`).
     let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
 
@@ -556,6 +564,9 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                 if !closed {
                     return Err(DbError::QueryParse("unterminated string literal".into()));
                 }
+                if quote == b'"' {
+                    double_quoted_positions.push(tokens.len());
+                }
                 tokens.push(Token::StringLit(s));
             }
             // ClickHouse backtick-quoted identifiers (`col_name`). Doubled backticks escape.
@@ -672,7 +683,7 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
         }
     }
     tokens.push(Token::Eof);
-    Ok(tokens)
+    Ok((tokens, double_quoted_positions))
 }
 
 #[cfg(test)]

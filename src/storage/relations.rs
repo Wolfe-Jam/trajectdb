@@ -4,7 +4,7 @@
 //! and Postgres-style Table Statistics (`ANALYZE` -> `table_stats`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::codec::json::{self, JsonValue};
@@ -2231,11 +2231,44 @@ pub enum TxDelta {
     },
 }
 
-/// Maximum number of active (unreleased) savepoints permitted in a single transaction.
+/// Maximum number of active (unreleased) savepoints permitted in a single transaction
+/// (overridable via `TRAJECTDB_MAX_TX_SAVEPOINTS`).
 pub const MAX_TX_SAVEPOINTS: usize = 64;
 
-/// Maximum estimated staged row bytes permitted in a single active transaction (64 MiB).
+/// Maximum estimated staged row bytes permitted in a single active transaction (64 MiB;
+/// overridable via `TRAJECTDB_MAX_TX_STAGED_BYTES`).
 pub const MAX_TX_STAGED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum estimated staged row bytes permitted across all active transactions in the process
+/// (256 MiB; overridable via `TRAJECTDB_MAX_PROCESS_TX_STAGED_BYTES`).
+pub const MAX_PROCESS_TX_STAGED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Process-wide live sum of estimated staged transaction bytes across all open transactions.
+static PROCESS_TX_STAGED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn parse_env_usize_floor(var: &str, default: usize, min_val: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.max(min_val))
+        .unwrap_or(default)
+}
+
+pub fn effective_max_tx_savepoints() -> usize {
+    parse_env_usize_floor("TRAJECTDB_MAX_TX_SAVEPOINTS", MAX_TX_SAVEPOINTS, 1)
+}
+
+pub fn effective_max_tx_staged_bytes() -> usize {
+    parse_env_usize_floor("TRAJECTDB_MAX_TX_STAGED_BYTES", MAX_TX_STAGED_BYTES, 4096)
+}
+
+pub fn effective_max_process_tx_staged_bytes() -> usize {
+    parse_env_usize_floor(
+        "TRAJECTDB_MAX_PROCESS_TX_STAGED_BYTES",
+        MAX_PROCESS_TX_STAGED_BYTES,
+        4096,
+    )
+}
 
 /// Fast non-allocating estimate of in-memory bytes retained by a JSON value.
 pub fn estimate_json_value_bytes(val: &JsonValue) -> usize {
@@ -2277,6 +2310,110 @@ pub fn estimate_row_bytes(row: &BTreeMap<String, JsonValue>) -> usize {
             .saturating_add(estimate_json_value_bytes(v));
     }
     bytes
+}
+
+/// Estimate staged bytes for one relational row including schema columns that `stage_insert` will
+/// materialize as `NULL` (and the auto-assigned `_rowid` entry when omitted).
+pub fn estimate_row_bytes_with_schema(
+    row: &BTreeMap<String, JsonValue>,
+    cols: &[ColumnDef],
+) -> usize {
+    let mut bytes = estimate_row_bytes(row);
+    for col in cols {
+        let present = row.contains_key(&col.name)
+            || row.keys().any(|k| k.eq_ignore_ascii_case(&col.name));
+        if !present {
+            bytes = bytes.saturating_add(32 + col.name.len() + 16);
+        }
+    }
+    if !row.contains_key("_rowid") {
+        bytes = bytes.saturating_add(32 + "_rowid".len() + 24);
+    }
+    bytes
+}
+
+/// Fast non-allocating estimate of in-memory bytes retained by one staged `Span`.
+pub fn estimate_span_bytes(s: &crate::model::span::Span) -> usize {
+    let mut bytes = std::mem::size_of::<crate::model::span::Span>();
+    for st in [
+        &s.session_id,
+        &s.conversation_id,
+        &s.user_id,
+        &s.agent_name,
+        &s.agent_version,
+        &s.generation_id,
+        &s.rollout_group_id,
+        &s.embodiment_id,
+        &s.name,
+        &s.operation_name,
+        &s.provider,
+        &s.model,
+        &s.status_message,
+        &s.finish_reason,
+        &s.tool_name,
+        &s.mcp_method,
+        &s.mcp_resource_uri,
+        &s.output_text,
+        &s.tool_args,
+        &s.tool_result,
+        &s.experiment_id,
+        &s.dataset_item_id,
+    ] {
+        bytes = bytes.saturating_add(st.len());
+    }
+    if let Some(ref emb) = s.embedding {
+        bytes = bytes.saturating_add(emb.len().saturating_mul(std::mem::size_of::<f32>()));
+    }
+    bytes = bytes.saturating_add(s.input_messages_bytes());
+    for tag in &s.tags {
+        bytes = bytes.saturating_add(24 + tag.len());
+    }
+    for ev in &s.events {
+        bytes = bytes
+            .saturating_add(64 + ev.name.len())
+            .saturating_add(estimate_row_bytes(&ev.attributes));
+    }
+    bytes = bytes.saturating_add(estimate_row_bytes(&s.attributes));
+    bytes
+}
+
+/// Fast non-allocating estimate of in-memory bytes retained by one staged `EvalScore`.
+pub fn estimate_score_bytes(s: &crate::model::eval::EvalScore) -> usize {
+    let mut bytes = std::mem::size_of::<crate::model::eval::EvalScore>();
+    bytes = bytes
+        .saturating_add(s.score_id.len())
+        .saturating_add(s.name.len())
+        .saturating_add(s.evaluator_version.len())
+        .saturating_add(s.rationale.len())
+        .saturating_add(s.experiment_id.len())
+        .saturating_add(s.dataset_item_id.len());
+    if let Some(ref cat) = s.value_cat {
+        bytes = bytes.saturating_add(cat.len());
+    }
+    bytes
+}
+
+/// Fast non-allocating estimate of in-memory bytes retained by a `StagedBuiltinWrite`.
+pub fn estimate_staged_builtin_write_bytes(w: &StagedBuiltinWrite) -> usize {
+    match w {
+        StagedBuiltinWrite::Spans { spans, role, .. } => spans
+            .iter()
+            .map(estimate_span_bytes)
+            .fold(64 + role.as_ref().map_or(0, String::len), usize::saturating_add),
+        StagedBuiltinWrite::BranchSpans {
+            branch,
+            tenant,
+            spans,
+            role,
+        } => spans.iter().map(estimate_span_bytes).fold(
+            64 + branch.len() + tenant.len() + role.as_ref().map_or(0, String::len),
+            usize::saturating_add,
+        ),
+        StagedBuiltinWrite::Scores { scores, role } => scores
+            .iter()
+            .map(estimate_score_bytes)
+            .fold(64 + role.as_ref().map_or(0, String::len), usize::saturating_add),
+    }
 }
 
 /// O(delta) per-table transaction staging overlay (never clones unmodified committed rows).
@@ -2507,6 +2644,46 @@ impl StagedTableOverlay {
         }
     }
 
+    fn extract_pk_keys(
+        pk_cols: &[ColumnDef],
+        row: &BTreeMap<String, JsonValue>,
+    ) -> Vec<(String, Option<PkKey>, PkKey)> {
+        let mut out = Vec::with_capacity(pk_cols.len());
+        for pk_col in pk_cols {
+            let val = row.get(&pk_col.name).unwrap_or(&JsonValue::Null);
+            out.push((
+                pk_col.name.clone(),
+                PkKey::from_json(val),
+                PkKey::from_normalized_col(pk_col, val, ""),
+            ));
+        }
+        out
+    }
+
+    fn dec_removed_pk_keys(&mut self, keys: &[(String, Option<PkKey>, PkKey)]) {
+        for (col_name, raw_key, norm_key) in keys {
+            if let Some(key) = raw_key
+                && let Some(col_map) = self.removed_pk_counts.get_mut(col_name)
+                && let Some(cnt) = col_map.get_mut(key)
+            {
+                if *cnt <= 1 {
+                    col_map.remove(key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            if let Some(col_map) = self.removed_norm_pk_counts.get_mut(col_name)
+                && let Some(cnt) = col_map.get_mut(norm_key)
+            {
+                if *cnt <= 1 {
+                    col_map.remove(norm_key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+
     fn lookup_committed_row(
         committed: Option<&LiveUserTable>,
         key: TxRowKey,
@@ -2537,11 +2714,32 @@ impl StagedTableOverlay {
         committed: Option<&LiveUserTable>,
         table_name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
-        mut check_cancel: impl FnMut() -> Result<()>,
+        check_cancel: impl FnMut() -> Result<()>,
     ) -> Result<Vec<TxInsertEntry>> {
+        self.stage_insert_cancellable_with_undo(
+            table_name,
+            committed,
+            table_name,
+            rows,
+            check_cancel,
+            false,
+        )
+        .map(|(entries, _)| entries)
+    }
+
+    pub(crate) fn stage_insert_cancellable_with_undo(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        table_name: &str,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+        mut check_cancel: impl FnMut() -> Result<()>,
+        record_undo: bool,
+    ) -> Result<(Vec<TxInsertEntry>, Option<TxOverlayUndo>)> {
         let cols = self
             .effective_columns(committed.map(|c| c.table.columns.as_slice()))
             .ok_or_else(|| DbError::NotFound(format!("table '{table_name}' not found")))?;
+        let prev_next_rowid = self.next_rowid;
         let mut next_rowid = if self.created_or_dropped.is_some() {
             self.next_rowid.unwrap_or(1)
         } else {
@@ -2656,6 +2854,7 @@ impl StagedTableOverlay {
         }
         check_cancel()?;
         let pk_cols: Vec<ColumnDef> = cols.into_iter().filter(|c| c.primary_key).collect();
+        let start_local_id = self.next_local_id;
         let mut out = Vec::with_capacity(prepared.len());
         for (auto_rowid, row) in prepared {
             let local_id = self.next_local_id;
@@ -2670,12 +2869,35 @@ impl StagedTableOverlay {
                 row,
             });
         }
+        let end_local_id = self.next_local_id;
         self.next_rowid = Some(next_rowid);
-        Ok(out)
+        let undo = record_undo.then(|| TxOverlayUndo::Insert {
+            table: table.to_string(),
+            start_local_id,
+            end_local_id,
+            prev_next_rowid,
+            pk_cols,
+        });
+        Ok((out, undo))
     }
 
     pub fn stage_update(&mut self, committed: Option<&LiveUserTable>, updates: &[TxUpdateEntry]) {
+        let _ = self.stage_update_with_undo("", committed, updates, false);
+    }
+
+    pub(crate) fn stage_update_with_undo(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        updates: &[TxUpdateEntry],
+        record_undo: bool,
+    ) -> Option<TxOverlayUndo> {
         let pk_cols = self.effective_pk_col_defs(committed);
+        let mut undo_entries = if record_undo {
+            Vec::with_capacity(updates.len())
+        } else {
+            Vec::new()
+        };
         for upd in updates {
             let mut row = upd.row.clone();
             if !row.contains_key("_rowid") {
@@ -2683,11 +2905,18 @@ impl StagedTableOverlay {
             }
             match upd.target {
                 TxRowKey::Staged(local_id) => {
-                    if let Some(old) = self.inserted_rows.get(&local_id).cloned()
+                    let prev = self.inserted_rows.get(&local_id).cloned();
+                    if let Some(ref old) = prev
                         && !pk_cols.is_empty()
                     {
-                        self.dec_added_pk_all(&pk_cols, &old);
+                        self.dec_added_pk_all(&pk_cols, old);
                         self.inc_added_pk_all(&pk_cols, &row);
+                    }
+                    if record_undo {
+                        undo_entries.push(TxUpdateUndoEntry::Staged {
+                            local_id,
+                            prev_row: prev,
+                        });
                     }
                     self.inserted_rows.insert(local_id, Arc::new(row));
                 }
@@ -2697,29 +2926,73 @@ impl StagedTableOverlay {
                             self.dec_added_pk_all(&pk_cols, &prev);
                             self.inc_added_pk_all(&pk_cols, &row);
                         }
-                    } else if !pk_cols.is_empty() {
-                        if !self.ignores_committed_rows()
-                            && let Some(orig) = Self::lookup_committed_row(committed, key)
-                        {
-                            self.inc_removed_pk_all(&pk_cols, orig);
+                        if record_undo {
+                            undo_entries.push(TxUpdateUndoEntry::CommittedOverUpdated {
+                                key,
+                                prev_row: prev,
+                            });
                         }
-                        self.inc_added_pk_all(&pk_cols, &row);
+                    } else {
+                        let mut removed_pks = Vec::new();
+                        if !pk_cols.is_empty() {
+                            if !self.ignores_committed_rows()
+                                && let Some(orig) = Self::lookup_committed_row(committed, key)
+                            {
+                                self.inc_removed_pk_all(&pk_cols, orig);
+                                if record_undo {
+                                    removed_pks = Self::extract_pk_keys(&pk_cols, orig);
+                                }
+                            }
+                            self.inc_added_pk_all(&pk_cols, &row);
+                        }
+                        if record_undo {
+                            undo_entries.push(TxUpdateUndoEntry::CommittedFirstUpdate {
+                                key,
+                                removed_pks,
+                            });
+                        }
                     }
                     self.updated_rows.insert(key, Arc::new(row));
                 }
             }
         }
+        record_undo.then(|| TxOverlayUndo::Update {
+            table: table.to_string(),
+            pk_cols,
+            entries: undo_entries,
+        })
     }
 
     pub fn stage_delete(&mut self, committed: Option<&LiveUserTable>, deletes: &[TxDeleteEntry]) {
+        let _ = self.stage_delete_with_undo("", committed, deletes, false);
+    }
+
+    pub(crate) fn stage_delete_with_undo(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        deletes: &[TxDeleteEntry],
+        record_undo: bool,
+    ) -> Option<TxOverlayUndo> {
         let pk_cols = self.effective_pk_col_defs(committed);
+        let mut undo_entries = if record_undo {
+            Vec::with_capacity(deletes.len())
+        } else {
+            Vec::new()
+        };
         for del in deletes {
             match del.target {
                 TxRowKey::Staged(local_id) => {
-                    if let Some(old) = self.inserted_rows.remove(&local_id)
-                        && !pk_cols.is_empty()
-                    {
-                        self.dec_added_pk_all(&pk_cols, &old);
+                    if let Some(old) = self.inserted_rows.remove(&local_id) {
+                        if !pk_cols.is_empty() {
+                            self.dec_added_pk_all(&pk_cols, &old);
+                        }
+                        if record_undo {
+                            undo_entries.push(TxDeleteUndoEntry::Staged {
+                                local_id,
+                                prev_row: old,
+                            });
+                        }
                     }
                 }
                 key => {
@@ -2727,28 +3000,75 @@ impl StagedTableOverlay {
                         if !pk_cols.is_empty() {
                             self.dec_added_pk_all(&pk_cols, &prev);
                         }
-                        self.deleted_rows.insert(key);
-                    } else if self.deleted_rows.insert(key)
-                        && !self.ignores_committed_rows()
-                        && !pk_cols.is_empty()
-                        && let Some(orig) = Self::lookup_committed_row(committed, key)
-                    {
-                        self.inc_removed_pk_all(&pk_cols, orig);
+                        let newly_deleted = self.deleted_rows.insert(key);
+                        if record_undo {
+                            undo_entries.push(TxDeleteUndoEntry::CommittedWasUpdated {
+                                key,
+                                prev_row: prev,
+                                newly_deleted,
+                            });
+                        }
+                    } else if self.deleted_rows.insert(key) {
+                        let mut removed_pks = Vec::new();
+                        if !self.ignores_committed_rows()
+                            && !pk_cols.is_empty()
+                            && let Some(orig) = Self::lookup_committed_row(committed, key)
+                        {
+                            self.inc_removed_pk_all(&pk_cols, orig);
+                            if record_undo {
+                                removed_pks = Self::extract_pk_keys(&pk_cols, orig);
+                            }
+                        }
+                        if record_undo {
+                            undo_entries.push(TxDeleteUndoEntry::CommittedFreshDelete {
+                                key,
+                                removed_pks,
+                            });
+                        }
                     }
                 }
             }
         }
+        record_undo.then(|| TxOverlayUndo::Delete {
+            table: table.to_string(),
+            pk_cols,
+            entries: undo_entries,
+        })
     }
 
     pub fn stage_truncate(&mut self) {
+        let _ = self.stage_truncate_with_undo("", false);
+    }
+
+    pub(crate) fn stage_truncate_with_undo(
+        &mut self,
+        table: &str,
+        record_undo: bool,
+    ) -> Option<TxOverlayUndo> {
+        let prev_truncated = self.truncated;
         self.truncated = true;
-        self.inserted_rows.clear();
-        self.updated_rows.clear();
-        self.deleted_rows.clear();
-        self.added_pk_counts.clear();
-        self.removed_pk_counts.clear();
-        self.added_norm_pk_counts.clear();
-        self.removed_norm_pk_counts.clear();
+        if record_undo {
+            Some(TxOverlayUndo::Truncate {
+                table: table.to_string(),
+                prev_truncated,
+                inserted_rows: std::mem::take(&mut self.inserted_rows),
+                updated_rows: std::mem::take(&mut self.updated_rows),
+                deleted_rows: std::mem::take(&mut self.deleted_rows),
+                added_pk_counts: std::mem::take(&mut self.added_pk_counts),
+                removed_pk_counts: std::mem::take(&mut self.removed_pk_counts),
+                added_norm_pk_counts: std::mem::take(&mut self.added_norm_pk_counts),
+                removed_norm_pk_counts: std::mem::take(&mut self.removed_norm_pk_counts),
+            })
+        } else {
+            self.inserted_rows.clear();
+            self.updated_rows.clear();
+            self.deleted_rows.clear();
+            self.added_pk_counts.clear();
+            self.removed_pk_counts.clear();
+            self.added_norm_pk_counts.clear();
+            self.removed_norm_pk_counts.clear();
+            None
+        }
     }
 
     pub fn stage_alter_add_column(
@@ -2756,20 +3076,50 @@ impl StagedTableOverlay {
         committed_cols: Option<&[ColumnDef]>,
         col: ColumnDef,
     ) -> Result<bool> {
+        self.stage_alter_add_column_with_undo("", committed_cols, col, false)
+            .map(|(added, _)| added)
+    }
+
+    pub(crate) fn stage_alter_add_column_with_undo(
+        &mut self,
+        table: &str,
+        committed_cols: Option<&[ColumnDef]>,
+        col: ColumnDef,
+        record_undo: bool,
+    ) -> Result<(bool, Option<TxOverlayUndo>)> {
         let existing = self
             .effective_columns(committed_cols)
             .ok_or_else(|| DbError::NotFound("table not found".into()))?;
         if existing.iter().any(|c| c.name == col.name) {
-            return Ok(false);
+            return Ok((false, None));
         }
-        for r in self.inserted_rows.values_mut() {
-            Arc::make_mut(r).entry(col.name.clone()).or_insert(JsonValue::Null);
+        let mut inserted_added_null = Vec::new();
+        let mut updated_added_null = Vec::new();
+        for (&lid, r) in self.inserted_rows.iter_mut() {
+            if !r.contains_key(&col.name) {
+                Arc::make_mut(r).insert(col.name.clone(), JsonValue::Null);
+                if record_undo {
+                    inserted_added_null.push(lid);
+                }
+            }
         }
-        for r in self.updated_rows.values_mut() {
-            Arc::make_mut(r).entry(col.name.clone()).or_insert(JsonValue::Null);
+        for (&key, r) in self.updated_rows.iter_mut() {
+            if !r.contains_key(&col.name) {
+                Arc::make_mut(r).insert(col.name.clone(), JsonValue::Null);
+                if record_undo {
+                    updated_added_null.push(key);
+                }
+            }
         }
+        let col_name = col.name.clone();
         self.added_columns.push(col);
-        Ok(true)
+        let undo = record_undo.then(|| TxOverlayUndo::AlterAddColumn {
+            table: table.to_string(),
+            col_name,
+            inserted_added_null,
+            updated_added_null,
+        });
+        Ok((true, undo))
     }
 
     /// Materialize the effective table visible to the owning transaction along with the
@@ -2838,30 +3188,122 @@ impl StagedTableOverlay {
     }
 }
 
-/// Shared copy-on-write map of per-table staged overlays within an active transaction.
-pub type TxOverlayMap = Arc<HashMap<String, Arc<StagedTableOverlay>>>;
-
-/// Saved transaction state entry for `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
-pub type TxSavepointEntry = (String, usize, TxOverlayMap, usize, usize);
-
-/// Active ACID Transaction state with O(1) copy-on-write `SAVEPOINT` stack and staged-byte tracking.
 #[derive(Debug, Clone)]
+pub(crate) enum TxUpdateUndoEntry {
+    Staged {
+        local_id: u64,
+        prev_row: Option<Arc<BTreeMap<String, JsonValue>>>,
+    },
+    CommittedOverUpdated {
+        key: TxRowKey,
+        prev_row: Arc<BTreeMap<String, JsonValue>>,
+    },
+    CommittedFirstUpdate {
+        key: TxRowKey,
+        removed_pks: Vec<(String, Option<PkKey>, PkKey)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TxDeleteUndoEntry {
+    Staged {
+        local_id: u64,
+        prev_row: Arc<BTreeMap<String, JsonValue>>,
+    },
+    CommittedWasUpdated {
+        key: TxRowKey,
+        prev_row: Arc<BTreeMap<String, JsonValue>>,
+        newly_deleted: bool,
+    },
+    CommittedFreshDelete {
+        key: TxRowKey,
+        removed_pks: Vec<(String, Option<PkKey>, PkKey)>,
+    },
+}
+
+/// O(delta) undo log entry recorded only while at least one savepoint is active, so both
+/// `SAVEPOINT` and subsequent writes mutate `overlays` in place without cloning existing staged
+/// rows.
+#[derive(Debug, Clone)]
+pub(crate) enum TxOverlayUndo {
+    ReplaceTableOverlay {
+        table: String,
+        prev: Option<StagedTableOverlay>,
+    },
+    Insert {
+        table: String,
+        start_local_id: u64,
+        end_local_id: u64,
+        prev_next_rowid: Option<u64>,
+        pk_cols: Vec<ColumnDef>,
+    },
+    Update {
+        table: String,
+        pk_cols: Vec<ColumnDef>,
+        entries: Vec<TxUpdateUndoEntry>,
+    },
+    Delete {
+        table: String,
+        pk_cols: Vec<ColumnDef>,
+        entries: Vec<TxDeleteUndoEntry>,
+    },
+    Truncate {
+        table: String,
+        prev_truncated: bool,
+        inserted_rows: BTreeMap<u64, Arc<BTreeMap<String, JsonValue>>>,
+        updated_rows: HashMap<TxRowKey, Arc<BTreeMap<String, JsonValue>>>,
+        deleted_rows: HashSet<TxRowKey>,
+        added_pk_counts: HashMap<String, HashMap<PkKey, usize>>,
+        removed_pk_counts: HashMap<String, HashMap<PkKey, usize>>,
+        added_norm_pk_counts: HashMap<String, HashMap<PkKey, usize>>,
+        removed_norm_pk_counts: HashMap<String, HashMap<PkKey, usize>>,
+    },
+    AlterAddColumn {
+        table: String,
+        col_name: String,
+        inserted_added_null: Vec<u64>,
+        updated_added_null: Vec<TxRowKey>,
+    },
+}
+
+/// Saved transaction state entry for `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`:
+/// `(savepoint_name, delta_len, undo_log_len, staged_builtin_writes_len, staged_bytes)`.
+pub type TxSavepointEntry = (String, usize, usize, usize, usize);
+
+/// Active ACID Transaction state with O(1) undo-log `SAVEPOINT` stack and per-transaction +
+/// process-wide staged-byte accounting.
+#[derive(Debug)]
 pub struct TransactionState {
     pub tx_id: u64,
     pub started_ns: u64,
     /// `true` when started with `BEGIN READ ONLY` / `START TRANSACTION READ ONLY` (rejects writes).
     pub read_only: bool,
-    /// Per-table O(delta) overlays isolated to this transaction until `COMMIT`, shared via `Arc`
-    /// so `SAVEPOINT` is an O(1) reference-count increment with zero row deep-copies.
-    pub overlays: TxOverlayMap,
+    /// Per-table O(delta) overlays isolated to this transaction until `COMMIT`, mutated in place
+    /// with O(delta) undo entries recorded whenever a savepoint is active.
+    pub overlays: HashMap<String, StagedTableOverlay>,
     /// Ordered list of in-memory transaction deltas lowered to O(1) WAL records at `COMMIT`.
     pub deltas: Vec<TxDelta>,
-    /// Built-in `spans` / `scores` SQL inserts buffered until `COMMIT` (discarded on `ROLLBACK`).
+    /// Built-in `spans` / `scores` SQL writes buffered until `COMMIT` (discarded on `ROLLBACK`).
     pub staged_builtin_writes: Vec<StagedBuiltinWrite>,
-    /// Cumulative estimated staged row bytes in this transaction (bounded by `MAX_TX_STAGED_BYTES`).
+    /// Cumulative estimated staged bytes in this transaction (bounded per-tx and process-wide).
     pub staged_bytes: usize,
-    /// Stack of `(savepoint_name, delta_len, overlays_snapshot, staged_builtin_writes_len, staged_bytes)`.
+    /// Optional inactivity/TTL deadline (used for remote Arrow Flight SQL transactions so
+    /// abandoned sessions release their share of the process-wide staged byte limit automatically).
+    pub expires_at: Option<std::time::Instant>,
+    /// Original TTL duration configured on this transaction (preserved across `AND CHAIN`).
+    pub ttl: Option<std::time::Duration>,
+    /// Undo log populated only while `savepoints` is non-empty or an internal batch checkpoint is active.
+    undo_log: Vec<TxOverlayUndo>,
+    /// Nesting depth of internal statement-atomicity checkpoints (does not count against user savepoints).
+    internal_undo_depth: usize,
+    /// Stack of `(savepoint_name, delta_len, undo_log_len, staged_builtin_writes_len, staged_bytes)`.
     pub savepoints: Vec<TxSavepointEntry>,
+}
+
+impl Drop for TransactionState {
+    fn drop(&mut self) {
+        self.release_staged_bytes(self.staged_bytes);
+    }
 }
 
 impl TransactionState {
@@ -2874,10 +3316,14 @@ impl TransactionState {
             tx_id,
             started_ns: now_unix_nanos(),
             read_only,
-            overlays: Arc::new(HashMap::new()),
+            overlays: HashMap::new(),
             deltas: Vec::new(),
             staged_builtin_writes: Vec::new(),
             staged_bytes: 0,
+            expires_at: None,
+            ttl: None,
+            undo_log: Vec::new(),
+            internal_undo_depth: 0,
             savepoints: Vec::new(),
         }
     }
@@ -2887,43 +3333,300 @@ impl TransactionState {
         !self.deltas.is_empty() || !self.staged_builtin_writes.is_empty()
     }
 
-    /// Obtain a copy-on-write mutable handle to `table`'s staged overlay, creating an existing-table
-    /// overlay if none is present yet.
-    pub fn overlay_mut(&mut self, table: &str) -> &mut StagedTableOverlay {
-        let map = Arc::make_mut(&mut self.overlays);
-        let arc_ov = map
-            .entry(table.to_string())
-            .or_insert_with(|| Arc::new(StagedTableOverlay::new_for_existing()));
-        Arc::make_mut(arc_ov)
+    #[inline]
+    pub fn undo_log_len(&self) -> usize {
+        self.undo_log.len()
     }
 
-    /// Replace or insert a table overlay in this transaction using copy-on-write sharing.
+    #[inline]
+    fn recording_undo(&self) -> bool {
+        !self.savepoints.is_empty() || self.internal_undo_depth > 0
+    }
+
+    /// Begin an internal undo checkpoint for multi-op statement atomicity without counting against
+    /// the user `SAVEPOINT` nesting limit.
+    pub(crate) fn begin_internal_checkpoint(&mut self) -> (usize, usize, usize, usize) {
+        self.internal_undo_depth += 1;
+        (
+            self.deltas.len(),
+            self.undo_log.len(),
+            self.staged_builtin_writes.len(),
+            self.staged_bytes,
+        )
+    }
+
+    /// Commit an internal undo checkpoint, discarding the undo log when no savepoints remain.
+    pub(crate) fn commit_internal_checkpoint(&mut self) {
+        self.internal_undo_depth = self.internal_undo_depth.saturating_sub(1);
+        if !self.recording_undo() {
+            self.undo_log.clear();
+        }
+    }
+
+    /// Roll back all overlay mutations, deltas, built-in writes, and reserved staged bytes made
+    /// since `mark` and end the internal undo checkpoint.
+    pub(crate) fn rollback_internal_checkpoint(&mut self, mark: (usize, usize, usize, usize)) {
+        let (delta_len, undo_len, builtin_len, saved_staged_bytes) = mark;
+        while self.undo_log.len() > undo_len {
+            if let Some(undo) = self.undo_log.pop() {
+                self.apply_undo(undo);
+            }
+        }
+        self.deltas.truncate(delta_len);
+        self.staged_builtin_writes.truncate(builtin_len);
+        let delta_bytes = self.staged_bytes.saturating_sub(saved_staged_bytes);
+        self.release_staged_bytes(delta_bytes);
+        self.internal_undo_depth = self.internal_undo_depth.saturating_sub(1);
+        if !self.recording_undo() {
+            self.undo_log.clear();
+        }
+    }
+
+    fn ensure_overlay_mut(&mut self, table: &str) -> &mut StagedTableOverlay {
+        if !self.overlays.contains_key(table) {
+            if self.recording_undo() {
+                self.undo_log.push(TxOverlayUndo::ReplaceTableOverlay {
+                    table: table.to_string(),
+                    prev: None,
+                });
+            }
+            self.overlays
+                .insert(table.to_string(), StagedTableOverlay::new_for_existing());
+        }
+        self.overlays.get_mut(table).unwrap()
+    }
+
+    /// Replace or insert a table overlay in this transaction (O(1) move into undo log if needed).
     pub fn insert_overlay(&mut self, table: String, ov: StagedTableOverlay) {
-        Arc::make_mut(&mut self.overlays).insert(table, Arc::new(ov));
+        let prev = self.overlays.insert(table.clone(), ov);
+        if self.recording_undo() {
+            self.undo_log
+                .push(TxOverlayUndo::ReplaceTableOverlay { table, prev });
+        }
     }
 
-    /// Enforce `MAX_TX_STAGED_BYTES` before accepting additional staged row bytes into this tx.
+    pub fn stage_insert(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        table_name: &str,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+    ) -> Result<Vec<TxInsertEntry>> {
+        self.stage_insert_cancellable(table, committed, table_name, rows, || Ok(()))
+    }
+
+    pub fn stage_insert_cancellable(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        table_name: &str,
+        rows: Vec<BTreeMap<String, JsonValue>>,
+        check_cancel: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<TxInsertEntry>> {
+        let record_undo = self.recording_undo();
+        let undo_mark = self.undo_log.len();
+        let had_overlay = self.overlays.contains_key(table);
+        let res = self
+            .ensure_overlay_mut(table)
+            .stage_insert_cancellable_with_undo(
+                table,
+                committed,
+                table_name,
+                rows,
+                check_cancel,
+                record_undo,
+            );
+        match res {
+            Ok((entries, undo)) => {
+                if let Some(u) = undo {
+                    self.undo_log.push(u);
+                }
+                Ok(entries)
+            }
+            Err(err) => {
+                if !had_overlay {
+                    self.overlays.remove(table);
+                    self.undo_log.truncate(undo_mark);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn stage_update(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        updates: &[TxUpdateEntry],
+    ) {
+        let record_undo = self.recording_undo();
+        let undo = self
+            .ensure_overlay_mut(table)
+            .stage_update_with_undo(table, committed, updates, record_undo);
+        if let Some(u) = undo {
+            self.undo_log.push(u);
+        }
+    }
+
+    pub fn stage_delete(
+        &mut self,
+        table: &str,
+        committed: Option<&LiveUserTable>,
+        deletes: &[TxDeleteEntry],
+    ) {
+        let record_undo = self.recording_undo();
+        let undo = self
+            .ensure_overlay_mut(table)
+            .stage_delete_with_undo(table, committed, deletes, record_undo);
+        if let Some(u) = undo {
+            self.undo_log.push(u);
+        }
+    }
+
+    pub fn stage_truncate(&mut self, table: &str) {
+        let record_undo = self.recording_undo();
+        let undo = self
+            .ensure_overlay_mut(table)
+            .stage_truncate_with_undo(table, record_undo);
+        if let Some(u) = undo {
+            self.undo_log.push(u);
+        }
+    }
+
+    pub fn stage_alter_add_column(
+        &mut self,
+        table: &str,
+        committed_cols: Option<&[ColumnDef]>,
+        col: ColumnDef,
+    ) -> Result<bool> {
+        let already_present = match self.overlays.get(table) {
+            Some(ov) => ov
+                .effective_columns(committed_cols)
+                .ok_or_else(|| DbError::NotFound("table not found".into()))?
+                .iter()
+                .any(|c| c.name == col.name),
+            None => committed_cols
+                .ok_or_else(|| DbError::NotFound("table not found".into()))?
+                .iter()
+                .any(|c| c.name == col.name),
+        };
+        if already_present {
+            return Ok(false);
+        }
+        // Account for metadata delta + filled-in NULL entries added to all staged rows in `table`.
+        let per_row_null_bytes = 32usize.saturating_add(col.name.len()).saturating_add(16);
+        let affected_staged_rows = self.overlays.get(table).map_or(0usize, |ov| {
+            ov.inserted_rows
+                .values()
+                .filter(|r| !r.contains_key(&col.name))
+                .count()
+                .saturating_add(
+                    ov.updated_rows
+                        .values()
+                        .filter(|r| !r.contains_key(&col.name))
+                        .count(),
+                )
+        });
+        let added_bytes = 128usize
+            .saturating_add(col.name.len())
+            .saturating_add(col.col_type.len())
+            .saturating_add(affected_staged_rows.saturating_mul(per_row_null_bytes));
+        self.reserve_staged_bytes(added_bytes)?;
+
+        let record_undo = self.recording_undo();
+        let undo_mark = self.undo_log.len();
+        let had_overlay = self.overlays.contains_key(table);
+        let res = self
+            .ensure_overlay_mut(table)
+            .stage_alter_add_column_with_undo(table, committed_cols, col, record_undo);
+        match res {
+            Ok((added, undo)) => {
+                if !added {
+                    self.release_staged_bytes(added_bytes);
+                }
+                if let Some(u) = undo {
+                    self.undo_log.push(u);
+                }
+                Ok(added)
+            }
+            Err(err) => {
+                self.release_staged_bytes(added_bytes);
+                if !had_overlay {
+                    self.overlays.remove(table);
+                    self.undo_log.truncate(undo_mark);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Enforce per-transaction and process-wide staged-byte ceilings before accepting additional
+    /// staged data into this transaction. Never fails inside replicated Multi-Raft apply so a
+    /// committed leader/migration entry can never halt followers; still tracks bytes accurately
+    /// so commit/rollback/drop releases the exact reserved share.
     pub fn reserve_staged_bytes(&mut self, additional: usize) -> Result<()> {
-        let next = self.staged_bytes.saturating_add(additional);
-        if next > MAX_TX_STAGED_BYTES {
+        if additional == 0 {
+            return Ok(());
+        }
+        let in_replicated_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let next_tx = self.staged_bytes.saturating_add(additional);
+        if in_replicated_apply {
+            PROCESS_TX_STAGED_BYTES.fetch_add(additional, Ordering::AcqRel);
+            self.staged_bytes = next_tx;
+            return Ok(());
+        }
+        let max_tx = effective_max_tx_staged_bytes();
+        if next_tx > max_tx {
             return Err(DbError::ResourceExhausted(format!(
-                "transaction staged data exceeds limit ({MAX_TX_STAGED_BYTES} bytes)"
+                "transaction staged data exceeds per-transaction limit ({max_tx} bytes)"
             )));
         }
-        self.staged_bytes = next;
+        let max_proc = effective_max_process_tx_staged_bytes();
+        loop {
+            let cur = PROCESS_TX_STAGED_BYTES.load(Ordering::Acquire);
+            let next_proc = cur.saturating_add(additional);
+            if next_proc > max_proc {
+                return Err(DbError::ResourceExhausted(format!(
+                    "transaction staged data exceeds process-wide limit ({max_proc} bytes)"
+                )));
+            }
+            if PROCESS_TX_STAGED_BYTES
+                .compare_exchange_weak(cur, next_proc, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        self.staged_bytes = next_tx;
         Ok(())
     }
 
+    /// Release previously reserved staged bytes back to both this transaction and the process-wide
+    /// budget (e.g. on failed statement rollback, `ROLLBACK TO SAVEPOINT`, `COMMIT`, or `Drop`).
+    pub fn release_staged_bytes(&mut self, amount: usize) {
+        let release = amount.min(self.staged_bytes);
+        if release > 0 {
+            self.staged_bytes -= release;
+            PROCESS_TX_STAGED_BYTES.fetch_sub(release, Ordering::AcqRel);
+        }
+    }
+
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
-        if self.savepoints.len() >= MAX_TX_SAVEPOINTS {
-            return Err(DbError::ResourceExhausted(format!(
-                "savepoint nesting depth exceeds limit ({MAX_TX_SAVEPOINTS})"
-            )));
+        let in_replicated_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        if !in_replicated_apply {
+            let max_sp = effective_max_tx_savepoints();
+            if self.savepoints.len() >= max_sp {
+                return Err(DbError::ResourceExhausted(format!(
+                    "savepoint nesting depth exceeds limit ({max_sp})"
+                )));
+            }
         }
         self.savepoints.push((
             name.to_ascii_lowercase(),
             self.deltas.len(),
-            Arc::clone(&self.overlays),
+            self.undo_log.len(),
             self.staged_builtin_writes.len(),
             self.staged_bytes,
         ));
@@ -2934,6 +3637,9 @@ impl TransactionState {
         let target = name.to_ascii_lowercase();
         if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _, _)| n == &target) {
             self.savepoints.truncate(pos);
+            if !self.recording_undo() {
+                self.undo_log.clear();
+            }
             Ok(())
         } else {
             Err(DbError::NotFound(format!("savepoint '{name}' not found")))
@@ -2943,18 +3649,179 @@ impl TransactionState {
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
         let target = name.to_ascii_lowercase();
         if let Some(pos) = self.savepoints.iter().rposition(|(n, _, _, _, _)| n == &target) {
-            let delta_len = self.savepoints[pos].1;
-            let ov = Arc::clone(&self.savepoints[pos].2);
-            let builtin_len = self.savepoints[pos].3;
-            let staged_bytes = self.savepoints[pos].4;
+            let (_, delta_len, undo_len, builtin_len, saved_staged_bytes) = self.savepoints[pos];
+            while self.undo_log.len() > undo_len {
+                if let Some(undo) = self.undo_log.pop() {
+                    self.apply_undo(undo);
+                }
+            }
             self.deltas.truncate(delta_len);
-            self.overlays = ov;
             self.staged_builtin_writes.truncate(builtin_len);
-            self.staged_bytes = staged_bytes;
+            let delta_bytes = self.staged_bytes.saturating_sub(saved_staged_bytes);
+            self.release_staged_bytes(delta_bytes);
             self.savepoints.truncate(pos + 1);
             Ok(())
         } else {
             Err(DbError::NotFound(format!("savepoint '{name}' not found")))
+        }
+    }
+
+    fn apply_undo(&mut self, undo: TxOverlayUndo) {
+        match undo {
+            TxOverlayUndo::ReplaceTableOverlay { table, prev } => match prev {
+                Some(ov) => {
+                    self.overlays.insert(table, ov);
+                }
+                None => {
+                    self.overlays.remove(&table);
+                }
+            },
+            TxOverlayUndo::Insert {
+                table,
+                start_local_id,
+                end_local_id,
+                prev_next_rowid,
+                pk_cols,
+            } => {
+                if let Some(ov) = self.overlays.get_mut(&table) {
+                    for lid in (start_local_id..end_local_id).rev() {
+                        if let Some(row) = ov.inserted_rows.remove(&lid)
+                            && !pk_cols.is_empty()
+                        {
+                            ov.dec_added_pk_all(&pk_cols, &row);
+                        }
+                    }
+                    ov.next_local_id = start_local_id;
+                    ov.next_rowid = prev_next_rowid;
+                }
+            }
+            TxOverlayUndo::Update {
+                table,
+                pk_cols,
+                entries,
+            } => {
+                if let Some(ov) = self.overlays.get_mut(&table) {
+                    for entry in entries.into_iter().rev() {
+                        match entry {
+                            TxUpdateUndoEntry::Staged { local_id, prev_row } => {
+                                if let Some(cur) = ov.inserted_rows.remove(&local_id)
+                                    && !pk_cols.is_empty()
+                                {
+                                    ov.dec_added_pk_all(&pk_cols, &cur);
+                                }
+                                if let Some(prev) = prev_row {
+                                    if !pk_cols.is_empty() {
+                                        ov.inc_added_pk_all(&pk_cols, &prev);
+                                    }
+                                    ov.inserted_rows.insert(local_id, prev);
+                                }
+                            }
+                            TxUpdateUndoEntry::CommittedOverUpdated { key, prev_row } => {
+                                if let Some(cur) = ov.updated_rows.remove(&key)
+                                    && !pk_cols.is_empty()
+                                {
+                                    ov.dec_added_pk_all(&pk_cols, &cur);
+                                }
+                                if !pk_cols.is_empty() {
+                                    ov.inc_added_pk_all(&pk_cols, &prev_row);
+                                }
+                                ov.updated_rows.insert(key, prev_row);
+                            }
+                            TxUpdateUndoEntry::CommittedFirstUpdate { key, removed_pks } => {
+                                if let Some(cur) = ov.updated_rows.remove(&key)
+                                    && !pk_cols.is_empty()
+                                {
+                                    ov.dec_added_pk_all(&pk_cols, &cur);
+                                }
+                                if !removed_pks.is_empty() {
+                                    ov.dec_removed_pk_keys(&removed_pks);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TxOverlayUndo::Delete {
+                table,
+                pk_cols,
+                entries,
+            } => {
+                if let Some(ov) = self.overlays.get_mut(&table) {
+                    for entry in entries.into_iter().rev() {
+                        match entry {
+                            TxDeleteUndoEntry::Staged { local_id, prev_row } => {
+                                if !pk_cols.is_empty() {
+                                    ov.inc_added_pk_all(&pk_cols, &prev_row);
+                                }
+                                ov.inserted_rows.insert(local_id, prev_row);
+                            }
+                            TxDeleteUndoEntry::CommittedWasUpdated {
+                                key,
+                                prev_row,
+                                newly_deleted,
+                            } => {
+                                if newly_deleted {
+                                    ov.deleted_rows.remove(&key);
+                                }
+                                if !pk_cols.is_empty() {
+                                    ov.inc_added_pk_all(&pk_cols, &prev_row);
+                                }
+                                ov.updated_rows.insert(key, prev_row);
+                            }
+                            TxDeleteUndoEntry::CommittedFreshDelete { key, removed_pks } => {
+                                ov.deleted_rows.remove(&key);
+                                if !removed_pks.is_empty() {
+                                    ov.dec_removed_pk_keys(&removed_pks);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TxOverlayUndo::Truncate {
+                table,
+                prev_truncated,
+                inserted_rows,
+                updated_rows,
+                deleted_rows,
+                added_pk_counts,
+                removed_pk_counts,
+                added_norm_pk_counts,
+                removed_norm_pk_counts,
+            } => {
+                if let Some(ov) = self.overlays.get_mut(&table) {
+                    ov.truncated = prev_truncated;
+                    ov.inserted_rows = inserted_rows;
+                    ov.updated_rows = updated_rows;
+                    ov.deleted_rows = deleted_rows;
+                    ov.added_pk_counts = added_pk_counts;
+                    ov.removed_pk_counts = removed_pk_counts;
+                    ov.added_norm_pk_counts = added_norm_pk_counts;
+                    ov.removed_norm_pk_counts = removed_norm_pk_counts;
+                }
+            }
+            TxOverlayUndo::AlterAddColumn {
+                table,
+                col_name,
+                inserted_added_null,
+                updated_added_null,
+            } => {
+                if let Some(ov) = self.overlays.get_mut(&table) {
+                    if let Some(pos) = ov.added_columns.iter().rposition(|c| c.name == col_name) {
+                        ov.added_columns.remove(pos);
+                    }
+                    for lid in inserted_added_null {
+                        if let Some(r) = ov.inserted_rows.get_mut(&lid) {
+                            Arc::make_mut(r).remove(&col_name);
+                        }
+                    }
+                    for key in updated_added_null {
+                        if let Some(r) = ov.updated_rows.get_mut(&key) {
+                            Arc::make_mut(r).remove(&col_name);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2994,9 +3861,8 @@ mod tests {
         let mut r_pre = BTreeMap::new();
         r_pre.insert("id".into(), JsonValue::Int(2));
         r_pre.insert("name".into(), JsonValue::String("Beta".into()));
-        let ov = tx.overlay_mut("agents");
-        let pre_rows = ov
-            .stage_insert(Some(&committed), "agents", vec![r_pre])
+        let pre_rows = tx
+            .stage_insert("agents", Some(&committed), "agents", vec![r_pre])
             .unwrap();
         tx.deltas.push(TxDelta::InsertRows {
             table: "agents".into(),
@@ -3015,9 +3881,8 @@ mod tests {
         let mut r_post = BTreeMap::new();
         r_post.insert("id".into(), JsonValue::Int(3));
         r_post.insert("name".into(), JsonValue::String("Gamma".into()));
-        let ov = tx.overlay_mut("agents");
-        let post_rows = ov
-            .stage_insert(Some(&committed), "agents", vec![r_post])
+        let post_rows = tx
+            .stage_insert("agents", Some(&committed), "agents", vec![r_post])
             .unwrap();
         tx.deltas.push(TxDelta::InsertRows {
             table: "agents".into(),

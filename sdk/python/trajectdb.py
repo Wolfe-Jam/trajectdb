@@ -380,6 +380,22 @@ class _KeepAlivePool:
                 pass
 
 
+def _copy_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _copy_json(v) for k, v in list(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [_copy_json(item) for item in list(value)]
+    return value
+
+
+def _snapshot(value: Any) -> Any:
+    try:
+        return _copy_json(value)
+    except Exception as exc:
+        logger.warning("TrajectDB failed to snapshot span value: %s", exc)
+        return value
+
+
 class BatchSpanProcessor:
     """Asynchronous background span batcher (OTel BatchSpanProcessor semantics).
 
@@ -471,12 +487,12 @@ class BatchSpanProcessor:
             self._force_close_conn(conn)
 
     def enqueue(self, span: Dict[str, Any]) -> bool:
-        if self._stop.is_set():
+        if self._stop.is_set() or self._queue.full():
             self.dropped_spans += 1
             self._notify_drop(span)
             return False
         try:
-            self._queue.put_nowait(span)
+            self._queue.put_nowait(_snapshot(span))
             return True
         except queue.Full:
             self.dropped_spans += 1
@@ -2624,6 +2640,7 @@ class TrajectClient:
         input_messages: Optional[List[Dict[str, Any]]] = None,
         attributes: Optional[Dict[str, Any]] = None,
     ):
+        messages = _snapshot(input_messages) if input_messages else None
         existing_tid = _current_trace_id.get()
         is_root_trace = not existing_tid
         tid = existing_tid or new_trace_id()
@@ -2655,8 +2672,8 @@ class TrajectClient:
         }
         if parent:
             rec["parent_span_id"] = parent
-        if input_messages:
-            rec["input_messages"] = input_messages
+        if messages is not None:
+            rec["input_messages"] = messages
         if attributes:
             rec["attributes"] = dict(attributes)
 

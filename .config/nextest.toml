@@ -9,7 +9,10 @@ spawned-clusters = { max-threads = 2 }
 [[profile.default.overrides]]
 filter = '''
   binary(suite_cluster)
+  | test(/^cluster::multi_raft::/)
+  | test(/^e2e_mcap_robotics_pgwire_experiments_geo::multiraft_/)
   | test(/^e2e_tra13_span_lww_rls_isolation::/)
+  | test(/^e2e_tra197_custom_idempotency::/)
   | test(/^e2e_tra290_dynamic_defaults::/)
   | test(/^e2e_tra347_reader_audit_log::/)
   | test(/^e2e_tra18_rebalance_consistency::/)
@@ -18,6 +21,7 @@ filter = '''
   | test(/^e2e_v09_stateless_and_tcp_cli::/)
   | test(/^e2e_v10_deep_audit_hardening::/)
   | test(/^e2e_v111_http_mcp_sdk_integration::/)
+  | test(/^e2e_v111_redteam_fix_shuffle_split_helm::/)
   | test(/^e2e_v112_ecosystem_ch_pg_wire::/)
   | test(/^e2e_v112_wave2_cli_reader_drain::/)
   | test(/^e2e_v113_pg_mirror_cdc::/)

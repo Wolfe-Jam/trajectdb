@@ -1041,7 +1041,7 @@ Example response with illustrative timing. See [QueryResult::to_json](https://gi
 }
 ```
 
-`columns` gives projection order. Each `rows` entry is an object that maps names to values, unless a column name repeats (see below). `row_count` counts returned rows. `elapsed_ms` measures execution time. `segments_scanned` and `segments_pruned` are scan counters. Depending on the statement, optional `text` and `detail` provide a rendered string and additional JSON.
+`columns` gives projection order. Each `rows` entry is an object that maps names to values, unless a column name repeats (see below). `row_count` counts returned rows. `elapsed_ms` measures execution time. `segments_scanned` and `segments_pruned` are scan counters; only superusers and admin roles without row policies receive non-zero values, while all other roles receive `0`. Depending on the statement, optional `text` and `detail` provide a rendered string and additional JSON.
 
 When a column name repeats, for example `SELECT a.id, b.id FROM a JOIN b ON a.k = b.k`, every entry in `rows` is an array of values in the exact order of `columns` instead of an object, so no value is lost. Clients that read rows by name must accept this array form, or use distinct aliases.
 

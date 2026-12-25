@@ -584,3 +584,53 @@ fn test_jsonbench_many_segments_gt_workers_parity() {
     assert_eq!(db.stats().unwrap().query_cache_hits, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn ndjson_long_key_keeps_short_paths() {
+    let dir = temp_test_dir("ndjson_long_key_keeps_short_paths");
+    let big_key = "a".repeat(70_000);
+    let mut lines: Vec<String> = Vec::with_capacity(200);
+    lines.push(format!(r#"{{"n":1,"{big_key}":12345}}"#));
+    for i in 2..=200 {
+        lines.push(format!(r#"{{"n":{i}}}"#));
+    }
+
+    {
+        let db = open_db(&dir, None);
+        db.query("CREATE TABLE t_ndjson_long (data JSON) ENGINE = MergeTree")
+            .unwrap();
+        let slices: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+        db.ingest_ndjson_json_column_no_wal("t_ndjson_long", "data", &slices)
+            .unwrap();
+    }
+
+    let db = open_db(&dir, None);
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("t_ndjson_long", "data", "n")
+            .is_some(),
+        "short path `n` must stay promoted"
+    );
+    assert!(
+        db.custom_tables()
+            .resolve_json_subcol("t_ndjson_long", "data", &big_key)
+            .is_none(),
+        "70,000-byte key must remain in residual JSON"
+    );
+    let rows = db.custom_tables().scan_rows("t_ndjson_long", false).unwrap();
+    assert_eq!(rows.len(), 200);
+    let mut sum_n = 0i64;
+    let mut saw_big_key = false;
+    for r in &rows {
+        let obj = r.get("data").unwrap().as_object().unwrap();
+        sum_n += obj.get("n").and_then(|v| v.as_i64()).unwrap();
+        if let Some(v) = obj.get(&big_key) {
+            assert_eq!(v, &JsonValue::Int(12345));
+            saw_big_key = true;
+        }
+    }
+    assert_eq!(sum_n, 200 * 201 / 2);
+    assert!(saw_big_key, "row with 70,000-byte key must be preserved intact");
+    let _ = fs::remove_dir_all(&dir);
+}
