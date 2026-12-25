@@ -792,6 +792,25 @@ impl RaftNode {
         true
     }
 
+    /// Restore `next_index[peer_id]` back to `match_index[peer_id] + 1` when a forced snapshot
+    /// repair fails or pauses and the peer's confirmed log is still above our `snapshot_index`,
+    /// so `AppendEntries` log replication keeps committing writes during the repair pause.
+    pub fn restore_peer_next_index_after_repair_pause(&mut self, peer_id: u64) -> bool {
+        if self.role != RaftRole::Leader || !self.peers.contains(&peer_id) {
+            return false;
+        }
+        let matched = self.match_index.get(&peer_id).copied().unwrap_or(0);
+        let resume_next = matched.saturating_add(1);
+        if resume_next > self.snapshot_index {
+            let cur_next = self.next_index.get(&peer_id).copied().unwrap_or(1);
+            if cur_next <= self.snapshot_index {
+                self.next_index.insert(peer_id, resume_next);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Compact committed log prefix `<= up_to_index` into a crash-atomic state-machine snapshot.
     /// Strict persist-BEFORE-mutate: if writing snapshot or compacted log fails, in-memory state stays untouched!
     pub fn compact_log(&mut self, up_to_index: u64, snapshot_bytes: Vec<u8>) -> Result<()> {
@@ -836,6 +855,27 @@ impl RaftNode {
         req: &InstallSnapshotReq,
         allow_committed_repair: bool,
     ) -> Result<InstallSnapshotResp> {
+        self.handle_install_snapshot_inner(req, allow_committed_repair, None)
+    }
+
+    /// Handle incoming `InstallSnapshot` RPC while recovering from an incomplete prior snapshot
+    /// install: accepts any leader snapshot at or above the local `snapshot_index`, `last_applied`,
+    /// and `min_repair_index` (including equality) and rejects strictly older snapshots without
+    /// claiming success.
+    pub fn handle_install_snapshot_forced_repair(
+        &mut self,
+        req: &InstallSnapshotReq,
+        min_repair_index: u64,
+    ) -> Result<InstallSnapshotResp> {
+        self.handle_install_snapshot_inner(req, true, Some(min_repair_index))
+    }
+
+    fn handle_install_snapshot_inner(
+        &mut self,
+        req: &InstallSnapshotReq,
+        allow_committed_repair: bool,
+        forced_repair_min_index: Option<u64>,
+    ) -> Result<InstallSnapshotResp> {
         self.check_peer_term(req.term, "InstallSnapshot.term")?;
         validate_snapshot_term_order(req)?;
         if req.term < self.current_term {
@@ -849,18 +889,30 @@ impl RaftNode {
         }
         self.leader_id = Some(req.leader_id);
 
-        let already_covered = if allow_committed_repair {
-            req.last_included_index <= self.snapshot_index
-                || req.last_included_index <= self.last_applied
+        if let Some(min_repair_index) = forced_repair_min_index {
+            if req.last_included_index < self.snapshot_index
+                || req.last_included_index < self.last_applied
+                || req.last_included_index < min_repair_index
+            {
+                return Ok(InstallSnapshotResp {
+                    term: self.current_term,
+                    success: false,
+                });
+            }
         } else {
-            req.last_included_index <= self.snapshot_index
-                || req.last_included_index <= self.commit_index
-        };
-        if already_covered {
-            return Ok(InstallSnapshotResp {
-                term: self.current_term,
-                success: true,
-            });
+            let already_covered = if allow_committed_repair {
+                req.last_included_index <= self.snapshot_index
+                    || req.last_included_index <= self.last_applied
+            } else {
+                req.last_included_index <= self.snapshot_index
+                    || req.last_included_index <= self.commit_index
+            };
+            if already_covered {
+                return Ok(InstallSnapshotResp {
+                    term: self.current_term,
+                    success: true,
+                });
+            }
         }
 
         // Preserve log suffix ONLY if existing entry at last_included_index matches last_included_term

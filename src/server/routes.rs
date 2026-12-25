@@ -1590,7 +1590,12 @@ fn dispatch_http_route(
                 .unwrap_or(500)
                 .clamp(1, 2_000);
             let export_id = parse_query_param(&req.query, "export_id");
-            let spans_res = if let Some(ref eid) = export_id
+            let is_modes_probe = db.is_stateless_s3()
+                && limit == 1
+                && export_id.as_deref().map(str::trim) != Some("rebalance-preflight");
+            let spans_res = if is_modes_probe {
+                Ok(Vec::new())
+            } else if let Some(ref eid) = export_id
                 && !eid.trim().is_empty()
             {
                 db.export_rebalanced_spans_page_for_key(eid, offset, limit)
@@ -1659,6 +1664,12 @@ fn dispatch_http_route(
                     );
                 }
                 Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+            if db.is_stateless_s3() {
+                return HttpResponse::error_json(
+                    400,
+                    "this shard runs --stateless-s3; its spans are in the object store and cannot be pruned for a rebalance",
+                );
             }
             let Ok(s) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::error_json(400, "invalid utf8");
@@ -16227,10 +16238,15 @@ fn handle_vectors_search(
         Ok(Some(outcome)) => {
             let crate::engine::VectorSearchOutcome {
                 mut hits,
-                stats,
+                mut stats,
                 index,
                 degraded_reason,
             } = outcome;
+            if !(principal_is_unscoped_admin(db, principal).unwrap_or(false)
+                && db.role_sees_scan_counters(principal.resolved_role.as_deref()))
+            {
+                stats = crate::storage::ivf_vector::IvfSearchStats::default();
+            }
             if let Some(ref ex) = exclude_migrated {
                 hits.retain(|h| !ex.should_exclude_trace_key(&h.trace_id.to_hex()));
                 hits.truncate(k);
@@ -36469,5 +36485,212 @@ mod route_fence_http_tests {
         .err()
         .expect("coordinator must reject oversized memory sharing a stored Merkle node blob");
         assert_eq!(err.0, 413, "expected HTTP 413, got {err:?}");
+    }
+
+    #[test]
+    fn stateless_shard_refuses_span_export() {
+        use crate::model::ids::TraceId;
+        use crate::storage::object_store::InMemoryObjectStore;
+        use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_stateless_export_refusal_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_span = |n: u8| -> Span {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[15] = n;
+            let mut sid_bytes = [0u8; 8];
+            sid_bytes[7] = n;
+            Span {
+                trace_id: TraceId(tid_bytes),
+                span_id: crate::model::ids::SpanId(sid_bytes),
+                name: format!("op-{n}"),
+                start_ns: 1_760_000_000_000_000_000 + u64::from(n),
+                end_ns: 1_760_000_000_000_001_000 + u64::from(n),
+                ..Span::default()
+            }
+        };
+        let req_with = |method: &str, path: &str, query: &str, body: &[u8], api_key: Option<&str>| {
+            let mut headers = HashMap::new();
+            if let Some(k) = api_key {
+                headers.insert("x-api-key".to_string(), k.to_string());
+            }
+            HttpRequest {
+                method: method.to_string(),
+                path: path.to_string(),
+                query: query.to_string(),
+                headers,
+                body: body.to_vec(),
+            }
+        };
+
+        // Stateless S3 store with 3 spans.
+        let mut stateless_db = TrajectDb::open(DbConfig::new(dir.join("stateless"))).unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let s3_cfg = StatelessS3Config::new("stateless-export-test", dir.join("stateless_cache"));
+        let s3_eng = Arc::new(StatelessS3ServerEngine::new(store, s3_cfg, None).unwrap());
+        stateless_db.attach_stateless_s3(s3_eng);
+        stateless_db
+            .ingest_spans(vec![make_span(1), make_span(2), make_span(3)])
+            .unwrap();
+
+        // Auth/RLS checks still execute before the stateless refusal.
+        stateless_db
+            .query("CREATE ROLE su_admin SUPERUSER API_KEY 'su-key'")
+            .unwrap();
+        stateless_db
+            .create_role(crate::security::RoleDef {
+                role_name: "scoped_admin".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+                api_key: Some("scoped-key".into()),
+                created_ns: 1,
+            })
+            .unwrap();
+        stateless_db
+            .query("CREATE POLICY p_scoped ON spans FOR scoped_admin USING (project_id = 'acme')")
+            .unwrap();
+        let scoped_exp = handle_request(
+            &stateless_db,
+            &req_with(
+                "GET",
+                "/api/v1/internal/shard/export",
+                "offset=0&limit=500",
+                &[],
+                Some("scoped-key"),
+            ),
+        );
+        assert_eq!(scoped_exp.status, 403);
+        let scoped_prune = handle_request(
+            &stateless_db,
+            &req_with(
+                "POST",
+                "/api/v1/internal/shard/prune_traces",
+                "",
+                br#"{"trace_ids":[]}"#,
+                Some("scoped-key"),
+            ),
+        );
+        assert_eq!(scoped_prune.status, 403);
+
+        // Full export (`limit=500`) and pre-flight (`limit=1&export_id=rebalance-preflight`)
+        // both return HTTP 400 on a stateless S3 shard.
+        let resp_500 = handle_request(
+            &stateless_db,
+            &req_with(
+                "GET",
+                "/api/v1/internal/shard/export",
+                "offset=0&limit=500",
+                &[],
+                Some("su-key"),
+            ),
+        );
+        assert_eq!(
+            resp_500.status,
+            400,
+            "limit=500 must return 400 on stateless shard: {}",
+            String::from_utf8_lossy(&resp_500.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&resp_500.body).contains("--stateless-s3"),
+            "unexpected error body: {}",
+            String::from_utf8_lossy(&resp_500.body)
+        );
+
+        let resp_preflight = handle_request(
+            &stateless_db,
+            &req_with(
+                "GET",
+                "/api/v1/internal/shard/export",
+                "offset=0&limit=1&export_id=rebalance-preflight",
+                &[],
+                Some("su-key"),
+            ),
+        );
+        assert_eq!(
+            resp_preflight.status,
+            400,
+            "rebalance-preflight must return 400 on stateless shard: {}",
+            String::from_utf8_lossy(&resp_preflight.body)
+        );
+
+        // Non-preflight `limit=1` modes probe still returns HTTP 200 with empty spans and
+        // `spans_clear_modes` so earlier coordinators probing a new shard's clear modes do not
+        // fall back to `DELETE FROM spans`.
+        let resp_modes = handle_request(
+            &stateless_db,
+            &req_with(
+                "GET",
+                "/api/v1/internal/shard/export",
+                "offset=0&limit=1&export_id=rebalance-1-modes-s3-d0",
+                &[],
+                Some("su-key"),
+            ),
+        );
+        assert_eq!(
+            resp_modes.status,
+            200,
+            "modes probe must return 200 on stateless shard: {}",
+            String::from_utf8_lossy(&resp_modes.body)
+        );
+        let modes_val = json::parse(&String::from_utf8_lossy(&resp_modes.body)).unwrap();
+        assert_eq!(modes_val.get("count").and_then(|v| v.as_i64()), Some(0));
+        assert!(
+            modes_val.get("spans_clear_modes").is_some(),
+            "modes probe response must include spans_clear_modes: {modes_val:?}"
+        );
+
+        // `prune_traces` also returns HTTP 400 on a stateless S3 shard without deleting spans.
+        let resp_prune = handle_request(
+            &stateless_db,
+            &req_with(
+                "POST",
+                "/api/v1/internal/shard/prune_traces",
+                "",
+                format!(r#"{{"trace_ids":["{}"]}}"#, make_span(1).trace_id.to_hex()).as_bytes(),
+                Some("su-key"),
+            ),
+        );
+        assert_eq!(
+            resp_prune.status,
+            400,
+            "prune_traces must return 400 on stateless shard: {}",
+            String::from_utf8_lossy(&resp_prune.body)
+        );
+        let count_after = stateless_db
+            .query_as_role("SELECT COUNT(*) FROM spans", Some("su_admin"))
+            .unwrap();
+        assert_eq!(count_after.rows, vec![vec![JsonValue::Int(3)]]);
+
+        // Positive control: local store returns all 3 spans for `limit=500`.
+        let local_db = TrajectDb::open(DbConfig::new(dir.join("local"))).unwrap();
+        local_db
+            .ingest_spans(vec![make_span(1), make_span(2), make_span(3)])
+            .unwrap();
+        let resp_local = handle_request(
+            &local_db,
+            &req_with("GET", "/api/v1/internal/shard/export", "offset=0&limit=500", &[], None),
+        );
+        assert_eq!(resp_local.status, 200);
+        let local_val = json::parse(&String::from_utf8_lossy(&resp_local.body)).unwrap();
+        assert_eq!(
+            local_val
+                .get("spans")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(3),
+            "local shard export must return all 3 spans"
+        );
+
+        drop(stateless_db);
+        drop(local_db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

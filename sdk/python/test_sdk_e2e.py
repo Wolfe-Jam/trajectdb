@@ -425,6 +425,51 @@ def main() -> None:
             "room:1",
         ], listed
 
+        # 9. Batch mode snapshots input_messages at span creation so later appends do not alter earlier spans
+        batch_client = TrajectClient(
+            f"http://127.0.0.1:{port}",
+            batch_export=True,
+            batch_flush_secs=60.0,
+        )
+        try:
+            batch_trace_id = None
+            batch_msgs = [
+                {"role": "system", "content": "You are a helpful coding assistant."},
+                {"role": "user", "content": "How should we handle retries?"},
+            ]
+            with batch_client.span(
+                "batch_agent", kind="AGENT", agent_name="BatchDemoAgent"
+            ) as root:
+                batch_trace_id = root["trace_id"]
+                with batch_client.span(
+                    "chat_1",
+                    kind="LLM",
+                    model="claude-4-sonnet",
+                    input_messages=batch_msgs,
+                ) as sp:
+                    sp["output_text"] = "Calling search_docs"
+                batch_msgs.append({"role": "assistant", "content": "Calling search_docs"})
+                batch_msgs.append({"role": "tool", "content": "Found retry docs"})
+                with batch_client.span(
+                    "chat_2",
+                    kind="LLM",
+                    model="claude-4-sonnet",
+                    input_messages=batch_msgs,
+                ) as sp:
+                    sp["output_text"] = "Use exponential backoff."
+            assert batch_client.batch_processor is not None
+            batch_client.batch_processor.flush(5.0)
+            batch_plan = batch_client.create_replay_plan(batch_trace_id, step=1)
+            assert len(batch_plan["reconstructed_messages"]) == 2, (
+                f"expected 2 reconstructed messages for chat_1, got {len(batch_plan['reconstructed_messages'])}"
+            )
+            batch_plan_2 = batch_client.create_replay_plan(batch_trace_id, step=2)
+            assert len(batch_plan_2["reconstructed_messages"]) == 4, (
+                f"expected 4 reconstructed messages for chat_2, got {len(batch_plan_2['reconstructed_messages'])}"
+            )
+        finally:
+            batch_client.close(timeout=5.0)
+
         check_lost_reply_retry(port)
         print("Python E2E SDK v0.3 test PASSED! Stats:", json.dumps(st, indent=2))
     finally:

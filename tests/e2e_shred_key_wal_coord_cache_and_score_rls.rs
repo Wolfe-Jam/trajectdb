@@ -1966,3 +1966,139 @@ fn optimize_after_shred_preserves_undeclared_extra_columns() {
         assert!(db.query("SELECT ssn FROM t_extra").is_err());
     }
 }
+
+
+#[test]
+fn coordinator_hides_scan_counters() {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let dir0 = TempDirGuard::new("coord_scan_counters_s0");
+    let dir1 = TempDirGuard::new("coord_scan_counters_s1");
+    let db0 = TrajectDb::open(DbConfig::new(dir0.path())).expect("open s0");
+    let db1 = TrajectDb::open(DbConfig::new(dir1.path())).expect("open s1");
+
+    let seed_shard = |db: &TrajectDb, tag: u8| {
+        let mut sp_acme = Span::from_json(
+            &json::parse(&format!(
+                r#"{{"trace_id":"{0:02x}000000000000000000000000000001","span_id":"{0:02x}00000000000001","name":"a","user_id":"acme@acme.test","attributes":{{"project_id":"acme"}}}}"#,
+                tag
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        sp_acme.cost_usd = 1.0;
+        let mut sp_globex = Span::from_json(
+            &json::parse(&format!(
+                r#"{{"trace_id":"{0:02x}000000000000000000000000000002","span_id":"{0:02x}00000000000002","name":"g","user_id":"alice@globex.com","attributes":{{"project_id":"globex"}}}}"#,
+                tag
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        sp_globex.cost_usd = 9.0;
+        db.ingest_spans(vec![sp_acme, sp_globex]).unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'sk-su'").unwrap();
+        for sql in [
+            "CREATE ROLE tenant_reader API_KEY 'sk-acme'",
+            "GRANT SELECT ON * TO tenant_reader",
+            "CREATE POLICY tenant_spans ON spans FOR tenant_reader USING (project_id = 'acme')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+        db.create_role(RoleDef {
+            role_name: "ops".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".to_string()]),
+            api_key: Some("sk-ops".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    };
+    seed_shard(&db0, 0x11);
+    seed_shard(&db1, 0x22);
+
+    let srv0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn s0");
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn s1");
+    let spec = format!("0=http://{},1=http://{}", srv0.addr, srv1.addr);
+    let ring = parse_shard_spec(&spec).expect("parse ring");
+
+    let coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_query_cache(true);
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn coord");
+    let coord_addr = coord.addr.to_string();
+
+    let present = "SELECT count(*) FROM spans WHERE user_id = 'alice@globex.com'";
+    let absent = "SELECT count(*) FROM spans WHERE user_id = 'nobody@x.test'";
+
+    // Warm coordinator cache with superuser first so scoped role verifies cache isolation too.
+    let (st_warm, body_warm) = sql_http(&coord_addr, present, &[("X-API-Key", "sk-su")]);
+    assert_eq!(st_warm, 200, "coord warm failed: {body_warm}");
+    assert_eq!(
+        json::parse(&body_warm)
+            .unwrap()
+            .get("segments_scanned")
+            .and_then(JsonValue::as_i64),
+        Some(2),
+        "coord warm scanned: {body_warm}"
+    );
+
+    // Policy-bound role sees 0/0 from coordinator on both queries (first run and cached repeat).
+    for (label, sql) in [
+        ("present", present),
+        ("present repeat", present),
+        ("absent", absent),
+        ("absent repeat", absent),
+    ] {
+        let (st, body) = sql_http(&coord_addr, sql, &[("X-API-Key", "sk-acme")]);
+        assert_eq!(st, 200, "coord {label} failed: {body}");
+        let v = json::parse(&body).expect("parse coord json");
+        let cnt = v
+            .get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|r| r.first())
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.values().next())
+            .and_then(JsonValue::as_i64);
+        assert_eq!(cnt, Some(0), "coord {label} count: {body}");
+        assert_eq!(
+            v.get("segments_scanned").and_then(JsonValue::as_i64),
+            Some(0),
+            "coord {label} scanned: {body}"
+        );
+        assert_eq!(
+            v.get("segments_pruned").and_then(JsonValue::as_i64),
+            Some(0),
+            "coord {label} pruned: {body}"
+        );
+    }
+
+    // Positive controls: superuser and unscoped admin still receive summed shard counters (2, then 0).
+    for (label, key) in [("owner_su", "sk-su"), ("ops", "sk-ops")] {
+        let (st_p, body_p) = sql_http(&coord_addr, present, &[("X-API-Key", key)]);
+        assert_eq!(st_p, 200, "{label} present: {body_p}");
+        let vp = json::parse(&body_p).unwrap();
+        assert_eq!(
+            vp.get("segments_scanned").and_then(JsonValue::as_i64),
+            Some(2),
+            "{label} present scanned: {body_p}"
+        );
+
+        let (st_a, body_a) = sql_http(&coord_addr, absent, &[("X-API-Key", key)]);
+        assert_eq!(st_a, 200, "{label} absent: {body_a}");
+        let va = json::parse(&body_a).unwrap();
+        assert_eq!(
+            va.get("segments_scanned").and_then(JsonValue::as_i64),
+            Some(0),
+            "{label} absent scanned: {body_a}"
+        );
+    }
+
+    coord.stop();
+    srv0.stop();
+    srv1.stop();
+}
