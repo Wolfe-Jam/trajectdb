@@ -146297,6 +146297,44 @@ mod tests {
             assert_eq!(ch_resp.status, 200);
             assert!(ch_resp.stream.is_none(), "replicated apply CH HTTP reply must not stream");
             assert!(!ch_resp.body.is_empty(), "replicated apply CH HTTP reply body must not be empty");
+
+            // ClickHouse HTTP negotiated FORMAT Native stays buffered across apply levels 1 and 2
+            // and matches the direct buffered block + compressed frame encoder byte-for-byte.
+            let expected_res = db
+                .query("SELECT id FROM rep_src")
+                .expect("replicated apply Native reference query");
+            let expected_raw =
+                crate::server::clickhouse_tcp::encode_http_native_block_rows_with_hints_and_rev(
+                    &expected_res.columns,
+                    &expected_res.rows,
+                    &["Int64".to_string()],
+                    54460,
+                );
+            let expected_body =
+                crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                    &expected_raw,
+                    "lz4",
+                );
+            for level in [1u32, 2u32] {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                let native_req = crate::server::http::HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: "default_format=Native&client_protocol_version=54460&compress=1".into(),
+                    headers: std::collections::HashMap::new(),
+                    body: b"SELECT id FROM rep_src".to_vec(),
+                };
+                let native_resp = crate::server::routes::handle_request(&db, &native_req);
+                assert_eq!(native_resp.status, 200, "apply level {level}");
+                assert!(
+                    native_resp.stream.is_none(),
+                    "replicated apply negotiated Native must not stream at level {level}"
+                );
+                assert_eq!(
+                    native_resp.body, expected_body,
+                    "replicated apply negotiated Native bytes must stay identical at level {level}"
+                );
+            }
         }
 
         drop(db);

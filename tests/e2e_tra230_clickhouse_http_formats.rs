@@ -2,7 +2,7 @@
 //! and implement documented formats (such as JSONStringsEachRow) on both single-node and
 //! cluster coordinator endpoints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -16,6 +16,8 @@ use trajectdb::{DbConfig, TrajectDb};
 use trajectdb::model::ids::SpanId;
 use trajectdb::server::clickhouse_tcp::decode_http_native_blocks;
 use trajectdb::server::http::{HttpServerConfig, spawn_server, spawn_server_with_config};
+
+use super::clickhouse_native;
 
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
@@ -388,4 +390,70 @@ fn test_coordinator_clickhouse_http_formats_and_unknown_rejection() {
     );
     let csv_str = String::from_utf8_lossy(&r.body);
     assert!(csv_str.starts_with("\"c\"\n") || csv_str.starts_with("c\n"), "csv={csv_str}");
+}
+
+#[test]
+fn test_coordinator_large_negotiated_native_decodes() {
+    let dir = make_temp_dir("coord_neg_native");
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..2usize {
+        let sdir = dir.0.join(format!("shard_{sid}"));
+        let db = TrajectDb::open(DbConfig::new(&sdir)).expect("open shard");
+        let h = spawn_server(db, "127.0.0.1:0", 2).expect("spawn shard");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{}", shard_addrs[0])]);
+    ring.add_shard(1, vec![format!("http://{}", shard_addrs[1])]);
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").expect("spawn coord");
+    let caddr = coord.addr.clone();
+
+    let mut expected_names = HashSet::with_capacity(1_100);
+    for chunk_start in (0..1_100usize).step_by(550) {
+        let mut ndjson = String::new();
+        for i in chunk_start..(chunk_start + 550) {
+            let name = format!("span-{i:04}");
+            expected_names.insert(name.clone());
+            ndjson.push_str(&format!(
+                "{{\"trace_id\":\"{:032x}\",\"span_id\":\"{:016x}\",\"name\":\"{name}\",\"kind\":\"llm\",\"status\":\"ok\",\"start_time_ns\":{},\"end_time_ns\":{}}}\n",
+                i + 1,
+                i + 1,
+                1000 + i * 10,
+                2000 + i * 10
+            ));
+        }
+        let ins = http_call(
+            &caddr,
+            "POST",
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &[],
+            ndjson.as_bytes(),
+        );
+        assert_eq!(ins.status, 200, "batch insert failed: {}", String::from_utf8_lossy(&ins.body));
+    }
+
+    let r = http_call(
+        &caddr,
+        "POST",
+        "/?default_format=Native&client_protocol_version=54460&compress=1",
+        &[],
+        b"SELECT name FROM spans",
+    );
+    assert_eq!(r.status, 200, "coordinator negotiated Native failed: {}", String::from_utf8_lossy(&r.body));
+    let frames = clickhouse_native::split_and_decode_compressed_frames(&r.body)
+        .expect("decode coordinator compressed Native frames");
+    assert!(!frames.methods.is_empty());
+    let decoded = clickhouse_native::decode_native_blocks_for_rev(&frames.payload, 54460)
+        .expect("decode coordinator Native rev 54460 blocks");
+    assert_eq!(decoded.columns, vec!["name".to_string()]);
+    assert_eq!(decoded.rows.len(), 1_100);
+    let got_names: HashSet<String> = decoded
+        .rows
+        .iter()
+        .map(|row| row[0].as_str().expect("String span name").to_string())
+        .collect();
+    assert_eq!(got_names, expected_names);
 }
