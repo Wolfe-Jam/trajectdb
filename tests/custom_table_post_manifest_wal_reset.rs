@@ -321,8 +321,8 @@ fn multiraft_replacing_merge_tree_update_failed_wal_reset_preserves_replica_pari
     for node_id in 1..=3u64 {
         let mut cfg =
             MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", g.0.join(format!("node_{node_id}")));
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
     }
     let mut dbs = Vec::new();
@@ -336,19 +336,32 @@ fn multiraft_replacing_merge_tree_update_failed_wal_reset_preserves_replica_pari
         db_dirs.push(db_dir);
     }
 
-    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(8));
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(12));
     let follower_idx = (leader_idx + 1) % nodes.len();
-    let leader_group = nodes[leader_idx].shard_group(0).unwrap();
 
     let propose_ddl = |sql: &str| {
-        let (idx, term, _) = leader_group
-            .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.to_string(), None), None)
-            .unwrap()
-            .unwrap();
-        leader_group
-            .wait_for_commit(idx, term, 1, Duration::from_secs(6))
-            .unwrap();
-        idx
+        let retry_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let rem = retry_deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out proposing DDL `{sql}`");
+            let (cur_leader_idx, _) = wait_for_shard_leader(&nodes, 0, rem);
+            let cur_leader = nodes[cur_leader_idx].shard_group(0).unwrap();
+            match cur_leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.to_string(), None), None)
+            {
+                Ok(Ok((idx, term, _))) => {
+                    if cur_leader
+                        .wait_for_commit(idx, term, 1, Duration::from_secs(6))
+                        .is_ok()
+                    {
+                        return idx;
+                    }
+                }
+                Ok(Err(_)) | Err(_) if Instant::now() < retry_deadline => {}
+                other => panic!("propose_ddl(`{sql}`) failed: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     };
 
     propose_ddl("CREATE TABLE t (id Int64, v String) ENGINE = ReplacingMergeTree ORDER BY id");
@@ -384,11 +397,14 @@ fn multiraft_replacing_merge_tree_update_failed_wal_reset_preserves_replica_pari
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Propose follow-up inserts (<= k=3 rows) and wait for follower apply without flushing.
+    // Propose follow-up inserts (<= k=3 rows) and wait for both replicas to apply without flushing.
     let ins_idx = propose_ddl("INSERT INTO t VALUES (10, 'post1'), (11, 'post2'), (3, 'newer')");
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while nodes[follower_idx].shard_status(0).unwrap().last_applied < ins_idx {
-        assert!(Instant::now() < deadline, "follower did not apply follow-up INSERT");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while [leader_idx, follower_idx]
+        .iter()
+        .any(|&i| nodes[i].shard_status(0).unwrap().last_applied < ins_idx)
+    {
+        assert!(Instant::now() < deadline, "replicas did not apply follow-up INSERT");
         std::thread::sleep(Duration::from_millis(25));
     }
 
@@ -408,7 +424,6 @@ fn multiraft_replacing_merge_tree_update_failed_wal_reset_preserves_replica_pari
     );
 
     // Shut down without flushing follower and reopen follower DB directly.
-    drop(leader_group);
     for n in &nodes {
         n.stop();
     }

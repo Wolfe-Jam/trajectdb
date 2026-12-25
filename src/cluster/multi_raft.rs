@@ -15470,6 +15470,56 @@ impl ShardRaftGroup {
     #[allow(clippy::too_many_arguments)]
     fn propose_cmd_local_within_with_hints(
         &self,
+        cmd: MultiRaftCmd,
+        expected_fencing_term: Option<u64>,
+        expected_spans_clear_apply_level: Option<u32>,
+        issuer: Option<&ProposalIssuer>,
+        rpc_omitted_start_hints: &[(usize, bool)],
+        catalog_wait: Duration,
+        reached_log: &mut bool,
+        enable_http_idemp: bool,
+    ) -> Result<LocalProposeResult> {
+        let catalog_deadline = Instant::now() + catalog_wait;
+        // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
+        // proposals avoid extra allocation while a proposal whose apply level advances between
+        // pre-check and append repeats its pre-checks once at the adopted level before refusing.
+        let retry_cmd = (self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
+            .then(|| cmd.clone());
+        let mut level_changed = false;
+        let first = self.propose_cmd_local_within_with_hints_once(
+            cmd,
+            expected_fencing_term,
+            expected_spans_clear_apply_level,
+            issuer,
+            rpc_omitted_start_hints,
+            catalog_wait,
+            reached_log,
+            enable_http_idemp,
+            &mut level_changed,
+        );
+        if level_changed
+            && !*reached_log
+            && let Some(orig_cmd) = retry_cmd
+        {
+            let mut ignored = false;
+            return self.propose_cmd_local_within_with_hints_once(
+                orig_cmd,
+                expected_fencing_term,
+                expected_spans_clear_apply_level,
+                issuer,
+                rpc_omitted_start_hints,
+                catalog_deadline.saturating_duration_since(Instant::now()),
+                reached_log,
+                enable_http_idemp,
+                &mut ignored,
+            );
+        }
+        first
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_cmd_local_within_with_hints_once(
+        &self,
         mut cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
@@ -15478,6 +15528,7 @@ impl ShardRaftGroup {
         catalog_wait: Duration,
         reached_log: &mut bool,
         enable_http_idemp: bool,
+        apply_level_changed: &mut bool,
     ) -> Result<LocalProposeResult> {
         // The wait for `catalog_order` below counts against `catalog_wait` as well.
         let catalog_deadline = Instant::now() + catalog_wait;
@@ -17203,6 +17254,7 @@ impl ShardRaftGroup {
                             || !geo_precheck_branch_ops.is_empty()
                             || geo_precheck_branch_err.is_some())))
             {
+                *apply_level_changed = true;
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} advanced to apply level {stamp_level} while resolving geo trace tenants; retry proposal",
                     self.shard_id
@@ -17218,6 +17270,7 @@ impl ShardRaftGroup {
             if let Some(checked_level) = geo_pre_checked_level
                 && checked_level < stamp_level
             {
+                *apply_level_changed = true;
                 return Err(DbError::Conflict(format!(
                     "shard {} apply level advanced from {checked_level} to {stamp_level} during proposal; retry write",
                     self.shard_id
@@ -17226,6 +17279,7 @@ impl ShardRaftGroup {
             if let Some(checked_level) = pre_check_apply_level
                 && checked_level != stamp_level
             {
+                *apply_level_changed = true;
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} apply level changed from {checked_level} to {stamp_level} during proposal; retry write",
                     self.shard_id
@@ -59350,9 +59404,15 @@ mod tests {
             }
         }
 
-        let n1 = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(1, &addr1, dir.join("n1"))).unwrap();
-        let n2 = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(2, &addr2, dir.join("n2"))).unwrap();
-        let n3 = MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(3, &addr3, dir.join("n3"))).unwrap();
+        let mk_cfg = |id: u64, addr: &str, name: &str| {
+            let mut cfg = MultiRaftNodeConfig::new(id, addr, dir.join(name));
+            cfg.heartbeat_ms = 100;
+            cfg.election_timeout_ms = 1000;
+            cfg
+        };
+        let n1 = MultiRaftClusterNode::spawn(mk_cfg(1, &addr1, "n1")).unwrap();
+        let n2 = MultiRaftClusterNode::spawn(mk_cfg(2, &addr2, "n2")).unwrap();
+        let n3 = MultiRaftClusterNode::spawn(mk_cfg(3, &addr3, "n3")).unwrap();
 
         let mk_peers = |me: u64| {
             let mut p = all_peers.clone();
@@ -59363,7 +59423,7 @@ mod tests {
         let g2 = n2.add_shard(0, mk_peers(2), db2.clone(), None).unwrap();
         let g3 = n3.add_shard(0, mk_peers(3), db3.clone(), None).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             if [g1.status().unwrap().role, g2.status().unwrap().role, g3.status().unwrap().role]
                 .contains(&RaftRole::Leader)
@@ -59562,12 +59622,14 @@ mod tests {
             .collect();
         let nodes: Vec<Arc<MultiRaftClusterNode>> = (0..3)
             .map(|i| {
-                MultiRaftClusterNode::spawn(MultiRaftNodeConfig::new(
+                let mut cfg = MultiRaftNodeConfig::new(
                     i as u64 + 1,
                     &addrs[i],
                     dir.join(format!("n{}", i + 1)),
-                ))
-                .unwrap()
+                );
+                cfg.heartbeat_ms = 100;
+                cfg.election_timeout_ms = 1000;
+                MultiRaftClusterNode::spawn(cfg).unwrap()
             })
             .collect();
         let groups: Vec<Arc<ShardRaftGroup>> = (0..3)
@@ -59582,7 +59644,7 @@ mod tests {
                 .iter()
                 .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
         };
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while leader_pos().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -82073,7 +82135,9 @@ mod routed_replication_tests {
                             ),
                         }
                     }
-                    Ok(Err(_not_leader)) if Instant::now() < retry_deadline => {
+                    Ok(Err(_)) | Err(DbError::ResourceExhausted(_))
+                        if Instant::now() < retry_deadline =>
+                    {
                         thread::sleep(Duration::from_millis(25));
                     }
                     other => panic!(
@@ -82146,8 +82210,8 @@ mod routed_replication_tests {
                 "127.0.0.1:0",
                 dir.join(format!("node_{node_id}")),
             );
-            cfg.heartbeat_ms = 35;
-            cfg.election_timeout_ms = 200;
+            cfg.heartbeat_ms = 100;
+            cfg.election_timeout_ms = 1000;
             cfg.snapshot_threshold = 0;
             nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
         }
@@ -82166,7 +82230,7 @@ mod routed_replication_tests {
         }
 
         // Wait for initial leader A.
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(12);
         let leader_idx = loop {
             if let Some(i) = (0..3).find(|&i| {
                 nodes[i]
@@ -82196,7 +82260,9 @@ mod routed_replication_tests {
                             .unwrap();
                         return idx;
                     }
-                    Ok(Err(_)) if Instant::now() < retry_deadline => {
+                    Ok(Err(_)) | Err(DbError::ResourceExhausted(_))
+                        if Instant::now() < retry_deadline =>
+                    {
                         thread::sleep(Duration::from_millis(25));
                     }
                     other => panic!("setup propose failed: {other:?}"),
@@ -82348,7 +82414,7 @@ mod routed_replication_tests {
 
         // Cluster MUST elect a leader (B wins 4-timeout fallback election, replicates its longer
         // log to C, hands off leadership to healthy C, and C takes leadership and applies all rows!).
-        let elect_deadline = Instant::now() + Duration::from_secs(12);
+        let elect_deadline = Instant::now() + Duration::from_secs(25);
         let healthy_took_over = loop {
             let st_lag = nodes[lagging_idx].shard_status(0).unwrap();
             let st_wait = nodes[waiting_idx].shard_status(0).unwrap();

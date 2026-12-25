@@ -3,7 +3,7 @@
 //! every replica (including Multi-Raft voters the read ring does not list) records the checksum.
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -32,11 +32,7 @@ fn cli() -> Command {
 }
 
 fn free_addr() -> String {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+    format!("127.0.0.1:{}", crate::ports::reserve_port())
 }
 
 fn wait_until(timeout: Duration, what: &str, mut ready: impl FnMut() -> bool) {
