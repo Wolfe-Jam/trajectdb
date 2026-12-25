@@ -8015,6 +8015,21 @@ pub(crate) fn strip_query_sql_param(query: &str) -> String {
         .join("&")
 }
 
+/// Top-level JSON key prefix reserved for leader-generated Multi-Raft materialized envelopes.
+pub(crate) const RAFT_MATERIALIZED_BODY_KEY_PREFIX: &str = "_tdb_raft_materialized_";
+
+/// Returns the first top-level JSON object key starting with
+/// [`RAFT_MATERIALIZED_BODY_KEY_PREFIX`], if `val` is a JSON object containing one.
+///
+/// Inspects the parsed [`JsonValue`] (after JSON string unescaping such as `\u005f`), never raw
+/// request bytes, so SQL text mentioning the prefix is unaffected.
+pub(crate) fn find_raft_materialized_body_key(val: &JsonValue) -> Option<&str> {
+    val.as_object()?.keys().find_map(|k| {
+        k.starts_with(RAFT_MATERIALIZED_BODY_KEY_PREFIX)
+            .then_some(k.as_str())
+    })
+}
+
 /// Apply a leader-materialized built-in `INSERT INTO spans/scores` envelope during Multi-Raft
 /// state-machine apply so every Raft voter persists byte-identical rows evaluated once on the
 /// leader. Ignored completely outside replicated apply so untrusted clients can never spoof it.
