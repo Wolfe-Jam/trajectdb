@@ -3546,3 +3546,1737 @@ fn fast_agg_propagates_distinct_active_actor_and_active_database() {
         r4_neg.rows
     );
 }
+
+#[test]
+fn scoped_trace_purge_isolates_cross_tenant_branch_overlays_across_http_sql_and_raft() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    let dir = DirGuard::new("scoped_trace_purge_branch_rls");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+    let key_a = "rls-br-admin-a-key-0123456789";
+    let key_b = "rls-br-admin-b-key-0123456789";
+
+    for (role, key, proj) in [
+        ("admin_a", key_a, "tenant_a"),
+        ("admin_b", key_b, "tenant_b"),
+    ] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: proj.into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    }
+
+    let auth_as = |key: &str, method: &str, path: &str| {
+        authenticate_http_request(
+            &db,
+            &HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                headers: HashMap::from([("authorization".into(), format!("Bearer {key}"))]),
+                body: Vec::new(),
+            },
+        )
+        .unwrap()
+    };
+
+    // Tenant A creates branch `alt` and writes trace `tid_shared` (span + overlay eval) and
+    // eval-only trace `tid_eval_only` onto Tenant A's branch `alt`.
+    db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+        .unwrap();
+    let branch_a_tenant = db
+        .list_branches(None)
+        .into_iter()
+        .find(|b| b.name == "alt")
+        .expect("branch alt must exist")
+        .tenant_id;
+
+    let tid_shared = TraceId::new_random();
+    let sid_a = SpanId::new_random();
+    let tid_eval_only = TraceId::new_random();
+    let tid_own_a = TraceId::new_random();
+    let sid_own_a = SpanId::new_random();
+    let now = now_ns();
+
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', 'tenant_a_branch_span', 'tenant a secret')",
+            tid_shared.to_hex(),
+            sid_a.to_hex()
+        ),
+        Some("admin_a"),
+    )
+    .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', 'tenant_a_own_del', 'tenant a own')",
+            tid_own_a.to_hex(),
+            sid_own_a.to_hex()
+        ),
+        Some("admin_a"),
+    )
+    .unwrap();
+
+    let mk_eval = |id: &str, tid: TraceId, sid: Option<SpanId>| EvalScore {
+        score_id: id.into(),
+        trace_id: tid,
+        span_id: sid,
+        name: "qa".into(),
+        value_num: Some(0.95),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::Human,
+        evaluator_version: "v1".into(),
+        rationale: "tenant a branch eval".into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    };
+    db.branches
+        .write_evals_to_branch(
+            "alt",
+            &branch_a_tenant,
+            vec![
+                mk_eval("ev_shared_a", tid_shared, Some(sid_a)),
+                mk_eval("ev_only_a", tid_eval_only, None),
+                mk_eval("ev_own_a", tid_own_a, Some(sid_own_a)),
+            ],
+        )
+        .unwrap();
+
+    let assert_a_intact = |phase: &str| {
+        let rows = db
+            .query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_shared.to_hex()
+                ),
+                Some("admin_a"),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "{phase}: Tenant A's branch overlay span must remain intact"
+        );
+        let meta = db.branches.get_branch("alt", &branch_a_tenant).unwrap();
+        assert!(
+            meta.overlay_evals
+                .values()
+                .any(|e| e.trace_id == tid_shared),
+            "{phase}: Tenant A's branch overlay eval for tid_shared must remain intact"
+        );
+        assert!(
+            meta.overlay_evals
+                .values()
+                .any(|e| e.trace_id == tid_eval_only),
+            "{phase}: Tenant A's eval-only branch overlay must remain intact"
+        );
+    };
+
+    // Tenant B also creates its own branch `alt` to verify caller-namespace branch erasure
+    // stays completely isolated from Tenant A's branch namespace across all 3 table cases.
+    db.query_as_role("CREATE BRANCH alt", Some("admin_b"))
+        .unwrap();
+
+    // Case 1 (Main none): NO main spans for `tid_shared` or `tid_eval_only`.
+    // Tenant A's branch overlays must never change Tenant B's answer or be modified; Tenant B's
+    // own branch rows (if present) ARE erased cleanly with OK + counts.
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', 'b_branch_case1', 'b case 1')",
+            tid_shared.to_hex(),
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_b"),
+    )
+    .unwrap();
+    {
+        let path = format!("/api/v1/traces/{}", tid_shared.to_hex());
+        let p_b = auth_as(key_b, "DELETE", &path);
+        let resp = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "DELETE".into(),
+                path,
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            p_b,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "no-main/http: Tenant B HTTP DELETE must succeed (200) without being blocked by A's branch, got {}: {}",
+            resp.status, String::from_utf8_lossy(&resp.body)
+        );
+        let body_json = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(
+            body_json.get("spans_purged").and_then(|v| v.as_i64()),
+            Some(1),
+            "no-main/http: Tenant B must see its own erased branch span count: {body_json:?}"
+        );
+        assert!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_shared.to_hex()
+                ),
+                Some("admin_b"),
+            )
+            .unwrap()
+            .rows
+            .is_empty(),
+            "no-main/http: Tenant B's own branch span must be erased"
+        );
+    }
+    {
+        let path = format!("/api/v1/traces/{}", tid_eval_only.to_hex());
+        let p_b = auth_as(key_b, "DELETE", &path);
+        let resp = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "DELETE".into(),
+                path,
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            p_b,
+        );
+        assert_eq!(resp.status, 200);
+        let body_json = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(body_json.get("spans_purged").and_then(|v| v.as_i64()), Some(0));
+
+        let sql_res = db
+            .query_as_role(
+                &format!("PURGE TRACE '{}'", tid_eval_only.to_hex()),
+                Some("admin_b"),
+            )
+            .unwrap();
+        assert_eq!(
+            sql_res.rows[0].get(1),
+            Some(&JsonValue::Int(0)),
+            "no-main/sql: Tenant B SQL PURGE TRACE returns 0 when B has no rows: {:?}",
+            sql_res.rows
+        );
+    }
+    assert_a_intact("after Case 1 (main none) Tenant B deletes");
+
+    // Case 2 (Main all caller's): Tenant B ingests its OWN main spans (and a branch span) for
+    // `tid_shared` and `tid_eval_only` while Tenant A still has its branch overlays.
+    // Tenant B's main rows AND B's branch rows MUST be erased (OK with both counts), while
+    // Tenant A's branch overlays remain completely unchanged!
+    db.ingest_spans_as_role(
+        vec![
+            make_span(tid_shared, "tenant_b", "b_main_span", None),
+            make_span(tid_eval_only, "tenant_b", "b_main_eval_span", None),
+        ],
+        Some("admin_b"),
+    )
+    .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', 'b_br_case2_http', 'b2h'), ('{}', '{}', 'b_br_case2_sql', 'b2s')",
+            tid_shared.to_hex(),
+            SpanId::new_random().to_hex(),
+            tid_eval_only.to_hex(),
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_b"),
+    )
+    .unwrap();
+
+    // Case 2a: HTTP DELETE erases B's main + B's branch (count == 2), A's branch untouched.
+    {
+        let path = format!("/api/v1/traces/{}", tid_shared.to_hex());
+        let p_b = auth_as(key_b, "DELETE", &path);
+        let resp = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "DELETE".into(),
+                path,
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            p_b,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "case2/http: Tenant B HTTP DELETE must erase B's own main+branch, got {}: {}",
+            resp.status, String::from_utf8_lossy(&resp.body)
+        );
+        let body_json = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(
+            body_json.get("spans_purged").and_then(|v| v.as_i64()),
+            Some(2),
+            "case2/http: expected main + branch span count == 2: {body_json:?}"
+        );
+        assert!(
+            db.get_trace_spans(&tid_shared).unwrap().is_empty(),
+            "case2/http: Tenant B's main span for tid_shared must be gone"
+        );
+        assert!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_shared.to_hex()
+                ),
+                Some("admin_b"),
+            )
+            .unwrap()
+            .rows
+            .is_empty(),
+            "case2/http: Tenant B's branch span for tid_shared must be gone"
+        );
+    }
+
+    // Case 2b: SQL PURGE TRACE erases B's main + B's branch (count == 2), A's branch untouched.
+    {
+        let sql_res = db
+            .query_as_role(
+                &format!("PURGE TRACE '{}'", tid_eval_only.to_hex()),
+                Some("admin_b"),
+            )
+            .unwrap();
+        assert_eq!(
+            sql_res.rows[0].get(1),
+            Some(&JsonValue::Int(2)),
+            "case2/sql: expected main + branch span count == 2: {:?}",
+            sql_res.rows
+        );
+        assert!(
+            db.get_trace_spans(&tid_eval_only).unwrap().is_empty(),
+            "case2/sql: Tenant B's main span for tid_eval_only must be gone"
+        );
+        assert!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_eval_only.to_hex()
+                ),
+                Some("admin_b"),
+            )
+            .unwrap()
+            .rows
+            .is_empty(),
+            "case2/sql: Tenant B's branch span for tid_eval_only must be gone"
+        );
+    }
+    assert_a_intact("after Case 2 (main all B's) Tenant B deletes");
+
+    // Case 3 (Main has foreign rows): Tenant A owns main spans for `tid_foreign_http` and
+    // `tid_foreign_sql`; BOTH Tenant A and Tenant B also have branch rows for those traces.
+    // Tenant B's HTTP DELETE returns 403 and SQL PURGE TRACE returns 0 rows (v1.13.2 answers),
+    // keeping A's main and A's branch intact while erasing B's own branch rows!
+    let tid_foreign_http = TraceId::new_random();
+    let tid_foreign_sql = TraceId::new_random();
+    let tid_foreign_raft_only_a = TraceId::new_random();
+    db.ingest_spans_as_role(
+        vec![
+            make_span(tid_foreign_http, "tenant_a", "a_main_foreign_http", None),
+            make_span(tid_foreign_sql, "tenant_a", "a_main_foreign_sql", None),
+            make_span(tid_foreign_raft_only_a, "tenant_a", "a_main_raft_only", None),
+        ],
+        Some("admin_a"),
+    )
+    .unwrap();
+    for tid in [tid_foreign_http, tid_foreign_sql] {
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', 'a_br_keep', 'a')",
+                tid.to_hex(),
+                SpanId::new_random().to_hex(),
+            ),
+            Some("admin_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', 'b_br_erase', 'b')",
+                tid.to_hex(),
+                SpanId::new_random().to_hex(),
+            ),
+            Some("admin_b"),
+        )
+        .unwrap();
+    }
+    {
+        let path = format!("/api/v1/traces/{}", tid_foreign_http.to_hex());
+        let p_b = auth_as(key_b, "DELETE", &path);
+        let resp = handle_request_with_principal(
+            &db,
+            &HttpRequest {
+                method: "DELETE".into(),
+                path,
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            p_b,
+        );
+        assert_eq!(
+            resp.status, 403,
+            "case3/http: foreign main rows must return v1.13.2 HTTP 403, got {}: {}",
+            resp.status, String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(
+            db.get_trace_spans(&tid_foreign_http).unwrap().len(),
+            1,
+            "case3/http: foreign main span must remain intact"
+        );
+        assert_eq!(
+            db.branches
+                .get_branch("alt", &branch_a_tenant)
+                .unwrap()
+                .overlay_spans
+                .values()
+                .filter(|sp| sp.trace_id == tid_foreign_http)
+                .count(),
+            1,
+            "case3/http: Tenant A's branch overlay span must remain intact"
+        );
+        assert_eq!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_foreign_http.to_hex()
+                ),
+                Some("admin_a"),
+            )
+            .unwrap()
+            .rows
+            .len(),
+            2,
+            "case3/http: Tenant A must see both its main span and its branch overlay span on alt"
+        );
+        assert!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_foreign_http.to_hex()
+                ),
+                Some("admin_b"),
+            )
+            .unwrap()
+            .rows
+            .is_empty(),
+            "case3/http: Tenant B's own branch span must be erased even when main has foreign rows"
+        );
+    }
+    {
+        let sql_res = db
+            .query_as_role(
+                &format!("PURGE TRACE '{}'", tid_foreign_sql.to_hex()),
+                Some("admin_b"),
+            )
+            .unwrap();
+        assert_eq!(
+            sql_res.rows[0].get(1),
+            Some(&JsonValue::Int(0)),
+            "case3/sql: foreign main rows must return v1.13.2 0-row SQL response"
+        );
+        assert_eq!(
+            db.get_trace_spans(&tid_foreign_sql).unwrap().len(),
+            1,
+            "case3/sql: foreign main span must remain intact"
+        );
+        assert_eq!(
+            db.branches
+                .get_branch("alt", &branch_a_tenant)
+                .unwrap()
+                .overlay_spans
+                .values()
+                .filter(|sp| sp.trace_id == tid_foreign_sql)
+                .count(),
+            1,
+            "case3/sql: Tenant A's branch overlay span must remain intact"
+        );
+        assert_eq!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_foreign_sql.to_hex()
+                ),
+                Some("admin_a"),
+            )
+            .unwrap()
+            .rows
+            .len(),
+            2,
+            "case3/sql: Tenant A must see both its main span and its branch overlay span on alt"
+        );
+        assert!(
+            db.query_as_role(
+                &format!(
+                    "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                    tid_foreign_sql.to_hex()
+                ),
+                Some("admin_b"),
+            )
+            .unwrap()
+            .rows
+            .is_empty(),
+            "case3/sql: Tenant B's own branch span must be erased even when main has foreign rows"
+        );
+    }
+
+    // Multi-Raft leader pre-authorization:
+    // (a) Main has foreign rows and caller has NO branch rows -> rejected before Raft log append.
+    // (b) Main has caller's own rows while Tenant A has branch rows -> accepted and erases B's main
+    //     without touching Tenant A's branch!
+    let raft_dir = DirGuard::new("scoped_trace_purge_branch_raft");
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        11,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        &raft_dir.0,
+        db.clone(),
+    ))
+    .unwrap();
+    let _ = group.trigger_election().unwrap();
+    let _ = group.apply_committed().unwrap();
+    assert!(
+        group.maybe_propose_apply_level_adoption().unwrap(),
+        "single-node group must propose apply level 3 adoption"
+    );
+    let _ = group.apply_committed().unwrap();
+    assert_eq!(
+        group.apply_level(),
+        trajectdb::cluster::apply_level::LEVEL_GDPR_BRANCH_OVERLAY_ERASURE,
+        "cluster test must explicitly run at apply level 3"
+    );
+    let log_len_before = group.status().unwrap().log_len;
+    let foreign_path = format!("/api/v1/traces/{}", tid_foreign_raft_only_a.to_hex());
+    let p_b_foreign = auth_as(key_b, "DELETE", &foreign_path);
+    let raft_err = group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "DELETE".into(),
+                path: foreign_path,
+                query: String::new(),
+                body_b64: String::new(),
+                headers: BTreeMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+                auth_token: Some(key_b.into()),
+                principal: Some(ReplicatedPrincipal::from_principal(&p_b_foreign)),
+            },
+            None,
+        )
+        .expect_err("Multi-Raft leader pre-auth must refuse foreign main trace when caller has no branch rows");
+    assert!(
+        matches!(raft_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied from Multi-Raft leader pre-auth, got: {raft_err:?}"
+    );
+    assert_eq!(
+        group.status().unwrap().log_len,
+        log_len_before,
+        "rejected foreign-main DELETE /api/v1/traces must not append to Raft log"
+    );
+
+    db.ingest_spans_as_role(
+        vec![make_span(tid_shared, "tenant_b", "b_main_raft_own", None)],
+        Some("admin_b"),
+    )
+    .unwrap();
+    let own_path_b = format!("/api/v1/traces/{}", tid_shared.to_hex());
+    let p_b_own = auth_as(key_b, "DELETE", &own_path_b);
+    let _ = group
+        .propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "DELETE".into(),
+                path: own_path_b,
+                query: String::new(),
+                body_b64: String::new(),
+                headers: BTreeMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+                auth_token: Some(key_b.into()),
+                principal: Some(ReplicatedPrincipal::from_principal(&p_b_own)),
+            },
+            None,
+        )
+        .expect("Multi-Raft leader must allow Tenant B to purge its own main trace even when A has a branch row");
+    let _ = group.apply_committed().unwrap();
+    assert!(
+        db.get_trace_spans(&tid_shared).unwrap().is_empty(),
+        "Multi-Raft apply must erase Tenant B's main span"
+    );
+    drop(group);
+    assert_a_intact("after Multi-Raft scoped trace purge");
+
+    // Positive control: Tenant A CAN delete its own branch-only trace via HTTP DELETE.
+    let own_path = format!("/api/v1/traces/{}", tid_own_a.to_hex());
+    let p_a = auth_as(key_a, "DELETE", &own_path);
+    let resp_a = handle_request_with_principal(
+        &db,
+        &HttpRequest {
+            method: "DELETE".into(),
+            path: own_path,
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+        p_a,
+    );
+    assert_eq!(
+        resp_a.status, 200,
+        "Tenant A own branch-only trace HTTP DELETE must succeed: {}",
+        String::from_utf8_lossy(&resp_a.body)
+    );
+    assert!(
+        db.query_as_role(
+            &format!(
+                "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                tid_own_a.to_hex()
+            ),
+            Some("admin_a"),
+        )
+        .unwrap()
+        .rows
+        .is_empty(),
+        "Tenant A's own purged branch span must be removed"
+    );
+    let meta_after = db.branches.get_branch("alt", &branch_a_tenant).unwrap();
+    assert!(
+        !meta_after
+            .overlay_evals
+            .values()
+            .any(|e| e.trace_id == tid_own_a),
+        "Tenant A's own purged branch overlay eval must be removed"
+    );
+}
+
+#[test]
+fn scoped_admin_sql_purge_trace_erases_branch_only_overlay_and_respects_apply_level_3() {
+    use trajectdb::cluster::apply_level::LEVEL_GDPR_BRANCH_OVERLAY_ERASURE;
+
+    let dir = DirGuard::new("scoped_admin_branch_only_sql_purge");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+
+    db.create_role(RoleDef {
+        role_name: "admin_a".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("rls-branch-only-admin-a-key-0123456789".into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_admin_a".into(),
+        table_name: "spans".into(),
+        role_name: "admin_a".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_a".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+        .unwrap();
+
+    let tid_direct = TraceId::new_random();
+    let tid_level3 = TraceId::new_random();
+    let tid_survivor = TraceId::new_random();
+
+    for (tid, name) in [
+        (tid_direct, "branch_only_direct"),
+        (tid_level3, "branch_only_level3"),
+        (tid_survivor, "branch_only_survivor"),
+    ] {
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES ('{}', '{}', '{name}', 'scoped branch row')",
+                tid.to_hex(),
+                SpanId::new_random().to_hex()
+            ),
+            Some("admin_a"),
+        )
+        .unwrap();
+    }
+
+    // Confirm zero main spans and 3 branch overlay spans before purging.
+    assert!(
+        db.query_as_role("SELECT trace_id FROM spans", Some("admin_a"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        db.query_as_role("SELECT trace_id FROM spans BRANCH 'alt'", Some("admin_a"))
+            .unwrap()
+            .rows
+            .len(),
+        3
+    );
+
+    // Level-2 replicated apply preserves v1.13.2 semantics (main-only lookup -> 0-row no-op,
+    // branch overlay remains intact).
+    {
+        let _lvl2 = ApplyLevelScope::enter(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE - 1);
+        let l2_res = db
+            .query_as_role(
+                &format!("PURGE TRACE '{}'", tid_direct.to_hex()),
+                Some("admin_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            l2_res.rows[0].get(1),
+            Some(&JsonValue::Int(0)),
+            "level-2 replicated SQL PURGE TRACE on branch-only trace must preserve v1.13.2 0-row no-op"
+        );
+    }
+    assert_eq!(
+        db.query_as_role(
+            &format!(
+                "SELECT trace_id FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                tid_direct.to_hex()
+            ),
+            Some("admin_a"),
+        )
+        .unwrap()
+        .rows
+        .len(),
+        1,
+        "level-2 PURGE TRACE must leave branch overlay intact"
+    );
+
+    // Direct SQL PURGE TRACE by Tenant A's own scoped admin erases the branch-only span cleanly.
+    let direct_res = db
+        .query_as_role(
+            &format!("PURGE TRACE '{}'", tid_direct.to_hex()),
+            Some("admin_a"),
+        )
+        .unwrap();
+    assert_eq!(
+        direct_res.rows[0].get(1),
+        Some(&JsonValue::Int(1)),
+        "direct SQL PURGE TRACE by own scoped admin must erase branch-only span: {:?}",
+        direct_res.rows
+    );
+    assert!(
+        db.query_as_role(
+            &format!(
+                "SELECT trace_id FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                tid_direct.to_hex()
+            ),
+            Some("admin_a"),
+        )
+        .unwrap()
+        .rows
+        .is_empty(),
+        "purged branch-only span must no longer be readable on branch alt"
+    );
+
+    // Level-3 replicated SQL PURGE TRACE by Tenant A's own scoped admin also erases the branch-only span.
+    {
+        let _lvl3 = ApplyLevelScope::enter(LEVEL_GDPR_BRANCH_OVERLAY_ERASURE);
+        let l3_res = db
+            .query_as_role(
+                &format!("PURGE TRACE '{}'", tid_level3.to_hex()),
+                Some("admin_a"),
+            )
+            .unwrap();
+        assert_eq!(
+            l3_res.rows[0].get(1),
+            Some(&JsonValue::Int(1)),
+            "level-3 replicated SQL PURGE TRACE by own scoped admin must erase branch-only span"
+        );
+    }
+
+    // Merging branch `alt` into `main` must NOT materialize either purged trace, while merging the
+    // surviving trace cleanly.
+    db.query_as_role(
+        "MERGE BRANCH alt INTO main WITH CONFLICT SOURCE_WINS",
+        Some("admin_a"),
+    )
+    .unwrap();
+    let main_rows = db
+        .query_as_role("SELECT trace_id FROM spans", Some("admin_a"))
+        .unwrap()
+        .rows;
+    assert_eq!(
+        main_rows,
+        vec![vec![JsonValue::String(tid_survivor.to_hex())]],
+        "MERGE BRANCH must materialize only the surviving trace on main"
+    );
+}
+
+
+#[test]
+fn scoped_trace_purge_handles_operator_merged_default_branch_and_two_roles_of_one_tenant() {
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request_with_principal;
+    use trajectdb::storage::branching::MergeConflictPolicy;
+
+    let dir = DirGuard::new("scoped_trace_purge_default_and_two_roles");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+
+    let key_b = "k-admin-b-ops-0123456789";
+    db.create_role(RoleDef {
+        role_name: "admin_b".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(key_b.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_b".into(),
+        table_name: "spans".into(),
+        role_name: "admin_b".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_b".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Part 1: Operator creates branch `ops` under `default` with Tenant B's spans and merges
+    // `ops` into `main` (leaving `main_overlays["default"]` populated + `main` holding B's spans).
+    // Tenant B's HTTP DELETE and SQL PURGE TRACE must erase B's main spans without being blocked
+    // by `main_overlays["default"]`, and without modifying the `default` branch overlay.
+    let tid_ops_http = TraceId::new_random();
+    let tid_ops_sql = TraceId::new_random();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let mk_b_span = |tid: TraceId, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String("tenant_b".into()));
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            user_id: "u_ops".into(),
+            start_ns: now,
+            end_ns: now + 100,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    db.query("CREATE BRANCH ops").unwrap();
+    db.write_spans_to_branch(
+        "ops",
+        "default",
+        vec![
+            mk_b_span(tid_ops_http, "ops_b_http"),
+            mk_b_span(tid_ops_sql, "ops_b_sql"),
+        ],
+    )
+    .unwrap();
+    db.merge_branch("ops", "main", "default", MergeConflictPolicy::SourceWins)
+        .unwrap();
+    assert_eq!(db.get_trace_spans(&tid_ops_http).unwrap().len(), 1);
+    assert_eq!(db.get_trace_spans(&tid_ops_sql).unwrap().len(), 1);
+
+    let path_http = format!("/api/v1/traces/{}", tid_ops_http.to_hex());
+    let req_http = HttpRequest {
+        method: "DELETE".into(),
+        path: path_http,
+        query: String::new(),
+        headers: HashMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+        body: Vec::new(),
+    };
+    let p_b = authenticate_http_request(&db, &req_http).unwrap();
+    let resp = handle_request_with_principal(&db, &req_http, p_b);
+    assert_eq!(
+        resp.status, 200,
+        "operator-merged default branch must not block Tenant B HTTP DELETE: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    assert!(
+        db.get_trace_spans(&tid_ops_http).unwrap().is_empty(),
+        "Tenant B main span merged from default branch must be erased by HTTP DELETE"
+    );
+
+    let sql_res = db
+        .query_as_role(
+            &format!("PURGE TRACE '{}'", tid_ops_sql.to_hex()),
+            Some("admin_b"),
+        )
+        .unwrap();
+    assert_eq!(sql_res.rows[0].get(1), Some(&JsonValue::Int(1)));
+    assert!(
+        db.get_trace_spans(&tid_ops_sql).unwrap().is_empty(),
+        "Tenant B main span merged from default branch must be erased by SQL PURGE TRACE"
+    );
+    // Operator's `ops` branch under `default` must remain untouched by scoped Tenant B.
+    let ops_meta = db.branches.get_branch("ops", "default").unwrap();
+    assert_eq!(
+        ops_meta.overlay_spans.len(),
+        2,
+        "Tenant B must not modify operator `default` branch"
+    );
+
+    // Part 2: Two roles of ONE tenant (`tenant_a`).
+    // (a) Same tenant scope: `writer_a` writes on branch `alt`; `admin_a` erases it via PURGE TRACE.
+    for (role, is_admin) in [("admin_a", true), ("writer_a", false)] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: is_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    }
+    db.query_as_role("CREATE BRANCH alt", Some("writer_a"))
+        .unwrap();
+    let tid_same_tenant = TraceId::new_random();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'wa_span', 'tenant_a')",
+            tid_same_tenant.to_hex(),
+            SpanId::new_random().to_hex(),
+        ),
+        Some("writer_a"),
+    )
+    .unwrap();
+    let purge_same = db
+        .query_as_role(
+            &format!("PURGE TRACE '{}'", tid_same_tenant.to_hex()),
+            Some("admin_a"),
+        )
+        .unwrap();
+    assert_eq!(
+        purge_same.rows[0].get(1),
+        Some(&JsonValue::Int(1)),
+        "second role of same tenant sharing canonical namespace must erase branch overlay"
+    );
+    assert!(
+        db.query_as_role(
+            &format!(
+                "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                tid_same_tenant.to_hex()
+            ),
+            Some("writer_a"),
+        )
+        .unwrap()
+        .rows
+        .is_empty()
+    );
+
+    // (b) Two sub-scoped roles of one tenant: `role_a_eng` (project_id=tenant_a, team=eng) and
+    // `role_a_ops` (project_id=tenant_a, team=ops). `role_a_eng` holds a branch overlay for
+    // `tid_sub`; `role_a_ops` holds `tid_sub` on `main`. `role_a_ops` purges its own `main` row
+    // without being blocked by or touching `role_a_eng`'s branch.
+    for (role, team) in [("role_a_eng", "eng"), ("role_a_ops", "ops")] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}_proj"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}_team"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "team".into(),
+            filter_value: team.into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    }
+    db.query_as_role("CREATE BRANCH sub_br", Some("role_a_eng"))
+        .unwrap();
+    let tid_sub = TraceId::new_random();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'sub_br' (trace_id, span_id, name, project_id, team) VALUES ('{}', '{}', 'eng_br', 'tenant_a', 'eng')",
+            tid_sub.to_hex(),
+            SpanId::new_random().to_hex(),
+        ),
+        Some("role_a_eng"),
+    )
+    .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id, team) VALUES ('{}', '{}', 'ops_main', 'tenant_a', 'ops')",
+            tid_sub.to_hex(),
+            SpanId::new_random().to_hex(),
+        ),
+        Some("role_a_ops"),
+    )
+    .unwrap();
+    let ops_purge = db
+        .query_as_role(
+            &format!("PURGE TRACE '{}'", tid_sub.to_hex()),
+            Some("role_a_ops"),
+        )
+        .unwrap();
+    assert_eq!(ops_purge.rows[0].get(1), Some(&JsonValue::Int(1)));
+    assert!(
+        db.get_trace_spans(&tid_sub).unwrap().is_empty(),
+        "role_a_ops must erase its own main row"
+    );
+    assert_eq!(
+        db.query_as_role(
+            &format!(
+                "SELECT name FROM spans BRANCH 'sub_br' WHERE trace_id = '{}'",
+                tid_sub.to_hex()
+            ),
+            Some("role_a_eng"),
+        )
+        .unwrap()
+        .rows
+        .len(),
+        1,
+        "role_a_eng's branch overlay must remain intact when role_a_ops purges its main row"
+    );
+}
+
+#[test]
+fn normal_memory_and_voice_writes_not_blocked_by_other_tenant_branch_overlay() {
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request_with_principal;
+
+    let dir = DirGuard::new("memory_voice_writes_with_other_tenant_branch");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+
+    let key_b = "k-writer-b-mem-voice-012345";
+    db.create_role(RoleDef {
+        role_name: "admin_a".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_role(RoleDef {
+        role_name: "writer_b".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(key_b.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    for (role, proj) in [("admin_a", "tenant_a"), ("writer_b", "tenant_b")] {
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}"),
+            table_name: "*".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: proj.into(),
+            created_ns: now_ns(),
+        })
+        .unwrap();
+    }
+
+    // Tenant A writes trace `tid_with_b_main` and `tid_no_main` onto Tenant A's branch `alt`.
+    db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+        .unwrap();
+    let tid_with_b_main = TraceId::new_random();
+    let tid_no_main = TraceId::new_random();
+    for tid in [tid_with_b_main, tid_no_main] {
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'a_br', 'tenant_a')",
+                tid.to_hex(),
+                SpanId::new_random().to_hex(),
+            ),
+            Some("admin_a"),
+        )
+        .unwrap();
+    }
+    // Tenant B writes its own main span for `tid_with_b_main`.
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'b_main', 'tenant_b')",
+            tid_with_b_main.to_hex(),
+            SpanId::new_random().to_hex(),
+        ),
+        Some("writer_b"),
+    )
+    .unwrap();
+
+    for (idx, tid) in [tid_with_b_main, tid_no_main].into_iter().enumerate() {
+        let tid_hex = tid.to_hex();
+        let mem_body = format!(
+            r#"{{"memory_id":"mem-b-{idx}","user_id":"ub","content":"tenant b memory","source_trace_id":"{tid_hex}","attributes":{{"project_id":"tenant_b"}}}}"#
+        );
+        let mem_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/memories".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+            body: mem_body.into_bytes(),
+        };
+        let p_b = authenticate_http_request(&db, &mem_req).unwrap();
+        let mem_resp = handle_request_with_principal(&db, &mem_req, p_b);
+        assert!(
+            matches!(mem_resp.status, 200 | 201),
+            "POST /api/v1/memories (case {idx}) must not be blocked by Tenant A's branch overlay, got {}: {}",
+            mem_resp.status,
+            String::from_utf8_lossy(&mem_resp.body)
+        );
+
+        let sess_id = format!("vs-b-{idx}");
+        let sess_body = format!(
+            r#"{{"session_id":"{sess_id}","trace_id":"{tid_hex}","user_id":"ub","attributes":{{"project_id":"tenant_b"}}}}"#
+        );
+        let sess_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/voice/sessions".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+            body: sess_body.into_bytes(),
+        };
+        let p_b = authenticate_http_request(&db, &sess_req).unwrap();
+        let sess_resp = handle_request_with_principal(&db, &sess_req, p_b);
+        assert!(
+            matches!(sess_resp.status, 200 | 201),
+            "POST /api/v1/voice/sessions (case {idx}) must succeed, got {}: {}",
+            sess_resp.status,
+            String::from_utf8_lossy(&sess_resp.body)
+        );
+
+        let turn_body = format!(
+            r#"{{"turn_id":"vt-b-{idx}","session_id":"{sess_id}","trace_id":"{tid_hex}","user_id":"ub","spoken_text":"hello from tenant b","attributes":{{"project_id":"tenant_b"}}}}"#
+        );
+        let turn_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/voice/turns".into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+            body: turn_body.into_bytes(),
+        };
+        let p_b = authenticate_http_request(&db, &turn_req).unwrap();
+        let turn_resp = handle_request_with_principal(&db, &turn_req, p_b);
+        assert!(
+            matches!(turn_resp.status, 200 | 201),
+            "POST /api/v1/voice/turns (case {idx}) must not be blocked by Tenant A's branch overlay, got {}: {}",
+            turn_resp.status,
+            String::from_utf8_lossy(&turn_resp.body)
+        );
+    }
+}
+
+#[test]
+fn scoped_admin_delete_user_erases_only_own_tenant_branch_overlays() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+
+    let dir = DirGuard::new("scoped_admin_delete_user_branch_rls");
+    let tid_a = TraceId::new_random();
+    let tid_b = TraceId::new_random();
+    let sid_a = SpanId::new_random();
+    let sid_b = SpanId::new_random();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let branch_a_tenant = "project_id=tenant_a";
+    let branch_b_tenant = "project_id=tenant_b";
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        for (role, proj) in [("admin_a", "tenant_a"), ("admin_b", "tenant_b")] {
+            db.create_role(RoleDef {
+                role_name: role.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: now_ns(),
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_{role}"),
+                table_name: "spans".into(),
+                role_name: role.into(),
+                filter_column: "project_id".into(),
+                filter_value: proj.into(),
+                created_ns: now_ns(),
+            })
+            .unwrap();
+        }
+
+        db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+            .unwrap();
+        db.query_as_role("CREATE BRANCH alt", Some("admin_b"))
+            .unwrap();
+
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id, project_id) VALUES ('{}', '{}', 'a_alice', 'alice', 'tenant_a')",
+                tid_a.to_hex(),
+                sid_a.to_hex(),
+            ),
+            Some("admin_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id, project_id) VALUES ('{}', '{}', 'b_alice', 'alice', 'tenant_b')",
+                tid_b.to_hex(),
+                sid_b.to_hex(),
+            ),
+            Some("admin_b"),
+        )
+        .unwrap();
+        let mk_eval = |id: &str, tid: TraceId, sid: SpanId| EvalScore {
+            score_id: id.into(),
+            trace_id: tid,
+            span_id: Some(sid),
+            name: "qa".into(),
+            value_num: Some(0.9),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Human,
+            evaluator_version: "v1".into(),
+            rationale: "branch eval".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now,
+            version_ns: now,
+        };
+        db.branches
+            .write_evals_to_branch("alt", branch_a_tenant, vec![mk_eval("ea", tid_a, sid_a)])
+            .unwrap();
+        db.branches
+            .write_evals_to_branch("alt", branch_b_tenant, vec![mk_eval("eb", tid_b, sid_b)])
+            .unwrap();
+
+        // Tenant B's admin runs DELETE USER 'alice'.
+        db.query_as_role("DELETE USER 'alice'", Some("admin_b"))
+            .unwrap();
+
+        assert!(
+            db.query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_b"))
+                .unwrap()
+                .rows
+                .is_empty(),
+            "Tenant B's branch span for alice must be erased"
+        );
+        assert!(
+            db.branches
+                .get_branch("alt", branch_b_tenant)
+                .unwrap()
+                .overlay_evals
+                .is_empty(),
+            "Tenant B's branch eval for alice must be erased"
+        );
+        assert_eq!(
+            db.query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_a"))
+                .unwrap()
+                .rows
+                .len(),
+            1,
+            "Tenant A's branch span for alice must remain untouched when Tenant B deletes alice"
+        );
+        assert_eq!(
+            db.branches
+                .get_branch("alt", branch_a_tenant)
+                .unwrap()
+                .overlay_evals
+                .len(),
+            1,
+            "Tenant A's branch eval for alice must remain untouched"
+        );
+    }
+
+    // Reopen from disk to confirm WAL replay also honors the scoped tenant marker.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_eq!(
+            db.query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_a"))
+                .unwrap()
+                .rows
+                .len(),
+            1,
+            "reopen must preserve Tenant A's branch span for alice"
+        );
+        assert_eq!(
+            db.branches
+                .get_branch("alt", branch_a_tenant)
+                .unwrap()
+                .overlay_evals
+                .len(),
+            1,
+            "reopen must preserve Tenant A's branch eval for alice"
+        );
+    }
+}
+
+#[test]
+fn rls_bound_roles_without_spans_policy_or_table_grant_never_erase_foreign_branches() {
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request_with_principal;
+
+    let dir = DirGuard::new("rls_bound_fail_closed_branch_scope");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+
+    // Tenant A owns branch `alt` containing `tid_obs`, `tid_traces_only`, and user `alice`.
+    db.create_role(RoleDef {
+        role_name: "admin_a".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_a".into(),
+        table_name: "spans".into(),
+        role_name: "admin_a".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_a".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+        .unwrap();
+    let tid_obs = TraceId::new_random();
+    let tid_traces_only = TraceId::new_random();
+    let tid_alice = TraceId::new_random();
+    for (tid, uid, nm) in [
+        (tid_obs, "u1", "a_obs_br"),
+        (tid_traces_only, "u2", "a_traces_br"),
+        (tid_alice, "alice", "a_alice_br"),
+    ] {
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, user_id, project_id) VALUES ('{}', '{}', '{nm}', '{uid}', 'tenant_a')",
+                tid.to_hex(),
+                SpanId::new_random().to_hex(),
+            ),
+            Some("admin_a"),
+        )
+        .unwrap();
+    }
+
+    // Subtest 1: `admin_obs` is `can_admin = true` with an RLS policy on `observations`
+    // (NOT `spans` or `*`), so `resolve_branch_tenant_scope_full` returns `Ok(None)`.
+    // It MUST NOT fail open to `allowed_tenants: None` and erase Tenant A's branches!
+    let key_obs = "k-admin-obs-fail-closed-0123";
+    db.create_role(RoleDef {
+        role_name: "admin_obs".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(key_obs.into()),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_obs".into(),
+        table_name: "observations".into(),
+        role_name: "admin_obs".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_b".into(),
+        created_ns: now_ns(),
+    })
+    .unwrap();
+
+    // Ingest Tenant B's own main span for `tid_obs`.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let mut b_attrs = BTreeMap::new();
+    b_attrs.insert("project_id".into(), JsonValue::String("tenant_b".into()));
+    db.ingest_spans(vec![Span {
+        trace_id: tid_obs,
+        span_id: SpanId::new_random(),
+        name: "b_main_obs".into(),
+        user_id: "u_b".into(),
+        start_ns: now,
+        end_ns: now + 10,
+        attributes: b_attrs.clone(),
+        ..Span::default()
+    }])
+    .unwrap();
+
+    db.query_as_role(
+        &format!("PURGE TRACE '{}'", tid_obs.to_hex()),
+        Some("admin_obs"),
+    )
+    .unwrap();
+    let obs_req = HttpRequest {
+        method: "DELETE".into(),
+        path: format!("/api/v1/traces/{}", tid_obs.to_hex()),
+        query: String::new(),
+        headers: HashMap::from([("authorization".into(), format!("Bearer {key_obs}"))]),
+        body: Vec::new(),
+    };
+    let p_obs = authenticate_http_request(&db, &obs_req).unwrap();
+    let resp_obs = handle_request_with_principal(&db, &obs_req, p_obs);
+    assert_eq!(resp_obs.status, 200);
+    db.query_as_role("DELETE USER 'alice'", Some("admin_obs"))
+        .unwrap();
+
+    // Subtest 2: `admin_traces_only` has `allowed_tables = ["traces"]` (lacks `spans`), so
+    // `resolve_branch_tenant_scope_full` returns `Err(PermissionDenied)`. It MUST fail closed
+    // (`Some(&[])`) and NEVER erase Tenant A's branches!
+    db.create_role(RoleDef {
+        role_name: "admin_traces_only".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["traces".to_string()]),
+        api_key: None,
+        created_ns: now_ns(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_traces_only".into(),
+        role_name: "admin_traces_only".into(),
+        table_name: "traces".into(),
+        filter_column: "project_id".into(),
+        filter_value: "tenant_b".into(),
+        created_ns: now,
+    })
+    .unwrap();
+    db.ingest_spans(vec![Span {
+        trace_id: tid_traces_only,
+        span_id: SpanId::new_random(),
+        name: "b_main_traces_only".into(),
+        user_id: "u_b2".into(),
+        start_ns: now,
+        end_ns: now + 10,
+        attributes: b_attrs,
+        ..Span::default()
+    }])
+    .unwrap();
+
+    db.query_as_role(
+        &format!("PURGE TRACE '{}'", tid_traces_only.to_hex()),
+        Some("admin_traces_only"),
+    )
+    .unwrap();
+    db.query_as_role("DELETE USER 'alice'", Some("admin_traces_only"))
+        .unwrap();
+
+    // All 3 of Tenant A's branch rows MUST remain 100% intact!
+    let a_rows = db
+        .query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_a"))
+        .unwrap()
+        .rows;
+    assert_eq!(
+        a_rows.len(),
+        3,
+        "RLS-bound roles with observations-only policy or traces-only grant must never erase foreign branches: {a_rows:?}"
+    );
+}
+
+#[test]
+fn spanless_trace_delete_erases_linked_records_and_trace_id_rls_policy_parses_flexible() {
+    let dir = DirGuard::new("spanless_delete_and_flexible_trace_rls");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(&dir.0)).unwrap());
+    let now = now_ns();
+    let key_a = "k_spanless_a_001";
+    let key_b = "k_spanless_b_001";
+    let key_conv = "k_conv_trace_rls_001";
+
+    for (role, proj, key) in [
+        ("admin_a", "tenant_a", key_a),
+        ("admin_b", "tenant_b", key_b),
+    ] {
+        db.create_role(RoleDef {
+            role_name: role.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("p_{role}"),
+            table_name: "spans".into(),
+            role_name: role.into(),
+            filter_column: "project_id".into(),
+            filter_value: proj.into(),
+            created_ns: now,
+        })
+        .unwrap();
+    }
+    db.create_role(RoleDef {
+        role_name: "conv_admin".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some(key_conv.into()),
+        created_ns: now,
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_conv_trace".into(),
+        table_name: "spans".into(),
+        role_name: "conv_admin".into(),
+        filter_column: "trace_id".into(),
+        filter_value: "conversation-1".into(),
+        created_ns: now,
+    })
+    .unwrap();
+
+    // 1. Spanless trace: Tenant B stores a memory, voice session + turn, and eval score with NO
+    //    main spans while Tenant A has a branch overlay for the same trace ID.
+    let tid_spanless = TraceId::new_random();
+    let tid_hex = tid_spanless.to_hex();
+    db.query_as_role("CREATE BRANCH alt", Some("admin_a"))
+        .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{tid_hex}', '{}', 'a_br_spanless', 'tenant_a')",
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_a"),
+    )
+    .unwrap();
+
+    let send_as_b = |method: &str, path: &str, body: Vec<u8>| {
+        let req = HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: HashMap::from([("authorization".into(), format!("Bearer {key_b}"))]),
+            body,
+        };
+        let p = authenticate_http_request(&db, &req).unwrap();
+        handle_request_with_principal(&db, &req, p)
+    };
+    let mem_resp = send_as_b(
+        "POST",
+        "/api/v1/memories",
+        format!(
+            r#"{{"memory_id":"mem-spanless","user_id":"ub","content":"linked memory","source_trace_id":"{tid_hex}","attributes":{{"project_id":"tenant_b"}}}}"#
+        )
+        .into_bytes(),
+    );
+    assert!(matches!(mem_resp.status, 200 | 201), "{}: {}", mem_resp.status, String::from_utf8_lossy(&mem_resp.body));
+    let sess_resp = send_as_b(
+        "POST",
+        "/api/v1/voice/sessions",
+        format!(
+            r#"{{"session_id":"vs-spanless","trace_id":"{tid_hex}","user_id":"ub","attributes":{{"project_id":"tenant_b"}}}}"#
+        )
+        .into_bytes(),
+    );
+    assert!(matches!(sess_resp.status, 200 | 201), "{}: {}", sess_resp.status, String::from_utf8_lossy(&sess_resp.body));
+    let turn_resp = send_as_b(
+        "POST",
+        "/api/v1/voice/turns",
+        format!(
+            r#"{{"turn_id":"vt-spanless","session_id":"vs-spanless","trace_id":"{tid_hex}","user_id":"ub","spoken_text":"hello spanless","attributes":{{"project_id":"tenant_b"}}}}"#
+        )
+        .into_bytes(),
+    );
+    assert!(matches!(turn_resp.status, 200 | 201), "{}: {}", turn_resp.status, String::from_utf8_lossy(&turn_resp.body));
+    db.put_score(trajectdb::model::eval::EvalScore {
+        score_id: "sc-spanless".into(),
+        trace_id: tid_spanless,
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(0.9),
+        value_bool: None,
+        value_cat: None,
+        source: trajectdb::model::eval::ScoreSource::Api,
+        evaluator_version: "1".into(),
+        rationale: r#"{"project_id":"tenant_b"}"#.into(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: now,
+        version_ns: now,
+    })
+    .unwrap();
+    assert!(db.get_trace_spans(&tid_spanless).unwrap().is_empty());
+
+    let del_resp = send_as_b("DELETE", &format!("/api/v1/traces/{tid_hex}"), Vec::new());
+    assert_eq!(
+        del_resp.status,
+        200,
+        "spanless trace DELETE must succeed: {}",
+        String::from_utf8_lossy(&del_resp.body)
+    );
+    assert!(
+        db.query(&format!(
+            "SELECT memory_id FROM memories WHERE source_trace_id = '{tid_hex}'"
+        ))
+        .unwrap()
+        .rows
+        .is_empty(),
+        "spanless trace DELETE must erase linked memory"
+    );
+    assert!(
+        db.query(&format!(
+            "SELECT turn_id FROM voice_turns WHERE trace_id = '{tid_hex}'"
+        ))
+        .unwrap()
+        .rows
+        .is_empty(),
+        "spanless trace DELETE must erase linked voice turn"
+    );
+    assert!(
+        db.export_scores_for_trace(&tid_spanless).unwrap().is_empty(),
+        "spanless trace DELETE must erase linked eval score"
+    );
+    assert_eq!(
+        db.branches
+            .get_branch("alt", "project_id=tenant_a")
+            .unwrap()
+            .overlay_spans
+            .len(),
+        1,
+        "Tenant A's branch overlay must remain untouched"
+    );
+
+    // 2. Non-hex RLS policy `trace_id = 'conversation-1'` works via SQL PURGE TRACE.
+    let (conv_tid, _) = TraceId::parse_lossless("conversation-1");
+    let (other_conv_tid, _) = TraceId::parse_lossless("conversation-2");
+    let mk_raw_span = |tid: TraceId, raw: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            trajectdb::model::ids::ATTR_RAW_TRACE_ID.into(),
+            JsonValue::String(raw.into()),
+        );
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            start_ns: now,
+            end_ns: now + 10,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    db.ingest_spans(vec![
+        mk_raw_span(conv_tid, "conversation-1", "conv_main"),
+        mk_raw_span(other_conv_tid, "conversation-2", "conv2_main"),
+    ])
+    .unwrap();
+    db.query_as_role("CREATE BRANCH alt", Some("conv_admin"))
+        .unwrap();
+    db.branches
+        .write_span_to_branch(
+            "alt",
+            "trace_id=conversation-1",
+            mk_raw_span(conv_tid, "conversation-1", "conv_br"),
+        )
+        .unwrap();
+    let purge_other = db
+        .query_as_role("PURGE TRACE 'conversation-2'", Some("conv_admin"))
+        .unwrap();
+    assert_eq!(
+        purge_other.rows[0][1],
+        JsonValue::Int(0),
+        "role with trace_id = 'conversation-1' policy must not purge conversation-2"
+    );
+    assert_eq!(db.get_trace_spans(&other_conv_tid).unwrap().len(), 1);
+    let purge_conv = db
+        .query_as_role("PURGE TRACE 'conversation-1'", Some("conv_admin"))
+        .unwrap();
+    assert_eq!(
+        purge_conv.rows[0][1],
+        JsonValue::Int(2),
+        "role with trace_id = 'conversation-1' policy must purge both main and branch span"
+    );
+    assert!(db.get_trace_spans(&conv_tid).unwrap().is_empty());
+    assert!(
+        db.query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("conv_admin"))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // 3. Foreign-main 403 emits an explicit audit entry recording erased branch row counts.
+    let tid_foreign = TraceId::new_random();
+    let tid_foreign_hex = tid_foreign.to_hex();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('{tid_foreign_hex}', '{}', 'a_main_for_audit', 'tenant_a')",
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_a"),
+    )
+    .unwrap();
+    db.query_as_role("CREATE BRANCH alt", Some("admin_b"))
+        .unwrap();
+    db.query_as_role(
+        &format!(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{tid_foreign_hex}', '{}', 'b_br_for_audit', 'tenant_b')",
+            SpanId::new_random().to_hex(),
+        ),
+        Some("admin_b"),
+    )
+    .unwrap();
+    let audit_before = db
+        .audit_logger()
+        .query_logs(100, Some("trace.purge.branch_overlay"))
+        .unwrap()
+        .len();
+    let resp_403 = send_as_b("DELETE", &format!("/api/v1/traces/{tid_foreign_hex}"), Vec::new());
+    assert_eq!(resp_403.status, 403);
+    let audit_after = db
+        .audit_logger()
+        .query_logs(100, Some("trace.purge.branch_overlay"))
+        .unwrap();
+    assert_eq!(
+        audit_after.len(),
+        audit_before + 1,
+        "foreign-main branch erasure must record a dedicated audit entry"
+    );
+    let last_entry = audit_after.last().unwrap();
+    assert_eq!(last_entry.resource, tid_foreign_hex);
+    assert!(
+        last_entry.outcome.contains("branch_spans_purged=1"),
+        "audit entry outcome must record erased branch span count, got: {}",
+        last_entry.outcome
+    );
+}

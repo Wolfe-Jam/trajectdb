@@ -2368,3 +2368,663 @@ fn human_scores_keep_id_and_date_and_replay_via_two_shard_coordinator() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn empty_trace_scores_and_annotations_deleted_and_live_human() {
+    let script = mig_script_path();
+    let zero_trace = "00000000000000000000000000000000";
+    for table in ["scores", "annotations"] {
+        let dir = make_temp_dir(&format!("empty_trace_del_human_{table}"));
+        let rows = vec![
+            MockChScore {
+                id: "a".into(),
+                trace_id: HUMAN_TRACE_ID.into(),
+                span_id: HUMAN_SPAN_ID.into(),
+                project_id: "p1".into(),
+                name: "human_quality".into(),
+                value_num: 1.0,
+                label: "good".into(),
+                source: "human".into(),
+                comment: "good a".into(),
+                created_at: HUMAN_CREATED_AT.into(),
+                updated_at: String::new(),
+                is_deleted: 0,
+                version: 1,
+            },
+            MockChScore {
+                id: "d".into(),
+                trace_id: zero_trace.into(),
+                span_id: String::new(),
+                project_id: "p1".into(),
+                name: "human_quality".into(),
+                value_num: 0.0,
+                label: "bad".into(),
+                source: "human".into(),
+                comment: "deleted zero trace".into(),
+                created_at: HUMAN_CREATED_AT.into(),
+                updated_at: String::new(),
+                is_deleted: 1,
+                version: 2,
+            },
+            MockChScore {
+                id: "e".into(),
+                trace_id: String::new(),
+                span_id: String::new(),
+                project_id: "p1".into(),
+                name: "human_quality".into(),
+                value_num: 0.75,
+                label: "good".into(),
+                source: "human".into(),
+                comment: "live empty trace".into(),
+                created_at: HUMAN_CREATED_AT.into(),
+                updated_at: String::new(),
+                is_deleted: 0,
+                version: 1,
+            },
+            MockChScore {
+                id: "z".into(),
+                trace_id: HUMAN_TRACE_ID.into(),
+                span_id: HUMAN_SPAN_ID.into(),
+                project_id: "p1".into(),
+                name: "human_quality".into(),
+                value_num: 0.5,
+                label: "needs_review".into(),
+                source: "human".into(),
+                comment: "good z".into(),
+                created_at: HUMAN_CREATED_AT.into(),
+                updated_at: String::new(),
+                is_deleted: 0,
+                version: 1,
+            },
+        ];
+        let (ch_addr, ch_sd, ch_join) = spawn_score_mock_ch(rows);
+        let db = open_test_db(&dir.join("tdb"));
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn server");
+
+        let out = Command::new("python3")
+            .arg(&script)
+            .args([
+                "--ch-url",
+                &format!("http://{ch_addr}"),
+                "--tdb-url",
+                &format!("http://{}", srv.addr),
+                "--checkpoint-db",
+                dir.join("ckpt.sqlite").to_str().unwrap(),
+                "--tables",
+                table,
+                "--workers",
+                "1",
+            ])
+            .output()
+            .expect("run migrator");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "table={table} expected exit 0:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        let report = json::parse(&stdout).expect("parse migration report JSON");
+        assert_eq!(report.get("status").and_then(|v| v.as_str()), Some("ok"));
+        assert_eq!(report.get("left_out_deleted").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(report.get("left_out_live").and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(report.get("rows_migrated").and_then(|v| v.as_i64()), Some(3));
+        let tbl_rep = report
+            .get("tables")
+            .and_then(|t| t.get(table))
+            .expect("table report");
+        assert_eq!(tbl_rep.get("left_out_deleted").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(tbl_rep.get("left_out_live").and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(tbl_rep.get("rows_migrated").and_then(|v| v.as_i64()), Some(3));
+
+        let qr = db
+            .query("SELECT score_id, trace_id FROM scores ORDER BY score_id")
+            .expect("select migrated scores");
+        let ids: Vec<String> = qr
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(ids, vec!["a", "e", "z"], "table={table}: all but d must be stored");
+        assert_eq!(
+            qr.rows[1][1].as_str(),
+            Some(zero_trace),
+            "table={table}: live empty-trace human row must be stored with 32 zeros"
+        );
+
+        ch_sd.store(true, Ordering::Release);
+        let _ = ch_join.join();
+        srv.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn empty_trace_machine_score_incomplete_resume_then_repair() {
+    let script = mig_script_path();
+    let dir = make_temp_dir("empty_trace_machine_repair");
+    let db = open_test_db(&dir.join("tdb"));
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn server");
+
+    let base_rows = vec![
+        MockChScore {
+            id: "a".into(),
+            trace_id: HUMAN_TRACE_ID.into(),
+            span_id: HUMAN_SPAN_ID.into(),
+            project_id: "p1".into(),
+            name: "faithfulness".into(),
+            value_num: 0.9,
+            label: String::new(),
+            source: "llm_judge".into(),
+            comment: "good a".into(),
+            created_at: HUMAN_CREATED_AT.into(),
+            updated_at: String::new(),
+            is_deleted: 0,
+            version: 1,
+        },
+        MockChScore {
+            id: "m".into(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            project_id: "p1".into(),
+            name: "faithfulness".into(),
+            value_num: 0.4,
+            label: String::new(),
+            source: "llm_judge".into(),
+            comment: "missing trace machine score".into(),
+            created_at: HUMAN_CREATED_AT.into(),
+            updated_at: String::new(),
+            is_deleted: 0,
+            version: 1,
+        },
+        MockChScore {
+            id: "z".into(),
+            trace_id: HUMAN_TRACE_ID.into(),
+            span_id: HUMAN_SPAN_ID.into(),
+            project_id: "p1".into(),
+            name: "faithfulness".into(),
+            value_num: 0.8,
+            label: String::new(),
+            source: "llm_judge".into(),
+            comment: "good z".into(),
+            created_at: HUMAN_CREATED_AT.into(),
+            updated_at: String::new(),
+            is_deleted: 0,
+            version: 1,
+        },
+    ];
+    let (ch1_addr, ch1_sd, ch1_join) = spawn_score_mock_ch(base_rows.clone());
+    let ckpt1 = dir.join("ckpt1.sqlite");
+
+    // Run 1: exit 2, status=incomplete, left_out_live=1
+    let out1 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch1_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            ckpt1.to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run 1");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert_eq!(
+        out1.status.code(),
+        Some(2),
+        "run 1 expected exit 2:\nstdout: {stdout1}\nstderr: {stderr1}"
+    );
+    let rep1 = json::parse(&stdout1).expect("parse run 1 report");
+    assert_eq!(rep1.get("status").and_then(|v| v.as_str()), Some("incomplete"));
+    assert_eq!(rep1.get("left_out_live").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(rep1.get("rows_migrated").and_then(|v| v.as_i64()), Some(2));
+
+    // Run 2 (--resume): still exit 2, status=incomplete, left_out_live=1
+    let out2 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch1_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            ckpt1.to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+            "--resume",
+        ])
+        .output()
+        .expect("run 2 resume");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "run 2 resume expected exit 2:\nstdout: {stdout2}\nstderr: {stderr2}"
+    );
+    let rep2 = json::parse(&stdout2).expect("parse run 2 report");
+    assert_eq!(rep2.get("status").and_then(|v| v.as_str()), Some("incomplete"));
+    assert_eq!(rep2.get("left_out_live").and_then(|v| v.as_i64()), Some(1));
+
+    ch1_sd.store(true, Ordering::Release);
+    let _ = ch1_join.join();
+
+    // Repair `m` in source with a valid trace_id and run with a new --checkpoint-db
+    let mut repaired_rows = base_rows;
+    repaired_rows[1].trace_id = HUMAN_TRACE_ID.into();
+    let (ch2_addr, ch2_sd, ch2_join) = spawn_score_mock_ch(repaired_rows);
+    let ckpt2 = dir.join("ckpt2.sqlite");
+
+    let out3 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch2_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            ckpt2.to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run 3 repaired");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert_eq!(
+        out3.status.code(),
+        Some(0),
+        "run 3 repaired expected exit 0:\nstdout: {stdout3}\nstderr: {stderr3}"
+    );
+    let rep3 = json::parse(&stdout3).expect("parse run 3 report");
+    assert_eq!(rep3.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(rep3.get("left_out_live").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(rep3.get("rows_migrated").and_then(|v| v.as_i64()), Some(3));
+
+    let qr = db
+        .query("SELECT score_id FROM scores ORDER BY score_id")
+        .expect("select repaired scores");
+    let ids: Vec<String> = qr
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(ids, vec!["a", "m", "z"], "repaired row m must now be stored");
+
+    ch2_sd.store(true, Ordering::Release);
+    let _ = ch2_join.join();
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deleted_zero_trace_human_score_still_live_in_target_incomplete() {
+    let script = mig_script_path();
+    let zero_trace = "00000000000000000000000000000000";
+    let dir = make_temp_dir("deleted_zero_trace_live_target");
+    let db = open_test_db(&dir.join("tdb"));
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn server");
+
+    // Run 1: load live human rating `h` with all-zero trace_id
+    let live_h = MockChScore {
+        id: "h".into(),
+        trace_id: zero_trace.into(),
+        span_id: String::new(),
+        project_id: "p1".into(),
+        name: "human_quality".into(),
+        value_num: 1.0,
+        label: "good".into(),
+        source: "human".into(),
+        comment: "live zero trace".into(),
+        created_at: HUMAN_CREATED_AT.into(),
+        updated_at: String::new(),
+        is_deleted: 0,
+        version: 1,
+    };
+    let (ch1_addr, ch1_sd, ch1_join) = spawn_score_mock_ch(vec![live_h.clone()]);
+    let out1 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch1_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            dir.join("ckpt1.sqlite").to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run 1 load h");
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "run 1 expected exit 0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    ch1_sd.store(true, Ordering::Release);
+    let _ = ch1_join.join();
+
+    // Confirm `h` is live in target
+    let pre = db
+        .query("SELECT score_id FROM scores WHERE score_id = 'h'")
+        .expect("select live h");
+    assert_eq!(pre.rows.len(), 1, "h must be live after run 1");
+
+    // Run 2: delete `h` in source and run with a new --checkpoint-db -> exit 2, left_out_live=1
+    let mut deleted_h = live_h;
+    deleted_h.is_deleted = 1;
+    deleted_h.version = 2;
+    let (ch2_addr, ch2_sd, ch2_join) = spawn_score_mock_ch(vec![deleted_h]);
+    let out2 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch2_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            dir.join("ckpt2.sqlite").to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run 2 deleted h");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "run 2 expected exit 2:\nstdout: {stdout2}\nstderr: {stderr2}"
+    );
+    let rep2 = json::parse(&stdout2).expect("parse run 2 report");
+    assert_eq!(rep2.get("status").and_then(|v| v.as_str()), Some("incomplete"));
+    assert_eq!(rep2.get("left_out_live").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(rep2.get("left_out_deleted").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(rep2.get("rows_migrated").and_then(|v| v.as_i64()), Some(0));
+
+    ch2_sd.store(true, Ordering::Release);
+    let _ = ch2_join.join();
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repaired_human_rating_after_zero_trace_load_does_not_duplicate() {
+    let script = mig_script_path();
+    let dir = make_temp_dir("repaired_human_zero_trace_no_dup");
+    let db = open_test_db(&dir.join("tdb"));
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn server");
+
+    // Run 1: load live human rating `e` with empty trace_id -> stored under 32 zeros
+    let live_empty = MockChScore {
+        id: "e".into(),
+        trace_id: String::new(),
+        span_id: String::new(),
+        project_id: "p1".into(),
+        name: "human_quality".into(),
+        value_num: 0.75,
+        label: "good".into(),
+        source: "human".into(),
+        comment: "initial empty trace".into(),
+        created_at: HUMAN_CREATED_AT.into(),
+        updated_at: String::new(),
+        is_deleted: 0,
+        version: 1,
+    };
+    let (ch1_addr, ch1_sd, ch1_join) = spawn_score_mock_ch(vec![live_empty.clone()]);
+    let out1 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch1_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            dir.join("ckpt1.sqlite").to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run 1");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "run 1 expected exit 0:\nstdout: {stdout1}\nstderr: {stderr1}"
+    );
+    let rep1 = json::parse(&stdout1).expect("parse run 1 report");
+    assert_eq!(rep1.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(rep1.get("zero_trace_annotations").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(rep1.get("rows_migrated").and_then(|v| v.as_i64()), Some(1));
+    ch1_sd.store(true, Ordering::Release);
+    let _ = ch1_join.join();
+
+    // Run 2: repair `e` with a real trace_id and run with a new --checkpoint-db -> MUST exit 2 & NOT duplicate!
+    let mut repaired = live_empty;
+    repaired.trace_id = HUMAN_TRACE_ID.into();
+    repaired.version = 2;
+    let (ch2_addr, ch2_sd, ch2_join) = spawn_score_mock_ch(vec![repaired]);
+    let out2 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch2_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            dir.join("ckpt2.sqlite").to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run 2 repaired human");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "run 2 expected exit 2:\nstdout: {stdout2}\nstderr: {stderr2}"
+    );
+    let rep2 = json::parse(&stdout2).expect("parse run 2 report");
+    assert_eq!(rep2.get("status").and_then(|v| v.as_str()), Some("incomplete"));
+    assert_eq!(rep2.get("left_out_live").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(rep2.get("rows_migrated").and_then(|v| v.as_i64()), Some(0));
+
+    let qr = db
+        .query("SELECT score_id, trace_id FROM scores WHERE score_id = 'e'")
+        .expect("select e");
+    assert_eq!(
+        qr.rows.len(),
+        1,
+        "must NOT write a duplicate copy of e under the real trace"
+    );
+    assert_eq!(
+        qr.rows[0][1].as_str(),
+        Some("00000000000000000000000000000000")
+    );
+
+    ch2_sd.store(true, Ordering::Release);
+    let _ = ch2_join.join();
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn spawn_raw_score_mock_ch(
+    rows: Vec<(String, String)>,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw score mock CH");
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd = shutdown.clone();
+    let handle = thread::spawn(move || {
+        while !sd.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 65536];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let sql = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                    let body = if sql.contains("FROM system.parts") {
+                        format!("{{\"partition_key\":\"20260301\",\"total_rows\":{}}}\n", rows.len())
+                    } else if sql.contains("FROM system.columns") {
+                        String::new()
+                    } else if sql.starts_with("SELECT * FROM ") {
+                        let cursor_id = extract_quoted_after(sql, "id > '");
+                        let mut sorted = rows.clone();
+                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                        let mut out = String::new();
+                        for (id, line) in sorted {
+                            if cursor_id.as_deref().is_none_or(|c| id.as_str() > c) {
+                                out.push_str(&line);
+                                out.push('\n');
+                            }
+                        }
+                        out
+                    } else {
+                        String::new()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, shutdown, handle)
+}
+
+#[test]
+fn empty_trace_boolean_only_and_valueless_human_ratings() {
+    let script = mig_script_path();
+    let dir = make_temp_dir("empty_trace_bool_only_human");
+    let db = open_test_db(&dir.join("tdb"));
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("spawn server");
+
+    // 1. Boolean-only (output_bool) human ratings without trace -> preserved as value_bool true/false
+    let bool_rows = vec![
+        (
+            "b_false".into(),
+            format!(
+                "{{\"id\":\"b_false\",\"trace_id\":\"\",\"name\":\"thumbs\",\"source\":\"human\",\"output_bool\":0,\"created_at\":\"{HUMAN_CREATED_AT}\",\"is_deleted\":0,\"_version\":1}}"
+            ),
+        ),
+        (
+            "b_true".into(),
+            format!(
+                "{{\"id\":\"b_true\",\"trace_id\":\"\",\"name\":\"thumbs\",\"source\":\"human\",\"output_bool\":1,\"created_at\":\"{HUMAN_CREATED_AT}\",\"is_deleted\":0,\"_version\":1}}"
+            ),
+        ),
+    ];
+    let (ch1_addr, ch1_sd, ch1_join) = spawn_raw_score_mock_ch(bool_rows);
+    let out1 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch1_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            dir.join("ckpt_bool.sqlite").to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run bool-only");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "bool-only expected exit 0:\nstdout: {stdout1}\nstderr: {stderr1}"
+    );
+    let rep1 = json::parse(&stdout1).expect("parse bool report");
+    assert_eq!(rep1.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(rep1.get("rows_migrated").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(rep1.get("zero_trace_annotations").and_then(|v| v.as_i64()), Some(2));
+    let qr = db
+        .query("SELECT score_id, value_bool FROM scores ORDER BY score_id")
+        .expect("select bool scores");
+    assert_eq!(qr.rows.len(), 2);
+    assert_eq!(qr.rows[0][0].as_str(), Some("b_false"));
+    assert_eq!(qr.rows[0][1].as_bool(), Some(false));
+    assert_eq!(qr.rows[1][0].as_str(), Some("b_true"));
+    assert_eq!(qr.rows[1][1].as_bool(), Some(true));
+    ch1_sd.store(true, Ordering::Release);
+    let _ = ch1_join.join();
+
+    // 2. Value-less human rating without trace -> left out in left_out_live (exit 2), NOT stored empty
+    let empty_rows = vec![(
+        "b_empty".into(),
+        format!(
+            "{{\"id\":\"b_empty\",\"trace_id\":\"\",\"name\":\"thumbs\",\"source\":\"human\",\"comment\":\"no value\",\"created_at\":\"{HUMAN_CREATED_AT}\",\"is_deleted\":0,\"_version\":1}}"
+        ),
+    )];
+    let (ch2_addr, ch2_sd, ch2_join) = spawn_raw_score_mock_ch(empty_rows);
+    let out2 = Command::new("python3")
+        .arg(&script)
+        .args([
+            "--ch-url",
+            &format!("http://{ch2_addr}"),
+            "--tdb-url",
+            &format!("http://{}", srv.addr),
+            "--checkpoint-db",
+            dir.join("ckpt_empty.sqlite").to_str().unwrap(),
+            "--tables",
+            "scores",
+            "--workers",
+            "1",
+        ])
+        .output()
+        .expect("run valueless");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "valueless expected exit 2:\nstdout: {stdout2}\nstderr: {stderr2}"
+    );
+    let rep2 = json::parse(&stdout2).expect("parse valueless report");
+    assert_eq!(rep2.get("status").and_then(|v| v.as_str()), Some("incomplete"));
+    assert_eq!(rep2.get("left_out_live").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(rep2.get("rows_migrated").and_then(|v| v.as_i64()), Some(0));
+    let qr2 = db
+        .query("SELECT score_id FROM scores WHERE score_id = 'b_empty'")
+        .expect("check b_empty absent");
+    assert_eq!(qr2.rows.len(), 0, "valueless zero-trace rating must not be stored");
+
+    ch2_sd.store(true, Ordering::Release);
+    let _ = ch2_join.join();
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}

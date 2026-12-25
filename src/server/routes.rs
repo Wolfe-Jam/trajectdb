@@ -1445,6 +1445,10 @@ fn dispatch_http_route(
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
                 .with_header("X-TrajectDB-Edge-Sync-Resolution", "1")
                 .with_header("X-TrajectDB-Internal-Dremel", "1")
+                .with_header(
+                    "X-TrajectDB-Apply-Level",
+                    db.advertised_apply_level().to_string(),
+                )
         }
         ("GET", "/readyz") => {
             if db.is_multi_raft_apply_halted() {
@@ -2361,25 +2365,73 @@ fn handle_dynamic_routes(
             Ok(ok) => ok,
             Err(e) => return refuse(e.http_status(), &e.to_string()),
         };
-        if !unscoped_admin {
-            let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
-                Ok(p) => p,
-                Err((st, msg)) => return refuse(st, &msg),
+        if unscoped_admin {
+            return match db.purge_trace_with_branch_scope(
+                &tid,
+                &crate::engine::BranchOverlayEraseScope::All,
+            ) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
             };
-            if preds.is_empty() {
+        }
+        let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
+            Ok(p) => p,
+            Err((st, msg)) => return refuse(st, &msg),
+        };
+        if preds.is_empty() {
+            return refuse(
+                403,
+                "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership",
+            );
+        }
+        let tid_hex = tid.to_hex();
+        for (col, expected) in &preds {
+            if col == "trace_id" && !tid_hex.eq_ignore_ascii_case(expected) {
                 return refuse(
                     403,
-                    "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership",
+                    &format!(
+                        "cross-tenant write to 'spans' rejected: trace_id '{tid_hex}' violates policy 'trace_id={expected}'"
+                    ),
                 );
             }
+        }
+        if crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active() {
             if let Err((st, msg)) = validate_trace_write_ownership(db, tid, &preds, "spans") {
                 return refuse(st, &msg);
             }
+            return match db.purge_trace_with_branch_scope(
+                &tid,
+                &crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()),
+            ) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
         }
-        return match db.purge_trace(&tid) {
-            Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        let branch_scope = match resolve_branch_overlay_erase_scope(db, principal) {
+            Ok(scope) => scope,
+            Err((st, msg)) => return refuse(st, &msg),
         };
+        let main_spans = match db.get_trace_spans(&tid) {
+            Ok(s) => s,
+            Err(e) => return refuse(e.http_status(), &e.to_string()),
+        };
+        if main_spans.iter().all(|sp| span_matches_rls_preds(sp, &preds)) {
+            return match db.purge_trace_with_branch_scope(&tid, &branch_scope) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
+        }
+        // Main has foreign rows: keep main untouched, erase caller-namespace branch rows, and
+        // return the v1.13.2 HTTP 403 answer.
+        if let Err(e) = db.erase_foreign_main_branch_overlays_scoped(&tid, &branch_scope) {
+            return refuse(e.http_status(), &e.to_string());
+        }
+        return refuse(
+            403,
+            &format!(
+                "cross-tenant write to 'spans' rejected: trace '{tid_hex}' belongs to another tenant"
+            ),
+        );
     }
 
     // GET /api/v1/traces/<id> — lossless dashed UUID & arbitrary trace IDs + stateless S3 support!
@@ -3976,7 +4028,7 @@ fn span_matches_rls_preds(sp: &Span, preds: &[(String, String)]) -> bool {
     })
 }
 
-fn validate_trace_write_ownership(
+pub(crate) fn validate_trace_write_ownership(
     db: &TrajectDb,
     trace_id: TraceId,
     preds: &[(String, String)],
@@ -4008,6 +4060,33 @@ fn validate_trace_write_ownership(
         ));
     }
     Ok(())
+}
+
+/// Resolve the caller's authorized branch namespaces for scoped branch-overlay erasure.
+/// Always fails closed to `BranchOverlayEraseScope::Tenants(Vec::new())` (never `All`) when an
+/// RLS-bound caller lacks an authorized branch tenant namespace.
+pub(crate) fn resolve_branch_overlay_erase_scope(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<crate::engine::BranchOverlayEraseScope, (u16, String)> {
+    if !principal.is_superuser
+        && let Some(rn) = principal.resolved_role.as_deref()
+        && db
+            .role_is_rls_bound(rn)
+            .map_err(|e| (e.http_status(), e.to_string()))?
+    {
+        return crate::query::executor::resolve_rls_branch_overlay_erase_scope(db, rn)
+            .map_err(|e| (e.http_status(), e.to_string()));
+    }
+    match resolve_branch_tenant_filter_scoped(db, principal, None) {
+        Ok(opt) => Ok(
+            crate::engine::BranchOverlayEraseScope::from_branch_tenant_scope(opt.as_ref()),
+        ),
+        Err(crate::error::DbError::PermissionDenied(_)) => {
+            Ok(crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()))
+        }
+        Err(e) => Err((e.http_status(), e.to_string())),
+    }
 }
 
 fn key_matches_rls_col(key: &str, col: &str) -> bool {
@@ -4228,6 +4307,8 @@ fn authorize_existing_voice_session(
     let existing = db
         .get_voice_sessions_by_id(session_id)
         .map_err(|e| (e.http_status(), e.to_string()))?;
+    let check_all_matches =
+        !crate::cluster::apply_level::legacy_voice_session_all_match_auth_active();
     for ex in existing {
         if !preds.is_empty() && !attrs_match_rls(&ex.attributes, &ex.user_id, preds) {
             return Err((
@@ -4238,6 +4319,9 @@ fn authorize_existing_voice_session(
             ));
         }
         validate_trace_write_ownership(db, ex.trace_id, preds, table_name)?;
+        if !check_all_matches {
+            break;
+        }
     }
     Ok(())
 }
@@ -8014,6 +8098,21 @@ pub(crate) fn strip_query_sql_param(query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Top-level JSON key prefix reserved for leader-generated Multi-Raft materialized envelopes.
+pub(crate) const RAFT_MATERIALIZED_BODY_KEY_PREFIX: &str = "_tdb_raft_materialized_";
+
+/// Returns the first top-level JSON object key starting with
+/// [`RAFT_MATERIALIZED_BODY_KEY_PREFIX`], if `val` is a JSON object containing one.
+///
+/// Inspects the parsed [`JsonValue`] (after JSON string unescaping such as `\u005f`), never raw
+/// request bytes, so SQL text mentioning the prefix is unaffected.
+pub(crate) fn find_raft_materialized_body_key(val: &JsonValue) -> Option<&str> {
+    val.as_object()?.keys().find_map(|k| {
+        k.starts_with(RAFT_MATERIALIZED_BODY_KEY_PREFIX)
+            .then_some(k.as_str())
+    })
 }
 
 /// Apply a leader-materialized built-in `INSERT INTO spans/scores` envelope during Multi-Raft
@@ -13273,18 +13372,30 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
 /// `INSERT ... FORMAT` row write and for a body that cannot be decompressed or is not UTF-8; the
 /// handler runs no SQL text for those.
 pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, Option<String>)> {
-    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+    clickhouse_http_request_sql_parts(&req.query, &req.headers, &req.body)
+}
+
+pub(crate) fn clickhouse_http_request_sql_parts(
+    query: &str,
+    headers: &std::collections::HashMap<String, String>,
+    raw_body: &[u8],
+) -> Option<(String, Option<String>)> {
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body: std::borrow::Cow<'_, [u8]> = match content_encoding {
         Some(ce) => std::borrow::Cow::Owned(
             crate::server::http::decompress_http_request_body(
-                &req.body,
+                raw_body,
                 ce,
                 crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
             )
             .ok()?,
         ),
-        None => std::borrow::Cow::Borrowed(&req.body),
+        None => std::borrow::Cow::Borrowed(raw_body),
     };
-    let mut sql = parse_query_param(&req.query, "query").unwrap_or_default();
+    let mut sql = parse_query_param(query, "query").unwrap_or_default();
     if parse_clickhouse_http_insert(&sql, &body).is_some() {
         return None;
     }
@@ -13297,8 +13408,93 @@ pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, 
     }
     let (stripped, _) = strip_trailing_clickhouse_format(&sql);
     let prepared =
-        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(&req.query)).ok();
+        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(query)).ok();
     Some((sql, prepared))
+}
+
+/// Decode custom-table rows from a ClickHouse HTTP `POST /` `INSERT ... FORMAT JSONEachRow|Native`
+/// request (decompressing `Content-Encoding` when present) for Multi-Raft leader pre-checks.
+pub(crate) fn decode_clickhouse_http_custom_insert_rows_parts(
+    db: &TrajectDb,
+    query: &str,
+    headers: &std::collections::HashMap<String, String>,
+    raw_body: &[u8],
+) -> Option<(String, Vec<BTreeMap<String, JsonValue>>)> {
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body: std::borrow::Cow<'_, [u8]> = match content_encoding {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                raw_body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(raw_body),
+    };
+    let q_param = parse_query_param(query, "query").unwrap_or_default();
+    let parsed_insert = parse_clickhouse_http_insert(&q_param, &body)?;
+    let (resolved_target, target) =
+        resolve_clickhouse_http_insert_target(db, &parsed_insert.target, &parsed_insert.table_name);
+    if !matches!(resolved_target, Some(ClickHouseHttpInsertTarget::CustomTable)) {
+        return None;
+    }
+    let active_db = parse_query_param(query, "database")
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
+                .map(|(_, v)| v.clone())
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let (database, _) = crate::query::namespace::split_name(&parsed_insert.raw_target, &active_db);
+    if db.custom_tables().check_table_database(&target, database).is_err() {
+        return None;
+    }
+    match parsed_insert.format {
+        ClickHouseHttpInsertFormat::Native => {
+            let (decoded_cols, mut decoded_rows) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(
+                    parsed_insert.payload_bytes,
+                )
+                .ok()?;
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed_insert.explicit_cols,
+                &mut decoded_rows,
+            );
+            Some((target, decoded_rows))
+        }
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let body_ndjson = std::str::from_utf8(parsed_insert.payload_bytes).ok()?.trim();
+            let combined_ndjson: std::borrow::Cow<'_, str> =
+                match parsed_insert.inline_ndjson.as_deref() {
+                    None => std::borrow::Cow::Borrowed(body_ndjson),
+                    Some(trailing) if body_ndjson.is_empty() => {
+                        std::borrow::Cow::Owned(trailing.to_string())
+                    }
+                    Some(trailing) => {
+                        std::borrow::Cow::Owned(format!("{trailing}\n{body_ndjson}"))
+                    }
+                };
+            let mut rows = Vec::new();
+            for line in combined_ndjson.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if let Ok(JsonValue::Object(map)) = json::parse(l) {
+                    rows.push(map);
+                }
+            }
+            Some((target, rows))
+        }
+    }
 }
 
 fn handle_clickhouse_http(
@@ -16452,40 +16648,52 @@ fn handle_attribute_values(
     }
 }
 
-fn handle_post_annotation(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    resolved_role: Option<&str>,
-) -> HttpResponse {
-    let Ok(s) = std::str::from_utf8(&req.body) else {
-        return HttpResponse::error_json(400, "invalid utf8");
+/// Parsed `POST /api/v1/annotations` JSON body and resolved trace/span IDs under the active
+/// apply-level ID semantics (`LEVEL_ARBITRARY_RAW_IDS`).
+pub(crate) struct ParsedAnnotationRequestIds {
+    pub(crate) val: JsonValue,
+    pub(crate) allow_raw_ids: bool,
+    pub(crate) trace_id: TraceId,
+    pub(crate) raw_trace_id: Option<String>,
+    pub(crate) span_id: Option<SpanId>,
+    pub(crate) raw_span_id: Option<String>,
+}
+
+/// Parse a `POST /api/v1/annotations` body into its trace and optional span IDs using the active
+/// apply level (`LEVEL_ARBITRARY_RAW_IDS`). Shared by the route handler and the Multi-Raft leader
+/// pre-check so both interpret level-1 and level-2+ IDs identically.
+pub(crate) fn parse_annotation_request_ids(
+    body: &[u8],
+) -> std::result::Result<ParsedAnnotationRequestIds, &'static str> {
+    let Ok(s) = std::str::from_utf8(body) else {
+        return Err("invalid utf8");
     };
     let Ok(val) = json::parse(s) else {
-        return HttpResponse::error_json(400, "invalid json");
+        return Err("invalid json");
     };
     let allow_raw_ids = !crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS,
     );
-    let (tid, raw_tid) = if allow_raw_ids {
+    let (trace_id, raw_trace_id) = if allow_raw_ids {
         let Some(tid_s) = val
             .get("trace_id")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return HttpResponse::error_json(400, "missing trace_id");
+            return Err("missing trace_id");
         };
         TraceId::parse_lossless(tid_s)
     } else {
         let Some(tid_s) = val.get("trace_id").and_then(|v| v.as_str()) else {
-            return HttpResponse::error_json(400, "missing trace_id");
+            return Err("missing trace_id");
         };
         let Ok(tid) = TraceId::parse_flexible(tid_s) else {
-            return HttpResponse::error_json(400, "invalid trace_id");
+            return Err("invalid trace_id");
         };
         (tid, None)
     };
-    let (span_id, raw_sid): (Option<SpanId>, Option<String>) = match val.get("span_id") {
+    let (span_id, raw_span_id): (Option<SpanId>, Option<String>) = match val.get("span_id") {
         None | Some(JsonValue::Null) => (None, None),
         Some(v) => match v.as_str().map(str::trim) {
             Some("") => (None, None),
@@ -16500,12 +16708,38 @@ fn handle_post_annotation(
                 } else {
                     match SpanId::parse_flexible(sid_s) {
                         Ok(sid) => (Some(sid), None),
-                        Err(_) => return HttpResponse::error_json(400, "invalid span_id"),
+                        Err(_) => return Err("invalid span_id"),
                     }
                 }
             }
-            None => return HttpResponse::error_json(400, "invalid span_id"),
+            None => return Err("invalid span_id"),
         },
+    };
+    Ok(ParsedAnnotationRequestIds {
+        val,
+        allow_raw_ids,
+        trace_id,
+        raw_trace_id,
+        span_id,
+        raw_span_id,
+    })
+}
+
+fn handle_post_annotation(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+) -> HttpResponse {
+    let ParsedAnnotationRequestIds {
+        val,
+        allow_raw_ids,
+        trace_id: tid,
+        raw_trace_id: raw_tid,
+        span_id,
+        raw_span_id: raw_sid,
+    } = match parse_annotation_request_ids(&req.body) {
+        Ok(parsed) => parsed,
+        Err(msg) => return HttpResponse::error_json(400, msg),
     };
     if let Err(e) = db.authorize_annotation_write(tid, span_id, resolved_role) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
@@ -18331,6 +18565,14 @@ fn handle_admin_record_migration(
         if !replicated {
             for (idx, parsed_stmt) in parsed_stmts.iter().enumerate() {
                 if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(parsed_stmt)
+                    .and_then(|()| {
+                        crate::query::executor::pre_check_rollup_view_create_with_db(
+                            db,
+                            parsed_stmt,
+                            role,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                    })
                 {
                     // The intent above is already recorded, so record the outcome too, as the
                     // statement-failure path below does.
@@ -18364,6 +18606,14 @@ fn handle_admin_record_migration(
                     };
                     if let Err(e) =
                         crate::query::executor::pre_check_incremental_mv_create(&parsed_down)
+                            .and_then(|()| {
+                                crate::query::executor::pre_check_rollup_view_create_with_db(
+                                    db,
+                                    &parsed_down,
+                                    role,
+                                    crate::query::lexer::SqlDialect::Standard,
+                                )
+                            })
                     {
                         let err_msg = format!(
                             "migration '{version}' 'down' entry {}/{} failed: {e}",
@@ -18603,6 +18853,13 @@ fn handle_admin_record_migration(
             )
             .and_then(|()| db.query_in_session_replicated_apply(stmt, role, &mig_session));
             if let Err(e) = run {
+                // Classify before running inverses so a prepared statement used by `EXECUTE`
+                // is still present even if a `down` entry deallocates it.
+                let is_analyze_table_stmt =
+                    crate::query::executor::resolve_analyze_table_stmt(db, parsed_stmt, role)
+                        .ok()
+                        .flatten()
+                        .is_some();
                 // Read before the rollback below: whether a transaction is still open after the
                 // failing statement (or after a refused pre-check, which ran nothing).
                 let tx_open = db.in_transaction_in(&mig_session);
@@ -18629,10 +18886,18 @@ fn handle_admin_record_migration(
                 let mut rolled_back_inverses = Vec::new();
                 let mut inverse_local_class: Option<&'static str> = None;
                 for inv in &inverses_rev {
+                    let inv_is_analyze = crate::query::parser::parse_query(inv)
+                        .ok()
+                        .and_then(|p| {
+                            crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some();
                     match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
                         Ok(_) => rolled_back_inverses.push(inv.clone()),
                         Err(inv_err) => {
-                            let cls = migration_error_class(&inv_err);
+                            let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
                             if cls != "deterministic_client" && inverse_local_class.is_none() {
                                 inverse_local_class = Some(cls);
                             }
@@ -18673,7 +18938,7 @@ fn handle_admin_record_migration(
                 )
                 .with_header(
                     "X-TrajectDB-Error-Class",
-                    migration_failure_reply_class(&e, inverse_local_class),
+                    migration_failure_reply_class(&e, is_analyze_table_stmt, inverse_local_class),
                 );
             }
             if stmt_irreversible {
@@ -18731,10 +18996,18 @@ fn handle_admin_record_migration(
             // recording the failure while it keeps an object the other replicas removed.
             let mut inverse_local_class: Option<&'static str> = None;
             for inv in &inverses_rev {
+                let inv_is_analyze = crate::query::parser::parse_query(inv)
+                    .ok()
+                    .and_then(|p| {
+                        crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
                 match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
                     Ok(_) => rolled_back_inverses.push(inv.clone()),
                     Err(inv_err) => {
-                        let cls = migration_error_class(&inv_err);
+                        let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
                         if cls != "deterministic_client" && inverse_local_class.is_none() {
                             inverse_local_class = Some(cls);
                         }
@@ -19181,6 +19454,54 @@ fn migration_inverse_would_drop_clickhouse_mv(db: &TrajectDb, name: &str) -> boo
             .is_some()
 }
 
+/// Returns `true` when `stmt_err` is a deterministic level-3+ `ANALYZE TABLE` RBAC/RLS/cross-tenant
+/// `PermissionDenied` refusal (directly or via `EXPLAIN*` / `EXECUTE`), matching
+/// `is_deterministic_analyze_table_http_permission_refusal` on `/api/v1/query`, `/`, and `/mcp`.
+/// Below `LEVEL_ANALYZE_TABLE_SCOPED_ROLE` this always returns `false`; local-state error texts
+/// (`keyring is locked`, `read-only replica`, `unknown role`, etc.) and node-local KMS/TDE or
+/// `ExternalAccessPolicy` denials stay excluded.
+fn is_deterministic_migration_analyze_permission_refusal(
+    stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
+) -> bool {
+    if !is_analyze_table_stmt {
+        return false;
+    }
+    let crate::error::DbError::PermissionDenied(msg) = stmt_err else {
+        return false;
+    };
+    if !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+    ) {
+        return false;
+    }
+    let low = msg.to_ascii_lowercase();
+    let is_local_state = low.contains("keyring is locked")
+        || low.contains("key ring is locked")
+        || low.contains("read-only replica")
+        || low.contains("unknown role")
+        || low.contains("unknown caller_role")
+        || low.contains("does not exist");
+    let is_deterministic_rbac_or_rls = low.contains("permission denied")
+        || low.contains("cross-tenant access denied")
+        || low.contains("outside its rls tenant scope")
+        || low.contains("lacks select privilege")
+        || low.contains("lacks an authorized tenant rls policy")
+        || low == "object access denied";
+    is_deterministic_rbac_or_rls && !is_local_state
+}
+
+fn migration_stmt_error_class(
+    stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
+) -> &'static str {
+    if is_deterministic_migration_analyze_permission_refusal(stmt_err, is_analyze_table_stmt) {
+        "deterministic_client"
+    } else {
+        migration_error_class(stmt_err)
+    }
+}
+
 /// `X-TrajectDB-Error-Class` for the reply to a migration whose statement failed with
 /// `stmt_err`. `inverse_local_class` is the class of the first inverse (an automatic `DROP` or a
 /// `down` statement) that failed on this replica for a reason other than `deterministic_client`,
@@ -19190,9 +19511,10 @@ fn migration_inverse_would_drop_clickhouse_mv(db: &TrajectDb, name: &str) -> boo
 /// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
 fn migration_failure_reply_class(
     stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
     inverse_local_class: Option<&'static str>,
 ) -> &'static str {
-    let class = migration_error_class(stmt_err);
+    let class = migration_stmt_error_class(stmt_err, is_analyze_table_stmt);
     if class == "deterministic_client" {
         migration_inverse_failure_class(inverse_local_class)
     } else {
@@ -19545,9 +19867,20 @@ fn handle_admin_rollback_migration(
                     "inverse_executed".into(),
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
+                let rb_is_analyze = crate::query::parser::parse_query(sql)
+                    .ok()
+                    .and_then(|p| {
+                        crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
                 resp.insert("error".into(), JsonValue::String(err_msg));
                 return HttpResponse::json(500, JsonValue::Object(resp).to_canonical_string())
-                    .with_header("X-TrajectDB-Error-Class", migration_error_class(&e));
+                    .with_header(
+                        "X-TrajectDB-Error-Class",
+                        migration_stmt_error_class(&e, rb_is_analyze),
+                    );
             }
         }
     }
@@ -30111,6 +30444,45 @@ fn exec_list_rollup_views_json(
     Ok(JsonValue::Object(m))
 }
 
+/// Leader-side JSON pre-check for `POST /api/v1/streaming/rollups` and MCP rollup `create`:
+/// rejects empty or duplicate `group_by` / `group_by_fields` dimensions before committing to the
+/// Multi-Raft log while level-1/2 apply stays identical to `v1.13.2`.
+pub(crate) fn pre_check_rollup_view_json(
+    db: Option<&TrajectDb>,
+    principal: Option<&AuthenticatedPrincipal>,
+    val: &JsonValue,
+) -> crate::error::Result<()> {
+    if json_opt_bool(val, "if_not_exists", false).unwrap_or(false)
+        && let Some(db) = db
+        && let Ok(name) = json_req_str(val, &["name", "view_name"], "name")
+    {
+        let name = name.trim();
+        let eff_tenant = if let Some(principal) = principal {
+            json_opt_tenant(val)
+                .ok()
+                .and_then(|req| resolve_v190_tenant_filter(db, principal, req.as_deref()).ok())
+                .map(Option::unwrap_or_default)
+        } else {
+            json_opt_tenant(val).ok().map(Option::unwrap_or_default)
+        };
+        if let Some(eff_tenant) = eff_tenant
+            && db
+                .list_rollup_views(Some(&eff_tenant))
+                .is_ok_and(|existing| {
+                    existing
+                        .iter()
+                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                })
+        {
+            return Ok(());
+        }
+    }
+    let group_by_fields =
+        parse_string_array_opt(val, &["group_by", "group_by_fields"], 64, "group_by")?
+            .unwrap_or_default();
+    crate::streaming::incremental_mv::validate_rollup_group_by_fields(&group_by_fields)
+}
+
 fn exec_create_rollup_view_json(
     db: &TrajectDb,
     val: &JsonValue,
@@ -34811,33 +35183,120 @@ mod edge_sync_tests {
         // An inverse that failed for a local reason overrides a deterministic statement class at
         // any HTTP status, so the replica halts instead of keeping an object the others dropped.
         let exec = DbError::QueryExec("unknown SQL function f".into());
-        assert_eq!(migration_failure_reply_class(&exec, None), "deterministic_client");
         assert_eq!(
-            migration_failure_reply_class(&exec, Some("storage_io")),
+            migration_failure_reply_class(&exec, false, None),
+            "deterministic_client"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&exec, false, Some("storage_io")),
             "storage_io"
         );
         let parse = DbError::QueryParse("syntax".into());
         assert_eq!(parse.http_status(), 400, "precondition: a 4xx statement error");
         assert_eq!(
-            migration_failure_reply_class(&parse, Some("storage_io")),
+            migration_failure_reply_class(&parse, false, Some("storage_io")),
             "storage_io",
             "a 4xx statement error with a locally failed inverse carries the local class"
         );
-        assert_eq!(migration_failure_reply_class(&parse, None), "deterministic_client");
+        assert_eq!(
+            migration_failure_reply_class(&parse, false, None),
+            "deterministic_client"
+        );
         let missing = DbError::NotFound("missing".into());
         assert_eq!(
-            migration_failure_reply_class(&missing, Some("lock_poisoned")),
+            migration_failure_reply_class(&missing, false, Some("lock_poisoned")),
             "lock_poisoned"
         );
         for cls in ["permission_denied", "conflict", "payload_too_large"] {
             assert_eq!(
-                migration_failure_reply_class(&parse, Some(cls)),
+                migration_failure_reply_class(&parse, false, Some(cls)),
                 "node_local",
                 "inverse class '{cls}' must map to a class that halts below HTTP 500"
             );
         }
         let io = DbError::Storage("disk".into());
-        assert_eq!(migration_failure_reply_class(&io, Some("timeout")), "storage_io");
+        assert_eq!(
+            migration_failure_reply_class(&io, false, Some("timeout")),
+            "storage_io"
+        );
+        // Level-3+ ANALYZE TABLE PermissionDenied refusals are deterministic across replicas,
+        // while below level 3, non-ANALYZE statements, and local-state error texts stay
+        // `permission_denied`.
+        let perm_ok = DbError::PermissionDenied(
+            "permission denied: role 'ops' must be SUPERUSER for direct external URI scans"
+                .into(),
+        );
+        let cross_tenant_ext = DbError::PermissionDenied(
+            "cross-tenant access denied: tenant 'tenant_a' cannot access external table 'ext_b'"
+                .into(),
+        );
+        {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+            );
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, true, None),
+                "deterministic_client"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, true, Some("storage_io")),
+                "storage_io"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, false, None),
+                "permission_denied"
+            );
+            for det_msg in [
+                "cross-tenant access denied: tenant 'tenant_a' cannot access external table 'ext_b'",
+                "role 'ops' cannot query external tables for tenant 'tenant_b' outside its RLS tenant scope",
+                "role 'ops' lacks SELECT privilege on table 'spans'",
+                "role 'ops' lacks an authorized tenant RLS policy in a multi-tenant deployment",
+                "object access denied",
+            ] {
+                let det_err = DbError::PermissionDenied(det_msg.into());
+                assert_eq!(
+                    migration_failure_reply_class(&det_err, true, None),
+                    "deterministic_client",
+                    "deterministic RBAC/RLS ANALYZE refusal must be deterministic_client at level 3: {det_msg}"
+                );
+                assert_eq!(
+                    migration_failure_reply_class(&det_err, false, None),
+                    "permission_denied",
+                    "non-ANALYZE refusal must remain permission_denied: {det_msg}"
+                );
+            }
+            for local_msg in [
+                "permission denied: keyring is locked",
+                "permission denied: read-only replica",
+                "permission denied: unknown role 'ops'",
+                "TEXT01 external catalog is KMS TDE-encrypted but no KeyRing was provided",
+                "encrypted .tivf raw-id block requires active master key",
+                "local filesystem external access is disabled (allowed_local_roots is empty)",
+                "local external path '/tmp/ext.parquet' is outside all allowed_local_roots",
+                "external bucket 'lake-prod' denied by access policy",
+                "external access policy bound to tenant 'tenant_a' denied access for tenant 'tenant_b'",
+            ] {
+                let local_err = DbError::PermissionDenied(local_msg.into());
+                assert_eq!(
+                    migration_failure_reply_class(&local_err, true, None),
+                    "permission_denied",
+                    "local-state/KMS/external-policy error must never become deterministic_client: {local_msg}"
+                );
+            }
+        }
+        for low_level in [1u32, 2u32] {
+            let _low = crate::cluster::apply_level::ApplyLevelScope::enter(low_level);
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, true, None),
+                "permission_denied",
+                "below level 3, ANALYZE TABLE PermissionDenied must remain permission_denied"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&cross_tenant_ext, true, None),
+                "permission_denied",
+                "below level 3, cross-tenant external ANALYZE refusal must remain permission_denied"
+            );
+        }
     }
 
     /// A migration whose statement raises a query execution error answers 500 tagged

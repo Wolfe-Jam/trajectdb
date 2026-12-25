@@ -36,24 +36,44 @@ pub(crate) fn bind_statement(
     active: &str,
     wire_catalog: bool,
 ) -> Result<()> {
-    Binder { db, active, wire_catalog, ctes: Vec::new() }.statement(stmt)
+    Binder { db, active, wire_catalog, allow_missing: false, ctes: Vec::new() }.statement(stmt)
+}
+
+/// Bind SQL names while allowing `NotFound` table lookups (for example, pre-checking a
+/// view body in a migration after an earlier statement created or renamed tables).
+pub(crate) fn bind_statement_allow_missing(
+    db: &TrajectDb,
+    stmt: &mut Statement,
+    active: &str,
+    wire_catalog: bool,
+) -> Result<()> {
+    Binder { db, active, wire_catalog, allow_missing: true, ctes: Vec::new() }.statement(stmt)
 }
 
 struct Binder<'a> {
     db: &'a TrajectDb,
     active: &'a str,
     wire_catalog: bool,
+    allow_missing: bool,
     ctes: Vec<String>,
 }
 
 impl Binder<'_> {
     fn check(&self, name: &str, database: Option<&str>) -> Result<()> {
-        self.db.custom_tables().check_table_database(name, database.unwrap_or(self.active))
+        match self.db.custom_tables().check_table_database(name, database.unwrap_or(self.active)) {
+            Ok(()) => Ok(()),
+            Err(DbError::NotFound(_)) if self.allow_missing => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn table(&self, name: &mut String) -> Result<()> {
         let (database, table) = split_name(name, self.active);
-        self.db.custom_tables().check_table_database(table, database)?;
+        match self.db.custom_tables().check_table_database(table, database) {
+            Ok(()) => {}
+            Err(DbError::NotFound(_)) if self.allow_missing => {}
+            Err(e) => return Err(e),
+        }
         let prefix = name.len() - table.len();
         if prefix != 0 {
             name.replace_range(..prefix, "");
@@ -192,8 +212,14 @@ impl Binder<'_> {
                 self.default_object(name, true)?;
                 if let Some(target) = target_table { self.table(target)?; }
                 // Bind incremental view bodies in the same namespace as stored SQL views.
-                Binder { db: self.db, active: "default", wire_catalog: false, ctes: Vec::new() }
-                    .select(select)?;
+                Binder {
+                    db: self.db,
+                    active: "default",
+                    wire_catalog: false,
+                    allow_missing: self.allow_missing,
+                    ctes: Vec::new(),
+                }
+                .select(select)?;
             }
             Statement::CreateCustomTable { columns, .. } => {
                 for column in columns { self.column(column)?; }
@@ -307,7 +333,13 @@ impl Binder<'_> {
                 Some((db, bare)) => (Some(db), bare),
                 None => (Some(self.active), name.as_str()),
             };
-            let physical = self.db.custom_tables().resolve_sql_source(bare, database)?;
+            let physical = match self.db.custom_tables().resolve_sql_source(bare, database) {
+                Ok(p) => p,
+                Err(DbError::NotFound(_)) if self.allow_missing => {
+                    database.is_some_and(|d| !d.eq_ignore_ascii_case("default"))
+                }
+                Err(e) => return Err(e),
+            };
             let prefix = name.len() - bare.len();
             if prefix != 0 {
                 name.replace_range(..prefix, "");

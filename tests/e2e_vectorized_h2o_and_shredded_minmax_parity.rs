@@ -1583,6 +1583,435 @@ fn left_join_float_where_int() {
 }
 
 #[test]
+fn left_join_date_timestamp_literal() {
+    let (_dir, db) = open_no_cache_db("lj_date_ts_lit");
+    db.query(
+        "CREATE TABLE l (id Int64, d Date, d32 Date32, nd Nullable(Date), ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, d Date, d32 Date32, nd Nullable(Date), ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO l VALUES          (1, '2026-01-05', '2026-01-05', '2026-01-05', '2026-01-05', 10),          (2, '2026-01-04', '2026-01-04', '2026-01-04', '2026-01-04', 20)",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO r VALUES          (1, '2026-01-05', '2026-01-05', '2026-01-05', '2026-01-05', 100),          (2, '2026-01-04', '2026-01-04', '2026-01-04', '2026-01-04', 200)",
+    )
+    .unwrap();
+
+    // (name, predicate, expect_fast, expected_count, expected_sum_l_val)
+    let where_cases: &[(&str, &str, bool, i64, Option<i64>)] = &[
+        ("where_r_d_ge_ts", "r.d >= '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_r_d_eq_ts", "r.d = '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_r_d_lt_ts", "r.d < '2026-01-05 00:00:00'", true, 1, Some(20)),
+        ("where_r_d_neq_ts", "r.d != '2026-01-05 00:00:00'", true, 1, Some(20)),
+        ("where_ts_le_r_d", "'2026-01-05 00:00:00' <= r.d", true, 1, Some(10)),
+        ("where_r_d_ge_t_midnight", "r.d >= '2026-01-05T00:00:00'", true, 1, Some(10)),
+        ("where_r_d_eq_frac_zero", "r.d = '2026-01-05 00:00:00.000'", true, 1, Some(10)),
+        ("where_r_d_ge_t_frac_zero", "r.d >= '2026-01-05T00:00:00.000000'", true, 1, Some(10)),
+        ("where_r_d_ge_frac_nonzero", "r.d >= '2026-01-05 00:00:00.001'", true, 0, None),
+        ("where_r_d_le_end_of_day_all", "r.d <= '2026-01-05 23:59:59'", true, 2, Some(30)),
+        ("where_r_d_le_end_of_day_one", "r.d <= '2026-01-04 23:59:59'", true, 1, Some(20)),
+        ("where_r_d_gt_noon_one", "r.d > '2026-01-04 12:00:00'", true, 1, Some(10)),
+        ("where_r_d_gt_noon_none", "r.d > '2026-01-05 12:00:00'", true, 0, None),
+        ("where_r_d_gt_t_noon_frac", "r.d > '2026-01-04T12:00:00.500'", true, 1, Some(10)),
+        ("where_noon_lt_r_d", "'2026-01-04 12:00:00' < r.d", true, 1, Some(10)),
+        ("where_r_d32_ge_ts", "r.d32 >= '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_r_nd_ge_ts", "r.nd >= '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_r_ld_ge_ts", "r.ld >= '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_l_d_ge_ts", "l.d >= '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_l_d_eq_ts", "l.d = '2026-01-05 00:00:00'", true, 1, Some(10)),
+        ("where_l_d_ge_ts_or", "l.d >= '2026-01-05 00:00:00' OR l.id = 99", true, 1, Some(10)),
+        ("where_not_l_d_lt_ts", "NOT (l.d < '2026-01-05 00:00:00')", true, 1, Some(10)),
+        ("where_r_d_ge_plain_date", "r.d >= '2026-01-05'", true, 1, Some(10)),
+        ("where_r_d_eq_plain_date", "r.d = '2026-01-05'", true, 1, Some(10)),
+        ("where_r_d32_ge_plain_date", "r.d32 >= '2026-01-05'", true, 1, Some(10)),
+        ("where_l_d_ge_plain_date", "l.d >= '2026-01-05'", true, 1, Some(10)),
+        // Trailing UTC 'Z' and post-2262 non-midnight bounds stay on the fast path
+        ("where_r_d_ge_iso_utc_z", "r.d >= '2026-01-05T00:00:00Z'", true, 1, Some(10)),
+        ("where_r_d_eq_iso_utc_frac_z", "r.d = '2026-01-05T00:00:00.000Z'", true, 1, Some(10)),
+        ("where_r_d_gt_iso_utc_noon_z", "r.d > '2026-01-04T12:00:00Z'", true, 1, Some(10)),
+        ("where_r_d_gt_iso_utc_noon_none_z", "r.d > '2026-01-05T12:00:00Z'", true, 0, None),
+        ("where_r_d_le_9999_eod", "r.d <= '9999-12-31 23:59:59'", true, 2, Some(30)),
+        ("where_r_d_le_2299_eod", "r.d <= '2299-12-31 23:59:59'", true, 2, Some(30)),
+        ("where_r_d_le_9999_eod_z", "r.d <= '9999-12-31T23:59:59Z'", true, 2, Some(30)),
+        // Slow-path fallbacks: numeric TZ offset, double Z / bare date Z, leading/trailing spaces, hour 24, invalid date/time, non-date
+        ("where_r_d_ge_tz_offset", "r.d >= '2026-01-05 00:00:00+02:00'", false, 1, Some(10)),
+        ("where_r_d_lt_double_z", "r.d < '2026-01-05T00:00:00ZZ'", false, 2, Some(30)),
+        ("where_r_d_lt_bare_date_z", "r.d < '2026-01-05Z'", false, 2, Some(30)),
+        ("where_r_d_ge_leading_space", "r.d >= ' 2026-01-05'", false, 1, Some(10)),
+        ("where_r_d_ge_trailing_space", "r.d >= '2026-01-05 '", false, 1, Some(10)),
+        ("where_r_d_ge_hour24", "r.d >= '2026-01-05 24:00:00'", false, 0, None),
+        ("where_r_d_lt_invalid_cal", "r.d < '2026-02-30'", false, 2, Some(30)),
+        ("where_r_d_ge_invalid_time", "r.d >= '2026-01-05 12:60:00'", false, 0, None),
+        ("where_r_d_lt_non_date", "r.d < 'not-a-date'", false, 2, Some(30)),
+    ];
+
+    let on_cases: &[(&str, &str, bool, i64)] = &[
+        ("on_r_d_ge_ts", "r.d >= '2026-01-05 00:00:00'", true, 1),
+        ("on_r_d_eq_ts", "r.d = '2026-01-05 00:00:00'", true, 1),
+        ("on_r_d_ge_ts_or", "(r.d >= '2026-01-05 00:00:00' OR r.id = 99)", true, 1),
+        ("on_not_r_d_lt_ts", "NOT (r.d < '2026-01-05 00:00:00')", true, 1),
+        ("on_l_d_ge_ts", "l.d >= '2026-01-05 00:00:00'", true, 1),
+        ("on_l_d_eq_ts", "l.d = '2026-01-05 00:00:00'", true, 1),
+        ("on_l_d32_ge_ts", "l.d32 >= '2026-01-05 00:00:00'", true, 1),
+        ("on_l_d_le_end_of_day", "l.d <= '2026-01-05 23:59:59'", true, 2),
+        ("on_l_d_gt_noon", "l.d > '2026-01-04 12:00:00'", true, 1),
+        ("on_l_d_ge_iso_utc_z", "l.d >= '2026-01-05T00:00:00Z'", true, 1),
+        ("on_l_d_le_9999_eod", "l.d <= '9999-12-31 23:59:59'", true, 2),
+        ("on_l_d_ge_tz_offset", "l.d >= '2026-01-05 00:00:00+02:00'", false, 1),
+        ("on_l_d_ge_plain_date", "l.d >= '2026-01-05'", true, 1),
+        ("on_r_d_ge_plain_date", "r.d >= '2026-01-05'", true, 1),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        for &(name, pred, expect_fast, exp_cnt, exp_sum) in where_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                expect_fast,
+            );
+            let exp_sum_val = match exp_sum {
+                Some(v) => JsonValue::Int(v),
+                None => JsonValue::Null,
+            };
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(exp_cnt), exp_sum_val]],
+                "{phase}_{name}_expected"
+            );
+        }
+        for &(name, extra_on, expect_fast, exp_cnt) in on_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(r.id) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id AND {extra_on}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(r.id) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND {extra_on}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                expect_fast,
+            );
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(exp_cnt)]],
+                "{phase}_{name}_expected"
+            );
+        }
+    }
+}
+
+#[test]
+fn left_join_date_stored_numeric_days() {
+    use trajectdb::storage::custom_tables::CustomRow;
+
+    let (_dir, db) = open_no_cache_db("lj_date_num_days");
+    // 2026-01-04 = 20457 days since 1970-01-01, 2026-01-05 = 20458, 2026-01-06 = 20459.
+    // Table pair 1: Date/Date32 stored as pure integer day counts (as native protocol writes).
+    db.query(
+        "CREATE TABLE l_int (id Int64, d Date, d32 Date32, val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r_int (id Int64, d Date, d32 Date32, val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    let make_int_rows = |mult: i64| {
+        [(1i64, 20458i64), (2, 20457), (3, 20459)]
+            .into_iter()
+            .map(|(id, days)| {
+                let mut row = CustomRow::new();
+                row.insert("id".into(), JsonValue::Int(id));
+                row.insert("d".into(), JsonValue::Int(days));
+                row.insert("d32".into(), JsonValue::Int(days));
+                row.insert("val".into(), JsonValue::Int(id * mult));
+                row
+            })
+            .collect::<Vec<_>>()
+    };
+    db.custom_tables()
+        .insert_rows("l_int", make_int_rows(10))
+        .unwrap();
+    db.custom_tables()
+        .insert_rows("r_int", make_int_rows(100))
+        .unwrap();
+
+    // Table pair 2: Pure-string Date & LowCardinality(Date) with few distinct values (dictionary-encoded on flush),
+    // including a non-plain timestamp cell '2026-01-05 00:00:00' so CtTypedCol::DictStr / CtJoinTileCol::DictStr
+    // fallback checks are directly exercised.
+    db.query(
+        "CREATE TABLE l_dict (id Int64, d Date, ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r_dict (id Int64, d Date, ld LowCardinality(Date), val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    let make_dict_rows = |mult: i64| {
+        let mut rows = Vec::new();
+        for (id, d_str) in [
+            (1i64, "2026-01-05 00:00:00"),
+            (2, "2026-01-04"),
+            (3, "2026-01-06"),
+            (4, "2026-01-05 00:00:00"),
+            (5, "2026-01-04"),
+            (6, "2026-01-06"),
+        ] {
+            let mut row = CustomRow::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("d".into(), JsonValue::String(d_str.into()));
+            row.insert("ld".into(), JsonValue::String(d_str.into()));
+            row.insert("val".into(), JsonValue::Int(id * mult));
+            rows.push(row);
+        }
+        rows
+    };
+    db.custom_tables()
+        .insert_rows("l_dict", make_dict_rows(10))
+        .unwrap();
+    db.custom_tables()
+        .insert_rows("r_dict", make_dict_rows(100))
+        .unwrap();
+
+    // Table pair 3: Pure-string high-cardinality Date (many distinct plain dates + one '2026-01-05 00:00:00')
+    // so flushed segments stay plain-encoded (CtTypedCol::PlainStr / CtJoinTileCol::Bytes) and directly
+    // exercise the non-plain cell scan.
+    db.query(
+        "CREATE TABLE l_plain (id Int64, d Date, val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r_plain (id Int64, d Date, val Int64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    let make_plain_rows = |mult: i64| {
+        let mut rows = Vec::new();
+        // 300 distinct plain dates in 2025 + row 301 as timestamp-formatted string '2026-01-05 00:00:00'
+        for i in 0..300i64 {
+            let m = (i / 28) + 1;
+            let day = (i % 28) + 1;
+            let ds = format!("2025-{m:02}-{day:02}");
+            let mut row = CustomRow::new();
+            row.insert("id".into(), JsonValue::Int(i + 1));
+            row.insert("d".into(), JsonValue::String(ds));
+            row.insert("val".into(), JsonValue::Int(mult));
+            rows.push(row);
+        }
+        let mut special = CustomRow::new();
+        special.insert("id".into(), JsonValue::Int(301));
+        special.insert("d".into(), JsonValue::String("2026-01-05 00:00:00".into()));
+        special.insert("val".into(), JsonValue::Int(mult * 10));
+        rows.push(special);
+        rows
+    };
+    db.custom_tables()
+        .insert_rows("l_plain", make_plain_rows(1))
+        .unwrap();
+    db.custom_tables()
+        .insert_rows("r_plain", make_plain_rows(10))
+        .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            for t in ["l_int", "r_int", "l_dict", "r_dict", "l_plain", "r_plain"] {
+                db.custom_tables().flush_table(t).unwrap();
+            }
+        }
+
+        // 1. Pure integer day counts (r.d >= '2026-01-05' -> ids 1 and 3: count=2, sum(l.val)=40)
+        for (name, pred, exp_cnt, exp_sum) in [
+            ("int_r_d_ge", "r.d >= '2026-01-05'", 2i64, 40i64),
+            ("int_r_d32_ge", "r.d32 >= '2026-01-05'", 2, 40),
+            ("int_r_d_le_eod", "r.d <= '2026-01-05 23:59:59'", 2, 30),
+            ("int_r_d_gt_noon", "r.d > '2026-01-04 12:00:00'", 2, 40),
+            ("int_not_l_d_lt", "NOT (l.d < '2026-01-05')", 2, 40),
+        ] {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l_int AS l LEFT JOIN r_int AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l_int), lr AS (SELECT * FROM r_int)                  SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                false,
+            );
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(exp_cnt), JsonValue::Int(exp_sum)]],
+                "{phase}_{name}_expected"
+            );
+        }
+
+        // Left-side ON residual with integer day counts
+        let on_fast = "SELECT COUNT(r.id) AS n FROM l_int AS l LEFT JOIN r_int AS r ON l.id = r.id AND l.d >= '2026-01-05'";
+        let on_cte = "WITH lx AS (SELECT * FROM l_int), lr AS (SELECT * FROM r_int) SELECT COUNT(r.id) AS n FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND l.d >= '2026-01-05'";
+        let rows = run_left_join_parity_case(&db, &format!("{phase}_int_on_l_d_ge"), on_fast, on_cte, false);
+        assert_eq!(rows, vec![vec![JsonValue::Int(2)]], "{phase}_int_on_l_d_ge_expected");
+
+        // 2. Pure-string dictionary-encoded Date / LowCardinality(Date) with '2026-01-05 00:00:00':
+        //    '=' and '<=' would mis-compare under raw byte order if fast path did not fall back.
+        for (name, pred, exp_cnt, exp_sum) in [
+            ("dict_r_d_eq", "r.d = '2026-01-05'", 2i64, 50i64),
+            ("dict_r_ld_eq", "r.ld = '2026-01-05'", 2, 50),
+            ("dict_r_ld_le", "r.ld <= '2026-01-05'", 4, 120),
+            ("dict_r_ld_ge", "r.ld >= '2026-01-05'", 4, 140),
+            ("dict_not_l_ld_gt", "NOT (l.ld > '2026-01-05')", 4, 120),
+        ] {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l_dict AS l LEFT JOIN r_dict AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l_dict), lr AS (SELECT * FROM r_dict)                  SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                false,
+            );
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(exp_cnt), JsonValue::Int(exp_sum)]],
+                "{phase}_{name}_expected"
+            );
+        }
+
+        // 3. Pure-string high-cardinality plain Date with one '2026-01-05 00:00:00' cell:
+        //    '=' would find 0 rows under raw byte order if fast path did not fall back.
+        for (name, pred, exp_cnt, exp_sum) in [
+            ("plain_r_d_eq", "r.d = '2026-01-05'", 1i64, 10i64),
+            ("plain_r_d_ge", "r.d >= '2026-01-05'", 1, 10),
+            ("plain_not_l_d_lt", "NOT (l.d < '2026-01-05')", 1, 10),
+        ] {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM l_plain AS l LEFT JOIN r_plain AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l_plain), lr AS (SELECT * FROM r_plain)                  SELECT COUNT(*) AS n, SUM(l.val) AS s                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                false,
+            );
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(exp_cnt), JsonValue::Int(exp_sum)]],
+                "{phase}_{name}_expected"
+            );
+        }
+    }
+}
+
+#[test]
+fn left_join_int64_above_2p53_float_literal() {
+    let (_dir, db) = open_no_cache_db("lj_int64_float_lit");
+    db.query(
+        "CREATE TABLE l (id Int64, n Int64, nn Nullable(Int64), f Float64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, n Int64, nn Nullable(Int64), f Float64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO l VALUES          (1, 9007199254740993, 9007199254740993, 100.0),          (2, 9007199254740992, NULL, 'NaN'),          (3, -9007199254740993, -9007199254740993, 10.0)",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO r VALUES          (1, 9007199254740993, 9007199254740993, 100.0),          (2, 9007199254740992, NULL, 'NaN'),          (3, -9007199254740993, -9007199254740993, 10.0)",
+    )
+    .unwrap();
+
+    let where_cases: &[(&str, &str, i64)] = &[
+        ("where_r_n_gt_2p53", "r.n > 9007199254740992.0", 1),
+        ("where_2p53_lt_r_n", "9007199254740992.0 < r.n", 1),
+        ("where_r_n_eq_2p53", "r.n = 9007199254740992.0", 1),
+        ("where_r_n_lt_neg_2p53", "r.n < -9007199254740992.0", 1),
+        ("where_l_n_gt_2p53", "l.n > 9007199254740992.0", 1),
+        ("where_l_n_gt_2p53_or", "l.n > 9007199254740992.0 OR l.id = 99", 1),
+        ("where_not_l_n_le_2p53", "NOT (l.n <= 9007199254740992.0)", 1),
+        ("where_r_n_gt_quoted_2p53", "r.n > '9007199254740992.0'", 1),
+        ("where_r_nn_gt_2p53", "r.nn > 9007199254740992.0", 1),
+        ("where_r_f_gt_50_nan_excluded", "r.f > 50.0", 1),
+        ("where_r_f_neq_50_nan_included", "r.f != 50.0", 3),
+    ];
+
+    let on_cases: &[(&str, &str, i64)] = &[
+        ("on_r_n_gt_2p53", "r.n > 9007199254740992.0", 1),
+        ("on_r_n_gt_2p53_or", "(r.n > 9007199254740992.0 OR r.id = 99)", 1),
+        ("on_not_r_n_le_2p53", "NOT (r.n <= 9007199254740992.0)", 1),
+        ("on_l_n_gt_2p53", "l.n > 9007199254740992.0", 1),
+        ("on_2p53_lt_l_n", "9007199254740992.0 < l.n", 1),
+        ("on_l_n_lt_neg_2p53", "l.n < -9007199254740992.0", 1),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        for &(name, pred, exp) in where_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(*) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(exp)]], "{phase}_{name}_expected");
+        }
+        for &(name, extra_on, exp) in on_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(r.id) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id AND {extra_on}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(r.id) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND {extra_on}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(exp)]], "{phase}_{name}_expected");
+        }
+    }
+}
+
+#[test]
 fn left_join_float_on_int() {
     let (_dir, db) = open_no_cache_db("lj_float_on_int");
     setup_left_join_numeric_tables(&db);

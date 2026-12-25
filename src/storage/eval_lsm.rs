@@ -2604,23 +2604,14 @@ impl EvalLsmStore {
     }
 
     #[inline]
-    fn update_voice_session_index_on_write(&mut self, raw_key: &str, deleted: bool) {
+    fn update_voice_session_index_on_put(&mut self, raw_key: &str) {
         let Some(sid) = Self::voice_session_id_from_raw_key(raw_key) else {
             return;
         };
         if let Ok(Some(map)) = self.voice_session_index.get_mut().map(Option::as_mut) {
-            if deleted {
-                if let Some(keys) = map.get_mut(sid) {
-                    keys.remove(raw_key);
-                    if keys.is_empty() {
-                        map.remove(sid);
-                    }
-                }
-            } else {
-                map.entry(sid.to_string())
-                    .or_default()
-                    .insert(raw_key.to_string());
-            }
+            map.entry(sid.to_string())
+                .or_default()
+                .insert(raw_key.to_string());
         }
     }
 
@@ -3190,7 +3181,7 @@ impl EvalLsmStore {
             if ns == LsmNamespace::Score {
                 self.invalidate_score_cache();
             } else if ns == LsmNamespace::VoiceSession {
-                self.update_voice_session_index_on_write(key, false);
+                self.update_voice_session_index_on_put(key);
             }
             if ns == LsmNamespace::Role
                 && let Ok(slot) = self.role_index.get_mut()
@@ -3283,8 +3274,10 @@ impl EvalLsmStore {
                 {
                     idx.remove(&raw_key.to_ascii_lowercase(), version_ns);
                 }
-                if ns == LsmNamespace::VoiceSession {
-                    self.update_voice_session_index_on_write(raw_key, true);
+                if ns == LsmNamespace::VoiceSession
+                    && let Ok(slot) = self.voice_session_index.get_mut()
+                {
+                    *slot = None;
                 }
                 self.update_inventory_on_write(ns, &ck, true);
             } else {
@@ -3968,7 +3961,7 @@ impl EvalLsmStore {
         Ok(best)
     }
 
-    fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.get_exact_entry(ns, key)?.map(|e| e.payload))
     }
 
@@ -7368,11 +7361,17 @@ impl EvalLsmStore {
     }
 
     pub fn put_voice_session(&mut self, sess: &VoiceSession) -> Result<()> {
+        self.put_voice_session_raw(sess, sess.encode_bin())
+    }
+
+    /// Store pre-encoded `VoiceSession` bytes unchanged (used by WAL replay so crash recovery
+    /// preserves the exact level-1/2/3 payload written at commit time).
+    pub fn put_voice_session_raw(&mut self, sess: &VoiceSession, raw_bytes: Vec<u8>) -> Result<()> {
         self.put_raw(
             LsmNamespace::VoiceSession,
             &sess.lsm_key(),
             sess.end_ns.max(sess.start_ns),
-            sess.encode_bin(),
+            raw_bytes,
         )
     }
 
@@ -7385,7 +7384,7 @@ impl EvalLsmStore {
 
     /// O(1) indexed lookup of all live `VoiceSession` records matching `session_id`.
     /// Builds the `session_id -> lsm_keys` key-only map once lazily (without decoding payloads)
-    /// and maintains it incrementally on `VoiceSession` puts and deletes.
+    /// and maintains it incrementally on `VoiceSession` puts (invalidating on deletes so stale tombstones cannot hide newer live SSTable records).
     pub fn get_voice_sessions_by_id(&self, session_id: &str) -> Result<Vec<VoiceSession>> {
         if session_id.is_empty() {
             return Ok(Vec::new());
@@ -7436,11 +7435,17 @@ impl EvalLsmStore {
     }
 
     pub fn put_voice_turn(&mut self, turn: &VoiceTurn) -> Result<()> {
+        self.put_voice_turn_raw(turn, turn.encode_bin())
+    }
+
+    /// Store pre-encoded `VoiceTurn` bytes unchanged (used by WAL replay so crash recovery
+    /// preserves the exact level-1/2/3 payload written at commit time).
+    pub fn put_voice_turn_raw(&mut self, turn: &VoiceTurn, raw_bytes: Vec<u8>) -> Result<()> {
         self.put_raw(
             LsmNamespace::VoiceTurn,
             &turn.lsm_key(),
             turn.speech_end_ns.max(turn.speech_start_ns),
-            turn.encode_bin(),
+            raw_bytes,
         )
     }
 
@@ -16854,6 +16859,72 @@ mod tests {
         let err = check_new_memory_fits(&mem, None)
             .expect_err("incompressible memory in (limit - 5, limit] must fail due to 5-byte LZ4 frame header");
         assert!(matches!(err, DbError::PayloadTooLarge(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn voice_session_index_keeps_newer_session_after_stale_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_voice_idx_stale_del_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let tid = TraceId([0x11; 16]);
+        let lsm_key = format!("{}:call-1", tid.to_hex());
+        let sess = VoiceSession {
+            session_id: "call-1".into(),
+            trace_id: tid,
+            start_ns: 1000,
+            end_ns: 2000,
+            user_id: "tenant_a".into(),
+            ..Default::default()
+        };
+        lsm.put_voice_session(&sess).unwrap();
+        lsm.flush().unwrap();
+
+        // Warm the in-memory `voice_session_index` from the flushed SSTable.
+        let before = lsm.get_voice_sessions_by_id("call-1").unwrap();
+        assert_eq!(before.len(), 1, "initial lookup must see flushed live session");
+
+        // Apply a stale tombstone (version 1500 < live version 2000).
+        lsm.delete_voice_session(&lsm_key, 1500).unwrap();
+
+        // Running store and reopened store must agree: the newer SSTable record is still live.
+        let running_after_stale = lsm.get_voice_sessions_by_id("call-1").unwrap();
+        assert_eq!(
+            running_after_stale.len(),
+            1,
+            "running store must retain live session after stale delete"
+        );
+        lsm.flush().unwrap();
+        drop(lsm);
+
+        let mut reopened = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let reopened_after_stale = reopened.get_voice_sessions_by_id("call-1").unwrap();
+        assert_eq!(
+            reopened_after_stale.len(),
+            1,
+            "reopened store must match running store after stale delete"
+        );
+
+        // Apply a newer tombstone (version 3000 > live version 2000).
+        reopened.delete_voice_session(&lsm_key, 3000).unwrap();
+        assert!(
+            reopened.get_voice_sessions_by_id("call-1").unwrap().is_empty(),
+            "running store must hide session after newer delete"
+        );
+        reopened.flush().unwrap();
+        drop(reopened);
+
+        let reopened2 = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        assert!(
+            reopened2.get_voice_sessions_by_id("call-1").unwrap().is_empty(),
+            "reopened store must hide session after newer delete"
+        );
+
+        drop(reopened2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
