@@ -25609,6 +25609,20 @@ impl TrajectDb {
         db.eval_lsm.all_user_table_schemas().unwrap_or_default()
     }
 
+    /// Highest saved relational step for exactly `(shard_id, raft_index)` across all live
+    /// relational user tables, together with the lowercased names of all live relational tables.
+    pub(crate) fn raft_entry_progress(
+        &self,
+        shard_id: u32,
+        raft_index: u64,
+    ) -> Result<(u32, HashSet<String>)> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.raft_entry_progress(shard_id, raft_index)
+    }
+
     /// O(1) schema-only lookup for a single relational user table (never clones rows).
     pub fn get_user_table_schema(&self, name: &str) -> Option<Vec<(String, String)>> {
         let Ok(db) = self.inner.read() else {

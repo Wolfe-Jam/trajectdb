@@ -9956,6 +9956,27 @@ fn execute_statement_inner_body(
             db.custom_tables().set_key_ring(Some(kr));
         }
     }
+    if let Some((target_table, require_later_statement)) = match &stmt {
+        Statement::InsertInto { table, .. }
+        | Statement::UpdateTable { table, .. }
+        | Statement::DeleteFrom { table, .. } => Some((table.as_str(), false)),
+        Statement::AlterTable { table, .. } => Some((table.as_str(), true)),
+        _ => None,
+    } && crate::cluster::multi_raft::raft_migration_statement_already_applied(
+        target_table,
+        require_later_statement,
+    ) && resolve_custom_table_name(db, target_table).is_none()
+    {
+        return Ok(match &stmt {
+            Statement::InsertInto { .. } => ok_status_res("INSERT", 0, start),
+            Statement::UpdateTable { .. } => ok_status_res("UPDATE", 0, start),
+            Statement::DeleteFrom { .. } => ok_status_res("DELETE", 0, start),
+            Statement::AlterTable { table, .. } => {
+                ok_status_res(&format!("ALTER TABLE {table}"), 0, start)
+            }
+            _ => unreachable!(),
+        });
+    }
     match stmt {
         Statement::Select(sel) => execute_select(db, sel, start, active_role, session_id, qctx),
         Statement::SetOp {
