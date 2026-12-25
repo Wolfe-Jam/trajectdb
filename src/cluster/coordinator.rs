@@ -19588,6 +19588,15 @@ fn parse_sql_body(body: &[u8]) -> std::result::Result<(String, Option<JsonValue>
         return Err(HttpResponse::error_json(400, "invalid utf8"));
     };
     let parsed_obj = json::parse(s).ok();
+    if let Some(key) = parsed_obj
+        .as_ref()
+        .and_then(crate::server::routes::find_raft_materialized_body_key)
+    {
+        return Err(HttpResponse::error_json(
+            400,
+            &format!("request body must not contain reserved internal field '{key}'"),
+        ));
+    }
     let sql = parsed_obj
         .as_ref()
         .and_then(|v| {
@@ -57390,6 +57399,237 @@ mod route_fence_cutover_tests {
             a.merge_from(MvStateAcc::from_json(&JsonValue::Object(s_fin)));
             assert!(matches!(a.finalize_for_merge("MAXMERGE", &[]), JsonValue::Float(f) if f.is_nan()));
         }
+    }
+
+    #[test]
+    fn coordinator_three_replicas_refuses_internal_materialized_fields_and_preserves_scores() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_refuse_mat_keys_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            db.set_api_key(vec!["admin-key".to_string()]).unwrap();
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            node.add_shard(0, peers, dbs[idx].clone(), None).unwrap();
+        }
+        wait_until("a leader for shard 0", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+            })
+        });
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let st = coord.state();
+
+        let send = |token: &str, path: &str, extra_headers: &[(&str, &str)], body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            for &(k, v) in extra_headers {
+                headers.insert(k.to_string(), v.to_string());
+            }
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            dispatch_coordinator(st, &req)
+        };
+
+        // Setup table `notes`, role `a` with write grant only on `notes`, and an existing score.
+        for ddl in [
+            r#"{"query":"CREATE TABLE notes (v Int64)"}"#,
+            r#"{"query":"CREATE ROLE a API_KEY 'key-a'"}"#,
+            r#"{"query":"GRANT WRITE ON notes TO a"}"#,
+        ] {
+            let resp = send("admin-key", "/api/v1/query", &[], ddl);
+            assert_eq!(
+                resp.status,
+                200,
+                "setup {ddl} failed: HTTP {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        wait_until("notes table and role a replicated to all 3 replicas", || {
+            dbs.iter()
+                .all(|db| db.role_exists("a") && db.query("SELECT count() FROM notes").is_ok())
+        });
+
+        let cust_b_trace = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let seed_score = format!(
+            r#"{{"score_id":"s_keep","trace_id":"{cust_b_trace}","span_id":"1111111111111111","name":"quality","project":"cust-b","value":0.9,"created_ns":100,"version_ns":100}}"#
+        );
+        let seed_resp = send("admin-key", "/api/v1/scores", &[], &seed_score);
+        assert!(
+            (200..300).contains(&seed_resp.status),
+            "seed score failed: HTTP {} {}",
+            seed_resp.status,
+            String::from_utf8_lossy(&seed_resp.body)
+        );
+        wait_until("seeded score visible on all 3 replicas", || {
+            dbs.iter().all(|db| {
+                db.query("SELECT count() FROM scores")
+                    .is_ok_and(|r| r.rows[0][0].as_i64() == Some(1))
+            })
+        });
+
+        // 1. Insert form via POST /api/v1/query -> 400
+        let insert_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s1","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r1 = send("key-a", "/api/v1/query", &[], &insert_body);
+        assert_eq!(r1.status, 400, "insert body: {}", String::from_utf8_lossy(&r1.body));
+
+        // 2. Unicode-escaped key via POST /api/v1/query -> 400
+        let escaped_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","\u005ftdb_raft_materialized_scores":[{{"score":{{"score_id":"s1_esc","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        assert!(escaped_body.contains(r"\u005ftdb_raft_materialized_scores"));
+        let r2 = send("key-a", "/api/v1/query", &[], &escaped_body);
+        assert_eq!(r2.status, 400, "escaped body: {}", String::from_utf8_lossy(&r2.body));
+
+        // 3. Delete form targeting existing score s_keep -> 400
+        let delete_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s_keep","trace_id":"{cust_b_trace}","span_id":"1111111111111111","name":"quality","project":"cust-b","value":0,"created_ns":100,"version_ns":500}},"is_deleted":true}}]}}"#
+        );
+        let r3 = send("key-a", "/api/v1/query", &[], &delete_body);
+        assert_eq!(r3.status, 400, "delete body: {}", String::from_utf8_lossy(&r3.body));
+
+        // 4. INSERT INTO notes BRANCH b VALUES (1) with internal field -> 400
+        let branch_insert_body = format!(
+            r#"{{"query":"INSERT INTO notes BRANCH b VALUES (1)","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s2","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r4 = send("key-a", "/api/v1/query", &[], &branch_insert_body);
+        assert_eq!(
+            r4.status,
+            400,
+            "branch insert body: {}",
+            String::from_utf8_lossy(&r4.body)
+        );
+
+        // 5. CHECK TABLE notes with internal field on /api/v1/export/parquet -> 400
+        let parquet_body = format!(
+            r#"{{"query":"CHECK TABLE notes","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s3","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r5 = send("key-a", "/api/v1/export/parquet", &[], &parquet_body);
+        assert_eq!(
+            r5.status,
+            400,
+            "parquet body: {}",
+            String::from_utf8_lossy(&r5.body)
+        );
+
+        // 6. Arrow query endpoint with internal field -> 400
+        let arrow_body = format!(
+            r#"{{"query":"SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s4","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r6 = send("key-a", "/api/v1/arrow/query", &[], &arrow_body);
+        assert_eq!(r6.status, 400, "arrow body: {}", String::from_utf8_lossy(&r6.body));
+
+        // 7. A request marked read-only receives 403 even when the SQL statement is a read
+        let ro_read_body = format!(
+            r#"{{"query":"SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s5","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r7 = send(
+            "key-a",
+            "/api/v1/query",
+            &[("x-trajectdb-read-only", "1")],
+            &ro_read_body,
+        );
+        assert_eq!(
+            r7.status,
+            403,
+            "read-only request must get 403: {}",
+            String::from_utf8_lossy(&r7.body)
+        );
+
+        // 8. Positive control: SQL string literal containing the prefix succeeds
+        let r_ok = send(
+            "key-a",
+            "/api/v1/query",
+            &[],
+            r#"{"query":"SELECT '_tdb_raft_materialized_scores' AS lit"}"#,
+        );
+        assert_eq!(r_ok.status, 200, "literal query: {}", String::from_utf8_lossy(&r_ok.body));
+
+        // Confirm scores are completely unchanged on every replica.
+        for (idx, db) in dbs.iter().enumerate() {
+            let qr = db.query("SELECT score_id, score FROM scores").unwrap();
+            assert_eq!(
+                qr.rows.len(),
+                1,
+                "replica {idx} must still have exactly 1 score"
+            );
+            assert_eq!(qr.rows[0][0].as_str(), Some("s_keep"), "replica {idx}");
+            assert_eq!(qr.rows[0][1].as_f64(), Some(0.9), "replica {idx}");
+        }
+
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(srvs);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

@@ -16240,6 +16240,7 @@ impl ShardRaftGroup {
                         };
                     }
                 };
+                reject_reserved_materialized_body_keys(path, &auth_req.body)?;
                 let effective_level = self.effective_apply_level_snapshot();
                 match self.pre_authorize_local_http_write_at_level(
                     &auth_req,
@@ -16777,8 +16778,8 @@ impl ShardRaftGroup {
                     )
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
-                if let Some(mat_body) = materialized_builtin_insert_body {
-                    *body_b64 = crate::codec::base64::base64_encode(&mat_body);
+                if let Some(mat_body) = materialized_builtin_insert_body.as_ref() {
+                    *body_b64 = crate::codec::base64::base64_encode(mat_body);
                     if path == "/" {
                         // Preserve session_id / readonly / database params while stripping raw SQL `query=`.
                         *query = crate::server::routes::strip_query_sql_param(query);
@@ -16846,6 +16847,12 @@ impl ShardRaftGroup {
                             }
                         }
                     }
+                }
+                if materialized_builtin_insert_body.is_none()
+                    && (path == "/api/v1/query" || path == "/")
+                    && let Ok(final_body) = crate::codec::base64::base64_decode(body_b64)
+                {
+                    reject_reserved_materialized_body_keys(path, &final_body)?;
                 }
                 if check_eqver_below_level
                     && let Some(mut extracted) =
@@ -26606,6 +26613,21 @@ fn materialize_migration_temporal_keywords_body(db: &TrajectDb, body: &[u8]) -> 
     }
 }
 
+/// Refuse query request bodies on `/` or `/api/v1/query` that carry top-level keys with the
+/// reserved `_tdb_raft_materialized_` prefix.
+fn reject_reserved_materialized_body_keys(path: &str, body: &[u8]) -> Result<()> {
+    if (path == "/api/v1/query" || path == "/")
+        && let Ok(body_str) = std::str::from_utf8(body)
+        && let Ok(parsed) = json::parse(body_str)
+        && let Some(key) = crate::server::routes::find_raft_materialized_body_key(&parsed)
+    {
+        return Err(DbError::InvalidArgument(format!(
+            "request body must not contain reserved internal field '{key}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Body of a replayed ClickHouse `INSERT INTO <custom table> FORMAT JSONEachRow` with every
 /// omitted dynamic-DEFAULT column filled once (TRA-290); `Ok(None)` when the request is not such
 /// an insert or nothing was omitted. A failure to fill is returned, so the leader refuses the
@@ -26619,6 +26641,16 @@ fn materialize_ch_jsoneachrow_body(
     else {
         return Ok(None);
     };
+    for row in &rows {
+        if let Some(key) = row
+            .keys()
+            .find(|k| k.starts_with(crate::server::routes::RAFT_MATERIALIZED_BODY_KEY_PREFIX))
+        {
+            return Err(DbError::InvalidArgument(format!(
+                "request body must not contain reserved internal field '{key}'"
+            )));
+        }
+    }
     let changed = db
         .custom_tables()
         .materialize_row_defaults(&table_name, &mut rows)?;
@@ -43145,6 +43177,326 @@ mod tests {
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_refuses_internal_materialized_fields_in_query_bodies_before_log() {
+        let admin_token = "mat-keys-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("refuse_mat_body_keys", admin_token);
+        db.query("CREATE TABLE notes (v Int64)").unwrap();
+        db.query("CREATE TABLE notes_txt (s String)").unwrap();
+        db.query("CREATE TABLE notes_default_ts (v Int64, ts DateTime DEFAULT now())")
+            .unwrap();
+        db.query("CREATE ROLE a API_KEY 'key-a'").unwrap();
+        db.query("GRANT WRITE ON notes TO a").unwrap();
+        db.query("GRANT WRITE ON notes_txt TO a").unwrap();
+        db.query("GRANT WRITE ON notes_default_ts TO a").unwrap();
+
+        let last_index = || group.runtime.lock().unwrap().node.last_log_index();
+        let initial_idx = last_index();
+        let tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let score_arr = format!(
+            r#"[{{"score":{{"score_id":"s1","trace_id":"{tid}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]"#
+        );
+        let fields: &[(&str, &str)] = &[
+            ("scores", &score_arr),
+            ("spans", "[]"),
+            ("branch", r#""b""#),
+            ("tenant", r#""tenant-b""#),
+            ("format", r#""sql_json""#),
+        ];
+        let queries = [
+            "PREPARE x AS SELECT 1",
+            "not valid sql !!!",
+            "INSERT INTO notes VALUES (1)",
+        ];
+        let paths = ["/api/v1/query", "/"];
+
+        for &(suffix, val) in fields {
+            for escaped in [false, true] {
+                let key = if escaped {
+                    format!(r#"\u005ftdb_raft_materialized_{suffix}"#)
+                } else {
+                    format!("_tdb_raft_materialized_{suffix}")
+                };
+                if escaped {
+                    assert!(key.starts_with(r"\u005ftdb_raft_materialized_"));
+                }
+                for &path in &paths {
+                    for &q in &queries {
+                        let body = format!(r#"{{"query":"{q}","{key}":{val}}}"#);
+                        let err = group
+                            .propose_cmd_local(admin_http_post("key-a", path, &body), None)
+                            .unwrap_err();
+                        assert!(
+                            matches!(&err, DbError::InvalidArgument(msg) if msg.contains("reserved internal field")),
+                            "expected 400 InvalidArgument for path={path}, key={key}, query={q}, got {err:?}"
+                        );
+                        assert_eq!(err.http_status(), 400);
+                        assert_eq!(
+                            last_index(),
+                            initial_idx,
+                            "log index must stay unchanged for path={path}, key={key}, query={q}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Materialized scores alongside `"_tdb_raft_materialized_spans":null` (plain and escaped).
+        for escaped in [false, true] {
+            let (scores_key, spans_key) = if escaped {
+                (
+                    r#"\u005ftdb_raft_materialized_scores"#,
+                    r#"\u005ftdb_raft_materialized_spans"#,
+                )
+            } else {
+                (
+                    "_tdb_raft_materialized_scores",
+                    "_tdb_raft_materialized_spans",
+                )
+            };
+            if escaped {
+                assert!(scores_key.starts_with(r"\u005ftdb_raft_materialized_"));
+                assert!(spans_key.starts_with(r"\u005ftdb_raft_materialized_"));
+            }
+            for &path in &paths {
+                for &q in &queries {
+                    let body = format!(
+                        r#"{{"query":"{q}","{scores_key}":{score_arr},"{spans_key}":null}}"#
+                    );
+                    let err = group
+                        .propose_cmd_local(admin_http_post("key-a", path, &body), None)
+                        .unwrap_err();
+                    assert!(
+                        matches!(&err, DbError::InvalidArgument(msg) if msg.contains("reserved internal field")),
+                        "expected 400 InvalidArgument for null-spans pair on path={path}, escaped={escaped}, query={q}, got {err:?}"
+                    );
+                    assert_eq!(err.http_status(), 400);
+                    assert_eq!(last_index(), initial_idx);
+                }
+            }
+        }
+
+        // Admin callers are refused the same way.
+        let admin_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","_tdb_raft_materialized_scores":{score_arr}}}"#
+        );
+        let admin_err = group
+            .propose_cmd_local(admin_http_post(admin_token, "/api/v1/query", &admin_body), None)
+            .unwrap_err();
+        assert!(matches!(&admin_err, DbError::InvalidArgument(_)));
+        assert_eq!(last_index(), initial_idx);
+
+        let http_cmd = |token: &str, method: &str, path: &str, query: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+
+        // GET /?query=... with a body carrying a reserved internal field is refused before the log.
+        let get_body = format!(
+            r#"{{"query":"SELECT 1","_tdb_raft_materialized_scores":{score_arr}}}"#
+        );
+        let get_err = group
+            .propose_cmd_local(
+                http_cmd("key-a", "GET", "/", "query=SELECT%201", &get_body),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&get_err, DbError::InvalidArgument(msg) if msg.contains("reserved internal field")),
+            "expected 400 InvalidArgument for GET /, got {get_err:?}"
+        );
+        assert_eq!(get_err.http_status(), 400);
+        assert_eq!(last_index(), initial_idx);
+
+        // POST / with INSERT ... FORMAT JSONEachRow in the query string targeting a table with
+        // DEFAULT now() refuses rows carrying reserved internal fields with surrounding whitespace.
+        let ch_insert_query = "query=INSERT%20INTO%20notes_default_ts%20FORMAT%20JSONEachRow";
+        let row_with_reserved =
+            format!(r#"{{"v":1,"_tdb_raft_materialized_scores":{score_arr}}}"#);
+        let ws_cases = [
+            ("leading form feed", format!("\x0c{row_with_reserved}")),
+            ("trailing form feed", format!("{row_with_reserved}\x0c")),
+            (
+                "surrounding nbsp",
+                format!("\u{00a0}{row_with_reserved}\u{00a0}"),
+            ),
+        ];
+        for (label, body) in &ws_cases {
+            let err = group
+                .propose_cmd_local(
+                    http_cmd("key-a", "POST", "/", ch_insert_query, body),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&err, DbError::InvalidArgument(msg) if msg.contains("reserved internal field")),
+                "expected 400 InvalidArgument for JSONEachRow ({label}), got {err:?}"
+            );
+            assert_eq!(err.http_status(), 400);
+            assert_eq!(
+                last_index(),
+                initial_idx,
+                "log index must stay unchanged for JSONEachRow ({label})"
+            );
+        }
+
+        // Positive control: the same JSONEachRow insert without reserved internal fields is stored.
+        let valid_ws_rows = [
+            (41i64, "\x0c{\"v\":41}"),
+            (42i64, "{\"v\":42}\x0c"),
+            (43i64, "\u{00a0}{\"v\":43}\u{00a0}"),
+        ];
+        let mut prev_idx = initial_idx;
+        for (expected_v, body) in valid_ws_rows {
+            let (idx, _, _) = group
+                .propose_cmd_local(
+                    http_cmd("key-a", "POST", "/", ch_insert_query, body),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(idx > prev_idx, "expected log append for v={expected_v}");
+            prev_idx = idx;
+            let entry = group
+                .runtime
+                .lock()
+                .unwrap()
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .cloned()
+                .expect("proposed log entry must exist");
+            let outcome = group.apply_single_entry(&entry, false).unwrap();
+            assert!(
+                outcome.apply_error.is_none(),
+                "apply error for v={expected_v}: {:?}",
+                outcome.apply_error
+            );
+            assert_eq!(
+                outcome.http_response.as_ref().map(|(st, _)| *st),
+                Some(200),
+                "expected HTTP 200 for v={expected_v}"
+            );
+        }
+        let stored = db
+            .query("SELECT v FROM notes_default_ts ORDER BY v")
+            .unwrap();
+        let stored_vals: Vec<i64> = stored
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_i64())
+            .collect();
+        assert_eq!(stored_vals, vec![41, 42, 43]);
+
+        // SQL text mentioning the prefix inside a string literal is NOT refused.
+        let safe_body =
+            r#"{"query":"INSERT INTO notes_txt VALUES ('_tdb_raft_materialized_scores')"}"#;
+        let (safe_idx, _, _) = group
+            .propose_cmd_local(admin_http_post("key-a", "/api/v1/query", safe_body), None)
+            .unwrap()
+            .unwrap();
+        assert!(safe_idx > prev_idx);
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn committed_materialized_scores_log_entry_applies_unchanged_at_levels_1_and_2() {
+        use crate::codec::base64::base64_encode;
+
+        let tid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s_replay","trace_id":"{tid}","name":"quality","value":0.75,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+
+        for level in [1u32, 2u32] {
+            let dir = temp_dir(&format!("mat_scores_apply_l{level}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::DbConfig::new(dir.join("db"));
+            cfg.auto_sketch_embeddings = false;
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            db.set_api_key(vec!["apply-admin".to_string()]).unwrap();
+            db.query("CREATE TABLE notes (v Int64)").unwrap();
+            db.query("CREATE ROLE a API_KEY 'key-a'").unwrap();
+            db.query("GRANT WRITE ON notes TO a").unwrap();
+
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(ReplicatedPrincipal {
+                    actor: "role:a".into(),
+                    resolved_role: Some("a".into()),
+                    is_admin: false,
+                    is_superuser: false,
+                    can_write: true,
+                    tenant_scopes: Vec::new(),
+                    unscoped_single_tenant: false,
+                    auth_method: "api_key".into(),
+                }),
+            }
+            .to_log_bytes(level);
+
+            let outcome = group
+                .apply_single_entry(
+                    &RaftLogEntry {
+                        term: 1,
+                        index: 1,
+                        command: cmd,
+                    },
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("level {level} apply must succeed: {e:?}"));
+            assert!(
+                outcome.apply_error.is_none(),
+                "level {level} apply_error: {:?}",
+                outcome.apply_error
+            );
+            assert_eq!(
+                outcome.http_response.as_ref().map(|(st, _)| *st),
+                Some(200),
+                "level {level} committed entry must return HTTP 200"
+            );
+            let qr = db
+                .query("SELECT score_id, score FROM scores")
+                .unwrap();
+            assert_eq!(qr.rows.len(), 1, "level {level} must store score row");
+            assert_eq!(qr.rows[0][0].as_str(), Some("s_replay"));
+            assert_eq!(qr.rows[0][1].as_f64(), Some(0.75));
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// The leader refuses an edge-sync push whose chunk owner is invalid before it enters the
