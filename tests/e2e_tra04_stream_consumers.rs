@@ -2097,3 +2097,538 @@ fn kafka_find_coordinator_unreachable_host_falls_back_to_bootstrap() {
     stop.store(true, Ordering::Release);
     broker_thread.join().unwrap();
 }
+
+fn spawn_serve_shard_private_brokers(dir: &std::path::Path, name: &str) -> (ChildGuard, String) {
+    let data = dir.join(name);
+    fs::create_dir_all(&data).unwrap();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args([
+            "serve",
+            "--data",
+            data.to_str().unwrap(),
+            "--bind",
+            &addr,
+            "--allow-private-stream-brokers",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn serve shard");
+    wait_ready(&addr);
+    (ChildGuard(child), addr)
+}
+
+fn spawn_static_coordinator(shards: &[String]) -> (ChildGuard, String) {
+    let addr = format!("127.0.0.1:{}", free_port());
+    let spec = shards
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!("{i}=http://{a}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+        .args(["coordinator", "--bind", &addr, "--shards", &spec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coordinator");
+    wait_ready(&addr);
+    (ChildGuard(child), addr)
+}
+
+fn spawn_concurrent_mock_kafka(state: Arc<MockKafkaState>) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let addr = local_addr.to_string();
+    let local_port = i32::from(local_addr.port());
+    let handle = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !state.stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let st = Arc::clone(&state);
+                    workers.push(thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                        while !st.stop.load(Ordering::Acquire) {
+                            let mut len_buf = [0u8; 4];
+                            match sock.read_exact(&mut len_buf) {
+                                Ok(()) => {}
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let frame_len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; frame_len];
+                            if sock.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut r = KafkaWireReader::new(&body);
+                            let api_key = r.read_i16().unwrap();
+                            let _api_ver = r.read_i16().unwrap();
+                            let corr_id = r.read_i32().unwrap();
+                            let _client_id = r.read_nullable_string().unwrap();
+
+                            let mut w = KafkaWireWriter::new();
+                            w.write_i32(corr_id);
+                            match api_key {
+                                KAFKA_API_FIND_COORDINATOR => {
+                                    let _group = r.read_string().unwrap();
+                                    w.write_i16(0);
+                                    w.write_i32(1);
+                                    w.write_string("127.0.0.1").unwrap();
+                                    w.write_i32(local_port);
+                                }
+                                9 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let cur = st
+                                        .committed
+                                        .lock()
+                                        .unwrap()
+                                        .get(&pidx)
+                                        .copied()
+                                        .unwrap_or(-1);
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i64(cur);
+                                    w.write_nullable_string(None).unwrap();
+                                    w.write_i16(0);
+                                }
+                                2 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(-1);
+                                    w.write_i64(0);
+                                }
+                                1 => {
+                                    let _rep = r.read_i32().unwrap();
+                                    let _mw = r.read_i32().unwrap();
+                                    let _mb = r.read_i32().unwrap();
+                                    let _maxb = r.read_i32().unwrap();
+                                    let _iso = r.read_i8().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let fetch_off = r.read_i64().unwrap();
+
+                                    let mut rec_bytes = Vec::new();
+                                    let mut hwm = 0i64;
+                                    if let Some(batches) =
+                                        st.part_batches.lock().unwrap().get(&pidx)
+                                    {
+                                        for (base_off, b, end_off) in batches {
+                                            hwm = hwm.max(*end_off);
+                                            if *base_off >= fetch_off {
+                                                rec_bytes.extend_from_slice(b);
+                                            }
+                                        }
+                                    }
+                                    w.write_i32(0);
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                    w.write_i64(hwm);
+                                    w.write_i64(hwm);
+                                    w.write_i32(0);
+                                    w.write_nullable_bytes(if rec_bytes.is_empty() {
+                                        None
+                                    } else {
+                                        Some(&rec_bytes)
+                                    })
+                                    .unwrap();
+                                }
+                                8 => {
+                                    let _group = r.read_string().unwrap();
+                                    let _gen = r.read_i32().unwrap();
+                                    let _mem = r.read_string().unwrap();
+                                    let _ret = r.read_i64().unwrap();
+                                    let _tc = r.read_array_len().unwrap();
+                                    let _tn = r.read_string().unwrap();
+                                    let _pc = r.read_array_len().unwrap();
+                                    let pidx = r.read_i32().unwrap();
+                                    let off = r.read_i64().unwrap();
+                                    st.committed.lock().unwrap().insert(pidx, off);
+                                    w.write_i32(1);
+                                    w.write_string(&st.topic).unwrap();
+                                    w.write_i32(1);
+                                    w.write_i32(pidx);
+                                    w.write_i16(0);
+                                }
+                                _ => {}
+                            }
+                            let resp_bytes = w.into_bytes();
+                            let mut framed = Vec::with_capacity(4 + resp_bytes.len());
+                            framed.extend_from_slice(&(resp_bytes.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&resp_bytes);
+                            if sock.write_all(&framed).is_err() {
+                                break;
+                            }
+                            let _ = sock.flush();
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+    (addr, handle)
+}
+
+fn push_single_span_kafka_messages(
+    state: &MockKafkaState,
+    start_offset: i64,
+    count: usize,
+    prefix: &str,
+) {
+    let chunk_size = 100usize;
+    let mut off = start_offset;
+    let mut created = 0usize;
+    let mut guard = state.part_batches.lock().unwrap();
+    let list = guard.entry(0).or_default();
+    while created < count {
+        let take = (count - created).min(chunk_size);
+        let mut recs = Vec::with_capacity(take);
+        for i in 0..take {
+            let seq = created + i;
+            let tid = TraceId::new_random().to_hex();
+            let sid = SpanId::new_random().to_hex();
+            let payload = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"{prefix}_{seq}"}}"#
+            );
+            recs.push(KafkaProduceRecord {
+                key: None,
+                value: Some(payload.into_bytes()),
+                timestamp_ms: Some(1_700_000_000_000 + off),
+                headers: Vec::new(),
+            });
+        }
+        let batch = encode_record_batch_v2_with_codec(off, &recs, 0).unwrap();
+        let end_off = off + take as i64;
+        list.push((off, batch, end_off));
+        off = end_off;
+        created += take;
+    }
+}
+
+fn wait_source_next_offset(addr: &str, source_id: &str, expected: i64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let (st, body) = send_http(addr, "GET", "/api/v1/streaming/sources", b"");
+        if st == 200
+            && let Ok(v) = json::parse(&body)
+            && let Some(arr) = v.get("sources").and_then(JsonValue::as_array)
+            && let Some(src) = arr
+                .iter()
+                .find(|s| s.get("source_id").and_then(JsonValue::as_str) == Some(source_id))
+            && let Some(parts) = src.get("partition_status").and_then(JsonValue::as_array)
+            && parts.iter().any(|p| {
+                p.get("partition").and_then(JsonValue::as_i64) == Some(0)
+                    && p.get("next_offset").and_then(JsonValue::as_i64) == Some(expected)
+            })
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (st, body) = send_http(addr, "GET", "/api/v1/streaming/sources", b"");
+    panic!(
+        "timed out waiting for source {source_id} on {addr} to reach next_offset={expected}; last ({st}): {body}"
+    );
+}
+
+#[test]
+fn two_shard_coordinator_refuses_stream_sources() {
+    let dir = TempDirGuard::new("coord_refuses_sources");
+    let (_s0, a0) = spawn_serve_shard_private_brokers(&dir.0, "s0");
+    let (_s1, a1) = spawn_serve_shard_private_brokers(&dir.0, "s1");
+    let (_coord, coord_addr) = spawn_static_coordinator(&[a0.clone(), a1.clone()]);
+
+    let kafka_state = Arc::new(MockKafkaState {
+        topic: "cluster-refuse-topic".into(),
+        part_batches: Mutex::new(HashMap::new()),
+        committed: Mutex::new(HashMap::new()),
+        fail_offset_commit: AtomicBool::new(false),
+        commit_pending: AtomicBool::new(false),
+        fail_offset_fetch: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+    });
+    push_single_span_kafka_messages(&kafka_state, 0, 1_000, "refused_span");
+    let (kafka_addr, kafka_thread) = spawn_concurrent_mock_kafka(Arc::clone(&kafka_state));
+
+    let kafka_body = format!(
+        r#"{{"source_id":"k_cluster","tenant_id":"t1","payload_format":"auto","kind":{{"type":"kafka","brokers":["{kafka_addr}"],"topic":"cluster-refuse-topic","partitions":[0],"consumer_group":"cg-refuse"}}}}"#
+    );
+    let (st_k, resp_k) = send_http(
+        &coord_addr,
+        "POST",
+        "/api/v1/streaming/sources",
+        kafka_body.as_bytes(),
+    );
+    assert_eq!(
+        st_k, 501,
+        "multi-shard coordinator must refuse Kafka source registration with 501, got {st_k}: {resp_k}"
+    );
+    assert!(
+        resp_k.contains("/v1/traces") && resp_k.contains("refused"),
+        "501 body must explain refusal and ingest API: {resp_k}"
+    );
+
+    let nats_port = free_port();
+    let nats_body = format!(
+        r#"{{"source_id":"n_cluster","tenant_id":"t1","payload_format":"auto","kind":{{"type":"nats_jetstream","addr":"127.0.0.1:{nats_port}","stream":"TRACES","consumer":"c1"}}}}"#
+    );
+    let (st_n, resp_n) = send_http(
+        &coord_addr,
+        "POST",
+        "/api/v1/streaming/sources",
+        nats_body.as_bytes(),
+    );
+    assert_eq!(
+        st_n, 501,
+        "multi-shard coordinator must refuse NATS source registration with 501, got {st_n}: {resp_n}"
+    );
+
+    thread::sleep(Duration::from_millis(500));
+    for shard_addr in [&a0, &a1] {
+        let (st, body) = send_http(shard_addr, "GET", "/api/v1/streaming/sources", b"");
+        assert_eq!(st, 200, "GET sources on shard {shard_addr} failed: {body}");
+        let v = json::parse(&body).unwrap();
+        assert_eq!(v.get("count").and_then(JsonValue::as_i64), Some(0));
+        assert!(v.get("sources").and_then(JsonValue::as_array).unwrap().is_empty());
+        assert_eq!(sql_count_spans(shard_addr), 0);
+    }
+    assert_eq!(sql_count_spans(&coord_addr), 0);
+
+    kafka_state.stop.store(true, Ordering::Release);
+    kafka_thread.join().unwrap();
+}
+
+#[test]
+fn leftover_stream_sources_are_listed_and_stopped_across_shards() {
+    let dir = TempDirGuard::new("leftover_sources");
+    let (_s0, a0) = spawn_serve_shard_private_brokers(&dir.0, "s0");
+    let (_s1, a1) = spawn_serve_shard_private_brokers(&dir.0, "s1");
+    let (_coord, coord_addr) = spawn_static_coordinator(&[a0.clone(), a1.clone()]);
+
+    let kafka_state = Arc::new(MockKafkaState {
+        topic: "cluster-leftover-topic".into(),
+        part_batches: Mutex::new(HashMap::new()),
+        committed: Mutex::new(HashMap::new()),
+        fail_offset_commit: AtomicBool::new(false),
+        commit_pending: AtomicBool::new(false),
+        fail_offset_fetch: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+    });
+    push_single_span_kafka_messages(&kafka_state, 0, 1, "warmup");
+    let (kafka_addr, kafka_thread) = spawn_concurrent_mock_kafka(Arc::clone(&kafka_state));
+
+    let reg_body = format!(
+        r#"{{"source_id":"k_leftover","tenant_id":"t1","payload_format":"auto","kind":{{"type":"kafka","brokers":["{kafka_addr}"],"topic":"cluster-leftover-topic","partitions":[0],"consumer_group":"cg-leftover"}}}}"#
+    );
+
+    // Register directly on shard 0 and wait for warm-up checkpoint.
+    let (st0, b0) = send_http(&a0, "POST", "/api/v1/streaming/sources", reg_body.as_bytes());
+    assert_eq!(st0, 201, "direct register on shard 0 failed: {b0}");
+    wait_source_next_offset(&a0, "k_leftover", 1);
+
+    // Clear broker committed offsets so shard 1 also starts at offset 0 and builds its own checkpoint.
+    kafka_state.committed.lock().unwrap().clear();
+    let (st1, b1) = send_http(&a1, "POST", "/api/v1/streaming/sources", reg_body.as_bytes());
+    assert_eq!(st1, 201, "direct register on shard 1 failed: {b1}");
+    wait_source_next_offset(&a1, "k_leftover", 1);
+
+    // Publish 1,000 single-span messages: both shards consume all 1,000, so coordinator counts 2,000 new.
+    push_single_span_kafka_messages(&kafka_state, 1, 1_000, "steady");
+    wait_source_next_offset(&a0, "k_leftover", 1_001);
+    wait_source_next_offset(&a1, "k_leftover", 1_001);
+    assert_eq!(sql_count_spans(&a0), 1_001);
+    assert_eq!(sql_count_spans(&a1), 1_001);
+    assert_eq!(sql_count_spans(&coord_addr), 2_002);
+
+    // Coordinator GET /api/v1/streaming/sources lists both shards with shard_id and summed count.
+    let (st_list, list_body) = send_http(&coord_addr, "GET", "/api/v1/streaming/sources", b"");
+    assert_eq!(st_list, 200, "coordinator GET sources failed: {list_body}");
+    let list_json = json::parse(&list_body).unwrap();
+    assert_eq!(
+        list_json.get("count").and_then(JsonValue::as_i64),
+        Some(2),
+        "expected both shard entries in coordinator list: {list_body}"
+    );
+    let listed = list_json.get("sources").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(listed.len(), 2, "expected 2 entries: {list_body}");
+    let shard_ids: Vec<i64> = listed
+        .iter()
+        .map(|s| s.get("shard_id").and_then(JsonValue::as_i64).unwrap_or(-1))
+        .collect();
+    assert_eq!(shard_ids, vec![0, 1], "entries must carry shard_id in order: {list_body}");
+
+    // Delete on shard 0 directly, then delete through coordinator: must still visit shard 1 and return 200.
+    let (st_d0, b_d0) = send_http(&a0, "DELETE", "/api/v1/streaming/sources/k_leftover", b"");
+    assert_eq!(st_d0, 200, "direct delete on shard 0 failed: {b_d0}");
+
+    let (st_dc, b_dc) = send_http(
+        &coord_addr,
+        "DELETE",
+        "/api/v1/streaming/sources/k_leftover",
+        b"",
+    );
+    assert_eq!(
+        st_dc, 200,
+        "coordinator DELETE must reach shard 1 after shard 0 returns 404: {b_dc}"
+    );
+    let del_json = json::parse(&b_dc).unwrap();
+    assert_eq!(del_json.get("dropped").and_then(JsonValue::as_bool), Some(true));
+
+    // Confirm no sources remain and publishing 100 more messages stores zero new rows.
+    let (st_empty, empty_body) = send_http(&coord_addr, "GET", "/api/v1/streaming/sources", b"");
+    assert_eq!(st_empty, 200, "{empty_body}");
+    assert_eq!(
+        json::parse(&empty_body)
+            .unwrap()
+            .get("count")
+            .and_then(JsonValue::as_i64),
+        Some(0)
+    );
+    thread::sleep(Duration::from_secs(1));
+    push_single_span_kafka_messages(&kafka_state, 1_001, 100, "after_delete");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        sql_count_spans(&coord_addr),
+        2_002,
+        "no shard may consume new messages after coordinator DELETE"
+    );
+
+    kafka_state.stop.store(true, Ordering::Release);
+    kafka_thread.join().unwrap();
+}
+
+#[test]
+fn stream_source_pause_and_single_shard_still_work() {
+    let dir = TempDirGuard::new("pause_and_single_shard");
+
+    // Part A: single-shard coordinator still registers, consumes, lists, and deletes sources.
+    let (_single_s0, single_a0) = spawn_serve_shard_private_brokers(&dir.0, "single_s0");
+    let (_single_c, single_coord) = spawn_static_coordinator(std::slice::from_ref(&single_a0));
+
+    let single_kafka = Arc::new(MockKafkaState {
+        topic: "single-shard-topic".into(),
+        part_batches: Mutex::new(HashMap::new()),
+        committed: Mutex::new(HashMap::new()),
+        fail_offset_commit: AtomicBool::new(false),
+        commit_pending: AtomicBool::new(false),
+        fail_offset_fetch: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+    });
+    push_single_span_kafka_messages(&single_kafka, 0, 5, "single_span");
+    let (single_kafka_addr, single_kafka_thread) =
+        spawn_concurrent_mock_kafka(Arc::clone(&single_kafka));
+
+    let single_reg = format!(
+        r#"{{"source_id":"k_single","tenant_id":"t1","payload_format":"auto","kind":{{"type":"kafka","brokers":["{single_kafka_addr}"],"topic":"single-shard-topic","partitions":[0],"consumer_group":"cg-single"}}}}"#
+    );
+    let (st_reg, b_reg) = send_http(
+        &single_coord,
+        "POST",
+        "/api/v1/streaming/sources",
+        single_reg.as_bytes(),
+    );
+    assert_eq!(st_reg, 201, "single-shard coordinator must register source: {b_reg}");
+    wait_source_next_offset(&single_coord, "k_single", 5);
+    assert_eq!(sql_count_spans(&single_coord), 5);
+    let (st_del, b_del) = send_http(
+        &single_coord,
+        "DELETE",
+        "/api/v1/streaming/sources/k_single",
+        b"",
+    );
+    assert_eq!(st_del, 200, "single-shard DELETE failed: {b_del}");
+    single_kafka.stop.store(true, Ordering::Release);
+    single_kafka_thread.join().unwrap();
+
+    // Part B: two-shard coordinator still allows pausing a leftover source with enabled:false.
+    let (_s0, a0) = spawn_serve_shard_private_brokers(&dir.0, "two_s0");
+    let (_s1, a1) = spawn_serve_shard_private_brokers(&dir.0, "two_s1");
+    let (_two_c, two_coord) = spawn_static_coordinator(&[a0.clone(), a1.clone()]);
+
+    let pause_kafka = Arc::new(MockKafkaState {
+        topic: "pause-topic".into(),
+        part_batches: Mutex::new(HashMap::new()),
+        committed: Mutex::new(HashMap::new()),
+        fail_offset_commit: AtomicBool::new(false),
+        commit_pending: AtomicBool::new(false),
+        fail_offset_fetch: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+    });
+    push_single_span_kafka_messages(&pause_kafka, 0, 2, "before_pause");
+    let (pause_kafka_addr, pause_kafka_thread) =
+        spawn_concurrent_mock_kafka(Arc::clone(&pause_kafka));
+
+    let enabled_body = format!(
+        r#"{{"source_id":"k_pause","tenant_id":"t1","payload_format":"auto","kind":{{"type":"kafka","brokers":["{pause_kafka_addr}"],"topic":"pause-topic","partitions":[0],"consumer_group":"cg-pause"}}}}"#
+    );
+    let paused_body = format!(
+        r#"{{"source_id":"k_pause","tenant_id":"t1","enabled":false,"payload_format":"auto","kind":{{"type":"kafka","brokers":["{pause_kafka_addr}"],"topic":"pause-topic","partitions":[0],"consumer_group":"cg-pause"}}}}"#
+    );
+
+    let (st0, b0) = send_http(&a0, "POST", "/api/v1/streaming/sources", enabled_body.as_bytes());
+    assert_eq!(st0, 201, "{b0}");
+    wait_source_next_offset(&a0, "k_pause", 2);
+    pause_kafka.committed.lock().unwrap().clear();
+    let (st1, b1) = send_http(&a1, "POST", "/api/v1/streaming/sources", enabled_body.as_bytes());
+    assert_eq!(st1, 201, "{b1}");
+    wait_source_next_offset(&a1, "k_pause", 2);
+
+    // Pause through the two-shard coordinator using enabled:false.
+    let (st_p, b_p) = send_http(
+        &two_coord,
+        "POST",
+        "/api/v1/streaming/sources",
+        paused_body.as_bytes(),
+    );
+    assert_eq!(
+        st_p, 201,
+        "pausing with enabled:false through two-shard coordinator must succeed: {b_p}"
+    );
+
+    let count_before = sql_count_spans(&two_coord);
+    thread::sleep(Duration::from_secs(1));
+    push_single_span_kafka_messages(&pause_kafka, 2, 50, "after_pause");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        sql_count_spans(&two_coord),
+        count_before,
+        "paused sources must not consume new messages"
+    );
+
+    pause_kafka.stop.store(true, Ordering::Release);
+    pause_kafka_thread.join().unwrap();
+}

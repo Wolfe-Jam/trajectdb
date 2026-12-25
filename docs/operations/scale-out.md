@@ -4,6 +4,8 @@
 
 Capture the original shard map, ownership epoch, per-shard counts, replica membership and a verified backup. Identify which keys would move to the proposed ring. Increasing replicas and adding a shard are separate changes. Rendering a new shard count alone will not relocate old data.
 
+Before adding a shard (via manual `POST /api/v1/cluster/rebalance` or `--auto-split-target` automatic split), list and delete any enabled stream sources (`GET /api/v1/streaming/sources` and `DELETE /api/v1/streaming/sources/<id>`). While a shard is being added to a one-shard coordinator, new `POST /api/v1/streaming/sources` requests are refused with `409`, but an already-enabled consumer keeps writing directly to its original shard, where trace pruning after cutover can purge spans written after the final copy. Once scaled out, route stream ingestion through the coordinator's ingest API (for example `/v1/traces`).
+
 Provision the new storage identity, volume, unique object-store prefix and peer permissions. Check the service and pod DNS names against certificate SANs. Reissue certificates before enabling new names and verify the trust chain from each coordinator.
 
 ## Rebalance and coordinator rollout {#rebalance}

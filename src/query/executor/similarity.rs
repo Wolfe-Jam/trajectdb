@@ -777,10 +777,10 @@ impl Ranking {
         for (i, p) in self.predicates.iter_mut().enumerate() {
             let hits = p.best.drain().map(|(_, key)| key);
             if trace {
-                ctx.vector_traces
+                Arc::make_mut(&mut ctx.vector_traces)
                     .insert(i.to_string(), hits.map(|key| key.0).collect());
             } else {
-                ctx.vector_hits.insert(i.to_string(), hits.collect());
+                Arc::make_mut(&mut ctx.vector_hits).insert(i.to_string(), hits.collect());
             }
         }
     }
