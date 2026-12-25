@@ -10,6 +10,7 @@ All notable changes to TrajectDB are documented in this file.
 
 ### Changed
 
+- **Python SDK `span()` snapshots `input_messages` at entry:** `TrajectClient.span()` copies `input_messages` when the `with` block starts in both sync and batch modes, so mutating or appending to the caller's list inside or after the block does not alter the recorded prompt; store the model answer in `sp["output_text"]` and assign `sp["input_messages"] = ...` inside the block to replace the prompt. `BatchSpanProcessor.enqueue()` also synchronizes queueing with `close()`/`shutdown()` so spans ending during close are accounted for as exported, failed, or dropped.
 - **`GET /api/v1/traces/{id}` (`tree`, `spans`, `replay`) RLS:** Non-superuser requests on main or named branches now evaluate caller row-level security policies instead of returning unfiltered spans.
 - **Bounded Iceberg refresh deduplication (`ICEBERG_SEEN_CACHE_CAP`):** Compaction respects plain `FROM spans` incremental schedule watermarks so flushed segments are never merged back across a pruned watermark, and unprunable incremental schedules fail closed (`ResourceExhausted`) at 65,536 tracked fingerprints instead of evicting FIFO.
 
