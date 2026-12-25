@@ -85069,6 +85069,7 @@ fn try_execute_copart_ctseg_join_agg(
     stmt_limit: Option<usize>,
     stmt_offset: usize,
     deferred_dim: Option<&DeferredDimFetch<'_>>,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
 ) -> Result<Option<(Vec<Vec<JsonValue>>, bool)>> {
     use crate::storage::custom_tables::{
         CtJoinTileCol, CtTypedCol, ct_bitset_int_from_keys, ct_worker_count, dict_bytes_year_lut,
@@ -85598,6 +85599,7 @@ fn try_execute_copart_ctseg_join_agg(
             };
             all_rows.extend(rows);
         }
+        drop(guard_opt.take());
         return Ok(Some((all_rows, false)));
     }
 
@@ -85613,6 +85615,7 @@ fn try_execute_copart_ctseg_join_agg(
         let d_tbl = global_dims[d_pk].unwrap();
         let num_slots = d_tbl.row_count;
         if num_slots == 0 {
+            drop(guard_opt.take());
             return Ok(Some((Vec::new(), true)));
         }
         let c_desc_ref = c_desc.as_slice();
@@ -85806,6 +85809,9 @@ fn try_execute_copart_ctseg_join_agg(
                 }
             }
         }
+        if deferred_dim.is_none() {
+            drop(guard_opt.take());
+        }
         let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
         for (w, &bits) in merged_seen.iter().enumerate() {
             let mut m = bits;
@@ -85928,6 +85934,7 @@ fn try_execute_copart_ctseg_join_agg(
             } else {
                 None
             };
+            drop(guard_opt.take());
             let rows: Vec<Vec<JsonValue>> = active_out
                 .into_iter()
                 .map(|(d_row, v_opt)| {
@@ -86898,6 +86905,7 @@ fn try_execute_copart_ctseg_join_agg(
                 }
             }
         }
+        drop(guard_opt.take());
         let Some(accs) = merged else {
             return Ok(Some((make_empty_ungrouped_rows(), false)));
         };
@@ -86926,6 +86934,7 @@ fn try_execute_copart_ctseg_join_agg(
             }
         }
     }
+    drop(guard_opt.take());
     let rows: Vec<Vec<JsonValue>> = merged
         .into_values()
         .filter_map(|(gkeys, accs)| {
@@ -86975,6 +86984,7 @@ fn try_stream_probe_ctseg_join_rows(
     stmt_limit: Option<usize>,
     stmt_offset: usize,
     deferred_dim: Option<&DeferredDimFetch<'_>>,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
 ) -> Result<Option<(Vec<Vec<JsonValue>>, bool)>> {
     use crate::storage::custom_tables::{CtJoinTileCol, CtTypedCol};
     use std::sync::Mutex;
@@ -87215,6 +87225,7 @@ fn try_stream_probe_ctseg_join_rows(
 
             let num_slots = slot_rep_flat.len() / n_rels;
             if num_slots == 0 {
+                drop(guard_opt.take());
                 return Ok(Some((Vec::new(), true)));
             }
             let folded_lookup = CtJoinLookup::build_int_pairs(&key_to_slot_pairs);
@@ -87444,6 +87455,9 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                 }
 
+                if deferred_dim.is_none() {
+                    drop(guard_opt.take());
+                }
                 // Collect active `(slot, Option<f64>)` with optional pre-materialization `HAVING`!
                 let simple_having = having_pred.and_then(VjHavingPred::as_simple_agg0_f64_cmp);
                 let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
@@ -87581,6 +87595,7 @@ fn try_stream_probe_ctseg_join_rows(
                     } else {
                         None
                     };
+                    drop(guard_opt.take());
                     let rows: Vec<Vec<JsonValue>> = active_out
                         .into_iter()
                         .map(|(slot, v_opt)| {
@@ -87747,6 +87762,7 @@ fn try_stream_probe_ctseg_join_rows(
                 if !streamed {
                     return Ok(None);
                 }
+                drop(guard_opt.take());
                 let partials = pool
                     .into_inner()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88088,6 +88104,7 @@ fn try_stream_probe_ctseg_join_rows(
                 if !streamed {
                     return Ok(None);
                 }
+                drop(guard_opt.take());
                 let partials = pool
                     .into_inner()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88373,6 +88390,7 @@ fn try_stream_probe_ctseg_join_rows(
         if !streamed {
             return Ok(None);
         }
+        drop(guard_opt.take());
         let partials = pool
             .into_inner()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88493,6 +88511,7 @@ fn try_stream_probe_ctseg_join_rows(
         if !streamed {
             return Ok(None);
         }
+        drop(guard_opt.take());
         let partials = pool
             .into_inner()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88783,6 +88802,7 @@ fn try_stream_probe_ctseg_join_rows(
             if !streamed {
                 return Ok(None);
             }
+            drop(guard_opt.take());
             let partials = pool
                 .into_inner()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -89046,6 +89066,7 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                 }
                 if all_ok {
+                    drop(guard_opt.take());
                     if global_null_seen && global_null_any {
                         global_total += global_null_sum;
                         global_any = true;
@@ -89254,6 +89275,7 @@ fn try_stream_probe_ctseg_join_rows(
                 }
             }
             if all_ok {
+                drop(guard_opt.take());
                 if global_null_seen {
                     let avals = vec![if global_null_any {
                         JsonValue::Float(global_null_sum)
@@ -89354,6 +89376,7 @@ fn try_stream_probe_ctseg_join_rows(
                     },
                 )?;
                 if streamed {
+                    drop(guard_opt.take());
                     let parts = pool
                         .into_inner()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -89649,6 +89672,7 @@ fn try_stream_probe_ctseg_join_rows(
     if !streamed {
         return Ok(None);
     }
+    drop(guard_opt.take());
     let partials = pool
         .into_inner()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -92208,6 +92232,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     let inter: Vec<i64> =
                         prev.iter().copied().filter(|k| kset.contains(k)).collect();
                     if inter.is_empty() {
+                        drop(guard_opt.take());
                         return Ok(Some(finalize_empty(
                             out_names,
                             &out_exprs,
@@ -92287,6 +92312,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             return Ok(None);
         };
         if p_tbl.row_count == 0 {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -92313,6 +92339,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         }
                     }
                     if keys.is_empty() {
+                        drop(guard_opt.take());
                         return Ok(Some(finalize_empty(
                             out_names,
                             &out_exprs,
@@ -92325,6 +92352,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         let inter: Vec<i64> =
                             prev.iter().copied().filter(|k| set.contains(k)).collect();
                         if inter.is_empty() {
+                            drop(guard_opt.take());
                             return Ok(Some(finalize_empty(
                                 out_names,
                                 &out_exprs,
@@ -92780,6 +92808,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             loaded
         };
         if tbl.row_count == 0 {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -92826,6 +92855,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 }
             }
             if surviving.is_empty() {
+                drop(guard_opt.take());
                 return Ok(Some(finalize_empty(
                     out_names,
                     &out_exprs,
@@ -92862,6 +92892,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 }
                             }
                             if keys.is_empty() {
+                                drop(guard_opt.take());
                                 return Ok(Some(finalize_empty(
                                     out_names,
                                     &out_exprs,
@@ -92886,6 +92917,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 }
                             }
                             if keys.is_empty() {
+                                drop(guard_opt.take());
                                 return Ok(Some(finalize_empty(
                                     out_names,
                                     &out_exprs,
@@ -92898,6 +92930,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 let inter: Vec<i64> =
                                     prev.iter().copied().filter(|k| set.contains(k)).collect();
                                 if inter.is_empty() {
+                                    drop(guard_opt.take());
                                     return Ok(Some(finalize_empty(
                                         out_names,
                                         &out_exprs,
@@ -92926,6 +92959,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             }
                         }
                         if keys.is_empty() {
+                            drop(guard_opt.take());
                             return Ok(Some(finalize_empty(
                                 out_names,
                                 &out_exprs,
@@ -92941,6 +92975,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 .cloned()
                                 .collect();
                             if inter.is_empty() {
+                                drop(guard_opt.take());
                                 return Ok(Some(finalize_empty(
                                     out_names,
                                     &out_exprs,
@@ -93269,7 +93304,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                 stmt.limit,
                 stmt.offset,
                 deferred_fetch_view.as_ref(),
+                guard_opt,
             )? {
+                drop(guard_opt.take());
                 if already_sorted_limited {
                     return Ok(Some(QueryResult {
                         columns: out_names,
@@ -93317,6 +93354,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             return Ok(None);
         };
         if c_tbl.row_count == 0 {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -93354,6 +93392,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if c_surv.is_empty() {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -93449,6 +93488,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             if stride == 1 {
                 let est_active = active_rows[root_dim].len();
                 if est_active == 0 {
+                    drop(guard_opt.take());
                     return Ok(Some(finish_rows(Vec::new())));
                 }
                 p_branches.push(PlainBranch {
@@ -93526,6 +93566,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
             let est_active = tuple_rows.len() / stride;
             if est_active == 0 {
+                drop(guard_opt.take());
                 return Ok(Some(finish_rows(Vec::new())));
             }
             let lookup = match dim_key {
@@ -93660,6 +93701,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             stmt.limit,
             stmt.offset,
             deferred_fetch_view.as_ref(),
+            guard_opt,
         )? {
             drop(guard_opt.take());
             if already_sorted_limited {
@@ -98783,6 +98825,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
 
     // Short-circuit impossible `rn <= 0` / `rn < 1` after RBAC/RLS checks.
     if max_k_raw <= 0 {
+        drop(rn_inner_guard.take());
         TL_CT_ROW_NUMBER_TOPK_HITS.with(|c| c.set(c.get().saturating_add(1)));
         return Ok(Some(QueryResult {
             columns: out_names,
@@ -149499,6 +149542,76 @@ mod tests {
         assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(actual.rows, expected.rows);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_having_regclass_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_having_regclass");
+        run_with_queued_writer_check(&db, "custom JOIN HAVING ::regclass with role", |d| {
+            d.query_as_role(
+                "SELECT x.k, count(*) FROM a AS x JOIN b AS y ON x.k = y.k GROUP BY x.k HAVING 'a'::regclass IS NOT NULL ORDER BY x.k",
+                Some("star_role"),
+            )
+        });
+        run_with_queued_writer_check(
+            &db,
+            "custom JOIN empty filter HAVING ::regclass with role",
+            |d| {
+                d.query_as_role(
+                    "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k WHERE x.k = 999999 HAVING 'a'::regclass IS NOT NULL",
+                    Some("star_role"),
+                )
+            },
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_vectorized_tracks_and_empty_short_circuit_with_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_ct_join_vec_tracks");
+        create_test_role(&db, "star_role", false, false, &["*"]);
+        db.query("CREATE TABLE a (k Int64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE b (k Int64, w Float64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        // Two disjoint flushed segments on both tables exercise Track 0 co-partitioned join as well
+        // as Track 1 streaming probe and early empty short-circuit paths.
+        db.query("INSERT INTO a VALUES (1, 'alpha'), (2, 'beta')")
+            .unwrap();
+        db.query("INSERT INTO b VALUES (1, 10.0, 'alpha'), (2, 20.0, 'beta')")
+            .unwrap();
+        db.custom_tables().flush_table("a").unwrap();
+        db.custom_tables().flush_table("b").unwrap();
+        db.query("INSERT INTO a VALUES (101, 'gamma'), (102, 'delta')")
+            .unwrap();
+        db.query("INSERT INTO b VALUES (101, 30.0, 'gamma'), (102, 40.0, 'delta')")
+            .unwrap();
+        db.custom_tables().flush_table("a").unwrap();
+        db.custom_tables().flush_table("b").unwrap();
+
+        run_with_queued_writer_check(
+            &db,
+            "vectorized custom JOIN GROUP BY HAVING ORDER BY with role",
+            |d| {
+                d.query_as_role(
+                    "SELECT x.k, sum(y.w) AS total_w FROM a AS x JOIN b AS y ON x.k = y.k GROUP BY x.k HAVING sum(y.w) > 15 ORDER BY total_w DESC LIMIT 2",
+                    Some("star_role"),
+                )
+            },
+        );
+        run_with_queued_writer_check(
+            &db,
+            "vectorized custom JOIN early empty short-circuit with role",
+            |d| {
+                d.query_as_role(
+                    "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k WHERE x.k = 999999 HAVING count(*) >= 0",
+                    Some("star_role"),
+                )
+            },
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
