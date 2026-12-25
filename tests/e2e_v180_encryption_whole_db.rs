@@ -1257,6 +1257,14 @@ fn test_multi_raft_encrypted_streaming_snapshot_replication() {
 
     // Heal partition -> leader decrypts encrypted chunk files on disk, streams InstallSnapshot
     // over RPC, and lagging follower applies spans + promotes its own encrypted chunk files!
+    let active_indices: Vec<usize> = (0..3).filter(|&i| i != lagging_idx).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[lagging_idx],
+        Duration::from_secs(10),
+    );
     nodes[lagging_idx].set_partitioned(false);
 
     let mut caught_up = false;
@@ -1284,8 +1292,13 @@ fn test_multi_raft_encrypted_streaming_snapshot_replication() {
     }
     assert!(
         caught_up,
-        "lagging follower must catch up via encrypted streaming InstallSnapshot (snap_idx={:?}, min={min_snap_idx})!",
-        nodes[lagging_idx].shard_status(0).ok().map(|s| s.snapshot_index)
+        "lagging follower must catch up via encrypted streaming InstallSnapshot (min={min_snap_idx}): {}",
+        crate::raft_snapshot::format_snapshot_catchup_diag(
+            &nodes,
+            &active_indices,
+            0,
+            &nodes[lagging_idx],
+        )
     );
 
     for n in &nodes {

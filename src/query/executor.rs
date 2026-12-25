@@ -17062,7 +17062,8 @@ fn execute_statement_inner_body(
             let exec_start = Instant::now();
             let executed = execute_statement_inner(db, *inner, active_role, session_id, qctx, BindMode::Bound)?;
             let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
-            let (txt, seg_sc, seg_pr) = if caller.is_admin {
+            let sees_scan_counters = caller.is_admin && db.role_sees_scan_counters(active_role);
+            let (txt, seg_sc, seg_pr) = if sees_scan_counters {
                 (
                     format!(
                         "{plan_txt}\n  ActualExecution: elapsed_ms={exec_ms:.3}, rows_returned={}, segments_scanned={}, segments_pruned={}",
@@ -20085,6 +20086,36 @@ impl<'a> DictPrecheckCtx<'a> {
     }
 }
 
+/// Parse a `PREPARE` SQL template into a `Statement` for static pre-checks by substituting
+/// `$1..$N` placeholders first with numeric `"0"` and falling back to
+/// [`PREPARED_PARAM_STR_SENTINEL`] when numeric binding fails to parse.
+pub(crate) fn parse_prepared_template_probe(sql_template: &str) -> Result<Statement> {
+    let max_idx = max_prepared_placeholder_index(sql_template);
+    if max_idx == 0 {
+        return crate::query::parser::parse_query_with_dialect(
+            sql_template,
+            crate::query::lexer::SqlDialect::Standard,
+        );
+    }
+    let num_params = vec!["0".to_string(); max_idx];
+    let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+    match crate::query::parser::parse_query_with_dialect(
+        &probe_num,
+        crate::query::lexer::SqlDialect::Standard,
+    ) {
+        Ok(parsed_stmt) => Ok(parsed_stmt),
+        Err(first_err) => {
+            let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+            let probe_str = crate::security::bind_prepared_params(sql_template, &str_params)?;
+            crate::query::parser::parse_query_with_dialect(
+                &probe_str,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .map_err(|_| first_err)
+        }
+    }
+}
+
 fn max_prepared_placeholder_index(template: &str) -> usize {
     let bytes = template.as_bytes();
     let mut max_idx = 0usize;
@@ -20632,32 +20663,7 @@ fn pre_check_statement_dict_reads_inner(
             pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
         }
         Statement::PrepareStmt { sql_template, .. } => {
-            let max_idx = max_prepared_placeholder_index(sql_template);
-            let parsed = if max_idx == 0 {
-                crate::query::parser::parse_query_with_dialect(
-                    sql_template,
-                    crate::query::lexer::SqlDialect::Standard,
-                )?
-            } else {
-                let num_params = vec!["0".to_string(); max_idx];
-                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
-                match crate::query::parser::parse_query_with_dialect(
-                    &probe_num,
-                    crate::query::lexer::SqlDialect::Standard,
-                ) {
-                    Ok(parsed_stmt) => parsed_stmt,
-                    Err(first_err) => {
-                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
-                        let probe_str =
-                            crate::security::bind_prepared_params(sql_template, &str_params)?;
-                        crate::query::parser::parse_query_with_dialect(
-                            &probe_str,
-                            crate::query::lexer::SqlDialect::Standard,
-                        )
-                        .map_err(|_| first_err)?
-                    }
-                }
-            };
+            let parsed = parse_prepared_template_probe(sql_template)?;
             let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
             pre_check_statement_dict_reads_inner(db, &parsed, &child)
         }
@@ -128478,7 +128484,7 @@ fn load_rls_policies_for_table_locked(
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Ok(Vec::new());
     };
-    if role.is_superuser || role.can_admin {
+    if role.is_superuser {
         return Ok(Vec::new());
     }
     let mut pols = Vec::new();
@@ -128528,7 +128534,7 @@ fn compute_explain_estimate(
         .from_raw_name
         .clone()
         .unwrap_or_else(|| table_ref_name_lower(&sel.from));
-    if caller.is_admin {
+    if caller.is_admin && db.role_sees_scan_counters(active_role) {
         let inner_guard = db
             .inner
             .read()
@@ -128647,6 +128653,7 @@ fn render_explain_statement(
     active_role: Option<&str>,
 ) -> Result<String> {
     let caller = resolve_caller_identity(db, active_role)?;
+    let sees_scan_counters = caller.is_admin && db.role_sees_scan_counters(active_role);
     if let Statement::Select(sel) = inner
         && matches!(sel.from, TableRef::Spans)
         && crate::query::planner::extract_hybrid_order_spec(sel).is_some()
@@ -128666,12 +128673,12 @@ fn render_explain_statement(
     let text = match inner {
         Statement::Select(sel) => {
             let table_lower = table_ref_name_lower(&sel.from);
-            let rls_policies = if caller.is_admin {
+            let rls_policies = if sees_scan_counters {
                 Vec::new()
             } else {
                 load_rls_policies_for_table_locked(&inner_guard, active_role, &table_lower)?
             };
-            let has_rls = !caller.is_admin && !rls_policies.is_empty();
+            let has_rls = !sees_scan_counters && !rls_policies.is_empty();
             let mut effective_sel = sel.clone();
             if has_rls {
                 effective_sel.where_clause =
@@ -128692,13 +128699,13 @@ fn render_explain_statement(
                 .read()
                 .map(|idx| (idx.ivf_vector.is_some(), idx.fulltext.doc_count() > 0))
                 .unwrap_or((false, false));
-            let (plan_zms, corpus_rows) = if caller.is_admin {
+            let (plan_zms, corpus_rows) = if sees_scan_counters {
                 let seg_rows: u64 = zms.iter().map(|z| z.row_count as u64).sum();
                 let mem_rows: u64 = inner_guard.total_memtable_len() as u64;
                 (zms.as_slice(), seg_rows.saturating_add(mem_rows))
             } else {
-                // Never pass global zonemaps or global corpus_rows for non-admin callers
-                // (prevents segment Bloom-filter existence oracles on victim tenants!).
+                // Keep global zonemaps and corpus row counts hidden unless the caller is an
+                // unscoped admin or superuser.
                 (&[][..], 0u64)
             };
             let mut plan = crate::query::planner::QueryPlanner::plan_with_stats_and_rls(
@@ -128711,7 +128718,7 @@ fn render_explain_statement(
             );
             plan.uses_columnar_fast_path = fast;
             plan.uses_shredded_attr_subcolumns = !attr_keys.is_empty();
-            if caller.is_admin
+            if sees_scan_counters
                 && let Some((total, pruned, scanned)) =
                     custom_table_explain_segment_counts(db, &effective_sel)
             {
@@ -128722,7 +128729,7 @@ fn render_explain_statement(
                     plan.uses_zonemap = true;
                 }
             }
-            let mut rendered = if caller.is_admin {
+            let mut rendered = if sees_scan_counters {
                 plan.render_explain()
             } else {
                 plan.render_explain_redacted()
@@ -128735,7 +128742,7 @@ fn render_explain_statement(
                 crate::codec::simd_arch::active_hw_simd_isa(),
                 crate::storage::io_uring_io::io_uring_available()
             ));
-            if caller.is_admin
+            if sees_scan_counters
                 && !sel.joins.is_empty()
                 && let Some(cbo_plan) = build_cbo_join_plan_locked(&inner_guard, db, sel)
             {

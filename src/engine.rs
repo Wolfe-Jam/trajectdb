@@ -1372,11 +1372,10 @@ pub(crate) fn extract_multimodal_tenant_tags(
 ) -> Vec<String> {
     let mut tags = Vec::new();
     for key in ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"] {
-        if let Some(val) = attrs.get(key).and_then(|v| v.as_str()) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && !tags.iter().any(|t: &String| t == trimmed) {
-                tags.push(trimmed.to_string());
-            }
+        if let Some(val) = attrs.get(key).and_then(crate::model::span::tenant_value)
+            && !tags.iter().any(|t: &String| t == val.as_ref())
+        {
+            tags.push(val.into_owned());
         }
     }
     tags
@@ -1390,23 +1389,52 @@ fn is_pcm16_codec_alias(codec: &str) -> bool {
     )
 }
 
+/// Returns whether a linked voice turn uses the primary HNSW vector slot
+/// (`vector.dim()`) — either because its usable explicit embedding matches the
+/// primary width, or because it has no usable explicit embedding and therefore
+/// relies on primary-graph sketching.
+pub(crate) fn voice_turn_uses_primary_vector_slot(turn: &VoiceTurn, primary_dim: usize) -> bool {
+    match turn.embedding.as_deref() {
+        Some(emb)
+            if !emb.is_empty()
+                && emb.len() <= MAX_EXPLICIT_VECTOR_DIM
+                && emb.iter().all(|v| v.is_finite()) =>
+        {
+            emb.len() == primary_dim
+        }
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultimodalVectorInsert {
+    /// Stored the vector in either the primary graph or an explicit dimension partition.
+    Inserted,
+    /// Preserved an existing non-primary vector for the shared ID; skip fallback sketching.
+    KeptExisting,
+    /// Embedding was unusable or the explicit partition cap was reached; caller may sketch.
+    Skipped,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_multimodal_vector_for_dim(
     trace_id: TraceId,
     span_id: SpanId,
     emb: &[f32],
+    own_id: bool,
     vector: &mut HnswIndex,
     vector_partitions: &mut BTreeMap<usize, HnswIndex>,
     vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
     compression_profile: crate::codec::compress::CompressionProfile,
-) -> bool {
+) -> MultimodalVectorInsert {
     if emb.is_empty()
         || emb.len() > MAX_EXPLICIT_VECTOR_DIM
         || emb.iter().any(|v| !v.is_finite())
     {
-        return false;
+        return MultimodalVectorInsert::Skipped;
     }
-    if let Some(&prev_dim) = vector_partition_dims.get(&(trace_id, span_id))
+    if own_id
+        && let Some(&prev_dim) = vector_partition_dims.get(&(trace_id, span_id))
         && prev_dim != emb.len()
     {
         vector_partition_dims.remove(&(trace_id, span_id));
@@ -1419,11 +1447,15 @@ pub(crate) fn insert_multimodal_vector_for_dim(
     }
     if emb.len() == vector.dim() {
         vector.insert(trace_id, span_id, emb);
-        true
+        MultimodalVectorInsert::Inserted
+    } else if !own_id && vector_partition_dims.contains_key(&(trace_id, span_id)) {
+        MultimodalVectorInsert::KeptExisting
     } else if vector_partitions.contains_key(&emb.len())
         || vector_partitions.len() < MAX_EXPLICIT_PARTITION_DIMS
     {
-        let _ = vector.remove(trace_id, span_id);
+        if own_id {
+            let _ = vector.remove(trace_id, span_id);
+        }
         let part = vector_partitions.entry(emb.len()).or_insert_with(|| {
             let mut h = HnswIndex::new(emb.len(), DistanceMetric::Cosine);
             h.set_compression_profile(compression_profile);
@@ -1431,9 +1463,9 @@ pub(crate) fn insert_multimodal_vector_for_dim(
         });
         part.insert(trace_id, span_id, emb);
         vector_partition_dims.insert((trace_id, span_id), emb.len());
-        true
+        MultimodalVectorInsert::Inserted
     } else {
-        false
+        MultimodalVectorInsert::Skipped
     }
 }
 
@@ -1470,11 +1502,12 @@ pub(crate) fn index_media_chunk_into_secondary(
             trace_id,
             sid,
             emb,
+            true,
             vector,
             vector_partitions,
             vector_partition_dims,
             compression_profile,
-        )
+        ) != MultimodalVectorInsert::Skipped
     });
     if !indexed_emb && auto_sketch && has_txt {
         let emb = embed_text_sketch(&chunk.transcript, vector.dim());
@@ -6247,8 +6280,11 @@ impl TrajectDb {
 
         let mut linked_vector_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
         if let Ok(turns) = eval_lsm.all_voice_turns() {
+            let primary_dim = vector.dim();
             for turn in turns {
-                if let Some(sid) = turn.span_id {
+                if let Some(sid) = turn.span_id
+                    && voice_turn_uses_primary_vector_slot(&turn, primary_dim)
+                {
                     linked_vector_ids.insert((turn.trace_id, sid));
                 }
             }
@@ -7674,23 +7710,32 @@ impl TrajectDb {
                             fulltext.append_to_document(vt.trace_id, sid, &[txt.as_str()], &jpaths);
                             indexes_dirty = true;
                         }
-                        let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
-                            insert_multimodal_vector_for_dim(
-                                vt.trace_id,
-                                sid,
-                                emb,
-                                &mut vector,
-                                &mut vector_partitions,
-                                &mut vector_partition_dims,
-                                config.compression_profile,
-                            )
-                        });
-                        if indexed_emb {
-                            if vt.span_id.is_some() {
+                        let insert_res = vt.embedding.as_deref().map_or(
+                            MultimodalVectorInsert::Skipped,
+                            |emb| {
+                                insert_multimodal_vector_for_dim(
+                                    vt.trace_id,
+                                    sid,
+                                    emb,
+                                    vt.span_id.is_none(),
+                                    &mut vector,
+                                    &mut vector_partitions,
+                                    &mut vector_partition_dims,
+                                    config.compression_profile,
+                                )
+                            },
+                        );
+                        if insert_res == MultimodalVectorInsert::Inserted {
+                            if vt.span_id.is_some()
+                                && voice_turn_uses_primary_vector_slot(&vt, vector.dim())
+                            {
                                 linked_vector_ids.insert((vt.trace_id, sid));
                             }
                             indexes_dirty = true;
-                        } else if config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                        } else if insert_res == MultimodalVectorInsert::Skipped
+                            && config.auto_sketch_embeddings
+                            && !txt.trim().is_empty()
+                        {
                             let emb = embed_text_sketch(&txt, vector.dim());
                             vector.insert(vt.trace_id, sid, &emb);
                             if vt.span_id.is_some() {
@@ -19744,6 +19789,19 @@ impl TrajectDb {
     pub fn put_memory(&self, mem: MemoryRecord) -> Result<()> {
         self.ensure_writable()?;
         self.enforce_geo_residency_for_memory_with_cache(&mem, true)?;
+        if !Self::is_in_replicated_apply() {
+            crate::storage::eval_lsm::check_new_memory_fits(&mem, None)?;
+        }
+        self.put_memory_inner(mem)
+    }
+
+    pub(crate) fn put_memory_unchecked(&self, mem: MemoryRecord) -> Result<()> {
+        self.ensure_writable()?;
+        self.enforce_geo_residency_for_memory_with_cache(&mem, true)?;
+        self.put_memory_inner(mem)
+    }
+
+    fn put_memory_inner(&self, mem: MemoryRecord) -> Result<()> {
         let mut db = self
             .inner
             .write()
@@ -19759,15 +19817,29 @@ impl TrajectDb {
     pub fn supersede_memory(&self, old_memory_id: &str, new_mem: MemoryRecord) -> Result<()> {
         self.ensure_writable()?;
         self.enforce_geo_residency_for_memory(&new_mem)?;
+        let check_size = !Self::is_in_replicated_apply();
+        if check_size {
+            crate::storage::eval_lsm::check_new_memory_fits(&new_mem, None)?;
+        }
         let mut db = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let old_to_write = if let Some(mut old) = db.eval_lsm.get_memory(old_memory_id)? {
+            let new_recorded_ns = now_unix_nanos().max(old.recorded_ns + 1);
+            crate::storage::eval_lsm::check_superseded_memory_fits(
+                &mut old,
+                new_mem.valid_from_ns,
+                &new_mem.memory_id,
+                new_recorded_ns,
+                check_size,
+            )?;
+            Some(old)
+        } else {
+            None
+        };
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        if let Some(mut old) = db.eval_lsm.get_memory(old_memory_id)? {
-            old.valid_until_ns = Some(new_mem.valid_from_ns);
-            old.superseded_by = Some(new_mem.memory_id.clone());
-            old.recorded_ns = now_unix_nanos().max(old.recorded_ns + 1);
+        if let Some(old) = old_to_write {
             db.wal.append(WalRecordType::Memory, &old.encode_bin())?;
             db.eval_lsm.put_memory(&old)?;
         }
@@ -20335,19 +20407,25 @@ impl TrajectDb {
             }
             let profile = idx.compression_profile;
             let idx_ref = &mut *idx;
-            let indexed_emb = turn.embedding.as_deref().is_some_and(|emb| {
-                insert_multimodal_vector_for_dim(
-                    turn.trace_id,
-                    sid,
-                    emb,
-                    &mut idx_ref.vector,
-                    &mut idx_ref.vector_partitions,
-                    &mut idx_ref.vector_partition_dims,
-                    profile,
-                )
-            });
-            if indexed_emb {
-                if turn.span_id.is_some() {
+            let insert_res = turn.embedding.as_deref().map_or(
+                MultimodalVectorInsert::Skipped,
+                |emb| {
+                    insert_multimodal_vector_for_dim(
+                        turn.trace_id,
+                        sid,
+                        emb,
+                        turn.span_id.is_none(),
+                        &mut idx_ref.vector,
+                        &mut idx_ref.vector_partitions,
+                        &mut idx_ref.vector_partition_dims,
+                        profile,
+                    )
+                },
+            );
+            if insert_res == MultimodalVectorInsert::Inserted {
+                if turn.span_id.is_some()
+                    && voice_turn_uses_primary_vector_slot(&turn, idx_ref.vector.dim())
+                {
                     idx_ref.linked_vector_ids.insert((turn.trace_id, sid));
                 }
                 let tags = extract_multimodal_tenant_tags(&turn.attributes);
@@ -20357,7 +20435,10 @@ impl TrajectDb {
                         .insert((turn.trace_id, sid), tags);
                 }
                 idx_ref.dirty = true;
-            } else if db.config.auto_sketch_embeddings && !search_txt.trim().is_empty() {
+            } else if insert_res == MultimodalVectorInsert::Skipped
+                && db.config.auto_sketch_embeddings
+                && !search_txt.trim().is_empty()
+            {
                 let emb = embed_text_sketch(&search_txt, idx_ref.vector.dim());
                 idx_ref.vector.insert(turn.trace_id, sid, &emb);
                 if turn.span_id.is_some() {
@@ -20877,11 +20958,12 @@ impl TrajectDb {
                         track.trace_id,
                         sid,
                         emb,
+                        true,
                         &mut idx_ref.vector,
                         &mut idx_ref.vector_partitions,
                         &mut idx_ref.vector_partition_dims,
                         profile,
-                    )
+                    ) != MultimodalVectorInsert::Skipped
                 });
                 if indexed_emb {
                     idx_ref.dirty = true;
@@ -25170,6 +25252,22 @@ impl TrajectDb {
         Ok(self
             .lookup_cached_role_by_name(role_name)?
             .is_none_or(|role| !role.rls_policies.is_empty()))
+    }
+
+    /// Whether callers acting as `role` may receive physical segment scan and pruning counters in
+    /// query replies and plan output. Only direct unscoped calls (`None`), superusers, and admin
+    /// roles with no row-level security policies on any table see these counters.
+    pub(crate) fn role_sees_scan_counters(&self, role: Option<&str>) -> bool {
+        let Some(role_name) = role else {
+            return true;
+        };
+        let low = role_name.trim().to_ascii_lowercase();
+        self.with_auth_cache(|c| {
+            c.roles_by_name
+                .get(&low)
+                .is_some_and(|r| r.is_superuser || (r.can_admin && r.rls_policies.is_empty()))
+        })
+        .unwrap_or(false)
     }
 
     /// Returns `true` only for a superuser or an admin role that is not bound by any row-level
@@ -29729,19 +29827,25 @@ impl TrajectDb {
                                 );
                                 idx_ref.dirty = true;
                             }
-                            let indexed_emb = vt.embedding.as_deref().is_some_and(|emb| {
-                                insert_multimodal_vector_for_dim(
-                                    vt.trace_id,
-                                    sid,
-                                    emb,
-                                    &mut idx_ref.vector,
-                                    &mut idx_ref.vector_partitions,
-                                    &mut idx_ref.vector_partition_dims,
-                                    profile,
-                                )
-                            });
-                            if indexed_emb {
-                                if vt.span_id.is_some() {
+                            let insert_res = vt.embedding.as_deref().map_or(
+                                MultimodalVectorInsert::Skipped,
+                                |emb| {
+                                    insert_multimodal_vector_for_dim(
+                                        vt.trace_id,
+                                        sid,
+                                        emb,
+                                        vt.span_id.is_none(),
+                                        &mut idx_ref.vector,
+                                        &mut idx_ref.vector_partitions,
+                                        &mut idx_ref.vector_partition_dims,
+                                        profile,
+                                    )
+                                },
+                            );
+                            if insert_res == MultimodalVectorInsert::Inserted {
+                                if vt.span_id.is_some()
+                                    && voice_turn_uses_primary_vector_slot(&vt, idx_ref.vector.dim())
+                                {
                                     idx_ref.linked_vector_ids.insert((vt.trace_id, sid));
                                 }
                                 let tags = extract_multimodal_tenant_tags(&vt.attributes);
@@ -29751,7 +29855,10 @@ impl TrajectDb {
                                         .insert((vt.trace_id, sid), tags);
                                 }
                                 idx_ref.dirty = true;
-                            } else if db.config.auto_sketch_embeddings && !txt.trim().is_empty() {
+                            } else if insert_res == MultimodalVectorInsert::Skipped
+                                && db.config.auto_sketch_embeddings
+                                && !txt.trim().is_empty()
+                            {
                                 let emb = embed_text_sketch(&txt, idx_ref.vector.dim());
                                 idx_ref.vector.insert(vt.trace_id, sid, &emb);
                                 if vt.span_id.is_some() {
@@ -32601,36 +32708,50 @@ impl TrajectDb {
             let raw_hits = self.search_vector_raw(query_vec, over_k)?;
             let mut filtered = Vec::with_capacity(k.min(raw_hits.len()));
             let mut filtered_out = 0usize;
+            const TENANT_KEYS: [&str; 5] = [
+                "project_id",
+                "org_id",
+                "workspace_id",
+                "customer_id",
+                "tenant_id",
+            ];
             for h in raw_hits {
-                let mut matches_tenant = self
-                    .get_trace_spans(&h.trace_id)
-                    .ok()
-                    .map(|spans| {
-                        spans.iter().any(|sp| {
-                            sp.span_id == h.span_id
-                                && ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"]
-                                    .iter()
-                                    .any(|key| {
-                                        sp.attributes.get(*key).and_then(|v| v.as_str())
-                                            == Some(want_t)
+                let matches_tenant = match self.get_trace_spans(&h.trace_id) {
+                    Err(_) => false,
+                    Ok(spans) => {
+                        let mut span_has_tenant = false;
+                        let mut span_matches = false;
+                        for sp in spans.iter().filter(|sp| sp.span_id == h.span_id) {
+                            for key in TENANT_KEYS {
+                                if let Some(val) = sp
+                                    .attributes
+                                    .get(key)
+                                    .and_then(crate::model::span::tenant_value)
+                                {
+                                    span_has_tenant = true;
+                                    if val.as_ref() == want_t {
+                                        span_matches = true;
+                                    }
+                                }
+                            }
+                        }
+                        if span_has_tenant {
+                            span_matches
+                        } else {
+                            self.inner
+                                .read()
+                                .ok()
+                                .and_then(|db| {
+                                    db.indexes.read().ok().map(|idx| {
+                                        idx.multimodal_vector_tenants
+                                            .get(&(h.trace_id, h.span_id))
+                                            .is_some_and(|tags| tags.iter().any(|t| t == want_t))
                                     })
-                        })
-                    })
-                    .unwrap_or(false);
-                if !matches_tenant {
-                    matches_tenant = self
-                        .inner
-                        .read()
-                        .ok()
-                        .and_then(|db| {
-                            db.indexes.read().ok().map(|idx| {
-                                idx.multimodal_vector_tenants
-                                    .get(&(h.trace_id, h.span_id))
-                                    .is_some_and(|tags| tags.iter().any(|t| t == want_t))
-                            })
-                        })
-                        .unwrap_or(false);
-                }
+                                })
+                                .unwrap_or(false)
+                        }
+                    }
+                };
                 if matches_tenant {
                     filtered.push(h);
                     if filtered.len() >= k {
@@ -34946,7 +35067,8 @@ impl TrajectDb {
             .take(256)
             .collect();
         let mutating = audit::requires_intent(&stmt);
-        self.audited_statement(
+        let sees_scan_counters = self.role_sees_scan_counters(effective_role.as_deref());
+        let mut out = self.audited_statement(
             effective_role.as_deref(),
             active_actor,
             &safe_sql,
@@ -35201,7 +35323,12 @@ impl TrajectDb {
 
                 Ok(res)
             },
-        )
+        )?;
+        if !sees_scan_counters {
+            out.segments_scanned = 0;
+            out.segments_pruned = 0;
+        }
+        Ok(out)
     }
 
     pub fn verify_integrity(&self) -> Result<ScrubReport> {
@@ -41846,6 +41973,17 @@ fn upload_eval_ssts_offlock(
         if !path.exists() {
             continue;
         }
+        if let Some(meta_len) =
+            crate::storage::eval_lsm::sst_file_meta_len_over_remote_cap(path)
+        {
+            eprintln!(
+                "[trajectdb][eval-lsm] skipping off-lock object-store upload of {:?}: SST index size {} exceeds remote cap {} (keeping local)",
+                path,
+                meta_len,
+                crate::storage::eval_lsm::MAX_SST_META_BYTES
+            );
+            continue;
+        }
         let raw = fs::read(path)?;
         let nonce = SpanId::new_random().to_hex();
         let object_key = format!("{clean_prefix}/eval_lsm/L{level}_{id:08}_{nonce}.tsst");
@@ -47348,11 +47486,12 @@ fn insert_matching_multimodal_records(
                     vt.trace_id,
                     sid,
                     emb,
+                    vt.span_id.is_none(),
                     vector,
                     vector_partitions,
                     vector_partition_dims,
                     compression_profile,
-                )
+                ) != MultimodalVectorInsert::Skipped
             });
             if !indexed_emb && auto_sketch && !txt.trim().is_empty() {
                 let emb = embed_text_sketch(&txt, dim);
@@ -47805,11 +47944,12 @@ fn index_multimodal_docs_into_secondary(
                 vt.trace_id,
                 sid,
                 emb,
+                vt.span_id.is_none(),
                 vector,
                 vector_partitions,
                 vector_partition_dims,
                 compression_profile,
-            )
+            ) != MultimodalVectorInsert::Skipped
         });
         if !indexed_emb && auto_sketch && !txt.trim().is_empty() {
             let emb = embed_text_sketch(&txt, dim);
@@ -75016,23 +75156,58 @@ mod tests {
 
     #[test]
     fn test_blob_and_compaction_sync_offlock_on_object_store_primary() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        struct PutGateState {
+            blocked: bool,
+            entered: usize,
+        }
 
         struct ControlledRemoteStore {
             inner: crate::storage::object_store::InMemoryObjectStore,
-            put_delay_ms: AtomicU64,
+            gate: Mutex<PutGateState>,
+            gate_cv: Condvar,
             fail_puts: AtomicBool,
             put_calls: AtomicUsize,
+        }
+
+        impl ControlledRemoteStore {
+            fn wait_gate(&self) {
+                let mut st = self.gate.lock().unwrap();
+                st.entered += 1;
+                self.gate_cv.notify_all();
+                while st.blocked {
+                    st = self.gate_cv.wait(st).unwrap();
+                }
+            }
+
+            fn set_blocked(&self, blocked: bool) {
+                let mut st = self.gate.lock().unwrap();
+                st.blocked = blocked;
+                self.gate_cv.notify_all();
+            }
+
+            fn wait_until_put_entered(&self, min_entered: usize, timeout: Duration) {
+                let (st, res) = self
+                    .gate_cv
+                    .wait_timeout_while(self.gate.lock().unwrap(), timeout, |s| {
+                        s.entered < min_entered
+                    })
+                    .unwrap();
+                assert!(
+                    !res.timed_out() && st.entered >= min_entered,
+                    "timed out waiting for off-lock remote PUT to enter gate (entered={})",
+                    st.entered
+                );
+            }
         }
 
         impl ObjectStore for ControlledRemoteStore {
             fn put(&self, key: &str, data: &[u8]) -> Result<()> {
                 self.put_calls.fetch_add(1, Ordering::SeqCst);
-                let d = self.put_delay_ms.load(Ordering::Acquire);
-                if d > 0 {
-                    std::thread::sleep(Duration::from_millis(d));
-                }
+                self.wait_gate();
                 if self.fail_puts.load(Ordering::Acquire) {
                     return Err(DbError::Storage("injected remote PUT error".into()));
                 }
@@ -75040,10 +75215,7 @@ mod tests {
             }
             fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
                 self.put_calls.fetch_add(1, Ordering::SeqCst);
-                let d = self.put_delay_ms.load(Ordering::Acquire);
-                if d > 0 {
-                    std::thread::sleep(Duration::from_millis(d));
-                }
+                self.wait_gate();
                 if self.fail_puts.load(Ordering::Acquire) {
                     return Err(DbError::Storage("injected remote conditional PUT error".into()));
                 }
@@ -75075,7 +75247,11 @@ mod tests {
 
         let remote = Arc::new(ControlledRemoteStore {
             inner: crate::storage::object_store::InMemoryObjectStore::new(),
-            put_delay_ms: AtomicU64::new(0),
+            gate: Mutex::new(PutGateState {
+                blocked: false,
+                entered: 0,
+            }),
+            gate_cv: Condvar::new(),
             fail_puts: AtomicBool::new(false),
             put_calls: AtomicUsize::new(0),
         });
@@ -75092,37 +75268,18 @@ mod tests {
             "empty object-store-primary db should report no pending writes"
         );
 
-        // Phase A: slow S3 PUTs (400ms each) must NOT stall put_blob_fastcdc, put_raw_image_lossless,
-        // or concurrent readers acquiring the engine lock.
-        remote.put_delay_ms.store(400, Ordering::Release);
+        // Phase A: while remote PUTs are completely blocked on a synchronization gate,
+        // put_blob_fastcdc, put_raw_image_lossless, and concurrent readers acquiring the engine
+        // lock must all complete BEFORE the gate is released.
+        remote.set_blocked(true);
         remote.put_calls.store(0, Ordering::SeqCst);
 
-        let db_reader = db.clone();
-        let reader_handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
-            let t0 = Instant::now();
-            let _g = db_reader.inner.read().unwrap();
-            t0.elapsed()
-        });
-
         let payload = b"offlock-fastcdc-blob-payload-data".to_vec();
-        let t_put = Instant::now();
         let info = db.put_blob_fastcdc(&payload).unwrap();
-        let put_elapsed = t_put.elapsed();
-        let reader_wait = reader_handle.join().unwrap();
-
         assert_eq!(
             remote.put_calls.load(Ordering::SeqCst),
             0,
             "put_blob_fastcdc must not perform remote object-store PUTs under the engine write lock"
-        );
-        assert!(
-            put_elapsed < Duration::from_millis(350),
-            "put_blob_fastcdc should complete locally without waiting on slow S3 PUTs (took {put_elapsed:?})"
-        );
-        assert!(
-            reader_wait < Duration::from_millis(350),
-            "concurrent engine reader must not stall behind S3 PUTs (waited {reader_wait:?})"
         );
 
         let img_pixels = vec![0x42u8; 4 * 4 * 4];
@@ -75152,8 +75309,19 @@ mod tests {
             db.has_unflushed_writes(),
             "pending remote merkle blob must be reported by has_unflushed_writes()"
         );
-        remote.put_delay_ms.store(0, Ordering::Release);
-        db.flush().unwrap();
+
+        // Prove off-lock publication deterministically: start flush() while the remote PUT gate
+        // is closed, wait until flush() is actively blocked inside a remote PUT, acquire
+        // `db.inner.read()` BEFORE releasing the gate, and only then release the gate.
+        let entered_before = remote.gate.lock().unwrap().entered;
+        let db_flush = db.clone();
+        let flush_handle = std::thread::spawn(move || db_flush.flush());
+        remote.wait_until_put_entered(entered_before + 1, Duration::from_secs(10));
+        {
+            let _read_guard = db.inner.read().unwrap();
+        }
+        remote.set_blocked(false);
+        flush_handle.join().unwrap().unwrap();
         assert!(
             remote.put_calls.load(Ordering::SeqCst) >= 2,
             "flush() must publish the pending remote merkle pack off-lock"

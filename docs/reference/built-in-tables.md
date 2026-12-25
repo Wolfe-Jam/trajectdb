@@ -145,7 +145,7 @@ Virtual trace-level rollup reconstructed from `spans` + `scores` with automatic 
 
 Backed by the mutable **Eval LSM (`.tsst`)** so late-arriving LLM-as-a-judge grades, RLVR verifiers, and human annotations can be appended or updated hours or days after a trace finishes without rewriting immutable `.tseg` span segments. Tenant-isolated via `EvalScoreLwwKey(tenant_scope, trace_id, span_id, raw_span_id, name, score_id)`.
 
-Under a row policy on `spans` or `*`, trace-level scores require every live span of the trace to be visible. A span-level score requires a visible matching span. Filter by `trace_id` when looking up one trace. If no candidate links remain, the visibility check takes no span snapshot and reports zero segments scanned and pruned.
+Under a row policy on `spans` or `*`, trace-level scores require every live span of the trace to be visible. A span-level score requires a visible matching span. Filter by `trace_id` when looking up one trace. If no candidate links remain, the visibility check takes no span snapshot and records zero segments scanned and pruned in `query_log` (query replies report non-zero scan counters only to superusers and admin roles without row policies).
 
 `LIMIT` applies **after** visibility checks. An unfiltered `SELECT name FROM scores LIMIT 50` can therefore check scores across the entire store, even if the caller sees only a few. The query reserves 96 bytes per distinct `(trace_id, span_id)` link, 48 per distinct trace and one per candidate row, plus winner keys when resolving versions. At one score per trace, about 1.85 million scores alone can exhaust the default 256 MiB `max_query_memory_bytes` budget.
 

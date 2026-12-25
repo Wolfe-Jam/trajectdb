@@ -2,6 +2,8 @@
 
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/raft_snapshot.rs"]
+mod raft_snapshot;
 #[path = "support/require.rs"]
 mod require;
 
