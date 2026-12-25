@@ -8394,16 +8394,22 @@ pub fn read_iceberg_table_at_target_bounded(
     max_data_files: usize,
 ) -> Result<ExternalRowSet> {
     let loc = validate_external_location(table_location, allowed_local_dir)?;
-    let (source, metadata_bytes) = match loc {
+    let (source, metadata_name, metadata_bytes) = match loc {
         ExternalLocation::LocalPath(local_path) => {
             let (table_root, meta_path) =
                 resolve_local_iceberg_metadata_path(&local_path, allowed_local_dir)?;
             let bytes = read_file_bounded_nofollow(&meta_path, max_file_bytes)?;
+            let meta_name = meta_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
             (
                 IcebergSource::Local {
                     table_root,
                     allowed_local_dir: allowed_local_dir.to_path_buf(),
                 },
+                meta_name,
                 bytes,
             )
         }
@@ -8439,12 +8445,18 @@ pub fn read_iceberg_table_at_target_bounded(
                     bucket_prefix,
                     store: Arc::clone(store),
                 },
+                meta_key,
                 bytes,
             )
         }
     };
 
-    let meta_str = std::str::from_utf8(&metadata_bytes)
+    let decoded_metadata = crate::storage::iceberg::decode_iceberg_metadata_bytes(
+        &metadata_name,
+        &metadata_bytes,
+        max_file_bytes,
+    )?;
+    let meta_str = std::str::from_utf8(&decoded_metadata)
         .map_err(|e| DbError::Corruption(format!("Iceberg metadata.json UTF-8 error: {e}")))?;
     let metadata = json::parse(meta_str)?;
     let fmt_ver = metadata

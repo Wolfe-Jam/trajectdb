@@ -1602,3 +1602,47 @@ print('REPLICATED_AGGFUNC_TCP_OK')
     tcp.stop();
     http.stop();
 }
+
+#[test]
+fn long_json_key_survives_restart() {
+    let dir = temp_dir("long_json_key_restart");
+    let big_key = "a".repeat(70_000);
+    let row_json = format!(r#"{{"id":1,"j":{{"{big_key}":1}}}}"#);
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+        db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+        let (st, body) = http_req(
+            &http.addr,
+            "POST",
+            "/?query=INSERT%20INTO%20t%20FORMAT%20JSONEachRow",
+            &[],
+            &row_json,
+        );
+        assert_eq!(st, 200, "JSONEachRow insert failed: {body}");
+        db.custom_tables().flush_all().unwrap();
+        http.stop();
+    }
+
+    // Reopen after flush and verify the exact row, then OPTIMIZE and reopen again.
+    let expected_j = {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(big_key.clone(), JsonValue::Int(1));
+        JsonValue::Object(m)
+    };
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen db after flush");
+        let qr = db.query("SELECT id, j FROM t ORDER BY id").unwrap();
+        assert_eq!(qr.rows, vec![vec![JsonValue::Int(1), expected_j.clone()]]);
+        db.query("OPTIMIZE TABLE t FINAL").unwrap();
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen db after OPTIMIZE");
+        let qr = db.query("SELECT id, j FROM t ORDER BY id").unwrap();
+        assert_eq!(qr.rows, vec![vec![JsonValue::Int(1), expected_j]]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

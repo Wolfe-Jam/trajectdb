@@ -2,6 +2,10 @@
 
 #[allow(dead_code)]
 mod view_lww;
+#[path = "support/ports.rs"]
+mod ports;
+#[path = "support/raft_snapshot.rs"]
+mod raft_snapshot;
 #[path = "support/require.rs"]
 mod require;
 
@@ -18,6 +22,8 @@ mod custom_table_post_manifest_wal_reset;
 mod custom_table_recovery_fail_closed;
 #[path = "fulltext_tombstone_compaction.rs"]
 mod fulltext_tombstone_compaction;
+#[path = "sql_tx_staging_and_savepoints.rs"]
+mod sql_tx_staging_and_savepoints;
 #[path = "e2e_seg_stats_and_bloom.rs"]
 mod e2e_seg_stats_and_bloom;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]

@@ -730,9 +730,16 @@ fn select_promoted_specs(
     used_col_ids: &mut HashSet<u32>,
 ) -> Vec<(PromotedSubcolSpec, bool)> {
     let min_count = (sample_n.div_ceil(200)).max(1) as u32;
+    // The directory entry name is `__jshred:<parent_col_id>:<flags>:<escaped_path>` where
+    // `<flags>` is a single ASCII digit (`0` or `1`). Skip paths whose full directory name
+    // would exceed the u16 length field so they stay in the residual JSON block.
+    let dir_name_prefix_len = format!("{JSON_SHRED_PREFIX}{parent_col_id}:0:").len();
     let mut cands: Vec<(String, ShredScalarKind, u32, bool)> = Vec::new();
     for (path, st) in stats {
-        if path.is_empty() || path.split('.').any(|s| s.is_empty()) {
+        if path.is_empty()
+            || path.split('.').any(|s| s.is_empty())
+            || dir_name_prefix_len.saturating_add(path.len()) > u16::MAX as usize
+        {
             continue;
         }
         if let Some((kind, cnt, has_ov)) = st.dominant()

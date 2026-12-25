@@ -371,15 +371,24 @@ fn shared_db_group1_snapshot_preserves_direct_group0_update_delete_and_recreate(
     }
     assert!(snap_idx >= ctrl_idx);
 
+    let active_indices: Vec<usize> = all.iter().copied().filter(|&i| i != target).collect();
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &active_indices,
+        1,
+        &nodes[target],
+        Duration::from_secs(10),
+    );
     nodes[target].set_partitioned(false);
-    wait_until(
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        1,
+        &nodes[target],
+        snap_idx,
+        snap_idx,
         Duration::from_secs(15),
         "target installs group-1 snapshot",
-        || {
-            nodes[target]
-                .shard_status(1)
-                .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
-        },
     );
 
     assert_eq!(
@@ -552,20 +561,31 @@ fn shared_db_group1_snapshot_preserves_raft_group0_update_delete_and_recreate() 
         .force_compact_snapshot(1)
         .expect("compact group 1 on node 0");
     assert!(g1_snap_idx >= g1_del_receipt.index);
+    let _ = nodes[3]
+        .force_compact_snapshot(1)
+        .expect("compact group 1 on node 3 before stop");
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &[0, 3],
+        1,
+        &nodes[2],
+        Duration::from_secs(10),
+    );
 
     // Stop node 3 before unpartitioning node 2 so node 0 (the lagging group-0 node) is the sole
     // eligible group-1 leader and MUST deliver its compacted snapshot to node 2.
     nodes[3].stop();
     nodes[2].set_partitioned(false);
 
-    wait_until(
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &[0],
+        1,
+        &nodes[2],
+        g1_snap_idx,
+        g1_snap_idx,
         Duration::from_secs(15),
         "node 2 installs node 0's group-1 snapshot",
-        || {
-            nodes[2]
-                .shard_status(1)
-                .is_ok_and(|st| st.snapshot_index >= g1_snap_idx && st.last_applied >= g1_snap_idx)
-        },
     );
 
     // Group-1 positive controls (memories + media_assets) and group-1 delete must install on node 2.
@@ -728,17 +748,28 @@ fn shared_db_group1_trace_reconciliation_preserves_cross_group_trace_linked_over
         .force_compact_snapshot(1)
         .expect("compact group 1 on node 0");
     assert!(g1_snap_idx >= g1_reingest_idx);
+    let _ = nodes[3]
+        .force_compact_snapshot(1)
+        .expect("compact group 1 on node 3 before stop");
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &[0, 3],
+        1,
+        &nodes[2],
+        Duration::from_secs(10),
+    );
 
     nodes[3].stop();
     nodes[2].set_partitioned(false);
-    wait_until(
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &[0],
+        1,
+        &nodes[2],
+        g1_snap_idx,
+        g1_snap_idx,
         Duration::from_secs(15),
         "node 2 installs group-1 snapshot and reconciles trace",
-        || {
-            nodes[2]
-                .shard_status(1)
-                .is_ok_and(|st| st.snapshot_index >= g1_snap_idx && st.last_applied >= g1_snap_idx)
-        },
     );
 
     // Trace reconciliation ran on node 2 (dropped `drop_span`, kept `keep_span`)...
@@ -880,15 +911,23 @@ fn owned_keys_rebuild_from_retained_raft_log_and_single_group_follower_stays_aut
         snap_idx = snap_idx.min(nodes[i].force_compact_snapshot(1).expect("compact group 1"));
     }
 
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &[0, 1],
+        1,
+        &nodes[2],
+        Duration::from_secs(10),
+    );
     nodes[2].set_partitioned(false);
-    wait_until(
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &[0, 1],
+        1,
+        &nodes[2],
+        snap_idx,
+        snap_idx,
         Duration::from_secs(15),
         "node 2 installs rebuilt-ownership group-1 snapshot",
-        || {
-            nodes[2]
-                .shard_status(1)
-                .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
-        },
     );
 
     // Because `g1_log_mem` ownership was rebuilt from the retained Raft log, group 1's snapshot
@@ -1109,15 +1148,23 @@ fn v112_upgrade_sequential_add_shard_with_separate_raft_dirs_preserves_both_shar
         );
     }
 
+    crate::raft_snapshot::wait_leader_snapshot_ready_for_follower(
+        &nodes,
+        &[0, 1],
+        1,
+        &nodes[2],
+        Duration::from_secs(10),
+    );
     nodes[2].set_partitioned(false);
-    wait_until(
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &[0, 1],
+        1,
+        &nodes[2],
+        g1_snap_idx,
+        g1_snap_idx,
         Duration::from_secs(15),
         "node 2 installs group-1 snapshot after sequential add_shard upgrade",
-        || {
-            nodes[2]
-                .shard_status(1)
-                .is_ok_and(|st| st.snapshot_index >= g1_snap_idx && st.last_applied >= g1_snap_idx)
-        },
     );
 
     // Group 1's snapshot MUST deliver `g1_pre_snap` (never dropped by shard-0 over-claiming the

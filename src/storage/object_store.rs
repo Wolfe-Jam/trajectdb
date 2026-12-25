@@ -3808,7 +3808,7 @@ mod tests {
                 access_key: "ak".into(),
                 secret_key: "sk".into(),
                 session_token: None,
-                timeout_secs: 1,
+                timeout_secs: 10,
                 use_tls: false,
                 tls_config: None,
             });
@@ -3928,7 +3928,7 @@ mod tests {
                 access_key: "ak".into(),
                 secret_key: "sk".into(),
                 session_token: None,
-                timeout_secs: 1,
+                timeout_secs: 10,
                 use_tls: false,
                 tls_config: None,
             });
