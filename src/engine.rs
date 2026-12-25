@@ -278,11 +278,12 @@ pub struct DbConfig {
     pub max_query_ms: Option<u64>,
     /// Per-query memory budget in bytes (default 256 MiB); queries exceeding this cap abort cleanly!
     pub max_query_memory_bytes: usize,
-    /// Optional total memory budget in bytes for the in-memory compaction edge index.
-    /// Defaults to a fraction of node/cgroup RAM (clamped to `[256 MiB, 2 GiB]`).
+    /// Optional total memory budget in bytes for the in-memory compaction edge index
+    /// (no limit by default; setting a total alone gives each tenant a quarter).
     pub compaction_index_max_bytes: Option<usize>,
     /// Optional per-tenant share in bytes of the compaction edge index memory budget
-    /// (defaults to 25% of `compaction_index_max_bytes`).
+    /// (no limit by default; defaults to a quarter of `compaction_index_max_bytes` when only the
+    /// total is set).
     pub compaction_index_per_tenant_max_bytes: Option<usize>,
     /// Optional spill-to-disk threshold in bytes for external `GROUP BY` / `ORDER BY` under `<data_dir>/.spill/`.
     /// When `Some(bytes)`, large sorts and aggregations spill compressed runs to NVMe instead of failing OOM!
@@ -5788,8 +5789,7 @@ impl TrajectDb {
         if let Some(max_b) = config.compaction_index_max_bytes {
             merkle.set_compaction_index_budget(max_b, config.compaction_index_per_tenant_max_bytes);
         } else if let Some(per_t) = config.compaction_index_per_tenant_max_bytes {
-            let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
-            merkle.set_compaction_index_budget(def_total, Some(per_t));
+            merkle.set_compaction_index_budget(usize::MAX, Some(per_t));
         }
         let mut columnar = ColumnarStore::open_with_lazy_catalog_mode(
             &segs_dir,
@@ -22068,8 +22068,7 @@ impl TrajectDb {
                     db.config.compaction_index_per_tenant_max_bytes,
                 );
             } else if let Some(per_t) = db.config.compaction_index_per_tenant_max_bytes {
-                let def_total = crate::storage::merkle_dag::default_compaction_index_max_bytes();
-                reopened_merkle.set_compaction_index_budget(def_total, Some(per_t));
+                reopened_merkle.set_compaction_index_budget(usize::MAX, Some(per_t));
             }
             if db.config.object_store_primary
                 && let Some(cs) = db.cold_store.clone()
@@ -37840,6 +37839,16 @@ impl TrajectDb {
         let legacy_plaintext_keys = legacy_plaintext_attestation_key_paths(&self.storage_root).len();
         let (compaction_idx_bytes, compaction_idx_limit, compaction_idx_tenant_limit) =
             db.merkle.compaction_index_mem_stats();
+        let compaction_idx_limit_str = if compaction_idx_limit == usize::MAX {
+            "+Inf".to_string()
+        } else {
+            compaction_idx_limit.to_string()
+        };
+        let compaction_idx_tenant_limit_str = if compaction_idx_tenant_limit == usize::MAX {
+            "+Inf".to_string()
+        } else {
+            compaction_idx_tenant_limit.to_string()
+        };
         let mut out = format!(
             "# HELP trajectdb_spans_total Total stored AI agent spans\n\
              # TYPE trajectdb_spans_total gauge\n\
@@ -37860,9 +37869,9 @@ impl TrajectDb {
              # TYPE trajectdb_compaction_index_bytes gauge\n\
              trajectdb_compaction_index_bytes {compaction_idx_bytes}\n\
              # TYPE trajectdb_compaction_index_limit_bytes gauge\n\
-             trajectdb_compaction_index_limit_bytes {compaction_idx_limit}\n\
+             trajectdb_compaction_index_limit_bytes {compaction_idx_limit_str}\n\
              # TYPE trajectdb_compaction_index_per_tenant_limit_bytes gauge\n\
-             trajectdb_compaction_index_per_tenant_limit_bytes {compaction_idx_tenant_limit}\n\
+             trajectdb_compaction_index_per_tenant_limit_bytes {compaction_idx_tenant_limit_str}\n\
              # TYPE trajectdb_eval_scores_total gauge\n\
              trajectdb_eval_scores_total {}\n\
              # TYPE trajectdb_memories_total gauge\n\

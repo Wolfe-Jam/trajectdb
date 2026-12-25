@@ -67,42 +67,6 @@ const MAX_COMPACTED_TURN_HASHES: usize = 131_072;
 const MAX_COMPACTION_METADATA_ENTRIES: usize = 256;
 const MAX_COMPACTION_STRING_LEN: usize = 65_536;
 const MAX_COMPACTION_ID_LEN: usize = 512;
-const DEFAULT_COMPACTION_INDEX_MIN_BYTES: usize = 256 * 1024 * 1024;
-const DEFAULT_COMPACTION_INDEX_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-/// Size the default compaction edge index memory budget from host / cgroup RAM (`RAM / 32`,
-/// clamped to `[256 MiB, 2 GiB]`, falling back to `256 MiB` if system memory cannot be read).
-pub fn default_compaction_index_max_bytes() -> usize {
-    let host_mem: Option<u64> = fs::read_to_string("/proc/meminfo").ok().and_then(|txt| {
-        txt.lines().find_map(|line| {
-            let rest = line.strip_prefix("MemTotal:")?;
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            kb.checked_mul(1024)
-        })
-    });
-    let cgroup_mem: Option<u64> = fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .or_else(|| {
-            fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        });
-    let effective_mem = match (host_mem, cgroup_mem) {
-        (Some(h), Some(c)) if c > 0 && c < h => Some(c),
-        (Some(h), _) => Some(h),
-        (None, Some(c)) if c > 0 && c < (1u64 << 50) => Some(c),
-        _ => None,
-    };
-    let Some(mem) = effective_mem else {
-        return DEFAULT_COMPACTION_INDEX_MIN_BYTES;
-    };
-    let share = (mem / 32).min(usize::MAX as u64) as usize;
-    share.clamp(
-        DEFAULT_COMPACTION_INDEX_MIN_BYTES,
-        DEFAULT_COMPACTION_INDEX_MAX_BYTES,
-    )
-}
 
 /// Maximum target size for one batched remote `.tpak` Merkle packfile (`64 MiB`).
 pub const MAX_REMOTE_TPAK_BYTES: usize = 64 * 1024 * 1024;
@@ -2399,7 +2363,6 @@ struct CompactionEdgeIndex {
 
 impl Default for CompactionEdgeIndex {
     fn default() -> Self {
-        let total = default_compaction_index_max_bytes();
         Self {
             edges_by_id: HashMap::new(),
             by_trace: HashMap::new(),
@@ -2410,8 +2373,8 @@ impl Default for CompactionEdgeIndex {
             by_trace_referenced: HashMap::new(),
             summary_depth: HashMap::new(),
             approx_mem_bytes: 0,
-            max_mem_bytes: total,
-            per_tenant_max_mem_bytes: (total / 4).max(1),
+            max_mem_bytes: usize::MAX,
+            per_tenant_max_mem_bytes: usize::MAX,
             tenant_mem_bytes: HashMap::new(),
         }
     }
@@ -2499,12 +2462,12 @@ impl CompactionEdgeIndex {
         let tenant_cap = self.effective_per_tenant_cap();
         if tenant_used.saturating_add(delta_mem) > tenant_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}' ({tenant_used} + {delta_mem} > {tenant_cap} bytes)"
+                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}'                  ({tenant_used} + {delta_mem} > {tenant_cap} bytes); raise                  --compaction-index-max-mb or --compaction-index-per-tenant-max-mb"
             )));
         }
         if self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes {
             return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index memory budget exceeded ({} + {} > {} bytes)",
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes); raise                  --compaction-index-max-mb or --compaction-index-per-tenant-max-mb",
                 self.approx_mem_bytes, delta_mem, self.max_mem_bytes
             )));
         }
@@ -7671,7 +7634,13 @@ impl MerkleDagStore {
         if let Ok(mut idx) = self.compaction_edges.write() {
             idx.max_mem_bytes = max_bytes.max(1024);
             idx.per_tenant_max_mem_bytes = per_tenant_max_bytes
-                .unwrap_or_else(|| (idx.max_mem_bytes / 4).max(1024))
+                .unwrap_or_else(|| {
+                    if idx.max_mem_bytes == usize::MAX {
+                        usize::MAX
+                    } else {
+                        (idx.max_mem_bytes / 4).max(1024)
+                    }
+                })
                 .min(idx.max_mem_bytes)
                 .max(1024);
         }
@@ -7688,11 +7657,7 @@ impl MerkleDagStore {
                     idx.effective_per_tenant_cap(),
                 )
             })
-            .unwrap_or((
-                0,
-                default_compaction_index_max_bytes(),
-                default_compaction_index_max_bytes() / 4,
-            ))
+            .unwrap_or((0, usize::MAX, usize::MAX))
     }
 
     /// Read-only leader pre-proposal validation of compaction identifier caps and memory budgets.
