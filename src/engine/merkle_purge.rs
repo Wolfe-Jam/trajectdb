@@ -1903,6 +1903,7 @@ impl TrajectDb {
                 #[cfg(test)]
                 _audit_scope.set_publish_lock_us(publish_start.elapsed().as_micros() as u64);
                 result?;
+                self.clear_rebalance_export_snapshots();
                 return Ok("reclaimed_local");
             }
             #[cfg(test)]

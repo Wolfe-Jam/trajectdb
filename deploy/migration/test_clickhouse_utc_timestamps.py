@@ -1879,5 +1879,516 @@ class TestResumeUpgradeCursorGuardAndSpanTypeGating(unittest.TestCase):
         )
 
 
+class TestHumanScoreMigrationPreservation(unittest.TestCase):
+    def _make_score_ch(
+        self,
+        table_partitions: Dict[str, Dict[str, List[Dict[str, Any]]]],
+    ) -> mig.ClickHouseClient:
+        class FakeScoresCH(mig.ClickHouseClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+
+            def discover_partitions(
+                self,
+                table: str,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+            ) -> Tuple[str, List[Tuple[str, int]]]:
+                parts = table_partitions.get(table, {})
+                return ("partition_id", [(pk, len(rows)) for pk, rows in parts.items()])
+
+            def fetch_batch_keyset(
+                self,
+                table: str,
+                partition_mode: str,
+                partition_key: str,
+                batch_size: int,
+                last_ts: str = "",
+                last_id: str = "",
+                batch_offset: int = 0,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+                custom_keyset_col: str = "",
+                custom_order_cols: Sequence[str] = (),
+                custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
+                custom_order_col_types: Optional[Dict[str, str]] = None,
+                span_start_time_type: str = "",
+            ) -> List[Dict[str, Any]]:
+                rows = sorted(
+                    table_partitions.get(table, {}).get(partition_key, []),
+                    key=lambda r: str(r.get("id") or ""),
+                )
+                if last_id:
+                    rows = [r for r in rows if str(r.get("id") or "") > last_id]
+                return rows[:batch_size]
+
+        return FakeScoresCH()
+
+    def test_resume_after_partial_human_batch(self):
+        expected_created_ns = 1_767_225_600_000_000_000  # 2026-01-01T00:00:00Z
+        rows = [
+            {
+                "id": f"h_{i:04d}",
+                "trace_id": "00000000000000000000000000001234",
+                "span_id": "0000000000005678",
+                "project_id": "p1",
+                "name": "human_quality",
+                "source": "human",
+                "label": "good",
+                "comment": f"note {i}",
+                "created_at": "2026-01-01T00:00:00Z",
+                "_version": 1,
+                "is_deleted": 0,
+            }
+            for i in range(2000)
+        ]
+        ch = self._make_score_ch({"scores": {"20260101": rows}})
+        stored: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+        gen_counter = 0
+
+        class PartialFailTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.failed_once = False
+
+            def put_scores_batch(
+                self, scores: List[Dict[str, Any]], idempotency_key: str
+            ) -> Dict[str, Any]:
+                nonlocal gen_counter
+                for idx, sc in enumerate(scores):
+                    if not self.failed_once and idx == 1500:
+                        self.failed_once = True
+                        raise RuntimeError("injected failure after 1500 rows")
+                    sid = str(sc.get("score_id") or "")
+                    if not sid:
+                        gen_counter += 1
+                        sid = f"sc_gen_{gen_counter}"
+                    key = (
+                        str(sc.get("project_id") or ""),
+                        str(sc.get("trace_id") or ""),
+                        str(sc.get("span_id") or ""),
+                        str(sc.get("name") or ""),
+                        sid,
+                    )
+                    stored[key] = dict(sc)
+                return {"accepted": len(scores)}
+
+            def post_annotation(
+                self, annotation: Dict[str, Any], idempotency_key: str
+            ) -> Dict[str, Any]:
+                nonlocal gen_counter
+                if not self.failed_once and len(stored) >= 1500:
+                    self.failed_once = True
+                    raise RuntimeError("injected failure after 1500 rows")
+                sid = str(annotation.get("annotation_id") or annotation.get("score_id") or "")
+                if not sid:
+                    gen_counter += 1
+                    sid = f"ann_gen_{gen_counter}"
+                # Real /api/v1/annotations ignores project_id and defaults created_ns to import time.
+                key = (
+                    "",
+                    str(annotation.get("trace_id") or ""),
+                    str(annotation.get("span_id") or ""),
+                    str(annotation.get("name") or "annotation"),
+                    sid,
+                )
+                stored[key] = dict(annotation, score_id=sid)
+                return {"score_id": sid}
+
+        tdb = PartialFailTDB()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "ckpt.sqlite"))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "injected failure after 1500 rows"):
+                    mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=2000,
+                        workers=1,
+                        resume=False,
+                    )
+                self.assertEqual(len(stored), 1500)
+
+                report = mig.run_migration(
+                    ch=ch,
+                    tdb=tdb,
+                    journal=journal,
+                    tables=["scores"],
+                    batch_size=2000,
+                    workers=1,
+                    resume=True,
+                )
+            finally:
+                journal.close()
+
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(len(stored), 2000)
+        for rec in stored.values():
+            self.assertTrue(str(rec.get("score_id", "")).startswith("h_"), rec)
+            self.assertEqual(rec.get("created_ns"), expected_created_ns)
+            self.assertEqual(rec.get("source"), "HUMAN")
+            self.assertEqual(rec.get("project_id"), "p1")
+
+    def test_resume_old_journal(self):
+        human_row = {
+            "id": "h1",
+            "trace_id": "00000000000000000000000000001234",
+            "span_id": "0000000000005678",
+            "project_id": "p1",
+            "name": "human_quality",
+            "source": "human",
+            "label": "good",
+            "created_at": "2026-01-01T00:00:00Z",
+            "_version": 1,
+            "is_deleted": 0,
+        }
+        eval_row = {
+            "id": "e1",
+            "trace_id": "00000000000000000000000000001234",
+            "span_id": "0000000000005678",
+            "project_id": "p1",
+            "name": "faithfulness",
+            "source": "llm_judge",
+            "value_num": 0.9,
+            "created_at": "2026-01-01T00:00:00Z",
+            "_version": 1,
+            "is_deleted": 0,
+        }
+
+        class RecordingTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.score_batches: List[Tuple[str, List[Dict[str, Any]]]] = []
+                self.annotations: List[Tuple[str, Dict[str, Any]]] = []
+
+            def put_scores_batch(
+                self, scores: List[Dict[str, Any]], idempotency_key: str
+            ) -> Dict[str, Any]:
+                self.score_batches.append((idempotency_key, [dict(s) for s in scores]))
+                return {"accepted": len(scores)}
+
+            def post_annotation(
+                self, annotation: Dict[str, Any], idempotency_key: str
+            ) -> Dict[str, Any]:
+                self.annotations.append((idempotency_key, dict(annotation)))
+                return {"ok": True}
+
+        # 1. Unfinished legacy batch holding a human row -> ValueError, nothing sent!
+        for tbl in ("scores", "annotations"):
+            for prev_status in ("in_progress", "failed"):
+                with self.subTest(case="unfinished_human", table=tbl, status=prev_status):
+                    ch = self._make_score_ch({tbl: {"20260101": [human_row]}})
+                    tdb = RecordingTDB()
+                    with tempfile.TemporaryDirectory() as td:
+                        journal = mig.CheckpointJournal(str(Path(td) / "old_human.sqlite"))
+                        try:
+                            journal.bind_or_verify_scope("default", "", resume=False)
+                            journal.upsert_partition(tbl, "20260101", 1, "in_progress")
+                            journal.record_batch(
+                                tbl,
+                                "20260101",
+                                0,
+                                0,
+                                prev_status,
+                                "oldsha",
+                                f"chmig:{tbl}:20260101:0:oldsha",
+                            )
+                            with self.assertRaises(ValueError):
+                                mig.run_migration(
+                                    ch=ch,
+                                    tdb=tdb,
+                                    journal=journal,
+                                    tables=[tbl],
+                                    batch_size=10,
+                                    workers=1,
+                                    resume=True,
+                                )
+                        finally:
+                            journal.close()
+                    self.assertEqual(tdb.score_batches, [])
+                    self.assertEqual(tdb.annotations, [])
+
+        # 2. Unfinished legacy eval-only batch -> resumes cleanly!
+        ch_eval = self._make_score_ch({"scores": {"20260101": [eval_row]}})
+        tdb_eval = RecordingTDB()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "old_eval.sqlite"))
+            try:
+                journal.bind_or_verify_scope("default", "", resume=False)
+                journal.upsert_partition("scores", "20260101", 1, "in_progress")
+                journal.record_batch(
+                    "scores",
+                    "20260101",
+                    0,
+                    0,
+                    "in_progress",
+                    "oldsha",
+                    "chmig:scores:20260101:0:oldsha",
+                )
+                report_eval = mig.run_migration(
+                    ch=ch_eval,
+                    tdb=tdb_eval,
+                    journal=journal,
+                    tables=["scores"],
+                    batch_size=10,
+                    workers=1,
+                    resume=True,
+                )
+            finally:
+                journal.close()
+        self.assertEqual(report_eval["status"], "ok")
+        self.assertEqual(len(tdb_eval.score_batches), 1)
+        self.assertTrue(tdb_eval.score_batches[0][0].startswith("chmig2:"))
+
+        # 3. Spans-only legacy journal with two score partitions -> resumes cleanly!
+        human_row_2 = dict(human_row, id="h2")
+        ch_two = self._make_score_ch(
+            {"scores": {"20260101": [human_row], "20260102": [human_row_2]}}
+        )
+        tdb_two = RecordingTDB()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "spans_only.sqlite"))
+            try:
+                journal.bind_or_verify_scope("default", "", resume=False)
+                journal.upsert_partition("spans", "20260101", 5, "completed")
+                journal.record_batch(
+                    "spans",
+                    "20260101",
+                    0,
+                    5,
+                    "completed",
+                    "spansha",
+                    "chmig:spans:20260101:0:spansha",
+                )
+                report_two = mig.run_migration(
+                    ch=ch_two,
+                    tdb=tdb_two,
+                    journal=journal,
+                    tables=["scores"],
+                    batch_size=10,
+                    workers=1,
+                    resume=True,
+                )
+            finally:
+                journal.close()
+        self.assertEqual(report_two["status"], "ok")
+        self.assertEqual(report_two["rows_migrated"], 2)
+        self.assertEqual(len(tdb_two.score_batches), 2)
+        self.assertTrue(all(k.startswith("chmig2:") for k, _ in tdb_two.score_batches))
+
+        # 4. Completed legacy score batches -> warn once per table and report `legacy_batches`!
+        ch_done = self._make_score_ch(
+            {"scores": {"20260101": [human_row], "20260102": [human_row_2]}}
+        )
+        tdb_done = RecordingTDB()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "legacy_done.sqlite"))
+            try:
+                journal.bind_or_verify_scope("default", "", resume=False)
+                journal.upsert_partition("scores", "20260101", 1, "completed")
+                journal.record_batch(
+                    "scores",
+                    "20260101",
+                    0,
+                    1,
+                    "completed",
+                    "oldsha1",
+                    "chmig:scores:20260101:0:oldsha1",
+                )
+                with self.assertLogs(mig.LOG, level="WARNING") as cm:
+                    report_done = mig.run_migration(
+                        ch=ch_done,
+                        tdb=tdb_done,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=10,
+                        workers=1,
+                        resume=True,
+                    )
+            finally:
+                journal.close()
+        self.assertEqual(report_done["status"], "ok")
+        self.assertEqual(report_done["tables"]["scores"]["legacy_batches"], 1)
+        self.assertEqual(report_done["legacy_batches"], 1)
+        legacy_warns = [m for m in cm.output if "chmig:" in m or "legacy" in m.lower()]
+        self.assertEqual(len(legacy_warns), 1, cm.output)
+
+        # 5. Resuming an unfinished legacy batch with a SMALLER `--batch-size` must STILL refuse
+        #    once a human row is reached at a later offset (even on repeated `--resume` attempts!).
+        ch_shrunk = self._make_score_ch({"scores": {"20260101": [eval_row, human_row]}})
+        tdb_shrunk = RecordingTDB()
+        with tempfile.TemporaryDirectory() as td:
+            journal = mig.CheckpointJournal(str(Path(td) / "shrunk_batch.sqlite"))
+            try:
+                journal.bind_or_verify_scope("default", "", resume=False)
+                journal.upsert_partition("scores", "20260101", 2, "in_progress")
+                journal.record_batch(
+                    "scores",
+                    "20260101",
+                    0,
+                    0,
+                    "in_progress",
+                    "oldsha2",
+                    "chmig:scores:20260101:0:oldsha2",
+                )
+                with self.assertRaises(ValueError):
+                    mig.run_migration(
+                        ch=ch_shrunk,
+                        tdb=tdb_shrunk,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=1,
+                        workers=1,
+                        resume=True,
+                    )
+                # Even after offset 0 (eval-only) wrote a chmig2: batch, a second --resume MUST
+                # STILL refuse when offset 1 (human) is reached!
+                with self.assertRaises(ValueError):
+                    mig.run_migration(
+                        ch=ch_shrunk,
+                        tdb=tdb_shrunk,
+                        journal=journal,
+                        tables=["scores"],
+                        batch_size=1,
+                        workers=1,
+                        resume=True,
+                    )
+            finally:
+                journal.close()
+        sent_human = [
+            s
+            for _, batch in tdb_shrunk.score_batches
+            for s in batch
+            if s.get("score_id") == "h1"
+        ]
+        self.assertEqual(sent_human, [])
+
+    def test_human_mapping_fields(self):
+        base = {
+            "id": "ann_row_1",
+            "trace_id": "0000000000000000000000000000abcd",
+            "span_id": "000000000000ef01",
+            "project_id": "p1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "_version": 7,
+        }
+
+        # Annotator precedence: annotator > annotator_id > author > evaluator_version > "human"
+        self.assertEqual(
+            mig.map_clickhouse_annotation(
+                {**base, "annotator": "a1", "annotator_id": "a2", "author": "a3", "evaluator_version": "e4"}
+            )["evaluator_version"],
+            "a1",
+        )
+        self.assertEqual(
+            mig.map_clickhouse_annotation(
+                {**base, "annotator_id": "a2", "author": "a3", "evaluator_version": "e4"}
+            )["evaluator_version"],
+            "a2",
+        )
+        self.assertEqual(
+            mig.map_clickhouse_annotation(
+                {**base, "author": "a3", "evaluator_version": "e4"}
+            )["evaluator_version"],
+            "a3",
+        )
+        self.assertEqual(
+            mig.map_clickhouse_annotation({**base, "evaluator_version": "e4"})["evaluator_version"],
+            "e4",
+        )
+        self.assertEqual(mig.map_clickhouse_annotation(base)["evaluator_version"], "human")
+
+        # Blank name becomes "annotation"; metric_name used when earlier fields absent/blank
+        self.assertEqual(mig.map_clickhouse_annotation({**base, "name": ""})["name"], "annotation")
+        self.assertEqual(mig.map_clickhouse_annotation({**base, "name": "   "})["name"], "annotation")
+        self.assertEqual(
+            mig.map_clickhouse_annotation({**base, "name": "  ", "metric_name": "helpfulness"})["name"],
+            "helpfulness",
+        )
+
+        # data_type=ANNOTATION classified as human (both live and deleted) and mapped to source="HUMAN"
+        dt_live = {**base, "data_type": "ANNOTATION", "source": "annotation", "label": "good", "is_deleted": 0}
+        dt_del = {**dt_live, "is_deleted": 1, "_version": 8}
+        self.assertTrue(mig._is_human_score_row("scores", dt_live))
+        self.assertTrue(mig._is_human_score_row("scores", dt_del))
+        mapped_live = mig.map_clickhouse_annotation(dt_live)
+        mapped_del = mig.map_clickhouse_annotation(dt_del)
+        self.assertEqual(mapped_live["source"], "HUMAN")
+        self.assertEqual(mapped_live["value_bool"], True)
+        self.assertEqual(mapped_live["value_cat"], "good")
+        self.assertEqual(mapped_live["score_id"], "ann_row_1")
+        self.assertEqual(mapped_live["created_ns"], 1_767_225_600_000_000_000)
+
+        # Equal live and deleted identity keys: (score_id, trace_id, span_id, name, project_id)
+        key_fields = ("score_id", "trace_id", "span_id", "name", "project_id")
+        self.assertEqual(
+            tuple(mapped_live.get(k) for k in key_fields),
+            tuple(mapped_del.get(k) for k in key_fields),
+        )
+
+        # Both delete flags: is_deleted=0 with _peerdb_is_deleted=1 MUST produce is_deleted=True
+        peerdb_del = mig.map_clickhouse_annotation(
+            {**base, "is_deleted": 0, "_peerdb_is_deleted": 1}
+        )
+        self.assertIs(peerdb_del["is_deleted"], True)
+        self.assertIs(peerdb_del["_peerdb_is_deleted"], True)
+
+        # Label boolean words vs row's own boolean, and raw `value` dropped when consumed
+        neg = mig.map_clickhouse_annotation({**base, "label": "thumbs_down", "value_bool": True})
+        self.assertIs(neg["value_bool"], False)
+        own_bool = mig.map_clickhouse_annotation({**base, "label": "needs_review", "value_bool": False})
+        self.assertIs(own_bool["value_bool"], False)
+        raw_num = mig.map_clickhouse_annotation({**base, "value": "0.75"})
+        self.assertAlmostEqual(raw_num["value_num"], 0.75)
+        self.assertNotIn("value", raw_num)
+        raw_cat = mig.map_clickhouse_annotation({**base, "value": "positive"})
+        self.assertEqual(raw_cat["value_cat"], "positive")
+        self.assertIs(raw_cat["value_bool"], True)
+        self.assertNotIn("value", raw_cat)
+
+        # Numeric 0 must NOT be treated as a name or annotator (matches v1.13.2 falsy fallback)
+        zero_label_row = {
+            **base,
+            "label_id": 0,
+            "metric_name": "helpfulness",
+            "annotator_id": 0,
+            "author": "alice",
+        }
+        self.assertEqual(mig.map_clickhouse_score(zero_label_row)["name"], "helpfulness")
+        mapped_zero = mig.map_clickhouse_annotation(zero_label_row)
+        self.assertEqual(mapped_zero["name"], "helpfulness")
+        self.assertEqual(mapped_zero["evaluator_version"], "alice")
+
+        # Server version precedence: version_ns -> _version/_peerdb_version -> updated_at
+        ver_vs_updated = {
+            **base,
+            "_version": 8,
+            "updated_at": "2026-01-01T12:00:00Z",
+        }
+        self.assertEqual(mig.map_clickhouse_score(ver_vs_updated)["version_ns"], 8)
+        self.assertEqual(mig.map_clickhouse_annotation(ver_vs_updated)["version_ns"], 8)
+        peerdb_vs_updated = {
+            **{k: v for k, v in base.items() if k != "_version"},
+            "_peerdb_version": 12,
+            "updated_at": "2026-01-01T12:00:00Z",
+        }
+        self.assertEqual(mig.map_clickhouse_score(peerdb_vs_updated)["version_ns"], 12)
+        explicit_vns = {
+            **ver_vs_updated,
+            "version_ns": 99,
+        }
+        self.assertEqual(mig.map_clickhouse_score(explicit_vns)["version_ns"], 99)
+        updated_only = {
+            **{k: v for k, v in base.items() if k != "_version"},
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        self.assertEqual(
+            mig.map_clickhouse_score(updated_only)["version_ns"],
+            1_767_225_600_000_000_000,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
