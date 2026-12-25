@@ -12876,6 +12876,7 @@ mod tests {
             col_id: 1,
             col_name: "c0".to_string(),
             col_type,
+            long_type_hash: None,
             zone_map,
             non_null_count,
             offset: 0,
