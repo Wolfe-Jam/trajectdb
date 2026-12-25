@@ -29,7 +29,7 @@ Copy nonconforming data to a physical staging table with a supported `FINAL` eng
 | --- | --- | --- |
 | Span | `spans`, `observations`, `tracer_observation_span`, `tracer_observation_span_v2` | `start_time` and `id` for ordered paging, `trace_id` for identity. The spot-check also reads `model`, `status`, `cost`, `prompt_tokens` and `completion_tokens`. |
 | Score | `scores`, `eval_results`, `tracer_eval_logger`, `tracer_eval_logger_v2`, `model_hub_score` | Unique `id` for paging. Supply the target identity, metric name and value. Use `created_at` for cutoff runs. |
-| Annotation | `annotations` | Unique `id` for paging. Supply `trace_id`, name, annotator and a label or score. Use `created_at` for cutoff runs. |
+| Annotation | `annotations` | Unique `id` for paging. Supply `trace_id`, name, annotator and a label or score. Loads via `/api/v1/scores` with `source = 'HUMAN'`, preserving `id`, `created_at` and `project_id`. Live `NULL`, empty, or all-zero `trace_id` rows without a session use `/api/v1/annotations` with a 32-zero `trace_id`, `annotation_id`, and `created_ns` (dropping `project_id`, encoding boolean-only ratings as `"true"`/`"false"` labels, and reporting them in `zero_trace_annotations`); value-less ratings and rows conflicting with a live target record are left out in `left_out_live` with exit code `2`. Use `created_at` for cutoff runs. |
 | Custom | Other simple SQL identifiers such as `billing_events` | The same columns as the target. A unique `id` gives keyset paging. Otherwise the migrator orders by discovered sorting columns or column names and uses offsets. Ensure stable ordering on a frozen source. |
 
 Use one span source per comparison. Avoid ambiguous aliases with different data, especially `id` and `span_id`. The [migrator's timestamp map](https://github.com/future-agi/trajectdb/blob/main/deploy/migration/clickhouse_to_trajectdb.py) uses `created_at` for `traces`, `first_seen` for `end_users` and `persisted_at` for `trajectory_items`. For a custom table without a known timestamp mapping, use `--cutoff-ts-col updated_at` if that is its actual time column. The override applies to all selected tables, so split runs when columns differ.
@@ -49,7 +49,7 @@ Use one span source per comparison. Avoid ambiguous aliases with different data,
 | `input`, `output` | `input_text`, `input_messages`, `output_text` | Recognized message lists become structured messages, plain input becomes a user message. |
 | `attributes_extra`, `resource_attrs`, `metadata`, `attrs_string`, `attrs_number`, `attrs_bool` | `attributes` | Maps merge by key. Check collisions and scalar types. |
 | `_peerdb_version`, `_peerdb_is_deleted` | `_version`, `is_deleted` | Explicit version and delete fields take precedence. |
-| Score `id`, `output_float`, `output_bool`, `output_str` | `score_id`, `value_num`, `value_bool`, `value_cat` | Check the target type and identity, including tenant and trace association. |
+| Score / annotation `id`, `created_at`, `output_float`, `output_bool`, `output_str` | `score_id`, `created_ns`, `value_num`, `value_bool`, `value_cat` | Preserves source ID, timestamp, tenant project and delete flags for both eval and human rows. Identical `(score_id, trace_id, span_id, name, project_id)` entries across `scores` and `annotations` converge into one TrajectDB row (while `--shadow-diff` sums both source tables). |
 
 ## Limits
 

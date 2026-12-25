@@ -1167,6 +1167,11 @@ pub fn fold_constant_expr(expr: Expr) -> Expr {
 
             // Boolean algebra identities (exact under SQL 3VL: `NULL AND false = false`,
             // `NULL OR true = true`, `x AND true = x`, `x OR false = x`).
+            // Below apply level 3 during replicated apply, preserve legacy literal identity folding
+            // so numeric and string literals combined with `AND true` / `OR false` replay identically
+            // to `v1.13.2` and `v1.12.0`.
+            let legacy_bool_fold =
+                crate::cluster::apply_level::legacy_bool_identity_literal_fold_active();
             if op == BinOp::And {
                 if matches!(l, Expr::Literal(Literal::Bool(false)))
                     || matches!(r, Expr::Literal(Literal::Bool(false)))
@@ -1174,22 +1179,30 @@ pub fn fold_constant_expr(expr: Expr) -> Expr {
                     return Expr::Literal(Literal::Bool(false));
                 }
                 if matches!(l, Expr::Literal(Literal::Bool(true)))
-                    && !matches!(
-                        r,
-                        Expr::Literal(
-                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
-                        )
-                    )
+                    && (legacy_bool_fold
+                        || !matches!(
+                            r,
+                            Expr::Literal(
+                                Literal::Int(_)
+                                    | Literal::UInt(_)
+                                    | Literal::Float(_)
+                                    | Literal::Str(_)
+                            )
+                        ))
                 {
                     return r;
                 }
                 if matches!(r, Expr::Literal(Literal::Bool(true)))
-                    && !matches!(
-                        l,
-                        Expr::Literal(
-                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
-                        )
-                    )
+                    && (legacy_bool_fold
+                        || !matches!(
+                            l,
+                            Expr::Literal(
+                                Literal::Int(_)
+                                    | Literal::UInt(_)
+                                    | Literal::Float(_)
+                                    | Literal::Str(_)
+                            )
+                        ))
                 {
                     return l;
                 }
@@ -1200,22 +1213,30 @@ pub fn fold_constant_expr(expr: Expr) -> Expr {
                     return Expr::Literal(Literal::Bool(true));
                 }
                 if matches!(l, Expr::Literal(Literal::Bool(false)))
-                    && !matches!(
-                        r,
-                        Expr::Literal(
-                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
-                        )
-                    )
+                    && (legacy_bool_fold
+                        || !matches!(
+                            r,
+                            Expr::Literal(
+                                Literal::Int(_)
+                                    | Literal::UInt(_)
+                                    | Literal::Float(_)
+                                    | Literal::Str(_)
+                            )
+                        ))
                 {
                     return r;
                 }
                 if matches!(r, Expr::Literal(Literal::Bool(false)))
-                    && !matches!(
-                        l,
-                        Expr::Literal(
-                            Literal::Int(_) | Literal::UInt(_) | Literal::Float(_) | Literal::Str(_)
-                        )
-                    )
+                    && (legacy_bool_fold
+                        || !matches!(
+                            l,
+                            Expr::Literal(
+                                Literal::Int(_)
+                                    | Literal::UInt(_)
+                                    | Literal::Float(_)
+                                    | Literal::Str(_)
+                            )
+                        ))
                 {
                     return l;
                 }

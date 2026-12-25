@@ -1304,9 +1304,7 @@ fn create_iceberg_v2_local(
     allow_multi_file: bool,
 ) -> Result<IcebergSnapshotReport> {
     let meta_dir = dir.join("metadata");
-    if !crate::cluster::apply_level::legacy_lake_reader_active()
-        && let Some(existing) = list_local_latest_metadata_name(&meta_dir)?
-    {
+    if let Some(existing) = list_local_latest_metadata_name(&meta_dir)? {
         return Err(commit_conflict(&meta_dir.join(existing).to_string_lossy()));
     }
     let (schema, last_column_id) =
@@ -1393,9 +1391,7 @@ fn create_iceberg_v2_object_store(
     allow_multi_file: bool,
 ) -> Result<IcebergSnapshotReport> {
     let meta_dir = format!("{table_prefix}/metadata");
-    if !crate::cluster::apply_level::legacy_lake_reader_active()
-        && let Some(existing) = list_object_store_latest_metadata_name(store, &meta_dir)?
-    {
+    if let Some(existing) = list_object_store_latest_metadata_name(store, &meta_dir)? {
         return Err(commit_conflict(&format!("{meta_dir}/{existing}")));
     }
     let (schema, last_column_id) =
@@ -1849,10 +1845,7 @@ pub(crate) fn latest_iceberg_metadata_name(
     Ok(Some(name))
 }
 
-fn resolve_local_latest_metadata_path_with_mode(
-    meta_dir: &Path,
-    list_uuid_meta: bool,
-) -> Result<Option<PathBuf>> {
+fn resolve_local_latest_metadata_path(meta_dir: &Path) -> Result<Option<PathBuf>> {
     let hint_path = meta_dir.join("version-hint.text");
     let hint = if hint_path.try_exists()? {
         Some(read_file_bounded_nofollow(&hint_path, 4096)?)
@@ -1865,23 +1858,12 @@ fn resolve_local_latest_metadata_path_with_mode(
     if let Some(name) = file {
         return Ok(Some(meta_dir.join(name)));
     }
-    if !list_uuid_meta {
-        return Ok(None);
-    }
     Ok(list_local_latest_metadata_name(meta_dir)?.map(|name| meta_dir.join(name)))
 }
 
-fn resolve_local_latest_metadata_path(meta_dir: &Path) -> Result<Option<PathBuf>> {
-    resolve_local_latest_metadata_path_with_mode(
-        meta_dir,
-        !crate::cluster::apply_level::legacy_lake_reader_active(),
-    )
-}
-
-fn resolve_object_store_latest_metadata_key_with_mode(
+fn resolve_object_store_latest_metadata_key(
     store: &Arc<dyn ObjectStore>,
     table_prefix: &str,
-    list_uuid_meta: bool,
 ) -> Result<Option<String>> {
     let dir = format!("{table_prefix}/metadata");
     let hint_key = format!("{dir}/version-hint.text");
@@ -1896,21 +1878,7 @@ fn resolve_object_store_latest_metadata_key_with_mode(
     if let Some(name) = file {
         return Ok(Some(format!("{dir}/{name}")));
     }
-    if !list_uuid_meta {
-        return Ok(None);
-    }
     Ok(list_object_store_latest_metadata_name(store, &dir)?.map(|name| format!("{dir}/{name}")))
-}
-
-fn resolve_object_store_latest_metadata_key(
-    store: &Arc<dyn ObjectStore>,
-    table_prefix: &str,
-) -> Result<Option<String>> {
-    resolve_object_store_latest_metadata_key_with_mode(
-        store,
-        table_prefix,
-        !crate::cluster::apply_level::legacy_lake_reader_active(),
-    )
 }
 
 fn resolve_writer_metadata(
@@ -4955,38 +4923,13 @@ impl IcebergRefreshScheduler {
     }
 }
 
-fn gzip_metadata_version(name: &str) -> Option<i64> {
-    let stem = name.strip_suffix(".gz.metadata.json")?;
-    let plain = format!("{stem}.metadata.json");
-    metadata_file_version(&plain).or_else(|| parse_uuid_metadata_version(&plain))
-}
-
-/// Returns `true` when `gz_name` (a `.gz.metadata.json` file in `metadata/`) is the chosen file,
-/// is at least as new as `chosen_name`, or sits in a table with no plain metadata selected (e.g. a
-/// gzip-only table).
-fn is_blocking_gzip_metadata(gz_name: &str, chosen_name: Option<&str>) -> bool {
-    let Some(chosen) = chosen_name else {
-        return true;
-    };
-    if chosen.ends_with(".gz.metadata.json") {
-        return true;
-    }
-    let gz_ver = gzip_metadata_version(gz_name);
-    let chosen_ver = metadata_file_version(chosen).or_else(|| parse_uuid_metadata_version(chosen));
-    match (gz_ver, chosen_ver) {
-        (Some(gv), Some(cv)) => gv >= cv,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => gz_name >= chosen,
-    }
-}
-
 /// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against a local directory:
-/// uses the exact same metadata picker and reader as the export writer (`resolve_local_latest_metadata_path_with_mode`
-/// + `parse_existing_metadata`), and refuses `.gz.metadata.json` targets at every apply level.
+/// enters `ApplyLevelScope` at the proposed entry's apply level, runs the writer's own metadata
+/// picker (`resolve_local_latest_metadata_path`), and validates the existing metadata, schema, and
+/// manifest list before appending to the Raft log.
 pub(crate) fn pre_check_iceberg_v2_export_target_local(
     table_dir: impl AsRef<Path>,
-    list_uuid_meta: bool,
+    apply_level: u32,
 ) -> Result<()> {
     let dir = &std::path::absolute(table_dir)?;
     if !dir.try_exists()? {
@@ -5010,43 +4953,8 @@ pub(crate) fn pre_check_iceberg_v2_export_target_local(
             meta_dir.display()
         )));
     }
-    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(if list_uuid_meta {
-        crate::cluster::apply_level::LEVEL_LAKE_READER_V3
-    } else {
-        crate::cluster::apply_level::LEVEL_LAKE_READER_V3 - 1
-    });
-    let chosen_path = resolve_local_latest_metadata_path_with_mode(&meta_dir, list_uuid_meta)?;
-    let chosen_name = chosen_path
-        .as_deref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str());
-    if let Some(name) = chosen_name
-        && name.ends_with(".gz.metadata.json")
-    {
-        return Err(DbError::InvalidArgument(format!(
-            "Iceberg export target metadata '{name}' is gzip-compressed and unsupported for export append"
-        )));
-    }
-    for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
-        let entry = entry.map_err(DbError::Io)?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') || !fname.ends_with(".gz.metadata.json") {
-            continue;
-        }
-        let md = fs::symlink_metadata(entry.path()).map_err(DbError::Io)?;
-        if md.file_type().is_symlink() {
-            return Err(DbError::InvalidArgument(format!(
-                "refusing symlinked Iceberg metadata file '{}'",
-                entry.path().display()
-            )));
-        }
-        if md.is_file() && is_blocking_gzip_metadata(&fname, chosen_name) {
-            return Err(DbError::InvalidArgument(format!(
-                "Iceberg export target metadata '{fname}' is gzip-compressed and unsupported for export append"
-            )));
-        }
-    }
-    let Some(prev_meta_path) = chosen_path else {
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let Some(prev_meta_path) = resolve_local_latest_metadata_path(&meta_dir)? else {
         return Ok(());
     };
     let prev_meta_str = prev_meta_path.to_string_lossy();
@@ -5065,13 +4973,14 @@ pub(crate) fn pre_check_iceberg_v2_export_target_local(
 }
 
 /// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against an object store:
-/// uses the exact same metadata picker and reader as the export writer (`resolve_object_store_latest_metadata_key_with_mode`
-/// + `parse_existing_metadata`), and refuses `.gz.metadata.json` targets at every apply level.
+/// enters `ApplyLevelScope` at the proposed entry's apply level, runs the writer's own metadata
+/// picker (`resolve_object_store_latest_metadata_key`), and validates the existing metadata,
+/// schema, and manifest list before appending to the Raft log.
 pub(crate) fn pre_check_iceberg_v2_export_target_object_store(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     table_name: &str,
-    list_uuid_meta: bool,
+    apply_level: u32,
 ) -> Result<()> {
     let clean_prefix = prefix.trim_matches('/');
     let table_prefix = if clean_prefix.is_empty() {
@@ -5079,43 +4988,8 @@ pub(crate) fn pre_check_iceberg_v2_export_target_object_store(
     } else {
         format!("{clean_prefix}/iceberg/{table_name}")
     };
-    let dir = format!("{table_prefix}/metadata");
-    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(if list_uuid_meta {
-        crate::cluster::apply_level::LEVEL_LAKE_READER_V3
-    } else {
-        crate::cluster::apply_level::LEVEL_LAKE_READER_V3 - 1
-    });
-    let chosen_key =
-        resolve_object_store_latest_metadata_key_with_mode(store, &table_prefix, list_uuid_meta)?;
-    let chosen_name = chosen_key.as_deref().and_then(|k| k.rsplit('/').next());
-    if let Some(name) = chosen_name
-        && name.ends_with(".gz.metadata.json")
-    {
-        return Err(DbError::InvalidArgument(format!(
-            "Iceberg export target metadata '{name}' is gzip-compressed and unsupported for export append"
-        )));
-    }
-    let trimmed_dir = dir.trim_matches('/');
-    let prefix_slash = format!("{trimmed_dir}/");
-    for k in store.list(&prefix_slash)? {
-        let clean = k.trim_start_matches('/');
-        let Some(fname) = clean.strip_prefix(&prefix_slash) else {
-            continue;
-        };
-        if fname.is_empty()
-            || fname.contains('/')
-            || fname.starts_with('.')
-            || !fname.ends_with(".gz.metadata.json")
-        {
-            continue;
-        }
-        if is_blocking_gzip_metadata(fname, chosen_name) {
-            return Err(DbError::InvalidArgument(format!(
-                "Iceberg export target metadata '{fname}' is gzip-compressed and unsupported for export append"
-            )));
-        }
-    }
-    let Some(prev_meta_key) = chosen_key else {
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let Some(prev_meta_key) = resolve_object_store_latest_metadata_key(store, &table_prefix)? else {
         return Ok(());
     };
     let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;

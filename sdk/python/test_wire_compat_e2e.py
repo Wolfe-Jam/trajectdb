@@ -173,6 +173,36 @@ class WireClientCompatTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_clickhouse_connect_large_native_result(self) -> None:
+        clickhouse_connect = _require_module("clickhouse_connect")
+        client = clickhouse_connect.get_client(
+            host="127.0.0.1",
+            port=self.http_port,
+            username="default",
+            password="",
+        )
+        try:
+            client.command(
+                "CREATE TABLE ch_connect_large (id Int64, label String) "
+                "ENGINE = MergeTree() ORDER BY id"
+            )
+            rows = [[i, f"row-{i:04d}"] for i in range(1100)]
+            client.insert("ch_connect_large", rows, column_names=["id", "label"])
+
+            small = client.query(
+                "SELECT id, label FROM ch_connect_large ORDER BY id LIMIT 10"
+            )
+            self.assertEqual(
+                small.result_rows, [(i, f"row-{i:04d}") for i in range(10)]
+            )
+
+            full = client.query("SELECT id, label FROM ch_connect_large ORDER BY id")
+            self.assertEqual(
+                full.result_rows, [(i, f"row-{i:04d}") for i in range(1100)]
+            )
+        finally:
+            client.close()
+
     def test_psycopg_copy_from_stdin_arrays_and_datetime64(self) -> None:
         psycopg = _require_module("psycopg")
         pg_url = f"postgresql://trajectdb@127.0.0.1:{self.pg_port}/trajectdb"

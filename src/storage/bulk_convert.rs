@@ -2052,6 +2052,9 @@ fn publish_shard_to_object_store(
     //    observe a `.tseg` pointing to an absent Merkle chunk.
     let chunks_dir = shard_dir.join("chunks");
     if chunks_dir.exists() {
+        // Reset any persisted remote watermark before opening because each bulk publish may
+        // target a different bucket or recover from an incomplete upload under the same prefix.
+        MerkleDagStore::reset_persisted_remote_watermark(&chunks_dir);
         let mut merkle = MerkleDagStore::open_with_keyring(&chunks_dir, key_ring.cloned())?;
         merkle.attach_remote_store(Arc::clone(&store), shard_prefix);
         let packs = merkle.publish_remote_packs()?;

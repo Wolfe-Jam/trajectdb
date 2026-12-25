@@ -883,3 +883,551 @@ fn policy_that_evaluates_to_null_hides_the_row() {
     db.flush().unwrap();
     check(&db, "after flush");
 }
+
+
+fn rich_span(
+    n: u8,
+    trace_byte: u8,
+    project_id: &str,
+    tenant_id: &str,
+    environment: &str,
+    model: &str,
+    user_id: &str,
+) -> Span {
+    let start_ns = 1_700_000_000_000_000_000 + u64::from(n);
+    let mut sp = Span {
+        trace_id: TraceId([trace_byte; 16]),
+        span_id: SpanId([n; 8]),
+        start_ns,
+        end_ns: start_ns + 1,
+        name: format!("span-{n}"),
+        model: model.into(),
+        user_id: user_id.into(),
+        ..Default::default()
+    };
+    sp.attributes
+        .insert("project_id".into(), text(project_id));
+    sp.attributes.insert("tenant_id".into(), text(tenant_id));
+    sp.attributes
+        .insert("environment".into(), text(environment));
+    sp
+}
+
+#[test]
+fn row_policy_runs_before_span_prefilter_aliased() {
+    let dir = Temp::new("prefilter-aliased");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.create_role(restricted_role("scoped", false, &["spans"]))
+        .unwrap();
+    db.query("CREATE POLICY p_proj ON spans FOR scoped USING (project_id = 'alpha')")
+        .unwrap();
+
+    let s1 = rich_span(1, 1, "alpha", "a", "prod", "7", "user-1");
+    let s2 = rich_span(2, 2, "beta", "b", "dev", "gpt-4o", "user-beta@example.com");
+    db.ingest_spans(vec![s1, s2]).unwrap();
+
+    let check = |db: &TrajectDb, stage: &str| {
+        assert_eq!(
+            count(
+                db,
+                "SELECT count(*) FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id",
+                Some("scoped"),
+            ),
+            JsonValue::Int(0),
+            "{stage}: aliased timestamp vs non-numeric user_id on filtered-out span"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans AS s WHERE s.model > 5",
+                Some("scoped"),
+            ),
+            JsonValue::Int(1),
+            "{stage}: aliased numeric model filter skips filtered-out span"
+        );
+        let err_unrestricted = db
+            .query_as_role("SELECT count() FROM spans AS s WHERE s.model > 5", None)
+            .expect_err("unrestricted aliased comparison against non-numeric model must error");
+        assert!(
+            err_unrestricted.to_string().contains("22P02"),
+            "{stage}: expected 22P02 for unrestricted caller, got {err_unrestricted}"
+        );
+    };
+
+    check(&db, "memtable");
+    db.flush().unwrap();
+    check(&db, "after flush");
+}
+
+#[test]
+fn row_policy_runs_before_span_prefilter_unaliased_attributes_and_range() {
+    let dir = Temp::new("prefilter-unaliased-attr");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.create_role(restricted_role("tenant_scoped", false, &["spans"]))
+        .unwrap();
+    db.query("CREATE POLICY p_ten ON spans FOR tenant_scoped USING (tenant_id = 'a')")
+        .unwrap();
+
+    db.create_role(restricted_role("env_scoped", false, &["spans"]))
+        .unwrap();
+    db.query("CREATE POLICY p_env ON spans FOR env_scoped USING (environment = 'prod')")
+        .unwrap();
+
+    let s1 = rich_span(1, 1, "alpha", "a", "prod", "7", "user-1");
+    let s2 = rich_span(2, 2, "beta", "b", "dev", "gpt-4o", "user-beta@example.com");
+    db.ingest_spans(vec![s1, s2]).unwrap();
+
+    let check = |db: &TrajectDb, stage: &str| {
+        let ten_rows = db
+            .query_as_role("SELECT name FROM spans WHERE model > 5", Some("tenant_scoped"))
+            .unwrap_or_else(|e| panic!("{stage}: tenant_id policy SELECT failed: {e}"))
+            .rows;
+        assert_eq!(ten_rows, vec![vec![text("span-1")]], "{stage}: tenant_id policy");
+
+        let env_rows = db
+            .query_as_role("SELECT name FROM spans WHERE model > 5", Some("env_scoped"))
+            .unwrap_or_else(|e| panic!("{stage}: environment policy SELECT failed: {e}"))
+            .rows;
+        assert_eq!(env_rows, vec![vec![text("span-1")]], "{stage}: environment policy");
+
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans WHERE length(range(0, if(model LIKE 'gpt%', 100000000000, 1))) > 5",
+                Some("env_scoped"),
+            ),
+            JsonValue::Int(0),
+            "{stage}: environment policy range() must not evaluate filtered-out span"
+        );
+    };
+
+    check(&db, "memtable");
+    db.flush().unwrap();
+    check(&db, "after flush");
+}
+
+#[test]
+fn row_policy_runs_before_span_prefilter_spilled_attribute() {
+    let dir = Temp::new("prefilter-spilled-cohort");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let cohort_a = "a".repeat(3000);
+    let cohort_b = "b".repeat(3000);
+    db.create_role(restricted_role("cohort_scoped", false, &["spans"]))
+        .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_cohort".into(),
+        table_name: "spans".into(),
+        role_name: "cohort_scoped".into(),
+        filter_column: "cohort".into(),
+        filter_value: cohort_a.clone(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_role(restricted_role("cohort_upper", false, &["spans"]))
+        .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "p_cohort_upper".into(),
+        table_name: "spans".into(),
+        role_name: "cohort_upper".into(),
+        filter_column: "COHORT".into(),
+        filter_value: cohort_a.clone(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    let mut s1 = rich_span(1, 1, "alpha", "a", "prod", "7", "user-1");
+    s1.attributes.insert("cohort".into(), text(&cohort_a));
+    let mut s2 = rich_span(2, 2, "beta", "b", "dev", "gpt-4o", "user-beta@example.com");
+    s2.attributes.insert("cohort".into(), text(&cohort_b));
+    db.ingest_spans(vec![s1, s2]).unwrap();
+
+    let check_cohort = |db: &TrajectDb, stage: &str| {
+        for role in ["cohort_scoped", "cohort_upper"] {
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE s.model > 5",
+                    Some(role),
+                ),
+                JsonValue::Int(1),
+                "{stage} ({role}): spilled cohort aliased count"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE length(range(0, if(s.model LIKE 'gpt%', 100000000000, 1))) > 5",
+                    Some(role),
+                ),
+                JsonValue::Int(0),
+                "{stage} ({role}): spilled cohort range()"
+            );
+        }
+    };
+    check_cohort(&db, "memtable");
+    db.flush().unwrap();
+    check_cohort(&db, "after flush");
+
+    // Positive control: once a visible row has non-numeric model, 22P02 still fires.
+    let mut s3 = rich_span(3, 3, "alpha", "a", "prod", "gpt-4o", "user-3");
+    s3.attributes.insert("cohort".into(), text(&cohort_a));
+    db.ingest_spans(vec![s3]).unwrap();
+    db.flush().unwrap();
+    let err_vis = db
+        .query_as_role(
+            "SELECT count() FROM spans AS s WHERE s.model > 5",
+            Some("cohort_scoped"),
+        )
+        .expect_err("visible non-numeric model under spilled cohort policy must error");
+    assert!(
+        err_vis.to_string().contains("22P02"),
+        "expected 22P02 on visible spilled-cohort row, got {err_vis}"
+    );
+}
+
+#[test]
+fn row_policy_runs_before_span_prefilter_versioned_spans() {
+    let dir = Temp::new("prefilter-lww-versions");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.create_role(restricted_role("lww_scoped", false, &["spans"]))
+        .unwrap();
+    db.query("CREATE POLICY p_lww ON spans FOR lww_scoped USING (tenant_id = 'a')")
+        .unwrap();
+
+    let make_ver = |trace_byte: u8, span_byte: u8, ver: i64, tenant: &str, model: &str| {
+        let mut sp = rich_span(span_byte, trace_byte, "p", tenant, "prod", model, "u");
+        sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+        sp
+    };
+
+    // Case 4a: v1 (visible tenant a, model gpt-4o) superseded by v2 (filtered-out tenant b, model 7).
+    // Case 4b: v1 (visible tenant a, model 7) superseded by v2 (filtered-out tenant b, model 8).
+    db.ingest_spans(vec![
+        make_ver(10, 10, 1, "a", "gpt-4o"),
+        make_ver(10, 10, 2, "b", "7"),
+        make_ver(11, 11, 1, "a", "7"),
+        make_ver(11, 11, 2, "b", "8"),
+    ])
+    .unwrap();
+
+    let check_lww = |db: &TrajectDb, stage: &str| {
+        assert_eq!(
+            count(
+                db,
+                "SELECT count() FROM spans AS s WHERE s.model > 5",
+                Some("lww_scoped"),
+            ),
+            JsonValue::Int(0),
+            "{stage}: superseded v1 rows must neither error nor reappear"
+        );
+    };
+    check_lww(&db, "memtable");
+    db.flush().unwrap();
+    check_lww(&db, "after flush");
+
+    // Positive control: v2 visible with model gpt-4o superseding v1 filtered-out still raises 22P02.
+    db.ingest_spans(vec![
+        make_ver(12, 12, 1, "b", "7"),
+        make_ver(12, 12, 2, "a", "gpt-4o"),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    let err_vis = db
+        .query_as_role(
+            "SELECT count() FROM spans AS s WHERE s.model > 5",
+            Some("lww_scoped"),
+        )
+        .expect_err("visible winning version with non-numeric model must still error");
+    assert!(
+        err_vis.to_string().contains("22P02"),
+        "expected 22P02 on visible winning LWW row, got {err_vis}"
+    );
+}
+
+#[test]
+fn row_policy_runs_before_span_prefilter_wires_and_join() {
+    use trajectdb::server::pgwire::{PgAuthMode, PgWireConfig, spawn_pgwire_server_with_config};
+    use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
+
+    let dir = Temp::new("prefilter-wires-join");
+    let mut cfg = DbConfig::new(&dir.0);
+    const SCOPED_KEY: &str = "prefilter-wires-key";
+    cfg.api_keys = vec!["prefilter-wires-admin-key".into()];
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let mut scoped = restricted_role("scoped", false, &["spans"]);
+    scoped.api_key = Some(SCOPED_KEY.into());
+    db.create_role(scoped).unwrap();
+    db.query("CREATE POLICY p_proj ON spans FOR scoped USING (project_id = 'alpha')")
+        .unwrap();
+
+    db.create_role(restricted_role("tenant_scoped", false, &["spans"]))
+        .unwrap();
+    db.query("CREATE POLICY p_ten ON spans FOR tenant_scoped USING (tenant_id = 'a')")
+        .unwrap();
+
+    // Both spans share the same trace_id so the self-join pairs them.
+    let s1 = rich_span(1, 1, "alpha", "a", "prod", "7", "user-1");
+    let s2 = rich_span(2, 1, "beta", "b", "dev", "gpt-4o", "user-beta@example.com");
+    db.ingest_spans(vec![s1, s2]).unwrap();
+
+    let check_join = |db: &TrajectDb, stage: &str| {
+        assert_eq!(
+            count(
+                db,
+                "SELECT count(*) FROM spans a JOIN spans b ON a.trace_id = b.trace_id WHERE b.model > 5",
+                Some("tenant_scoped"),
+            ),
+            JsonValue::Int(1),
+            "{stage}: self-join on shared trace_id under tenant_id policy"
+        );
+    };
+    check_join(&db, "memtable");
+    db.flush().unwrap();
+    check_join(&db, "after flush");
+
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let (st, body) = http_post(
+        &http.addr,
+        "/",
+        SCOPED_KEY,
+        "SELECT count(*) FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id FORMAT TabSeparated",
+    );
+    assert_eq!(st, 200, "CH HTTP aliased predicate: {body}");
+    assert_eq!(body.trim(), "0", "CH HTTP aliased predicate body");
+
+    let (st_rest, body_rest) = http_post(
+        &http.addr,
+        "/api/v1/query",
+        SCOPED_KEY,
+        r#"{"query":"SELECT count(*) FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id"}"#,
+    );
+    assert_eq!(st_rest, 200, "REST HTTP aliased predicate: {body_rest}");
+    let rest_doc = trajectdb::codec::json::parse(&body_rest)
+        .unwrap_or_else(|e| panic!("invalid REST JSON ({e}): {body_rest}"));
+    let rest_rows = rest_doc
+        .get("rows")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing rows in REST JSON: {body_rest}"));
+    assert_eq!(rest_rows.len(), 1, "REST HTTP expected 1 row: {body_rest}");
+    assert_eq!(
+        rest_rows[0].get("COUNT(*)"),
+        Some(&JsonValue::Int(0)),
+        "REST HTTP aliased predicate exact count: {body_rest}"
+    );
+    http.stop();
+
+    let mut pg_cfg = PgWireConfig::new("127.0.0.1:0");
+    pg_cfg.auth_mode = PgAuthMode::Cleartext;
+    let pg = spawn_pgwire_server_with_config(db.clone(), pg_cfg).unwrap();
+    let mut session = pg_login(&pg.addr, "scoped", SCOPED_KEY);
+    for oid in [20, 25, 0] {
+        assert_eq!(
+            pg_query_with_param(
+                &mut session,
+                "SELECT count() FROM spans AS s WHERE s.model > $1",
+                oid,
+                "5",
+            ),
+            Ok(vec!["1".to_string()]),
+            "PGwire aliased s.model > $1 with OID {oid}"
+        );
+    }
+    drop(session);
+    pg.stop();
+}
+
+
+#[test]
+fn row_policy_prefilter_probe_preserves_fulltext_and_trajectory_hits_under_lww_and_spilled_policy() {
+    // 1. LWW `_version`-ed spans (`lww_active == true`) with MATCHES and compound OR predicates.
+    {
+        let dir = Temp::new("prefilter-probe-lww-matches");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.create_role(restricted_role("lww_ft", false, &["spans"]))
+            .unwrap();
+        db.query("CREATE POLICY p_lww_ft ON spans FOR lww_ft USING (tenant_id = 'a')")
+            .unwrap();
+
+        let make_ver = |trace_byte: u8, span_byte: u8, ver: i64, tenant: &str, model: &str, out: &str| {
+            let mut sp = rich_span(span_byte, trace_byte, "p", tenant, "prod", model, "u");
+            sp.kind = trajectdb::model::span::SpanKind::Llm;
+            sp.output_text = out.into();
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+
+        // Visible winning spans (one matching `'needle'`, one not matching `'needle'`), plus a
+        // superseded v1 and a filtered-out tenant-b span whose non-numeric model must not error.
+        db.ingest_spans(vec![
+            make_ver(21, 21, 1, "a", "3", "needle payload visible"),
+            make_ver(24, 24, 1, "a", "4", "other payload visible"),
+            make_ver(22, 22, 1, "a", "gpt-4o", "needle old version"),
+            make_ver(22, 22, 2, "b", "7", "needle superseded by tenant b"),
+            make_ver(23, 23, 1, "b", "gpt-4o", "needle filtered out"),
+        ])
+        .unwrap();
+
+        let check = |db: &TrajectDb, stage: &str| {
+            let su_match = count(
+                db,
+                "SELECT count() FROM spans AS s WHERE attributes.tenant_id = 'a' AND MATCHES 'needle'",
+                None,
+            );
+            let su_not_match = count(
+                db,
+                "SELECT count() FROM spans AS s WHERE attributes.tenant_id = 'a' AND NOT MATCHES 'needle'",
+                None,
+            );
+            assert_eq!(su_match, JsonValue::Int(1), "{stage}: superuser MATCHES");
+            assert_eq!(su_not_match, JsonValue::Int(1), "{stage}: superuser NOT MATCHES");
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE MATCHES 'needle'",
+                    Some("lww_ft"),
+                ),
+                su_match,
+                "{stage}: LWW + RLS + MATCHES must match superuser"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE NOT MATCHES 'needle'",
+                    Some("lww_ft"),
+                ),
+                su_not_match,
+                "{stage}: LWW + RLS + NOT MATCHES must match superuser"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE MATCHES 'needle' OR s.model > 5",
+                    Some("lww_ft"),
+                ),
+                JsonValue::Int(1),
+                "{stage}: LWW + RLS + MATCHES OR numeric comparison must keep visible match without error"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE TRAJECTORY 'LLM(span-21)'",
+                    Some("lww_ft"),
+                ),
+                JsonValue::Int(1),
+                "{stage}: LWW + RLS + TRAJECTORY must preserve visible matching span"
+            );
+        };
+        check(&db, "memtable");
+        db.flush().unwrap();
+        check(&db, "after flush");
+    }
+
+    // 2. Spilled 3 KB policy attribute (`cohort`) AND payload policy column (`output_text`)
+    //    (`policy_unread == true`) with MATCHES and compound OR predicates.
+    {
+        let dir = Temp::new("prefilter-probe-unread-matches");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let cohort_a = "a".repeat(3000);
+        let cohort_b = "b".repeat(3000);
+
+        db.create_role(restricted_role("cohort_ft", false, &["spans"]))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_cohort_ft".into(),
+            table_name: "spans".into(),
+            role_name: "cohort_ft".into(),
+            filter_column: "cohort".into(),
+            filter_value: cohort_a.clone(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        db.create_role(restricted_role("output_ft", false, &["spans"]))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_output_ft".into(),
+            table_name: "spans".into(),
+            role_name: "output_ft".into(),
+            filter_column: "output_text".into(),
+            filter_value: "needle visible output".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let mut s1 = rich_span(31, 31, "alpha", "a", "prod", "3", "u1");
+        s1.kind = trajectdb::model::span::SpanKind::Llm;
+        s1.output_text = "needle visible output".into();
+        s1.attributes.insert("cohort".into(), text(&cohort_a));
+
+        let mut s1_other = rich_span(33, 33, "alpha", "a", "prod", "4", "u3");
+        s1_other.output_text = "plain visible output".into();
+        s1_other.attributes.insert("cohort".into(), text(&cohort_a));
+
+        let mut s2 = rich_span(32, 32, "beta", "b", "dev", "gpt-4o", "u2");
+        s2.output_text = "needle other output".into();
+        s2.attributes.insert("cohort".into(), text(&cohort_b));
+
+        db.ingest_spans(vec![s1, s1_other, s2]).unwrap();
+
+        let su_cohort_pred = format!("attributes.cohort = '{cohort_a}'");
+        let check = |db: &TrajectDb, stage: &str| {
+            for (role, su_pred, exp_match, exp_not_match) in [
+                ("cohort_ft", su_cohort_pred.as_str(), 1, 1),
+                ("output_ft", "s.output_text = 'needle visible output'", 1, 0),
+            ] {
+                let su_match = count(
+                    db,
+                    &format!("SELECT count() FROM spans AS s WHERE {su_pred} AND MATCHES 'needle'"),
+                    None,
+                );
+                let su_not_match = count(
+                    db,
+                    &format!("SELECT count() FROM spans AS s WHERE {su_pred} AND NOT MATCHES 'needle'"),
+                    None,
+                );
+                assert_eq!(su_match, JsonValue::Int(exp_match), "{stage} ({role}): superuser MATCHES");
+                assert_eq!(su_not_match, JsonValue::Int(exp_not_match), "{stage} ({role}): superuser NOT MATCHES");
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE MATCHES 'needle'",
+                        Some(role),
+                    ),
+                    su_match,
+                    "{stage} ({role}): unread policy + MATCHES must match superuser"
+                );
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE NOT MATCHES 'needle'",
+                        Some(role),
+                    ),
+                    su_not_match,
+                    "{stage} ({role}): unread policy + NOT MATCHES must match superuser"
+                );
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE MATCHES 'needle' OR s.model > 5",
+                        Some(role),
+                    ),
+                    JsonValue::Int(1),
+                    "{stage} ({role}): unread policy + MATCHES OR numeric comparison must keep visible match without error"
+                );
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE TRAJECTORY 'LLM(span-31)'",
+                        Some(role),
+                    ),
+                    JsonValue::Int(1),
+                    "{stage} ({role}): unread policy + TRAJECTORY must return visible matching span"
+                );
+            }
+        };
+        check(&db, "memtable");
+        db.flush().unwrap();
+        check(&db, "after flush");
+    }
+}

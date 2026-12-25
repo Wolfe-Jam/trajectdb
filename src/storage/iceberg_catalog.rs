@@ -1982,7 +1982,7 @@ impl IcebergRestCatalog {
         }
         let state_path = dir.join("catalog_state.json");
         let loaded = if state_path.exists() {
-            let raw = read_file_bounded_nofollow(&state_path, MAX_EXTERNAL_FILE_BYTES)?;
+            let raw = read_file_bounded_nofollow(&state_path, u64::MAX)?;
             let text = std::str::from_utf8(&raw)
                 .map_err(|e| DbError::Corruption(format!("catalog_state.json UTF-8 error: {e}")))?;
             let parsed = json::parse_with_depth_limit(text, MAX_CATALOG_STATE_JSON_DEPTH)?;
@@ -2087,13 +2087,6 @@ impl IcebergRestCatalog {
 
     fn persist_state(&self, state: &CatalogState) -> Result<()> {
         let serialized = state.to_json().to_canonical_string();
-        if (serialized.len() as u64) > MAX_EXTERNAL_FILE_BYTES {
-            return Err(DbError::InvalidArgument(format!(
-                "catalog_state.json exceeds maximum size ({} > {} bytes)",
-                serialized.len(),
-                MAX_EXTERNAL_FILE_BYTES
-            )));
-        }
         json::parse_with_depth_limit(&serialized, MAX_CATALOG_STATE_JSON_DEPTH).map_err(|e| {
             DbError::InvalidArgument(format!(
                 "catalog_state.json failed serialization round-trip validation: {e}"
@@ -3057,7 +3050,17 @@ impl IcebergRestCatalog {
         requirements: &[JsonValue],
         updates: &[JsonValue],
     ) -> (u16, JsonValue) {
-        self.commit_table_updates_with_mode(namespace, name, requirements, updates, false)
+        let staged_commit_v3 = crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+            || crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
+            );
+        self.commit_table_updates_with_mode(
+            namespace,
+            name,
+            requirements,
+            updates,
+            staged_commit_v3,
+        )
     }
 
     pub(crate) fn commit_table_updates_with_mode(
@@ -3066,7 +3069,7 @@ impl IcebergRestCatalog {
         name: &str,
         requirements: &[JsonValue],
         updates: &[JsonValue],
-        force_legacy_commit: bool,
+        staged_commit_v3: bool,
     ) -> (u16, JsonValue) {
         if let Err(e) = validate_iceberg_ident(namespace) {
             return iceberg_error(400, "BadRequestException", e.to_string());
@@ -3097,10 +3100,6 @@ impl IcebergRestCatalog {
         };
 
         // 1. Validate ALL requirements atomically against existing table metadata.
-        let staged_commit_v3 = !force_legacy_commit
-            && crate::cluster::apply_level::apply_semantics_at_least_forwarded(
-                crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT,
-            );
         let mut req_ref_names: Vec<String> = Vec::new();
         let mut has_assert_table_uuid = false;
         for req in requirements {
@@ -11212,6 +11211,73 @@ mod tests {
                 .unwrap(),
             &arr124_one_val
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_state_above_256_mib_persists_reopens_and_shrinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_iceberg_above_256m_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat = IcebergRestCatalog::open(&dir, "").unwrap();
+        let mut big_props = BTreeMap::new();
+        big_props.insert("pad".into(), "x".repeat(257 * 1024 * 1024));
+        let (st_ns, _) = cat.create_namespace("big", big_props);
+        assert_eq!(st_ns, 200, "catalog state above 256 MiB must persist");
+
+        let (st_tbl, _) = cat.create_table_from_spec(
+            "big",
+            "t",
+            None,
+            None,
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert_eq!(st_tbl, 200, "creating table in >256 MiB catalog must succeed");
+        let state_len = fs::metadata(dir.join("catalog_state.json")).unwrap().len();
+        assert!(
+            state_len > MAX_EXTERNAL_FILE_BYTES,
+            "expected catalog_state.json > 256 MiB, got {state_len}"
+        );
+        drop(cat);
+
+        // Reopen over the >256 MiB state file and verify drop with purgeRequested=true shrinks it.
+        let reopened = IcebergRestCatalog::open(&dir, "")
+            .expect("IcebergRestCatalog::open must load >256 MiB catalog_state.json");
+        assert_eq!(reopened.load_table("big", "t").0, 200);
+        assert_eq!(
+            reopened.drop_table_with_purge("big", "t", true).0,
+            204,
+            "drop_table_with_purge on >256 MiB catalog must succeed"
+        );
+        assert_eq!(reopened.drop_namespace("big").0, 204);
+        let shrunk_len = fs::metadata(dir.join("catalog_state.json")).unwrap().len();
+        assert!(
+            shrunk_len < 1024,
+            "expected shrunk catalog_state.json after drops, got {shrunk_len}"
+        );
+        drop(reopened);
+
+        // Symlinked catalog_state.json must still be refused by O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let target = dir.join("real_state.json");
+            fs::write(&target, r#"{"namespaces":{}}"#).unwrap();
+            let state_file = dir.join("catalog_state.json");
+            fs::remove_file(&state_file).unwrap();
+            std::os::unix::fs::symlink(&target, &state_file).unwrap();
+            assert!(
+                IcebergRestCatalog::open(&dir, "").is_err(),
+                "symlinked catalog_state.json must still fail open"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

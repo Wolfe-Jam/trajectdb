@@ -2302,29 +2302,6 @@ impl ParsedBm25Query {
         Self::try_parse(query).map(|_| ())
     }
 
-    /// Validate only the byte-length and operand-count caps without rejecting legacy lenient
-    /// operand syntax. Used by Multi-Raft shard leaders before committing replicated SQL at
-    /// apply level 3+.
-    pub fn validate_query_caps(query: &str) -> std::result::Result<(), String> {
-        if query.len() > MAX_FULLTEXT_QUERY_BYTES {
-            return Err(format!(
-                "query length {} bytes exceeds maximum {} bytes",
-                query.len(),
-                MAX_FULLTEXT_QUERY_BYTES
-            ));
-        }
-        let mut operand_count = 0usize;
-        for _ in query.split_whitespace() {
-            operand_count += 1;
-            if operand_count > MAX_FULLTEXT_QUERY_OPERANDS {
-                return Err(format!(
-                    "query exceeds maximum of {MAX_FULLTEXT_QUERY_OPERANDS} operands"
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn parse_collecting_errors(query: &str, enforce_caps: bool) -> (Self, Option<String>) {
         let mut neg_groups: Vec<Vec<String>> = Vec::new();
         let mut neg_group_set: HashSet<Vec<String>> = HashSet::new();

@@ -811,9 +811,9 @@ fn run_tra15_auth_mode_suite(mode: &str) {
             "--multi-raft-peers",
             &peers_spec,
             "--multi-raft-heartbeat-ms",
-            "30",
+            "100",
             "--multi-raft-election-timeout-ms",
-            "180",
+            "1000",
         ]);
         if idx == 0 {
             // Expose PG, gRPC, and ClickHouse TCP listeners on replica 0 to verify direct write rejection across all auth modes!
@@ -1738,9 +1738,9 @@ fn test_03_tra15_open_shards_admin_key_write_and_nonadmin_rejected() {
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1856,8 +1856,8 @@ fn test_04_tra15_follower_snapshot_catchup_replicates_keyed_tables() {
     let spawn_node = |idx: usize, db: Arc<TrajectDb>| -> Arc<MultiRaftClusterNode> {
         let nid = (idx + 1) as u64;
         let mut cfg = MultiRaftNodeConfig::new(nid, &addrs[idx], dir.join(format!("raft_{nid}")));
-        cfg.heartbeat_ms = 35;
-        cfg.election_timeout_ms = 260;
+        cfg.heartbeat_ms = 100;
+        cfg.election_timeout_ms = 1000;
         cfg.snapshot_threshold = 0;
         let mut remote = all_peers.clone();
         remote.remove(&nid);
@@ -2035,9 +2035,9 @@ fn test_05_tra15_open_shards_clickhouse_default_user_insert() {
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2759,9 +2759,9 @@ fn test_07b_deterministic_migration_failure_does_not_halt_replicas() {
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2944,9 +2944,9 @@ fn test_08_tra383_replayed_score_body_has_one_created_ns_on_every_replica() {
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .args(oidc_flags)
             .stdout(Stdio::null())
@@ -3082,9 +3082,9 @@ fn test_08_tra229_multiraft_coordinator_pgwire_sqlstates() {
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3250,9 +3250,9 @@ fn run_compaction_on_three_voters(oidc: bool) {
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .args(oidc_flags)
             .stdout(Stdio::null())
@@ -3430,9 +3430,9 @@ fn test_09_multiraft_follower_restart_around_drop_table_keeps_catalogs_identical
                 "--multi-raft-peers",
                 &peers_spec,
                 "--multi-raft-heartbeat-ms",
-                "30",
+                "100",
                 "--multi-raft-election-timeout-ms",
-                "180",
+                "1000",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

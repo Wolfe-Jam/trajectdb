@@ -1702,3 +1702,262 @@ fn coordinator_sum_if_mixed_empty_and_all_empty_shards_match_single_node() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_arg_min_max_skips_nan_keys_across_shards() {
+    let dir = make_temp_dir("coord_arg_minmax_nan");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    let ddl = "CREATE TABLE t_arg_nan (        trace_id String,         id Int64,         grp String,         label String,         score Float64    ) ENGINE = MergeTree() ORDER BY id";
+    run_sql_ok(&coord, ddl);
+    run_sql_ok(&single, ddl);
+
+    // Co-locate `real_high` (100.0) and `nan_poison` (NaN) on the SAME shard via the same
+    // trace_id, while placing other finite rows for `g1` across distinct trace_ids on other
+    // shards. If a shard pairs MAX(score)=100.0 with ARGMAX(label, score)='nan_poison',
+    // the coordinator would merge `nan_poison` as the winner for `g1`!
+    let tid_shared_g1 = format!("{:032x}", 0x50001u64);
+    let mut values_sql = vec![
+        format!("('{tid_shared_g1}', 1, 'g1', 'real_high', 100.0)"),
+        format!("('{tid_shared_g1}', 2, 'g1', 'nan_poison', 'nan')"),
+    ];
+    // Spread additional `g1`, `g_one_shard_nan`, and `g_all_nan` rows across many trace_ids
+    // so all 3 shards receive rows.
+    for i in 0..9i64 {
+        let tid = format!("{:032x}", 0x50010 + i * 7919);
+        let id = 10 + i;
+        let score = 10.0 + (i as f64) * 5.0; // 10.0 .. 50.0 (all < 100.0)
+        let label = if i == 0 {
+            "low_other".to_string()
+        } else {
+            format!("mid_{i}")
+        };
+        values_sql.push(format!("('{tid}', {id}, 'g1', '{label}', {score})"));
+    }
+    // `g_all_nan`: only NaN ordering keys across all 3 shards -> must return NULL.
+    for i in 0..6i64 {
+        let tid = format!("{:032x}", 0x60010 + i * 7919);
+        let id = 100 + i;
+        values_sql.push(format!(
+            "('{tid}', {id}, 'g_all_nan', 'nan_only_{i}', 'nan')"
+        ));
+    }
+    // `g_mixed_shards`: finite rows on some shards and pure-NaN rows on distinct trace_ids.
+    let tid_mix_fin = format!("{:032x}", 0x70001u64);
+    values_sql.push(format!(
+        "('{tid_mix_fin}', 200, 'g_mixed_shards', 'fin_min', 7.5)"
+    ));
+    values_sql.push(format!(
+        "('{tid_mix_fin}', 201, 'g_mixed_shards', 'fin_max', 42.5)"
+    ));
+    for i in 0..6i64 {
+        let tid = format!("{:032x}", 0x70010 + i * 7919);
+        let id = 210 + i;
+        values_sql.push(format!(
+            "('{tid}', {id}, 'g_mixed_shards', 'mix_nan_{i}', 'nan')"
+        ));
+    }
+
+    let insert_sql = format!(
+        "INSERT INTO t_arg_nan (trace_id, id, grp, label, score) VALUES {}",
+        values_sql.join(", ")
+    );
+    run_sql_ok(&coord, &insert_sql);
+    run_sql_ok(&single, &insert_sql);
+
+    // Confirm all 3 shards hold rows and that one shard holds BOTH `real_high` and `nan_poison`.
+    let mut non_empty_shards = 0usize;
+    let mut saw_colocated_shard = false;
+    for shard_addr in [&a0, &a1, &a2] {
+        let total = extract_rows(
+            &run_sql_ok(shard_addr, "SELECT count(*) FROM t_arg_nan"),
+            "total",
+        )[0][0]
+            .as_i64()
+            .unwrap_or(0);
+        if total > 0 {
+            non_empty_shards += 1;
+        }
+        let coloc = extract_rows(
+            &run_sql_ok(
+                shard_addr,
+                "SELECT count(*) FROM t_arg_nan WHERE label IN ('real_high', 'nan_poison')",
+            ),
+            "coloc",
+        )[0][0]
+            .as_i64()
+            .unwrap_or(0);
+        if coloc == 2 {
+            saw_colocated_shard = true;
+        }
+    }
+    assert_eq!(non_empty_shards, 3, "all 3 shards must hold rows");
+    assert!(
+        saw_colocated_shard,
+        "one shard must co-locate both real_high (100.0) and nan_poison (NaN)"
+    );
+
+    // 1. Grouped argMax/argMin/max/min across shards must match single-node and never pick NaN rows.
+    let grouped = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT grp, argMax(label, score), argMin(label, score), max(score), min(score)          FROM t_arg_nan GROUP BY grp ORDER BY grp",
+        1e-9,
+        "grouped_arg_min_max_nan",
+    );
+    assert_eq!(
+        grouped,
+        vec![
+            vec![
+                JsonValue::String("g1".into()),
+                JsonValue::String("real_high".into()),
+                JsonValue::String("low_other".into()),
+                JsonValue::Float(100.0),
+                JsonValue::Float(10.0),
+            ],
+            vec![
+                JsonValue::String("g_all_nan".into()),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+            ],
+            vec![
+                JsonValue::String("g_mixed_shards".into()),
+                JsonValue::String("fin_max".into()),
+                JsonValue::String("fin_min".into()),
+                JsonValue::Float(42.5),
+                JsonValue::Float(7.5),
+            ],
+        ]
+    );
+
+    // 2. Global (ungrouped) argMax/argMin for mixed group and all-NaN group.
+    let global_g1 = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT argMax(label, score), argMin(label, score) FROM t_arg_nan WHERE grp = 'g1'",
+        1e-9,
+        "global_g1_arg_min_max_nan",
+    );
+    assert_eq!(
+        global_g1,
+        vec![vec![
+            JsonValue::String("real_high".into()),
+            JsonValue::String("low_other".into()),
+        ]]
+    );
+    let global_nan = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT argMax(label, score), argMin(label, score) FROM t_arg_nan WHERE grp = 'g_all_nan'",
+        1e-9,
+        "global_all_nan_arg_min_max",
+    );
+    assert_eq!(global_nan, vec![vec![JsonValue::Null, JsonValue::Null]]);
+
+    // 3. Conditional argMaxIf/argMinIf across shards.
+    let cond = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT grp, argMaxIf(label, score, id > 0), argMinIf(label, score, id > 0)          FROM t_arg_nan GROUP BY grp ORDER BY grp",
+        1e-9,
+        "grouped_arg_min_max_if_nan",
+    );
+    assert_eq!(cond[0][1], JsonValue::String("real_high".into()));
+    assert_eq!(cond[0][2], JsonValue::String("low_other".into()));
+    assert_eq!(cond[1][1], JsonValue::Null);
+    assert_eq!(cond[1][2], JsonValue::Null);
+
+    // 4. Derived-table argMax/argMin over distributed query.
+    let derived = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT grp, argMax(label, score), argMin(label, score)          FROM (SELECT grp, label, score FROM t_arg_nan)          GROUP BY grp ORDER BY grp",
+        1e-9,
+        "derived_table_arg_min_max_nan",
+    );
+    assert_eq!(derived[0][1], JsonValue::String("real_high".into()));
+    assert_eq!(derived[0][2], JsonValue::String("low_other".into()));
+    assert_eq!(derived[1][1], JsonValue::Null);
+    assert_eq!(derived[1][2], JsonValue::Null);
+
+    // 5. All four State/Merge forms (min, max, argMin, argMax + *IfState) over 3-shard distributed query.
+    let state_merge = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT grp, maxMerge(s_max), minMerge(s_min), argMaxMerge(s_amax), argMinMerge(s_amin) FROM (              SELECT grp, maxState(score) AS s_max, minState(score) AS s_min, argMaxState(label, score) AS s_amax, argMinState(label, score) AS s_amin              FROM t_arg_nan GROUP BY grp          ) GROUP BY grp ORDER BY grp",
+        1e-9,
+        "state_merge_all_four_minmax_arg_nan",
+    );
+    assert_eq!(state_merge[0][1], JsonValue::Float(100.0));
+    assert_eq!(state_merge[0][2], JsonValue::Float(10.0));
+    assert_eq!(state_merge[0][3], JsonValue::String("real_high".into()));
+    assert_eq!(state_merge[0][4], JsonValue::String("low_other".into()));
+    assert_eq!(state_merge[1][1], JsonValue::Null);
+    assert_eq!(state_merge[1][2], JsonValue::Null);
+    assert_eq!(state_merge[1][3], JsonValue::Null);
+    assert_eq!(state_merge[1][4], JsonValue::Null);
+    assert_eq!(state_merge[2][1], JsonValue::Float(42.5));
+    assert_eq!(state_merge[2][2], JsonValue::Float(7.5));
+    assert_eq!(state_merge[2][3], JsonValue::String("fin_max".into()));
+    assert_eq!(state_merge[2][4], JsonValue::String("fin_min".into()));
+
+    // Global merge across groups where group g1 has [10.0, 100.0, NaN] and g_mixed_shards has [7.5, 42.5]:
+    // maxState must skip NaN so real max 100.0 is never lost in favor of 42.5.
+    let global_sm = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT maxMerge(s_max), minMerge(s_min), argMaxMerge(s_amax), argMinMerge(s_amin), maxIfMerge(s_max_if), minIfMerge(s_min_if) FROM (              SELECT grp, maxState(score) AS s_max, minState(score) AS s_min, argMaxState(label, score) AS s_amax, argMinState(label, score) AS s_amin, maxIfState(score, id > 0) AS s_max_if, minIfState(score, id > 0) AS s_min_if              FROM t_arg_nan GROUP BY grp          )",
+        1e-9,
+        "global_state_merge_all_four_minmax_arg_nan",
+    );
+    assert_eq!(
+        global_sm,
+        vec![vec![
+            JsonValue::Float(100.0),
+            JsonValue::Float(7.5),
+            JsonValue::String("real_high".into()),
+            JsonValue::String("fin_min".into()),
+            JsonValue::Float(100.0),
+            JsonValue::Float(7.5),
+        ]]
+    );
+
+    // 6. Cluster argMaxMerge/argMinMerge when winning key is +Infinity / -Infinity (serialized as JSON null):
+    //    must preserve the winning row value instead of dropping it to NULL.
+    let inf_ddl = "CREATE TABLE t_arg_inf (trace_id String, id Int64, grp String, label String, score Float64) ENGINE = MergeTree ORDER BY id";
+    run_sql_ok(&coord, inf_ddl);
+    run_sql_ok(&single, inf_ddl);
+    let inf_ins = "INSERT INTO t_arg_inf (trace_id, id, grp, label, score) VALUES ('00000000000000000000000000000101', 1, 'g_pos', 'pos_inf_winner', 'inf'), ('00000000000000000000000000000102', 2, 'g_pos', 'nan_loser', 'nan'), ('00000000000000000000000000000103', 3, 'g_neg', 'neg_inf_winner', '-inf'), ('00000000000000000000000000000104', 4, 'g_neg', 'nan_loser2', 'nan')";
+    run_sql_ok(&coord, inf_ins);
+    run_sql_ok(&single, inf_ins);
+    let inf_sm = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT grp, argMaxMerge(s_amax), argMinMerge(s_amin) FROM (              SELECT grp, argMaxState(label, score) AS s_amax, argMinState(label, score) AS s_amin              FROM t_arg_inf GROUP BY grp          ) GROUP BY grp ORDER BY grp",
+        1e-9,
+        "cluster_arg_extreme_merge_infinite_key",
+    );
+    assert_eq!(
+        inf_sm,
+        vec![
+            vec![
+                JsonValue::String("g_neg".into()),
+                JsonValue::String("neg_inf_winner".into()),
+                JsonValue::String("neg_inf_winner".into()),
+            ],
+            vec![
+                JsonValue::String("g_pos".into()),
+                JsonValue::String("pos_inf_winner".into()),
+                JsonValue::String("pos_inf_winner".into()),
+            ],
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

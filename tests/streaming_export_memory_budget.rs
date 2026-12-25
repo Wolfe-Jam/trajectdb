@@ -21,6 +21,8 @@ use trajectdb::server::clickhouse_tcp::decode_http_native_blocks;
 use trajectdb::server::http::{HttpServerConfig, spawn_server_with_config};
 use trajectdb::{DbConfig, TrajectDb};
 
+use super::clickhouse_native;
+
 const HWM_CHILD_ENV: &str = "TDB_EXPORT_BUDGET_HWM_CHILD_DIR";
 const HWM_2M_CHILD_ENV: &str = "TDB_EXPORT_BUDGET_2M_CHILD_DIR";
 const HUGE_LIMIT_CHILD_ENV: &str = "TDB_EXPORT_BUDGET_HUGE_LIMIT_CHILD_DIR";
@@ -1548,4 +1550,324 @@ fn two_million_row_export_under_64mib_budget_fails_cleanly_with_bounded_vmhwm() 
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn seed_id_table(db: &TrajectDb, table: &str, count: usize) {
+    db.query(&format!(
+        "CREATE TABLE {table} (id Int64) ENGINE = MergeTree ORDER BY id"
+    ))
+    .expect("create id table");
+    let mut batch = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(i as i64));
+        batch.push(row);
+    }
+    db.custom_tables().insert_rows(table, batch).unwrap();
+    db.custom_tables().flush_table(table).unwrap();
+}
+
+#[test]
+fn large_negotiated_native_decodes() {
+    let dir = make_temp_dir("large_neg_native");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    seed_id_table(&db, "neg_tbl", 1_025);
+
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let sql = b"SELECT id FROM neg_tbl ORDER BY id";
+    let expected_ids: Vec<i64> = (0..1_025i64).collect();
+
+    struct Case<'a> {
+        label: &'a str,
+        method: &'a str,
+        path: &'a str,
+        body: &'a [u8],
+        rev: u64,
+        expected_method_byte: Option<u8>,
+    }
+
+    let cases = [
+        Case {
+            label: "rev=54460 uncompressed",
+            method: "POST",
+            path: "/?default_format=Native&client_protocol_version=54460",
+            body: sql,
+            rev: 54460,
+            expected_method_byte: None,
+        },
+        Case {
+            label: "rev=0 compress=1 (lz4)",
+            method: "POST",
+            path: "/?default_format=Native&compress=1",
+            body: sql,
+            rev: 0,
+            expected_method_byte: Some(0x82),
+        },
+        Case {
+            label: "rev=54460 compress=1 (lz4)",
+            method: "POST",
+            path: "/?default_format=Native&client_protocol_version=54460&compress=1",
+            body: sql,
+            rev: 54460,
+            expected_method_byte: Some(0x82),
+        },
+        Case {
+            label: "rev=54405 uncompressed",
+            method: "POST",
+            path: "/?default_format=Native&client_protocol_version=54405",
+            body: sql,
+            rev: 54405,
+            expected_method_byte: None,
+        },
+        Case {
+            label: "rev=54460 compress=1 zstd",
+            method: "POST",
+            path: "/?default_format=Native&client_protocol_version=54460&compress=1&network_compression_method=zstd",
+            body: sql,
+            rev: 54460,
+            expected_method_byte: Some(0x90),
+        },
+        Case {
+            label: "GET query rev=54460 compress=1",
+            method: "GET",
+            path: "/?query=SELECT%20id%20FROM%20neg_tbl%20ORDER%20BY%20id&default_format=Native&client_protocol_version=54460&compress=1",
+            body: b"",
+            rev: 54460,
+            expected_method_byte: Some(0x82),
+        },
+    ];
+
+    for case in cases {
+        let (status, _hdrs, body, chunked) = http_call(&http.addr, case.method, case.path, case.body);
+        assert_eq!(status, 200, "{}: status={status}", case.label);
+        assert!(chunked, "{}: large negotiated Native must stay chunked", case.label);
+        let raw_native = if let Some(expected_method) = case.expected_method_byte {
+            let frames = clickhouse_native::split_and_decode_compressed_frames(&body)
+                .unwrap_or_else(|e| panic!("{}: compressed frame decode failed: {e}", case.label));
+            assert!(
+                !frames.methods.is_empty(),
+                "{}: expected at least one compressed frame",
+                case.label
+            );
+            assert!(
+                frames.methods.iter().all(|&m| m == expected_method),
+                "{}: expected method byte 0x{expected_method:02x}, got {:?}",
+                case.label,
+                frames.methods
+            );
+            frames.payload
+        } else {
+            body
+        };
+        let decoded = clickhouse_native::decode_native_blocks_for_rev(&raw_native, case.rev)
+            .unwrap_or_else(|e| panic!("{}: Native rev {} decode failed: {e}", case.label, case.rev));
+        assert_eq!(decoded.columns, vec!["id".to_string()], "{}", case.label);
+        assert_eq!(decoded.block_count, 2, "{}: expected 2 blocks (1024 + 1)", case.label);
+        let got_ids: Vec<i64> = decoded
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().expect("Int64 id"))
+            .collect();
+        assert_eq!(got_ids, expected_ids, "{}", case.label);
+    }
+}
+
+#[test]
+fn wide_negotiated_native_decodes() {
+    let dir = make_temp_dir("wide_neg_native");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // 1. 3 rows x 100 KiB payload (> 256 KiB byte streaming threshold, < 1,024 rows)
+    db.query("CREATE TABLE neg_wide_3 (id Int64, payload String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let pad_100k = "a".repeat(100 * 1024);
+    let mut wide3_expected = Vec::with_capacity(3);
+    let mut batch3 = Vec::with_capacity(3);
+    for i in 0..3i64 {
+        let payload = format!("{i:04}:{pad_100k}");
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(i));
+        row.insert("payload".into(), JsonValue::String(payload.clone()));
+        batch3.push(row);
+        wide3_expected.push((i, payload));
+    }
+    db.custom_tables().insert_rows("neg_wide_3", batch3).unwrap();
+    db.custom_tables().flush_table("neg_wide_3").unwrap();
+
+    // 2. 1,100 rows x 2 KiB payload (> 1,024 rows, and first 1,024-row block exceeds 1 MiB frame size)
+    db.query("CREATE TABLE neg_wide_1100 (id Int64, payload String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let pad_2k = "b".repeat(2 * 1024);
+    let mut wide1100_expected = Vec::with_capacity(1_100);
+    let mut batch1100 = Vec::with_capacity(1_100);
+    for i in 0..1_100i64 {
+        let payload = format!("{i:04}:{pad_2k}");
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(i));
+        row.insert("payload".into(), JsonValue::String(payload.clone()));
+        batch1100.push(row);
+        wide1100_expected.push((i, payload));
+    }
+    db.custom_tables()
+        .insert_rows("neg_wide_1100", batch1100)
+        .unwrap();
+    db.custom_tables().flush_table("neg_wide_1100").unwrap();
+
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let path = "/?default_format=Native&client_protocol_version=54460&compress=1";
+
+    let (st3, _h3, body3, chunked3) = http_call(
+        &http.addr,
+        "POST",
+        path,
+        b"SELECT id, payload FROM neg_wide_3 ORDER BY id",
+    );
+    assert_eq!(st3, 200);
+    assert!(chunked3, "3x100 KiB Native reply must stream chunked");
+    let frames3 = clickhouse_native::split_and_decode_compressed_frames(&body3)
+        .expect("decode 3x100 KiB compressed frames");
+    let decoded3 = clickhouse_native::decode_native_blocks_for_rev(&frames3.payload, 54460)
+        .expect("decode 3x100 KiB Native blocks");
+    assert_eq!(
+        decoded3.columns,
+        vec!["id".to_string(), "payload".to_string()]
+    );
+    let got3: Vec<(i64, String)> = decoded3
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_i64().expect("Int64 id"),
+                r[1].as_str().expect("String payload").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(got3, wide3_expected);
+
+    let (st1100, _h1100, body1100, chunked1100) = http_call(
+        &http.addr,
+        "POST",
+        path,
+        b"SELECT id, payload FROM neg_wide_1100 ORDER BY id",
+    );
+    assert_eq!(st1100, 200);
+    assert!(chunked1100, "1100x2 KiB Native reply must stream chunked");
+    let frames1100 = clickhouse_native::split_and_decode_compressed_frames(&body1100)
+        .expect("decode 1100x2 KiB compressed frames");
+    let decoded1100 = clickhouse_native::decode_native_blocks_for_rev(&frames1100.payload, 54460)
+        .expect("decode 1100x2 KiB Native blocks");
+    assert_eq!(
+        decoded1100.columns,
+        vec!["id".to_string(), "payload".to_string()]
+    );
+    assert!(
+        frames1100.methods.len() > decoded1100.block_count,
+        "1100x2 KiB reply must emit more compressed frames ({}) than Native blocks ({})",
+        frames1100.methods.len(),
+        decoded1100.block_count
+    );
+    let got1100: Vec<(i64, String)> = decoded1100
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_i64().expect("Int64 id"),
+                r[1].as_str().expect("String payload").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(got1100, wide1100_expected);
+}
+
+#[test]
+fn negotiated_native_inside_gzip() {
+    let dir = make_temp_dir("neg_native_gzip");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    seed_id_table(&db, "neg_gzip_tbl", 1_025);
+
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let (status, hdrs, body, chunked) = http_call_with_headers(
+        &http.addr,
+        "POST",
+        "/?default_format=Native&client_protocol_version=54460&compress=1",
+        &[("Accept-Encoding", "gzip")],
+        b"SELECT id FROM neg_gzip_tbl ORDER BY id",
+    );
+    assert_eq!(status, 200);
+    assert!(chunked, "gzip-wrapped large negotiated Native must stay chunked");
+    assert_eq!(
+        hdrs.get("content-encoding").map(String::as_str),
+        Some("gzip")
+    );
+    let mut gunzipped = Vec::new();
+    flate2::read::MultiGzDecoder::new(body.as_slice())
+        .read_to_end(&mut gunzipped)
+        .expect("gunzip streamed negotiated Native");
+    let frames = clickhouse_native::split_and_decode_compressed_frames(&gunzipped)
+        .expect("decode ClickHouse compressed frames inside gzip");
+    assert!(!frames.methods.is_empty());
+    let decoded = clickhouse_native::decode_native_blocks_for_rev(&frames.payload, 54460)
+        .expect("decode Native blocks inside gzip");
+    let got_ids: Vec<i64> = decoded
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("Int64 id"))
+        .collect();
+    let expected_ids: Vec<i64> = (0..1_025i64).collect();
+    assert_eq!(got_ids, expected_ids);
+}
+
+#[test]
+fn negotiated_native_controls() {
+    let dir = make_temp_dir("neg_native_controls");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    seed_id_table(&db, "neg_ctrl_tbl", 1_025);
+
+    let http = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+
+    // 1. LIMIT 1024 stays buffered and decodes with negotiated revision + compression.
+    let (st_buf, _h_buf, body_buf, chunked_buf) = http_call(
+        &http.addr,
+        "POST",
+        "/?default_format=Native&client_protocol_version=54460&compress=1",
+        b"SELECT id FROM neg_ctrl_tbl ORDER BY id LIMIT 1024",
+    );
+    assert_eq!(st_buf, 200);
+    assert!(!chunked_buf, "LIMIT 1024 negotiated Native must remain buffered");
+    let frames_buf = clickhouse_native::split_and_decode_compressed_frames(&body_buf)
+        .expect("decode buffered compressed frames");
+    let decoded_buf = clickhouse_native::decode_native_blocks_for_rev(&frames_buf.payload, 54460)
+        .expect("decode buffered Native rev 54460");
+    let got_buf: Vec<i64> = decoded_buf
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("Int64 id"))
+        .collect();
+    assert_eq!(got_buf, (0..1_024i64).collect::<Vec<_>>());
+
+    // 2. 1,025 rows with revision 50000 (< BlockInfo threshold) streams and decodes identically.
+    let (st_50k, _h_50k, body_50k, chunked_50k) = http_call(
+        &http.addr,
+        "POST",
+        "/?default_format=Native&client_protocol_version=50000",
+        b"SELECT id FROM neg_ctrl_tbl ORDER BY id",
+    );
+    assert_eq!(st_50k, 200);
+    assert!(chunked_50k, "1,025 rows with rev 50000 must stream chunked");
+    let decoded_50k = clickhouse_native::decode_native_blocks_for_rev(&body_50k, 50000)
+        .expect("decode streamed Native rev 50000");
+    let got_50k: Vec<i64> = decoded_50k
+        .rows
+        .iter()
+        .map(|r| r[0].as_i64().expect("Int64 id"))
+        .collect();
+    assert_eq!(got_50k, (0..1_025i64).collect::<Vec<_>>());
 }

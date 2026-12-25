@@ -10,6 +10,7 @@ spawned-clusters = { max-threads = 2 }
 filter = '''
   binary(suite_cluster)
   | test(/^cluster::multi_raft::/)
+  | test(/^cluster::coordinator::.*coordinator_http_multiraft_omitted_start_/)
   | test(/^e2e_mcap_robotics_pgwire_experiments_geo::multiraft_/)
   | test(/^e2e_tra13_span_lww_rls_isolation::/)
   | test(/^e2e_tra197_custom_idempotency::/)

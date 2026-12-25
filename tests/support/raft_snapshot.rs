@@ -82,6 +82,10 @@ pub fn wait_leader_snapshot_ready_for_follower(
         let mut blocked_ready = false;
         let mut cap_probe_only = false;
         for &i in active_indices {
+            // Re-compact in every round so if leadership changed after initial compaction, the new
+            // leader also compacts and transitions the partitioned follower onto InstallSnapshot.
+            // No-op when nothing new has been applied since the previous snapshot.
+            let _ = nodes[i].force_compact_snapshot(shard_id);
             let Ok(st) = nodes[i].shard_status(shard_id) else {
                 continue;
             };

@@ -782,11 +782,6 @@ impl ExternalAccessPolicy {
     }
 }
 
-pub(crate) fn location_has_legacy_forbidden_percent_escape(s: &str) -> Option<&'static str> {
-    let lower = s.trim().to_ascii_lowercase();
-    ["%2f", "%5c"].into_iter().find(|&bad| lower.contains(bad))
-}
-
 fn validate_raw_uri_chars(s: &str, label: &str) -> Result<()> {
     validate_raw_uri_chars_with_mode(
         s,

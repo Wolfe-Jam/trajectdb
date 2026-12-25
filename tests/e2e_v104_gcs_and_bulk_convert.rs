@@ -1663,3 +1663,406 @@ fn test_gcs_resumable_transient_retry_and_publish_only_cli() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+// ── Cross-Bucket & Fault-Recovery Bulk-Publish Watermark Reset Tests ─────────────────────────────
+
+struct FaultingInMemoryObjectStore {
+    inner: trajectdb::storage::object_store::InMemoryObjectStore,
+    /// Remaining initial `list()` calls to fail per `.../merkle/packs/` prefix.
+    fail_merkle_list_remaining: Mutex<HashMap<String, usize>>,
+    fail_all_merkle_lists: AtomicBool,
+    failed_merkle_lists: AtomicUsize,
+    fail_tidx_put_and_exists: AtomicBool,
+}
+
+impl FaultingInMemoryObjectStore {
+    fn new() -> Self {
+        Self {
+            inner: trajectdb::storage::object_store::InMemoryObjectStore::new(),
+            fail_merkle_list_remaining: Mutex::new(HashMap::new()),
+            fail_all_merkle_lists: AtomicBool::new(false),
+            failed_merkle_lists: AtomicUsize::new(0),
+            fail_tidx_put_and_exists: AtomicBool::new(false),
+        }
+    }
+
+    fn fail_first_merkle_list_per_shard(&self, base_prefix: &str, num_shards: usize) {
+        let mut map = self.fail_merkle_list_remaining.lock().unwrap();
+        for sid in 0..num_shards {
+            map.insert(format!("{base_prefix}/shard_{sid}/merkle/packs/"), 1);
+        }
+    }
+
+    fn is_merkle_tidx_key(key: &str) -> bool {
+        key.contains("/merkle/packs/") && key.ends_with(".tidx")
+    }
+}
+
+impl ObjectStore for FaultingInMemoryObjectStore {
+    fn uri_root(&self) -> trajectdb::error::Result<Option<String>> {
+        self.inner.uri_root()
+    }
+
+    fn put(&self, key: &str, data: &[u8]) -> trajectdb::error::Result<()> {
+        self.inner.put(key, data)
+    }
+
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::error::Result<bool> {
+        if self.fail_tidx_put_and_exists.load(Ordering::Acquire) && Self::is_merkle_tidx_key(key) {
+            return Err(trajectdb::error::DbError::Io(std::io::Error::other(format!(
+                "injected tidx put_if_none_match failure for {key}"
+            ))));
+        }
+        self.inner.put_if_none_match(key, data)
+    }
+
+    fn get(&self, key: &str) -> trajectdb::error::Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn head_size(&self, key: &str) -> trajectdb::error::Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+
+    fn last_modified_secs(&self, key: &str) -> trajectdb::error::Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::error::Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn exists(&self, key: &str) -> trajectdb::error::Result<bool> {
+        if self.fail_tidx_put_and_exists.load(Ordering::Acquire) && Self::is_merkle_tidx_key(key) {
+            return Err(trajectdb::error::DbError::Io(std::io::Error::other(format!(
+                "injected tidx exists failure for {key}"
+            ))));
+        }
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> trajectdb::error::Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> trajectdb::error::Result<Vec<String>> {
+        if prefix.ends_with("/merkle/packs/") {
+            if self.fail_all_merkle_lists.load(Ordering::Acquire) {
+                self.failed_merkle_lists.fetch_add(1, Ordering::Relaxed);
+                return Err(trajectdb::error::DbError::Io(std::io::Error::other(format!(
+                    "injected persistent merkle packs list failure for {prefix}"
+                ))));
+            }
+            let mut map = self.fail_merkle_list_remaining.lock().unwrap();
+            if let Some(rem) = map.get_mut(prefix)
+                && *rem > 0
+            {
+                *rem -= 1;
+                drop(map);
+                self.failed_merkle_lists.fetch_add(1, Ordering::Relaxed);
+                return Err(trajectdb::error::DbError::Io(std::io::Error::other(format!(
+                    "injected transient merkle packs list failure for {prefix}"
+                ))));
+            }
+        }
+        self.inner.list(prefix)
+    }
+}
+
+struct ConvertedFourShardFixture {
+    root: PathBuf,
+    out_dir: PathBuf,
+    prefix: String,
+    shards_with_spans: Vec<usize>,
+    /// `(shard_id, trace_id, expected_output_text)` for all 24 spans.
+    spans_by_shard: Vec<(usize, TraceId, String)>,
+}
+
+fn prepare_converted_24_span_fixture_published_to_a(tag: &str) -> ConvertedFourShardFixture {
+    let root = temp_test_dir(tag);
+    let in_dir = root.join("in");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+
+    let ring = ConsistentHashRing::for_shard_count(4);
+    let mut spans_by_shard: Vec<(usize, TraceId, String)> = Vec::with_capacity(24);
+    let mut lines: Vec<String> = Vec::with_capacity(24);
+    for i in 0..24usize {
+        let tid_hex = format!("44444444000040008000{:012x}", i + 1);
+        let sid_hex = format!("{:016x}", i + 101);
+        let tid = TraceId::parse_flexible(&tid_hex).unwrap();
+        let shard_id = ring
+            .route_span(Some(&tid_hex), Some("proj_bulk_republish"))
+            .unwrap()
+            .shard_id as usize;
+        // Distinct ~2 KB output text per span so every span is stored in Merkle packs.
+        let filler = format!("segment_{i:02}_data_0123456789abcdef_");
+        let mut output_text = String::with_capacity(2100);
+        output_text.push_str(&format!("UNIQUE_OUTPUT_HEADER_{i:02}:"));
+        while output_text.len() < 2048 {
+            output_text.push_str(&filler);
+        }
+        output_text.push_str(&format!(":TAIL_{i:02}"));
+
+        let ts: u64 = 1_700_000_000_000_000_000 + (i as u64) * 10_000_000;
+        let line = format!(
+            "{{\"trace_id\":\"{tid_hex}\",\"span_id\":\"{sid_hex}\",\"project_id\":\"proj_bulk_republish\",\"name\":\"repub_span_{i:02}\",\"kind\":\"LLM\",\"model\":\"synth-2k\",\"start_ns\":{ts},\"end_ns\":{},\"input_tokens\":64,\"output_tokens\":512,\"output_text\":{},\"attributes\":{{\"project_id\":\"proj_bulk_republish\"}}}}",
+            ts + 1_000_000,
+            JsonValue::String(output_text.clone()).to_canonical_string()
+        );
+        lines.push(line);
+        spans_by_shard.push((shard_id, tid, output_text));
+    }
+    write_zst_jsonl(&in_dir.join("spans.jsonl.zst"), &lines);
+
+    let report = bulk_convert(&BulkConvertConfig {
+        span_files: vec![in_dir.join("spans.jsonl.zst")],
+        companion_files: Vec::new(),
+        num_shards: 4,
+        out_dir: Some(out_dir.clone()),
+        object_store: None,
+        scratch_dir: None,
+        cutoff_ts: None,
+        workers: 2,
+        ..BulkConvertConfig::default()
+    })
+    .expect("bulk_convert 24 spans across 4 shards");
+    assert_eq!(report.spans_converted, 24);
+
+    let shards_with_spans: Vec<usize> = report
+        .per_shard_counts
+        .iter()
+        .enumerate()
+        .filter_map(|(sid, &cnt)| (cnt > 0).then_some(sid))
+        .collect();
+    assert!(
+        !shards_with_spans.is_empty(),
+        "expected at least one shard with spans"
+    );
+
+    // Publish converted folder to bucket A first, leaving persisted remote watermarks in shard dirs.
+    let prefix = "trajectdb".to_string();
+    let store_a: Arc<dyn ObjectStore> =
+        Arc::new(trajectdb::storage::object_store::InMemoryObjectStore::new());
+    trajectdb::storage::bulk_convert::publish_existing_shards(
+        &out_dir,
+        4,
+        Arc::clone(&store_a),
+        &prefix,
+        None,
+    )
+    .expect("initial publish to bucket A");
+
+    for &sid in &shards_with_spans {
+        let wm_file = out_dir
+            .join(format!("shard_{sid}"))
+            .join("remote_published_watermark.meta");
+        assert!(
+            wm_file.exists(),
+            "publish to bucket A should persist remote watermark in shard_{sid}"
+        );
+    }
+
+    ConvertedFourShardFixture {
+        root,
+        out_dir,
+        prefix,
+        shards_with_spans,
+        spans_by_shard,
+    }
+}
+
+fn assert_bucket_b_publish_complete(
+    fixture: &ConvertedFourShardFixture,
+    store_b: &Arc<dyn ObjectStore>,
+    prior_tidx_by_shard: &HashMap<usize, HashSet<String>>,
+    verify_tag: &str,
+) {
+    // 1. Each shard with spans must have a new `.tidx` in B.
+    for &sid in &fixture.shards_with_spans {
+        let packs_prefix = format!("{}/shard_{sid}/merkle/packs/", fixture.prefix);
+        let keys = store_b.list(&packs_prefix).expect("list B merkle packs");
+        let prior = prior_tidx_by_shard.get(&sid);
+        let new_tidx: Vec<&String> = keys
+            .iter()
+            .filter(|k| k.ends_with(".tidx") && !prior.is_some_and(|p| p.contains(*k)))
+            .collect();
+        assert!(
+            !new_tidx.is_empty(),
+            "[{verify_tag}] shard_{sid} must have a new .tidx in bucket B; listed keys={keys:?}"
+        );
+    }
+
+    // 2. Fresh stateless databases opened on bucket B must hydrate all 24 distinct ~2 KB outputs.
+    let mut opened_dbs: HashMap<usize, TrajectDb> = HashMap::new();
+    for &sid in &fixture.shards_with_spans {
+        let fresh_dir = fixture
+            .root
+            .join(format!("fresh_b_{verify_tag}_shard_{sid}"));
+        let mut cfg = DbConfig::new(&fresh_dir);
+        cfg.cold_store = Some(Arc::clone(store_b));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = format!("{}/shard_{sid}", fixture.prefix);
+        let db = TrajectDb::open(cfg).expect("open fresh db on bucket B");
+        opened_dbs.insert(sid, db);
+    }
+
+    let mut hydrated_count = 0usize;
+    for (sid, tid, expected_output) in &fixture.spans_by_shard {
+        let db = opened_dbs
+            .get(sid)
+            .unwrap_or_else(|| panic!("missing fresh db for shard_{sid}"));
+        let spans = db
+            .get_trace_spans_hydrated(tid)
+            .unwrap_or_else(|e| panic!("[{verify_tag}] hydrate {tid} on shard_{sid} failed: {e}"));
+        assert_eq!(
+            spans.len(),
+            1,
+            "[{verify_tag}] expected 1 span for trace {tid} on shard_{sid}"
+        );
+        assert_eq!(
+            &spans[0].output_text, expected_output,
+            "[{verify_tag}] hydrated output_text mismatch for trace {tid} on shard_{sid}"
+        );
+        hydrated_count += 1;
+    }
+    assert_eq!(hydrated_count, 24);
+}
+
+#[test]
+fn e2e_bulk_publish_to_second_bucket_with_existing_tpak_uploads_all_payloads() {
+    let fixture = prepare_converted_24_span_fixture_published_to_a("bulk_repub_existing_tpak");
+
+    // Bucket B already holds an empty `pack_00000001.tpak` in every shard under the same prefix.
+    let raw_b = Arc::new(FaultingInMemoryObjectStore::new());
+    for sid in 0..4usize {
+        let key = format!("{}/shard_{sid}/merkle/packs/pack_00000001.tpak", fixture.prefix);
+        raw_b.put(&key, &[]).expect("seed empty pack_00000001.tpak");
+    }
+    let store_b: Arc<dyn ObjectStore> = raw_b.clone();
+
+    trajectdb::storage::bulk_convert::publish_existing_shards(
+        &fixture.out_dir,
+        4,
+        Arc::clone(&store_b),
+        &fixture.prefix,
+        None,
+    )
+    .expect("publish to bucket B with pre-existing pack_00000001.tpak");
+
+    assert_bucket_b_publish_complete(&fixture, &store_b, &HashMap::new(), "existing_tpak");
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn e2e_bulk_publish_to_second_bucket_handles_transient_and_persistent_merkle_list_failures() {
+    let fixture = prepare_converted_24_span_fixture_published_to_a("bulk_repub_list_faults");
+
+    // Case 1: B is empty and the first LIST of `merkle/packs/` fails in each shard -> succeeds completely.
+    let raw_b = Arc::new(FaultingInMemoryObjectStore::new());
+    raw_b.fail_first_merkle_list_per_shard(&fixture.prefix, 4);
+    let store_b: Arc<dyn ObjectStore> = raw_b.clone();
+
+    trajectdb::storage::bulk_convert::publish_existing_shards(
+        &fixture.out_dir,
+        4,
+        Arc::clone(&store_b),
+        &fixture.prefix,
+        None,
+    )
+    .expect("publish to bucket B should recover after first merkle/packs LIST fails");
+    assert!(
+        raw_b.failed_merkle_lists.load(Ordering::Relaxed) >= fixture.shards_with_spans.len(),
+        "expected injected first LIST failure per populated shard"
+    );
+    assert_bucket_b_publish_complete(&fixture, &store_b, &HashMap::new(), "transient_list_fail");
+
+    // Case 2: Every LIST of `merkle/packs/` fails -> publish returns an error and B has no manifest.
+    let raw_b_fail = Arc::new(FaultingInMemoryObjectStore::new());
+    raw_b_fail
+        .fail_all_merkle_lists
+        .store(true, Ordering::Release);
+    let store_b_fail: Arc<dyn ObjectStore> = raw_b_fail.clone();
+
+    let err = trajectdb::storage::bulk_convert::publish_existing_shards(
+        &fixture.out_dir,
+        4,
+        Arc::clone(&store_b_fail),
+        &fixture.prefix,
+        None,
+    )
+    .expect_err("persistent merkle/packs LIST failures must fail publish_existing_shards");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected descriptive error on persistent LIST failure"
+    );
+
+    raw_b_fail
+        .fail_all_merkle_lists
+        .store(false, Ordering::Release);
+    let all_keys = store_b_fail
+        .list(&fixture.prefix)
+        .expect("list B after persistent LIST failure");
+    assert!(
+        !all_keys
+            .iter()
+            .any(|k| k.contains("/manifests/") || k.ends_with("cutoff_manifest.json")),
+        "failed publish must leave no manifest in B, found: {all_keys:?}"
+    );
+
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn e2e_bulk_publish_to_second_bucket_recovers_after_aborted_tidx_put_and_exists_fault() {
+    let fixture = prepare_converted_24_span_fixture_published_to_a("bulk_repub_tidx_fault");
+
+    let raw_b = Arc::new(FaultingInMemoryObjectStore::new());
+    raw_b
+        .fail_tidx_put_and_exists
+        .store(true, Ordering::Release);
+    let store_b: Arc<dyn ObjectStore> = raw_b.clone();
+
+    // First run to B: every `put_if_none_match` and `exists` on `merkle/packs/*.tidx` fails.
+    let err = trajectdb::storage::bulk_convert::publish_existing_shards(
+        &fixture.out_dir,
+        4,
+        Arc::clone(&store_b),
+        &fixture.prefix,
+        None,
+    )
+    .expect_err("first run with tidx put+exists faults must return an error");
+    assert!(!err.to_string().is_empty());
+
+    // Confirm B lists `pack_00000001.tpak` and NO `.tidx` in every shard with spans.
+    for &sid in &fixture.shards_with_spans {
+        let packs_prefix = format!("{}/shard_{sid}/merkle/packs/", fixture.prefix);
+        let keys = store_b
+            .list(&packs_prefix)
+            .expect("list B packs after aborted run");
+        assert!(
+            keys.iter().any(|k| k.ends_with("/pack_00000001.tpak")),
+            "shard_{sid} must retain uncommitted pack_00000001.tpak when tidx exists also failed: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|k| k.ends_with(".tidx")),
+            "shard_{sid} must have no .tidx after tidx put failures: {keys:?}"
+        );
+    }
+
+    // Second run to B without faults: must publish all payloads cleanly and hydrate all 24 texts.
+    raw_b
+        .fail_tidx_put_and_exists
+        .store(false, Ordering::Release);
+    trajectdb::storage::bulk_convert::publish_existing_shards(
+        &fixture.out_dir,
+        4,
+        Arc::clone(&store_b),
+        &fixture.prefix,
+        None,
+    )
+    .expect("retry publish to B without faults");
+
+    assert_bucket_b_publish_complete(&fixture, &store_b, &HashMap::new(), "after_tidx_retry");
+    let _ = fs::remove_dir_all(&fixture.root);
+}

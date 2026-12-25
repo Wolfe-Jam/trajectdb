@@ -593,11 +593,19 @@ impl DbInner {
                 match entry.record_type {
                     WalRecordType::GdprPurgeUser => {
                         if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                            if purge.branch_only {
+                                return Err(DbError::Corruption(
+                                    "branch-only erase marker is invalid on GdprPurgeUser WAL record"
+                                        .into(),
+                                ));
+                            }
                             p.users.insert(purge.target.to_owned(), entry.lsn);
                         }
                     }
                     WalRecordType::GdprPurgeTrace => {
-                        if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)? {
+                        if let Some(purge) = decode_gdpr_wal_payload(&entry.payload)?
+                            && !purge.branch_only
+                        {
                             p.traces.insert(TraceId::parse_lossless(purge.target).0, entry.lsn);
                         }
                     }
@@ -1903,6 +1911,7 @@ impl TrajectDb {
                 #[cfg(test)]
                 _audit_scope.set_publish_lock_us(publish_start.elapsed().as_micros() as u64);
                 result?;
+                self.clear_rebalance_export_snapshots();
                 return Ok("reclaimed_local");
             }
             #[cfg(test)]

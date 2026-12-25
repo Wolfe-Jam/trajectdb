@@ -1210,3 +1210,592 @@ fn mv_catalog_checkpoint_with_non_finite_filter_reopens_cleanly() {
             .unwrap_or_else(|e| panic!("{label}: query mv_normal failed: {e}"));
     }
 }
+
+#[test]
+fn custom_table_min_max_nan_parity_across_paths_and_rls() {
+    let dir = TempDirGuard::new("nan_minmax_parity");
+    let db = open_db(dir.path());
+    db.query("CREATE TABLE nan_agg_t (id Int64, grp Int64, x Float64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO nan_agg_t VALUES (1, 1, 10.0), (2, 1, 99.0), (3, 1, 'nan'), (4, 2, 'nan')")
+        .unwrap();
+
+    // Non-admin role with an all-matching RLS policy to force the row-scan path.
+    db.create_role(trajectdb::security::RoleDef {
+        role_name: "nan_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: std::collections::HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    db.create_policy(trajectdb::security::RlsPolicy {
+        policy_name: "nan_grp_1_pol".into(),
+        table_name: "nan_agg_t".into(),
+        role_name: "nan_reader".into(),
+        filter_column: "grp".into(),
+        filter_value: "1".into(),
+        created_ns: 1,
+    })
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("nan_agg_t").unwrap();
+        }
+        // Positive control: columnar fast path skips NaN.
+        let fast_g1 = db
+            .query("SELECT max(x), min(x) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            fast_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] fast path grp=1"
+        );
+        let fast_g2 = db
+            .query("SELECT max(x), min(x) FROM nan_agg_t WHERE grp = 2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            fast_g2,
+            vec![vec![JsonValue::Null, JsonValue::Null]],
+            "[{phase}] fast path all-NaN grp=2"
+        );
+
+        // Conditional aggregates (row path) must match fast path.
+        let cond_g1 = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            cond_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] maxIf/minIf grp=1"
+        );
+        let cond_g2 = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 2")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            cond_g2,
+            vec![vec![JsonValue::Null, JsonValue::Null]],
+            "[{phase}] maxIf/minIf all-NaN grp=2"
+        );
+
+        // Window MIN/MAX (both full partition and sliding frame) must match fast path.
+        let win_g1 = db
+            .query("SELECT max(x) OVER (), min(x) OVER () FROM nan_agg_t WHERE grp = 1 LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] window OVER () grp=1"
+        );
+        let win_slide = db
+            .query(
+                "SELECT id, max(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) \
+                 FROM nan_agg_t WHERE grp = 1 ORDER BY id",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_slide,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Float(99.0)],
+                vec![JsonValue::Int(2), JsonValue::Float(99.0)],
+                vec![JsonValue::Int(3), JsonValue::Float(99.0)],
+            ],
+            "[{phase}] sliding window MAX grp=1"
+        );
+
+        // Non-admin RLS role (row path) must agree with admin fast path.
+        let rls_g1 = db
+            .query_as_role(
+                "SELECT max(x), min(x) FROM nan_agg_t",
+                Some("nan_reader"),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rls_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] RLS non-admin grp=1"
+        );
+
+        // Unpushed expression filter (row path) must agree with fast path.
+        let expr_g1 = db
+            .query("SELECT max(x), min(x) FROM nan_agg_t WHERE grp = 1 AND id + 0 >= 0")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            expr_g1,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "[{phase}] expression filter grp=1"
+        );
+    }
+
+    // Level-2 vs level-3 determinism check: level 2 keeps prior-release NaN ordering on row and
+    // window paths, while level 3 skips NaN across all paths.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_cond = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(l2_cond[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 maxIf must preserve prior-release NaN max, got {:?}",
+            l2_cond[0][0]
+        );
+        let l2_win = db
+            .query("SELECT max(x) OVER () FROM nan_agg_t WHERE grp = 1 LIMIT 1")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(l2_win[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 window MAX must preserve prior-release NaN max, got {:?}",
+            l2_win[0][0]
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_cond = db
+            .query("SELECT maxIf(x, id >= 0), minIf(x, id >= 0) FROM nan_agg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_cond,
+            vec![vec![JsonValue::Float(99.0), JsonValue::Float(10.0)]],
+            "level-3 maxIf/minIf must skip NaN"
+        );
+    }
+
+    drop(db);
+}
+
+#[test]
+fn custom_table_arg_min_max_nan_parity_across_paths_and_levels() {
+    let dir = TempDirGuard::new("nan_arg_minmax_parity");
+    let db = open_db(dir.path());
+    db.query(
+        "CREATE TABLE nan_arg_t (            id Int64, grp Int64, label String, score Float64, val_f Float64        ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO nan_arg_t VALUES          (1, 1, 'low', 10.0, 1.0),          (2, 1, 'high', 99.0, 2.0),          (3, 1, 'nan_key', 'nan', 3.0),          (4, 2, 'only_nan_1', 'nan', 4.0),          (5, 2, 'only_nan_2', 'nan', 5.0),          (6, 3, 'neg_inf', '-inf', 6.0),          (7, 3, 'pos_inf', 'inf', 'nan'),          (8, 3, 'nan_key_3', 'nan', 8.0)",
+    )
+    .unwrap();
+
+    db.create_role(trajectdb::security::RoleDef {
+        role_name: "nan_arg_reader".into(),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: std::collections::HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: 1,
+    })
+    .unwrap();
+    db.create_policy(trajectdb::security::RlsPolicy {
+        policy_name: "nan_arg_grp1_pol".into(),
+        table_name: "nan_arg_t".into(),
+        role_name: "nan_arg_reader".into(),
+        filter_column: "grp".into(),
+        filter_value: "1".into(),
+        created_ns: 1,
+    })
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("nan_arg_t").unwrap();
+        }
+
+        // Grouped argMax/argMin skip NaN ordering keys while preserving -inf/+inf and returning NULL for all-NaN groups.
+        let grouped = db
+            .query(
+                "SELECT grp, argMax(label, score), argMin(label, score)                  FROM nan_arg_t GROUP BY grp ORDER BY grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            grouped,
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::String("high".into()),
+                    JsonValue::String("low".into()),
+                ],
+                vec![JsonValue::Int(2), JsonValue::Null, JsonValue::Null],
+                vec![
+                    JsonValue::Int(3),
+                    JsonValue::String("pos_inf".into()),
+                    JsonValue::String("neg_inf".into()),
+                ],
+            ],
+            "[{phase}] grouped argMax/argMin with NaN and +/-inf ordering keys"
+        );
+
+        // NaN payload value selected by a non-NaN ordering key (+inf) must be preserved.
+        let nan_payload = db
+            .query("SELECT argMax(val_f, score) FROM nan_arg_t WHERE grp = 3")
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(nan_payload[0][0], JsonValue::Float(f) if f.is_nan()),
+            "[{phase}] argMax payload NaN with non-NaN key (+inf) must be preserved, got {:?}",
+            nan_payload[0][0]
+        );
+
+        // Conditional argMaxIf / argMinIf.
+        let cond = db
+            .query(
+                "SELECT grp, argMaxIf(label, score, id >= 0), argMinIf(label, score, id >= 0)                  FROM nan_arg_t GROUP BY grp ORDER BY grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(cond, grouped, "[{phase}] argMaxIf/argMinIf parity");
+
+        // State/Merge combinators across subquery.
+        let merged = db
+            .query(
+                "SELECT grp, argMaxMerge(s_max), argMinMerge(s_min) FROM (                      SELECT grp, argMaxState(label, score) AS s_max, argMinState(label, score) AS s_min                      FROM nan_arg_t GROUP BY grp                  ) GROUP BY grp ORDER BY grp",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(merged, grouped, "[{phase}] argMaxState/Merge and argMinState/Merge parity");
+
+        // Window argMax/argMin (full partition and sliding frame).
+        let win_full = db
+            .query(
+                "SELECT argMax(label, score) OVER (), argMin(label, score) OVER ()                  FROM nan_arg_t WHERE grp = 1 LIMIT 1",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_full,
+            vec![vec![
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+            ]],
+            "[{phase}] window argMax/argMin OVER () grp=1"
+        );
+        let win_all_nan = db
+            .query(
+                "SELECT argMax(label, score) OVER (), argMin(label, score) OVER ()                  FROM nan_arg_t WHERE grp = 2 LIMIT 1",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_all_nan,
+            vec![vec![JsonValue::Null, JsonValue::Null]],
+            "[{phase}] window argMax/argMin all-NaN grp=2"
+        );
+        let win_slide = db
+            .query(
+                "SELECT id, argMax(label, score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)                  FROM nan_arg_t WHERE grp = 1 ORDER BY id",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            win_slide,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("high".into())],
+                vec![JsonValue::Int(2), JsonValue::String("high".into())],
+                vec![JsonValue::Int(3), JsonValue::String("high".into())],
+            ],
+            "[{phase}] sliding window argMax grp=1"
+        );
+
+        // Non-admin RLS role.
+        let rls = db
+            .query_as_role(
+                "SELECT argMax(label, score), argMin(label, score) FROM nan_arg_t",
+                Some("nan_arg_reader"),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rls,
+            vec![vec![
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+            ]],
+            "[{phase}] RLS non-admin argMax/argMin grp=1"
+        );
+    }
+
+    // Level-2 vs level-3 determinism check: level 2 preserves prior-release NaN ordering
+    // (NaN > finite in compare_json_total), while level 3 skips NaN ordering keys.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let l2_arg = db
+            .query("SELECT argMax(label, score) FROM nan_arg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_arg,
+            vec![vec![JsonValue::String("nan_key".into())]],
+            "level-2 argMax must preserve prior-release NaN ordering"
+        );
+        let l2_win = db
+            .query("SELECT argMax(label, score) OVER () FROM nan_arg_t WHERE grp = 1 LIMIT 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l2_win,
+            vec![vec![JsonValue::String("nan_key".into())]],
+            "level-2 window argMax must preserve prior-release NaN ordering"
+        );
+    }
+    {
+        let _l3 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(3);
+        let l3_arg = db
+            .query("SELECT argMax(label, score), argMin(label, score) FROM nan_arg_t WHERE grp = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            l3_arg,
+            vec![vec![
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+            ]],
+            "level-3 argMax/argMin must skip NaN ordering keys"
+        );
+    }
+
+    drop(db);
+}
+
+
+#[test]
+fn state_and_merge_all_four_minmax_arg_forms_with_nan_single_node_l3_and_l2() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_state_merge_nan_single_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.query(
+        "CREATE TABLE t_sm_nan (id Int64, g String, label String, x Float64) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    // Group a: 10.0, 99.0, NaN; Group b: 50.0; Group c: all-NaN.
+    db.query("INSERT INTO t_sm_nan VALUES (1, 'a', 'ten', 10.0)").unwrap();
+    db.query("INSERT INTO t_sm_nan VALUES (2, 'a', 'ninety_nine', 99.0)").unwrap();
+    db.query("INSERT INTO t_sm_nan VALUES (3, 'a', 'nan_a', CAST('nan' AS Float64))").unwrap();
+    db.query("INSERT INTO t_sm_nan VALUES (4, 'b', 'fifty', 50.0)").unwrap();
+    db.query("INSERT INTO t_sm_nan VALUES (5, 'c', 'nan_c', CAST('nan' AS Float64))").unwrap();
+
+    let state_merge_sql = "SELECT maxMerge(s_max), minMerge(s_min), argMaxMerge(s_amax), argMinMerge(s_amin), maxIfMerge(s_max_if), minIfMerge(s_min_if) FROM (SELECT g, maxState(x) AS s_max, minState(x) AS s_min, argMaxState(label, x) AS s_amax, argMinState(label, x) AS s_amin, maxIfState(x, id > 0) AS s_max_if, minIfState(x, id > 0) AS s_min_if FROM t_sm_nan GROUP BY g)";
+    let per_group_sql = "SELECT g, maxMerge(s_max), minMerge(s_min), argMaxMerge(s_amax), argMinMerge(s_amin) FROM (SELECT g, maxState(x) AS s_max, minState(x) AS s_min, argMaxState(label, x) AS s_amax, argMinState(label, x) AS s_amin FROM t_sm_nan GROUP BY g) GROUP BY g ORDER BY g";
+
+    // Level 3 (direct and scoped): NaN is skipped in State AND Merge for all 4 forms + IfState.
+    for scoped in [false, true] {
+        let _guard = scoped.then(|| trajectdb::cluster::apply_level::ApplyLevelScope::enter(3));
+        let global = db.query(state_merge_sql).unwrap().rows;
+        assert_eq!(
+            global,
+            vec![vec![
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+                JsonValue::String("ninety_nine".into()),
+                JsonValue::String("ten".into()),
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+            ]],
+            "level-3 State/Merge must not drop real max 99.0 when NaN is in group a (scoped={scoped})"
+        );
+        let grouped = db.query(per_group_sql).unwrap().rows;
+        assert_eq!(
+            grouped,
+            vec![
+                vec![
+                    JsonValue::String("a".into()),
+                    JsonValue::Float(99.0),
+                    JsonValue::Float(10.0),
+                    JsonValue::String("ninety_nine".into()),
+                    JsonValue::String("ten".into()),
+                ],
+                vec![
+                    JsonValue::String("b".into()),
+                    JsonValue::Float(50.0),
+                    JsonValue::Float(50.0),
+                    JsonValue::String("fifty".into()),
+                    JsonValue::String("fifty".into()),
+                ],
+                vec![
+                    JsonValue::String("c".into()),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ],
+            ]
+        );
+    }
+
+    // Level 2: prior-release NaN ordering is preserved in State and Merge.
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let global_l2 = db.query(state_merge_sql).unwrap().rows;
+        assert!(
+            matches!(global_l2[0][0], JsonValue::Float(f) if f.is_nan()),
+            "level-2 maxState/maxMerge must preserve legacy NaN ordering, got {:?}",
+            global_l2[0][0]
+        );
+        assert_eq!(global_l2[0][1], JsonValue::Float(10.0));
+        assert!(
+            matches!(global_l2[0][2], JsonValue::String(ref s) if s == "nan_a" || s == "nan_c"),
+            "level-2 argMaxState/argMaxMerge must preserve legacy NaN ordering, got {:?}",
+            global_l2[0][2]
+        );
+        assert_eq!(global_l2[0][3], JsonValue::String("ten".into()));
+    }
+
+    // View fast-path MIN/MAX must also skip NaN at level 3 and preserve legacy NaN at level 2.
+    db.query("CREATE VIEW v_sm_nan AS SELECT g, x FROM t_sm_nan").unwrap();
+    assert_eq!(
+        db.query("SELECT max(x) FROM v_sm_nan").unwrap().rows,
+        vec![vec![JsonValue::Float(99.0)]]
+    );
+    assert_eq!(
+        db.query("SELECT min(x) FROM v_sm_nan").unwrap().rows,
+        vec![vec![JsonValue::Float(10.0)]]
+    );
+    {
+        let _l2 = trajectdb::cluster::apply_level::ApplyLevelScope::enter(2);
+        let v_l2 = db.query("SELECT max(x) FROM v_sm_nan").unwrap().rows;
+        assert!(matches!(v_l2[0][0], JsonValue::Float(f) if f.is_nan()));
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn lww_fast_agg_skips_nan_cost_usd_matching_max_if_and_having() {
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_lww_fast_agg_nan_cost_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_cost_estimation = false;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let tid = TraceId::new_random();
+    let make_cost_span = |cost: f64, ver: Option<i64>, ts_off: u64| {
+        let mut attrs = BTreeMap::new();
+        if let Some(v) = ver {
+            attrs.insert("_version".into(), JsonValue::Int(v));
+        }
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: "llm".into(),
+            kind: SpanKind::Llm,
+            model: "m1".into(),
+            start_ns: 1_780_500_000_000_000_000 + ts_off,
+            end_ns: 1_780_500_000_000_001_000 + ts_off,
+            cost_usd: cost,
+            status: SpanStatus::Ok,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    // Insert 3 spans with cost_usd 10.0, 99.0, and NaN, with `_version` on one span so
+    // read-time LWW deduplication is active and plain `min`/`max(cost_usd)` uses `try_lww_fast_agg`.
+    db.ingest_spans(vec![
+        make_cost_span(10.0, Some(1), 1),
+        make_cost_span(99.0, None, 2),
+        make_cost_span(f64::NAN, None, 3),
+    ])
+    .unwrap();
+
+    for phase in ["memtable", "flushed"] {
+        let plain_max = db.query("SELECT max(cost_usd) FROM spans").unwrap().rows;
+        let max_if = db
+            .query("SELECT maxIf(cost_usd, 1 = 1) FROM spans")
+            .unwrap()
+            .rows;
+        let max_having = db
+            .query("SELECT max(cost_usd) FROM spans HAVING count() > 0")
+            .unwrap()
+            .rows;
+        assert_eq!(plain_max, vec![vec![JsonValue::Float(99.0)]], "{phase} plain max");
+        assert_eq!(max_if, vec![vec![JsonValue::Float(99.0)]], "{phase} maxIf");
+        assert_eq!(max_having, vec![vec![JsonValue::Float(99.0)]], "{phase} max HAVING");
+
+        let plain_min = db.query("SELECT min(cost_usd) FROM spans").unwrap().rows;
+        let min_if = db
+            .query("SELECT minIf(cost_usd, 1 = 1) FROM spans")
+            .unwrap()
+            .rows;
+        let min_having = db
+            .query("SELECT min(cost_usd) FROM spans HAVING count() > 0")
+            .unwrap()
+            .rows;
+        assert_eq!(plain_min, vec![vec![JsonValue::Float(10.0)]], "{phase} plain min");
+        assert_eq!(min_if, vec![vec![JsonValue::Float(10.0)]], "{phase} minIf");
+        assert_eq!(min_having, vec![vec![JsonValue::Float(10.0)]], "{phase} min HAVING");
+
+        if phase == "memtable" {
+            db.flush().unwrap();
+        }
+    }
+
+    // All-NaN group with read-time LWW active must return NULL across all three forms.
+    let dir2 = std::env::temp_dir().join(format!(
+        "tdb_lww_fast_agg_all_nan_cost_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let mut cfg2 = DbConfig::new(&dir2);
+    cfg2.auto_cost_estimation = false;
+    cfg2.auto_sketch_embeddings = false;
+    cfg2.async_secondary_indexing = false;
+    cfg2.enable_query_cache = false;
+    let db2 = TrajectDb::open(cfg2).unwrap();
+    db2.ingest_spans(vec![
+        make_cost_span(f64::NAN, Some(1), 10),
+        make_cost_span(f64::NAN, None, 11),
+    ])
+    .unwrap();
+    assert_eq!(
+        db2.query("SELECT min(cost_usd), max(cost_usd) FROM spans").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Null]]
+    );
+    assert_eq!(
+        db2.query("SELECT minIf(cost_usd, 1 = 1), maxIf(cost_usd, 1 = 1) FROM spans").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Null]]
+    );
+    assert_eq!(
+        db2.query("SELECT min(cost_usd), max(cost_usd) FROM spans HAVING count() > 0").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Null]]
+    );
+
+    drop(db);
+    drop(db2);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

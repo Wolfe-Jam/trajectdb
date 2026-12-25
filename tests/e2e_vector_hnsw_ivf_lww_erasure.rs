@@ -2864,34 +2864,30 @@ fn multi_raft_level2_snapshot_install_enables_durable_tombstones_without_restart
     assert!(snap2 >= idx1, "n2 snapshot index {snap2} < {idx1}");
 
     // Rejoin wiped node 3 (starts at level 1 -> catches up via level-2 snapshot without restart).
+    // Wait until status, durable-tombstone activation, and checkpoint directory are all visible
+    // (status exposes the adopted apply level just before `set_multi_raft_apply_level` runs).
     let (n3, db3, db3_dir) = spawn_node(3, &addrs[2].1);
     let dl2 = Instant::now() + Duration::from_secs(15);
-    while n3
-        .shard_status(0)
-        .map(|s| s.apply_level < LEVEL_DURABLE_LWW_TOMBSTONES || s.last_applied < idx1)
-        .unwrap_or(true)
-    {
+    loop {
+        let status_ready = n3
+            .shard_status(0)
+            .map(|s| s.apply_level >= LEVEL_DURABLE_LWW_TOMBSTONES && s.last_applied >= idx1)
+            .unwrap_or(false);
+        let durable_active = {
+            let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
+            db3.use_durable_lww_tombstones_for_test()
+        };
+        let tombstones_dir_exists = db3_dir.join("lww_tombstones").exists();
+        if status_ready && durable_active && tombstones_dir_exists {
+            break;
+        }
         assert!(
             Instant::now() < dl2,
-            "fresh follower did not catch up via level-2 snapshot: {:?}",
+            "fresh follower did not finish level-2 snapshot durable tombstone activation              (status_ready={status_ready}, durable_active={durable_active},              tombstones_dir_exists={tombstones_dir_exists}, status={:?})",
             n3.shard_status(0)
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-
-    // Without any restart, follower 3 must have durable LWW tombstones active AND must already
-    // hold the transferred durable tombstone for `sid_snap_del`!
-    {
-        let _l2 = ApplyLevelScope::enter(LEVEL_DURABLE_LWW_TOMBSTONES);
-        assert!(
-            db3.use_durable_lww_tombstones_for_test(),
-            "follower caught up via level-2 snapshot must enable durable LWW tombstones without restart"
-        );
-    }
-    assert!(
-        db3_dir.join("lww_tombstones").exists(),
-        "level-2 snapshot install must checkpoint transferred durable tombstones immediately"
-    );
 
     // Commit a stale v1 for `sid_snap_del` through Raft at level 2: ALL 3 nodes (including
     // snapshot-installed node 3!) must reject it and converge with 0 rows for `sid_snap_del`.

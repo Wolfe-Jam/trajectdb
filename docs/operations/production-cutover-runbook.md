@@ -34,7 +34,7 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
   --checkpoint-db "$MIGRATION_DIR/backfill.sqlite"
 ```
 
-After an interruption, keep the same source snapshot, target, tables, batch size, timestamp columns and effective cutoff. The SQLite journal tracks completed partitions and batches. `--resume` rejects a changed source database or effective cutoff. It cannot prove that the target is unchanged. Investigate a lost acknowledgement before retrying because the destination's idempotency receipts can expire or disappear on restart.
+After an interruption, keep the same source snapshot, target, tables, batch size, timestamp columns and effective cutoff. The SQLite journal tracks completed partitions and batches. `--resume` rejects a changed source database or effective cutoff, and refuses an unfinished legacy (`chmig:`) batch that contains human score/annotation rows (while warning and reporting `legacy_batches` for completed legacy score/annotation batches). It cannot prove that the target is unchanged. Investigate a lost acknowledgement before retrying because the destination's idempotency receipts can expire or disappear on restart. If an earlier migrator version already wrote human annotations under generated `ann_` IDs, either reload into an empty target, or delete those `ann_` rows one by one with `POST /api/v1/scores` carrying the stored `score_id`, `trace_id`, `span_id`, `name`, `is_deleted: true`, and no `project_id` (SQL `DELETE FROM scores` is not supported; filter by import time as well because live `/api/v1/annotations` writes also generate `ann_` IDs) and then re-run the `scores` and `annotations` tables **with a new `--checkpoint-db`** (do not use `--resume`, which skips completed batches or repeats the refusal, and do not re-run without `--resume` against the shared checkpoint DB, which clears `spans` progress too). Rows with an all-zero `trace_id` cannot be deleted via `/api/v1/scores` and require reloading into an empty target. Likewise, scores or annotations loaded by an earlier migrator that preferred `updated_at` over `_version` for `version_ns` require reloading into an empty target because their stored versions are larger than subsequent `_version` edits.
 
 <!-- illustrative -->
 ```bash
@@ -44,6 +44,26 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
   --cutoff-ts "$CUTOFF_TS" --overlap-secs "$OVERLAP_SECS" \
   --checkpoint-db "$MIGRATION_DIR/backfill.sqlite" --resume
 ```
+
+### Scores and annotations without a trace or session
+
+Scores or annotations whose `trace_id` and `session_id` are both `NULL`, empty, or all zeros cannot be written to `POST /api/v1/scores`:
+
+- Deleted rows that are not live in TrajectDB are skipped and counted in `left_out_deleted` (exit `0`). This check matches by source `score_id` and cannot see legacy human ratings that an earlier migrator stored under generated `ann_` IDs.
+- Live non-human scores without a trace or session, zero-trace human ratings with no value, deleted rows whose `score_id` is still live in TrajectDB, and rows whose `score_id` is already live under the all-zero trace are left out and counted in `left_out_live`; the run finishes with `"status": "incomplete"` and exit code `2` (including on subsequent `--resume` runs).
+- Live human ratings without a trace or session are sent via `POST /api/v1/annotations` with an all-zero `trace_id` (`00000000000000000000000000000000`), logged, and counted in `zero_trace_annotations`. Boolean-only ratings are sent as `"true"`/`"false"` labels. Those ratings lose their `project_id`, require a migration API key without row-level security policies on `spans`, `traces`, or `scores`, and can only be removed by reloading into an empty target (they cannot be deleted via `/api/v1/scores`).
+
+Run this query on your ClickHouse staging copy and repair affected rows **before the first load** (repeat for `annotations FINAL`, and adapt `session_id` / `_peerdb_is_deleted` if your schema uses `trace_session_id` or lacks those columns):
+
+<!-- illustrative -->
+```sql
+SELECT id, trace_id, session_id, source, is_deleted
+FROM scores FINAL
+WHERE match(replaceAll(trimBoth(coalesce(toString(trace_id), '')), '-', ''), '^0*$')
+  AND match(replaceAll(trimBoth(coalesce(toString(session_id), '')), '-', ''), '^0*$');
+```
+
+After a load has already run, only left-out machine scores may be repaired in the staging copy (backfilling `trace_id` or `session_id`) and re-run with a **new `--checkpoint-db`** (`--resume` skips finished batches, and omitting `--resume` against the shared checkpoint DB clears progress for other tables). If a human rating was already loaded under the all-zero trace (even if later given a trace or deleted in ClickHouse), reload into an empty target; re-running after repairing a human rating leaves it out in `left_out_live` (exit `2`) rather than writing a duplicate copy under the real trace. If an earlier migrator stopped on a row without a trace or session and left an unfinished legacy (`chmig:`) batch where `--resume` is refused, clean up any previously written `ann_` human ratings first (or reload into an empty target), repair the rows in the staging copy, and re-run the `scores` and `annotations` tables with a new `--checkpoint-db`.
 
 ## Aggregate parity spot-check
 
@@ -61,7 +81,7 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
 
 ## Dual-write and live backfill
 
-1. Keep ClickHouse authoritative. Start sending the same writes, updates and deletes to both stores **before** the live cutoff. Record failures on either side for replay. Confirm stable event IDs, tenant scope and a deterministic version order on both paths.
+1. Keep ClickHouse authoritative. Start sending the same writes, updates and deletes to both stores **before** the live cutoff. Record failures on either side for replay. Confirm stable event IDs, tenant scope and a deterministic version order on both paths. For human ratings and annotations, dual writers must send writes to `POST /api/v1/scores` (`source: "HUMAN"`) with the exact same `score_id`, `trace_id`, `span_id`, `name`, and `project_id` as the backfill — do not dual-write them to `/api/v1/annotations`, which omits `project_id` from the key and leaves duplicates when source rows carry a project.
 2. Choose a new UTC cutoff after the dual writer is healthy. Pick an overlap covering measured delay. Wait for the replica to catch up through the end of that window. Use a fresh checkpoint and a dedicated live destination, then repeat the cutoff backfill with the live connection settings.
 3. Reconcile overlapping rows by key and version. Replay or reconcile late arrivals separately, including old event times written after the snapshot. A plain `MergeTree` can retain duplicates from overlap. Do not resume a completed partition to catch late writes.
 

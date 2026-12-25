@@ -402,6 +402,23 @@ In this release a role-less proposal without an `admin_assertion` is still accep
 
 `issued_by` records who asked; it does not limit who may ask. Any holder of a replica certificate, or of the peer token in the token modes, can still propose these commands, and once elected leader can append any entry.
 
+### Reserved internal fields in query request bodies {#raft-internal-body-keys}
+
+When a Multi-Raft shard leader replicates a built-in `INSERT INTO spans` or `INSERT INTO scores` statement, it writes a leader-generated envelope carrying top-level `_tdb_raft_materialized_*` keys into the Raft log so every replica applies identical rows. Client request bodies must not supply any top-level JSON key starting with `_tdb_raft_materialized_` (including Unicode-escaped spellings such as `\u005ftdb_raft_materialized_*`):
+
+- The coordinator refuses any such JSON body in `POST /api/v1/query`, `POST /api/v1/flight/query`, `POST /api/v1/arrow/query`, and `POST /api/v1/export/parquet` with HTTP `400` (requests marked read-only receive HTTP `403`).
+- A Multi-Raft shard leader refuses any such JSON body on `/api/v1/query` and `/` (for any HTTP method) right after authentication and before appending the final request body to the Raft log with HTTP `400` (`InvalidArgument`).
+- SQL text that mentions `_tdb_raft_materialized_` inside a string literal or identifier is unaffected because validation inspects parsed top-level JSON keys rather than raw request bytes.
+
+**Mixed versions and existing log entries.** An older coordinator paired with an upgraded shard leader is covered because the leader rejects these keys before the log; while a shard leader runs an earlier release, upgrade shard leaders so `POST /raft/group/<id>/propose` enforces the same refusal. Apply behavior for entries already in the Raft log does not change, so replays and earlier-release replicas continue to apply committed entries identically.
+
+**Audit-log inspection.** To review historical activity on every replica (including v1.13.2 replicas), inspect `audit/siem_audit.jsonl` in each replica's data directory (or the file configured with `--audit-log-path`) for `sql.query` records with outcome `allow` and resource:
+
+- `INSERT INTO scores (replicated)` by a role that did not hold a write grant on scores at the time;
+- `INSERT INTO spans (replicated)` by a role that did not hold a write grant on spans at the time. A replicated scores entry also carries the `INSERT INTO spans (replicated)` resource label when its body includes `"_tdb_raft_materialized_spans": null`.
+
+When checking whether a role held a write grant, include every alias of each table: `scores`, `eval_results`, `annotations`, `tracer_eval_logger`, `tracer_eval_logger_v2`, and `model_hub_score` for scores; `spans`, `observations`, `tracer_observation_span`, and `tracer_observation_span_v2` for spans. Admin roles, superusers, and roles with a write grant across all tables also hold write permission on those tables, so audit records under those principals are indistinguishable from ordinary replicated inserts and an empty search does not rule out unexpected entries written under those principals.
+
 ---
 
 ## 7. Startup Crypto Power-On Self-Tests (POST), Signed Compliance Evidence & Continuous Fuzzing

@@ -329,6 +329,7 @@ fn make_jshred_meta_entry(
         col_id: meta_col_id,
         col_name: format!("{JSON_SHRED_META_PREFIX}{parent_col_id}:{}", bloom.to_hex()),
         col_type: CustomColType::UInt8,
+        long_type_hash: None,
         zone_map: None,
         temporal_zm_mode: TemporalZmMode::Legacy,
         non_null_count: 0,
@@ -711,6 +712,7 @@ impl ShredSubcolBuf {
             col_id: spec.sub_col_id,
             col_name,
             col_type,
+            long_type_hash: None,
             zone_map,
             temporal_zm_mode: TemporalZmMode::Legacy,
             non_null_count,
@@ -723,11 +725,61 @@ impl ShredSubcolBuf {
     }
 }
 
+fn promoted_subcol_dir_entry_bytes(dir_name_len: usize, kind: ShredScalarKind) -> usize {
+    const FIXED_ENTRY_BYTES: usize = 33;
+    let type_len = kind.to_col_type().to_ch_type_str().len();
+    // String zone maps can be dropped by `fit_ctseg_directory_zone_maps`; numeric/bool zone
+    // maps stay in the directory (at most 16 bytes for min+max).
+    let non_droppable_zm_bytes = match kind {
+        ShredScalarKind::String => 0,
+        ShredScalarKind::Int64 | ShredScalarKind::Float64 | ShredScalarKind::Bool => 16,
+    };
+    FIXED_ENTRY_BYTES
+        .saturating_add(dir_name_len)
+        .saturating_add(type_len)
+        .saturating_add(non_droppable_zm_bytes)
+}
+
+/// Compute the remaining per-file directory byte budget available for promoted JSON
+/// sub-columns in a `.ctseg` file for `schema`: the space left below
+/// `MAX_CTSEG_DIR_WRITE_BYTES` after reserving `__write_seq`, all declared columns (and
+/// potential `__jshred_meta` entries), and optional `__extra`.
+pub(super) fn ctseg_shred_dir_budget_for_schema(schema: &CustomTableSchema) -> usize {
+    const FIXED_ENTRY_BYTES: usize = 33;
+    const MAX_NON_STR_ZM_BYTES: usize = 16;
+    // `__jshred_meta:<u32>:<64-hex>` (max 89 bytes) + type `"UInt8"` (5 bytes) + fixed (33).
+    const MAX_JSHRED_META_ENTRY_BYTES: usize = FIXED_ENTRY_BYTES + 14 + 10 + 1 + 64 + 5;
+    // `__write_seq` (11 bytes) + `"UInt64"` (6 bytes) + UInt zone map (16 bytes) + fixed (33).
+    const WRITE_SEQ_ENTRY_BYTES: usize = FIXED_ENTRY_BYTES + 11 + 6 + 16;
+    // `__extra` (7 bytes) + `"JSON"` (4 bytes) + fixed (33).
+    const EXTRA_ENTRY_BYTES: usize = FIXED_ENTRY_BYTES + 7 + 4;
+
+    let mut base_bytes = 4usize.saturating_add(WRITE_SEQ_ENTRY_BYTES);
+    if schema.allow_extra_columns {
+        base_bytes = base_bytes.saturating_add(EXTRA_ENTRY_BYTES);
+    }
+    for col in &schema.columns {
+        let name_len = ctseg_dir_col_name(col.col_id, &col.name).len();
+        let type_len = ctseg_dir_type_str_for_col_type(&col.col_type).len();
+        base_bytes = base_bytes.saturating_add(
+            FIXED_ENTRY_BYTES
+                .saturating_add(name_len)
+                .saturating_add(type_len)
+                .saturating_add(MAX_NON_STR_ZM_BYTES),
+        );
+        if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
+            base_bytes = base_bytes.saturating_add(MAX_JSHRED_META_ENTRY_BYTES);
+        }
+    }
+    MAX_CTSEG_DIR_WRITE_BYTES.saturating_sub(base_bytes)
+}
+
 fn select_promoted_specs(
     stats: HashMap<String, ShredPathStat>,
     sample_n: usize,
     parent_col_id: u32,
     used_col_ids: &mut HashSet<u32>,
+    remaining_dir_budget: &mut usize,
 ) -> Vec<(PromotedSubcolSpec, bool)> {
     let min_count = (sample_n.div_ceil(200)).max(1) as u32;
     // The directory entry name is `__jshred:<parent_col_id>:<flags>:<escaped_path>` where
@@ -752,21 +804,31 @@ fn select_promoted_specs(
         return Vec::new();
     }
     cands.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    cands.truncate(JSON_SHRED_MAX_SUBCOLS);
-    cands
-        .into_iter()
-        .map(|(escaped_path, kind, _cnt, has_ov)| {
-            let sub_col_id = allocate_jshred_col_id(parent_col_id, &escaped_path, used_col_ids);
-            (
-                PromotedSubcolSpec {
-                    escaped_path,
-                    kind,
-                    sub_col_id,
-                },
-                has_ov,
-            )
-        })
-        .collect()
+    let mut selected: Vec<(PromotedSubcolSpec, bool)> =
+        Vec::with_capacity(cands.len().min(JSON_SHRED_MAX_SUBCOLS));
+    for (escaped_path, kind, _cnt, has_ov) in cands {
+        if selected.len() >= JSON_SHRED_MAX_SUBCOLS {
+            break;
+        }
+        let entry_bytes = promoted_subcol_dir_entry_bytes(
+            dir_name_prefix_len.saturating_add(escaped_path.len()),
+            kind,
+        );
+        if entry_bytes > *remaining_dir_budget {
+            continue;
+        }
+        *remaining_dir_budget -= entry_bytes;
+        let sub_col_id = allocate_jshred_col_id(parent_col_id, &escaped_path, used_col_ids);
+        selected.push((
+            PromotedSubcolSpec {
+                escaped_path,
+                kind,
+                sub_col_id,
+            },
+            has_ov,
+        ));
+    }
+    selected
 }
 
 // =============================================================================
@@ -950,6 +1012,7 @@ pub(super) fn encode_shredded_json_col_from_values(
     key_ring: Option<&KeyRing>,
     profile: CompressionProfile,
     used_col_ids: &mut HashSet<u32>,
+    remaining_dir_budget: &mut usize,
 ) -> Result<Option<Vec<(CtsegColEntry, Vec<u8>)>>> {
     let n = vals.len();
     if n == 0 || !vals.iter().any(|v| matches!(v, JsonValue::Object(_))) {
@@ -964,7 +1027,8 @@ pub(super) fn encode_shredded_json_col_from_values(
             collect_ast_shred_stats(obj, &mut prefix, 0, &mut stats);
         }
     }
-    let promoted_with_ov = select_promoted_specs(stats, n, col.col_id, used_col_ids);
+    let promoted_with_ov =
+        select_promoted_specs(stats, n, col.col_id, used_col_ids, remaining_dir_budget);
     if promoted_with_ov.is_empty() {
         return Ok(None);
     }
@@ -1044,6 +1108,7 @@ pub(super) fn encode_shredded_json_col_from_values(
         col_id: col.col_id,
         col_name: col.name.clone(),
         col_type: col.col_type.clone(),
+        long_type_hash: None,
         zone_map: None,
         temporal_zm_mode: TemporalZmMode::Legacy,
         non_null_count: parent_non_null,
@@ -2154,8 +2219,14 @@ impl CustomTableStore {
             }
         }
 
-        let promoted_with_ov =
-            select_promoted_specs(stats, sample_count, target_col.col_id, &mut used_col_ids);
+        let mut shred_dir_budget = ctseg_shred_dir_budget_for_schema(&schema);
+        let promoted_with_ov = select_promoted_specs(
+            stats,
+            sample_count,
+            target_col.col_id,
+            &mut used_col_ids,
+            &mut shred_dir_budget,
+        );
         let specs: Vec<PromotedSubcolSpec> = promoted_with_ov
             .into_iter()
             .map(|(s, _)| s)
@@ -2284,6 +2355,7 @@ impl CustomTableStore {
             col_id: WRITE_SEQ_COL_ID,
             col_name: "__write_seq".into(),
             col_type: CustomColType::UInt64,
+            long_type_hash: None,
             zone_map: Some(ZoneMapRange::UInt {
                 min: min_write_seq,
                 max: max_write_seq,
@@ -2328,6 +2400,7 @@ impl CustomTableStore {
                 col_id: col.col_id,
                 col_name: col.name.clone(),
                 col_type: col.col_type.clone(),
+                long_type_hash: None,
                 zone_map,
                 temporal_zm_mode,
                 non_null_count: non_null,
@@ -2371,6 +2444,7 @@ impl CustomTableStore {
                         col_id: target_col.col_id,
                         col_name: target_col.name.clone(),
                         col_type: target_col.col_type.clone(),
+                        long_type_hash: None,
                         zone_map: None,
                         temporal_zm_mode: TemporalZmMode::Legacy,
                         non_null_count: parent_non_null,
@@ -2799,5 +2873,45 @@ pub(super) fn unwrap_custom_col_type_ct(ct: &CustomColType) -> &CustomColType {
             unwrap_custom_col_type_ct(inner)
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod shred_budget_tests {
+    use super::*;
+
+    #[test]
+    fn select_promoted_specs_respects_shared_file_budget() {
+        let mut used_ids = HashSet::new();
+        let make_stat = |cnt: u32| ShredPathStat {
+            int_cnt: cnt,
+            ..Default::default()
+        };
+
+        // Column 1 has two large keys (60,000 bytes each) and one short key.
+        // With a 70,000-byte shared budget, only one large key plus the short key fit.
+        let k_big1 = format!("a_{}", "x".repeat(59_998));
+        let k_big2 = format!("b_{}", "x".repeat(59_998));
+        let mut stats1 = HashMap::new();
+        stats1.insert(k_big1.clone(), make_stat(10));
+        stats1.insert(k_big2.clone(), make_stat(9));
+        stats1.insert("short_1".into(), make_stat(5));
+
+        let mut budget = 70_000usize;
+        let sel1 = select_promoted_specs(stats1, 10, 2, &mut used_ids, &mut budget);
+        let names1: Vec<&str> = sel1.iter().map(|(s, _)| s.escaped_path.as_str()).collect();
+        assert_eq!(names1, vec![k_big1.as_str(), "short_1"]);
+        assert!(budget < 10_000);
+
+        // Column 2 shares the remaining budget: its large key is skipped, while its short key
+        // still fits and gets promoted.
+        let k_big3 = format!("c_{}", "y".repeat(20_000));
+        let mut stats2 = HashMap::new();
+        stats2.insert(k_big3, make_stat(10));
+        stats2.insert("short_2".into(), make_stat(5));
+
+        let sel2 = select_promoted_specs(stats2, 10, 3, &mut used_ids, &mut budget);
+        let names2: Vec<&str> = sel2.iter().map(|(s, _)| s.escaped_path.as_str()).collect();
+        assert_eq!(names2, vec!["short_2"]);
     }
 }
