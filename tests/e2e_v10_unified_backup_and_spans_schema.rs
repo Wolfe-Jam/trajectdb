@@ -941,8 +941,9 @@ fn test_03_coordinator_and_multi_raft_cluster_ddl_broadcast_and_follower_replay(
         let d2 = TempDirGuard::new("mr_ddl_n2");
         let d3 = TempDirGuard::new("mr_ddl_n3");
 
-        // Reserve 3 disjoint ports below the OS ephemeral range and hold each listener bound until
-        // immediately before its Multi-Raft node starts (keeping `l3` bound while `n3` is offline).
+        // Reserve 3 disjoint ports below the OS ephemeral range. Keep `l1`/`l2` bound until their
+        // nodes start, and drop `l3` before adding shards so peers targeting offline `n3` fail fast
+        // with connection refused rather than waiting on an unaccepted backlog.
         let mut reserved = crate::ports::reserve_bound_ports(3);
         let (p3, l3) = reserved.pop().unwrap();
         let (p2, l2) = reserved.pop().unwrap();
@@ -970,6 +971,7 @@ fn test_03_coordinator_and_multi_raft_cluster_ddl_broadcast_and_follower_replay(
         let n1 = MultiRaftClusterNode::spawn(c1).unwrap();
         drop(l2);
         let n2 = MultiRaftClusterNode::spawn(c2).unwrap();
+        drop(l3);
 
         // Start only n1 & n2 (quorum 2/3) while n3 is offline so n3 MUST replay all DDLs on join!
         n1.add_shard(
@@ -1103,7 +1105,6 @@ fn test_03_coordinator_and_multi_raft_cluster_ddl_broadcast_and_follower_replay(
         let mut c3 = MultiRaftNodeConfig::new(3, &a3, d3.path().join("raft"));
         c3.heartbeat_ms = 40;
         c3.election_timeout_ms = 200;
-        drop(l3);
         let n3 = MultiRaftClusterNode::spawn(c3).unwrap();
         n3.add_shard(
             0,

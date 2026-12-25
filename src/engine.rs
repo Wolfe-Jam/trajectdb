@@ -75814,8 +75814,19 @@ mod tests {
                 let mut st = self.gate.lock().unwrap();
                 st.entered += 1;
                 self.gate_cv.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while st.blocked {
-                    st = self.gate_cv.wait(st).unwrap();
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "ControlledRemoteStore::wait_gate timed out after 30s waiting for test to release put gate"
+                    );
+                    let (guard, timeout_res) = self.gate_cv.wait_timeout(st, remaining).unwrap();
+                    st = guard;
+                    assert!(
+                        !(timeout_res.timed_out() && st.blocked),
+                        "ControlledRemoteStore::wait_gate timed out after 30s waiting for test to release put gate"
+                    );
                 }
             }
 

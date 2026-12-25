@@ -1222,3 +1222,162 @@ fn test_wave3_rebuild_fst_eliminates_200kib_overflow_and_fast_queries() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn test_monster_trace_100k_spans_release_latency_bounds() {
+    let dir = temp_dir("100k_monster_release");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    const MONSTER_SPANS: usize = 100_000;
+    const MONSTER_PID: &str = "proj-monster-trace-001";
+    const DECOY_PID: &str = "proj-decoy-other-999";
+    let base_ns: u64 = 1_795_000_000_000_000_000;
+    let monster_tid = TraceId([0xAB; 16]);
+    let monster_tid_hex = monster_tid.to_hex();
+    let decoy_tid = TraceId([0xCD; 16]);
+
+    let mut batch: Vec<Span> = Vec::with_capacity(10_000);
+    for i in 0..MONSTER_SPANS {
+        let sid = SpanId(((i as u64) + 1).to_be_bytes());
+        let parent_sid = if i == 0 {
+            None
+        } else if i <= 10 {
+            Some(SpanId(1u64.to_be_bytes()))
+        } else {
+            Some(SpanId((((i - 10) as u64) + 1).to_be_bytes()))
+        };
+        let (kind, tool_name, model_name, span_name) = if i == 0 {
+            (SpanKind::Agent, "", "", "monster_root_orchestrator")
+        } else {
+            match i % 10 {
+                0 => (SpanKind::Agent, "", "", "sub_agent_planner"),
+                1 | 2 => (SpanKind::Tool, "cargo_test", "", "coding_step"),
+                3 | 4 => (SpanKind::Tool, "actuator_ctrl", "", "robotics_step"),
+                5..=7 => (SpanKind::Llm, "", "claude-opus-4", "reasoning_llm"),
+                8 => (SpanKind::Retriever, "", "", "context_retriever"),
+                _ => (SpanKind::Tool, "lidar_fusion", "", "robotics_perception"),
+            }
+        };
+        let status = if i % 250 == 7 {
+            SpanStatus::Error
+        } else {
+            SpanStatus::Ok
+        };
+        let dur_ms = ((i % 1_000) + 1) as u64;
+        let cost = 0.001 * (((i % 10) + 1) as f64);
+        let start_ns = base_ns + (i as u64) * 100_000;
+        let mut sp = Span {
+            trace_id: monster_tid,
+            span_id: sid,
+            parent_span_id: parent_sid,
+            kind,
+            name: span_name.into(),
+            start_ns,
+            end_ns: start_ns + dur_ms * 1_000_000,
+            step_index: i as u32,
+            status,
+            model: model_name.into(),
+            provider: if model_name.is_empty() {
+                String::new()
+            } else {
+                "anthropic".into()
+            },
+            tool_name: tool_name.into(),
+            agent_name: "monster-agent".into(),
+            input_tokens: if kind == SpanKind::Llm { 400 } else { 0 },
+            output_tokens: if kind == SpanKind::Llm { 120 } else { 0 },
+            cost_usd: cost,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String(MONSTER_PID.into()));
+        sp.attributes
+            .insert("org_id".into(), JsonValue::String("org-monster".into()));
+        batch.push(sp);
+        if batch.len() == 10_000 {
+            db.ingest_spans(std::mem::take(&mut batch)).unwrap();
+            db.flush().unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+    }
+
+    let mut decoy_batch = Vec::with_capacity(200);
+    for j in 0..200u64 {
+        let mut sp = Span {
+            trace_id: decoy_tid,
+            span_id: SpanId((900_000 + j).to_be_bytes()),
+            parent_span_id: if j == 0 {
+                None
+            } else {
+                Some(SpanId(900_000u64.to_be_bytes()))
+            },
+            kind: SpanKind::Guardrail,
+            name: "decoy_guardrail".into(),
+            start_ns: base_ns + j * 10_000,
+            end_ns: base_ns + j * 10_000 + 5_000_000,
+            step_index: j as u32,
+            status: SpanStatus::Error,
+            cost_usd: 9.99,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String(DECOY_PID.into()));
+        decoy_batch.push(sp);
+    }
+    db.ingest_spans(decoy_batch).unwrap();
+    db.flush().unwrap();
+
+    let t_join = Instant::now();
+    let r_join = db
+        .query(&format!(
+            "SELECT count() AS edges              FROM spans AS c              INNER JOIN spans AS p ON c.trace_id = p.trace_id AND c.parent_span_id = p.id              WHERE c.project_id = '{MONSTER_PID}' AND c.trace_id = '{monster_tid_hex}'"
+        ))
+        .unwrap();
+    let join_ms = t_join.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(r_join.rows.len(), 1);
+    assert_eq!(
+        r_join.rows[0][0].as_i64(),
+        Some((MONSTER_SPANS - 1) as i64),
+        "expected exact 99,999 parent-child edges in 100k monster trace"
+    );
+    assert!(
+        join_ms < 250.0,
+        "100k self-JOIN took {join_ms:.2}ms (release budget < 250ms)"
+    );
+
+    let t_traj_hit = Instant::now();
+    let r_traj_hit = db
+        .query(&format!(
+            "SELECT trace_id, span_count              FROM traces              WHERE project_id = '{MONSTER_PID}'                AND TRAJECTORY 'AGENT >> TOOL(cargo_test){{>=3}} >> LLM'"
+        ))
+        .unwrap();
+    let traj_hit_ms = t_traj_hit.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(r_traj_hit.rows.len(), 1);
+    assert_eq!(
+        r_traj_hit.rows[0][0].as_str(),
+        Some(monster_tid_hex.as_str())
+    );
+    assert_eq!(r_traj_hit.rows[0][1].as_i64(), Some(MONSTER_SPANS as i64));
+
+    let t_traj_miss = Instant::now();
+    let r_traj_miss = db
+        .query(&format!(
+            "SELECT trace_id, span_count              FROM traces              WHERE project_id = '{MONSTER_PID}'                AND TRAJECTORY 'AGENT >> TOOL >> LLM >> GUARDRAIL(ERROR)'"
+        ))
+        .unwrap();
+    let traj_miss_ms = t_traj_miss.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        r_traj_miss.rows.is_empty(),
+        "worst-case non-matching TRAJECTORY must return 0 rows cleanly"
+    );
+    assert!(
+        traj_hit_ms < 50.0 && traj_miss_ms < 50.0,
+        "100k TRAJECTORY exceeded 50ms release budget: hit={traj_hit_ms:.2}ms miss={traj_miss_ms:.2}ms"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

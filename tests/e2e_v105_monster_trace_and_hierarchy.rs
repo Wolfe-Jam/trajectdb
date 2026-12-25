@@ -333,8 +333,8 @@ fn test_monster_trace_100k_spans_analytics_self_join_and_trajectory() {
     );
     #[cfg(debug_assertions)]
     assert!(
-        join_ms < 10_000.0,
-        "100k self-JOIN took {join_ms:.2}ms (debug safety ceiling < 10000ms)"
+        join_ms < 2_000.0,
+        "100k self-JOIN took {join_ms:.2}ms (debug safety ceiling < 2000ms)"
     );
 
     // ── 5. O(N × steps) TRAJECTORY Matching (Matching + Worst-Case Non-Matching!) ───────────────
