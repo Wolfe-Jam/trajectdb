@@ -8127,7 +8127,7 @@ impl ProposerHttpIdempCache {
         }
     }
 
-    fn begin(&mut self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
+    fn lookup(&mut self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
         self.reset_if_term_changed(cur_term);
         let now = Instant::now();
         if let Some(slot) = self.entries.get(key) {
@@ -8147,6 +8147,15 @@ impl ProposerHttpIdempCache {
             }
             self.entries.remove(key);
         }
+        ProposerHttpIdempCheck::Proceed
+    }
+
+    fn begin(&mut self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
+        match self.lookup(key, cur_term) {
+            ProposerHttpIdempCheck::Proceed => {}
+            other => return other,
+        }
+        let now = Instant::now();
         while self.entries.len() >= PROPOSER_HTTP_IDEMP_MAX_ENTRIES {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -15274,6 +15283,85 @@ impl ShardRaftGroup {
         self.propose_cmd_local_issued(cmd, expected_fencing_term, None)
     }
 
+    fn lookup_proposer_http_idemp(&self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
+        let mut cache = self
+            .proposer_http_idemp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.lookup(key, cur_term)
+    }
+
+    /// Look up an existing proposer-side HTTP `Idempotency-Key` receipt (or in-flight marker)
+    /// without reserving a new slot. Replays only when this node is currently the active,
+    /// unfenced leader for `cur_term` and `expected_fencing_term` is not stale.
+    fn try_replay_proposer_http_idemp(
+        &self,
+        key: &str,
+        expected_fencing_term: Option<u64>,
+    ) -> Result<Option<LocalProposeResult>> {
+        let mut rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if rt.node.role != RaftRole::Leader {
+            return Ok(Some(LocalProposeResult::NotLeader(NotLeader {
+                shard_id: self.shard_id,
+                leader_id: rt.node.leader_id,
+                leader_hint: self.leader_addr_hint(rt.node.leader_id),
+                current_term: rt.node.current_term,
+            })));
+        }
+        let cur_term = rt.node.current_term;
+        if let Some(ft) = expected_fencing_term
+            && ft < cur_term
+        {
+            return Err(DbError::Storage(format!(
+                "{STALE_FENCING_MSG}: shard {} expected_fencing_term={ft} < current_term={cur_term}",
+                self.shard_id
+            )));
+        }
+        if self
+            .validate_fencing_term(cur_term, Some(self.node_id))
+            .is_err()
+        {
+            let highest = self.fencing_guard.highest_term(self.shard_id).max(
+                self.external_fencing_guard
+                    .as_ref()
+                    .map(|g| g.highest_term(self.shard_id))
+                    .unwrap_or(0),
+            );
+            rt.node.step_down_quorum_lost();
+            rt.cancel_pre_vote();
+            self.commit_cv.notify_all();
+            rt.node.observe_higher_term(highest).map_err(|err| {
+                DbError::Storage(format!("cannot record superseding fence: {err}"))
+            })?;
+            let hint_lid = self
+                .external_fencing_guard
+                .as_ref()
+                .and_then(|g| g.highest_observed(self.shard_id))
+                .or_else(|| self.fencing_guard.highest_observed(self.shard_id))
+                .map(|t| t.leader_id)
+                .filter(|&lid| lid != 0 && lid != self.node_id);
+            return Ok(Some(LocalProposeResult::NotLeader(NotLeader {
+                shard_id: self.shard_id,
+                leader_id: hint_lid,
+                leader_hint: self.leader_addr_hint(hint_lid),
+                current_term: rt.node.current_term.max(highest),
+            })));
+        }
+        match self.lookup_proposer_http_idemp(key, cur_term) {
+            ProposerHttpIdempCheck::Replay(cached) => {
+                Ok(Some(LocalProposeResult::Replayed(cached)))
+            }
+            ProposerHttpIdempCheck::InFlight => Err(DbError::Conflict(
+                "a Multi-Raft write with this Idempotency-Key is already in flight; retry shortly"
+                    .into(),
+            )),
+            ProposerHttpIdempCheck::Proceed => Ok(None),
+        }
+    }
+
     fn begin_proposer_http_idemp(&self, key: &str, cur_term: u64) -> ProposerHttpIdempCheck {
         let mut cache = self
             .proposer_http_idemp
@@ -15966,10 +16054,23 @@ impl ShardRaftGroup {
                 )? {
                     pre_check_apply_level = Some(effective_level);
                 }
+                if enable_http_idemp {
+                    http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
+                        &self.db,
+                        &auth_req,
+                        verified.resolved_role.as_deref(),
+                    );
+                }
                 if method == "POST"
                     && path == "/api/v1/annotations"
                     && let Some(role) = verified.resolved_role.as_deref()
                 {
+                    if let Some(ref ck) = http_idemp_key
+                        && let Some(replayed) =
+                            self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+                    {
+                        return Ok(replayed);
+                    }
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
                     let parsed =
@@ -15981,13 +16082,6 @@ impl ShardRaftGroup {
                         Some(role),
                     )?;
                     pre_check_apply_level = Some(effective_level);
-                }
-                if enable_http_idemp {
-                    http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
-                        &self.db,
-                        &auth_req,
-                        verified.resolved_role.as_deref(),
-                    );
                 }
                 writes_spans = is_span_ingest_http_write(&auth_req.method, &auth_req.path);
                 if writes_spans && http_write_needs_non_finite_float(&auth_req, self.apply_level())
@@ -57763,6 +57857,229 @@ mod tests {
             drop(db2);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A repeated `POST /api/v1/annotations` carrying an `Idempotency-Key` whose receipt is already
+    /// stored on the leader returns the stored HTTP 201 receipt even after the caller's row-level
+    /// policy or table grants change, while a fresh request with no stored receipt is refused with
+    /// HTTP 403 (`PermissionDenied`) before entering the Raft log.
+    #[test]
+    fn annotation_idempotency_receipt_replays_after_policy_change_while_fresh_request_is_refused() {
+        use crate::security::RlsPolicy;
+
+        let dir = temp_dir("ann_idemp_replay_after_policy_change");
+        let admin_token = "ann-idemp-admin-secret".to_string();
+        let ann_token = "ann-idemp-writer-secret".to_string();
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        db.set_api_key(vec![admin_token.clone()]).unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "ann".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["spans".to_string(), "scores".to_string()]
+                .into_iter()
+                .collect(),
+            api_key: Some(ann_token.clone()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_ann_spans".into(),
+            table_name: "spans".into(),
+            role_name: "ann".into(),
+            filter_column: "user_id".into(),
+            filter_value: "alice".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let raft_dir = dir.join("leader_raft");
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &raft_dir,
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+        let mgr = MultiRaftManager::new(1, &raft_dir, "127.0.0.1:0");
+        mgr.add_shard_group(group.clone()).unwrap();
+
+        let trace_id = TraceId::new_random().to_hex();
+        let span_id = SpanId::new_random().to_hex();
+        let make_post = |path: &str, token: &str, body: &str, idemp_key: Option<&str>| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            if let Some(k) = idemp_key {
+                headers.insert("idempotency-key".to_string(), k.to_string());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+
+        // Seed a span owned by alice.
+        let seed_body = format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"s_alice","user_id":"alice"}}"#
+        );
+        let seed_out = mgr
+            .propose_cmd_quorum(
+                0,
+                make_post("/api/v1/spans", &admin_token, &seed_body, None),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(matches!(
+            seed_out,
+            ProposeOutcome::Committed(ref r) if r.http_status.is_some_and(|s| (200..300).contains(&s))
+        ));
+
+        // 1. Original annotation with Idempotency-Key succeeds with 201 and caches its receipt.
+        let ann_body = format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","label":"good","annotator":"a1","annotation_id":"ann_idemp_orig"}}"#
+        );
+        let first_receipt = match mgr
+            .propose_cmd_quorum(
+                0,
+                make_post("/api/v1/annotations", &ann_token, &ann_body, Some("ann-k1")),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        {
+            ProposeOutcome::Committed(r) => r,
+            other => panic!("expected Committed for initial annotation, got {other:?}"),
+        };
+        assert_eq!(first_receipt.http_status, Some(201));
+        assert!(!first_receipt.idempotency_replayed);
+        let log_len_after_first = group.status().unwrap().log_len;
+
+        // 2. Narrow the role's RLS policy so alice's span is no longer authorized.
+        db.drop_policy("p_ann_spans").unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_ann_spans".into(),
+            table_name: "spans".into(),
+            role_name: "ann".into(),
+            filter_column: "user_id".into(),
+            filter_value: "bob".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        // Repeated request with the original Idempotency-Key replays the stored 201 receipt.
+        let replayed_after_rls = match mgr
+            .propose_cmd_quorum(
+                0,
+                make_post("/api/v1/annotations", &ann_token, &ann_body, Some("ann-k1")),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        {
+            ProposeOutcome::Committed(r) => r,
+            other => panic!("expected replayed Committed receipt after policy change, got {other:?}"),
+        };
+        assert_eq!(replayed_after_rls.http_status, Some(201));
+        assert!(replayed_after_rls.idempotency_replayed);
+        assert_eq!(replayed_after_rls.index, first_receipt.index);
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_after_first,
+            "replayed annotation must not append a duplicate Raft log entry"
+        );
+
+        // Fresh requests (no key and a new key) are refused with 403 before the Raft log.
+        for fresh_key in [None, Some("ann-k-fresh")] {
+            let err = mgr
+                .propose_cmd_quorum(
+                    0,
+                    make_post("/api/v1/annotations", &ann_token, &ann_body, fresh_key),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .expect_err("fresh annotation must be refused after policy change");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied (403) for key={fresh_key:?}, got {err:?}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_len_after_first,
+                "refused fresh annotation must not enter the Raft log"
+            );
+        }
+
+        // 3. Also revoke the role's `spans` table grant (required by `authorize_annotation_write`
+        //    when row policies are active) while keeping `scores`: the original Idempotency-Key
+        //    still replays the stored 201 receipt, while a fresh request is refused before the log.
+        db.create_role_or_replace(crate::security::RoleDef {
+            role_name: "ann".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["scores".to_string()].into_iter().collect(),
+            api_key: Some(ann_token.clone()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let replayed_after_grant = match mgr
+            .propose_cmd_quorum(
+                0,
+                make_post("/api/v1/annotations", &ann_token, &ann_body, Some("ann-k1")),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        {
+            ProposeOutcome::Committed(r) => r,
+            other => panic!("expected replayed Committed receipt after grant change, got {other:?}"),
+        };
+        assert_eq!(replayed_after_grant.http_status, Some(201));
+        assert!(replayed_after_grant.idempotency_replayed);
+        assert_eq!(replayed_after_grant.index, first_receipt.index);
+        assert_eq!(group.status().unwrap().log_len, log_len_after_first);
+
+        let err_grant = mgr
+            .propose_cmd_quorum(
+                0,
+                make_post("/api/v1/annotations", &ann_token, &ann_body, Some("ann-k-grant")),
+                None,
+                Duration::from_secs(5),
+            )
+            .expect_err("fresh annotation must be refused after spans table grant revocation");
+        assert!(
+            matches!(err_grant, DbError::PermissionDenied(_)),
+            "expected PermissionDenied (403), got {err_grant:?}"
+        );
+        assert_eq!(group.status().unwrap().log_len, log_len_after_first);
+        assert!(!db.is_multi_raft_apply_halted());
+
+        let count = db
+            .query("SELECT count(*) FROM scores")
+            .unwrap()
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_i64());
+        assert_eq!(count, Some(1), "only the original annotation should be stored");
+
+        drop(mgr);
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A superuser proposing `POST /api/v1/streaming/sources` to a Multi-Raft shard leader is
