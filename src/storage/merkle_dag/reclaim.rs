@@ -2615,6 +2615,13 @@ impl MerkleDagStore {
         let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         let cache_bytes = self.index.read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?.max_solid_cache_bytes;
+        let (compaction_max_bytes, compaction_per_tenant_bytes) = {
+            let idx = self
+                .compaction_edges
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            (idx.max_mem_bytes, idx.per_tenant_max_mem_bytes)
+        };
         let mark_lww_repacked = !plan.dropped_reclaim.is_empty();
         let dropped_purge = std::mem::take(&mut plan.dropped_purge);
         let mut next_reclaim = plan.retained_reclaim.clone();
@@ -2683,9 +2690,16 @@ impl MerkleDagStore {
                 atomic_write_bytes(&reclaim_path, &bytes)?;
             }
             parent.sync_all()?;
-            Ok(Self::open_with_max_ram_index_entries(
+            let mut store = Self::open_with_max_ram_index_entries(
                 &dir, self.key_ring.clone(), self.max_ram_index_entries,
-            )?.with_profile(self.compression_profile).with_solid_block_cache_bytes(cache_bytes))
+            )?
+            .with_profile(self.compression_profile)
+            .with_solid_block_cache_bytes(cache_bytes);
+            store.set_compaction_index_budget(
+                compaction_max_bytes,
+                Some(compaction_per_tenant_bytes),
+            );
+            Ok(store)
         })();
         match publish {
             Ok(store) => *self = store,
