@@ -735,6 +735,198 @@ class RetryAndBatchSafetyTests(unittest.TestCase):
             client.close(timeout=2.0)
             _stop_mock_server(srv, thr)
 
+    def test_batch_enqueue_racing_with_close_during_snapshot_is_counted_as_dropped(self):
+        in_snapshot = threading.Event()
+        allow_finish = threading.Event()
+        drops: List[Dict[str, Any]] = []
+
+        class BlockingDict(dict):
+            def items(self):
+                in_snapshot.set()
+                allow_finish.wait(timeout=5.0)
+                return super().items()
+
+        srv, thr, url, recorded, _ = _start_recording_server()
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+            on_drop=lambda span: drops.append(span),
+        )
+        bp = client.batch_processor
+        assert bp is not None
+        payload = BlockingDict({"k": "v"})
+        span_ref: List[Dict[str, Any]] = []
+        worker_errors: List[BaseException] = []
+
+        def run_span():
+            try:
+                with client.span("ending_during_close", kind="LLM") as sp:
+                    sp["payload"] = payload
+                    span_ref.append(sp)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        worker = threading.Thread(target=run_span)
+        try:
+            worker.start()
+            self.assertTrue(in_snapshot.wait(timeout=5.0), "enqueue did not reach _snapshot")
+            client.close(timeout=2.0)
+            self.assertFalse(bp._thread.is_alive())
+            allow_finish.set()
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertEqual(bp._queue.qsize(), 0)
+            self.assertEqual(len(recorded), 0)
+            self.assertEqual(bp.exported_spans, 0)
+            self.assertEqual(bp.failed_spans, 0)
+            self.assertEqual(bp.dropped_spans, 1)
+            self.assertEqual(client.dropped_spans, 1)
+            self.assertEqual(len(drops), 1)
+            self.assertIs(drops[0], span_ref[0])
+            self.assertIs(drops[0]["payload"], payload)
+        finally:
+            allow_finish.set()
+            worker.join(timeout=2.0)
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_batch_concurrent_enqueues_and_close_never_lose_spans_uncounted(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        drops: List[Dict[str, Any]] = []
+        drops_lock = threading.Lock()
+
+        def record_drop(span: Dict[str, Any]) -> None:
+            with drops_lock:
+                drops.append(span)
+
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_size=8,
+            batch_flush_secs=0.05,
+            max_queue_size=1000,
+            on_drop=record_drop,
+        )
+        bp = client.batch_processor
+        assert bp is not None
+
+        num_workers = 8
+        spans_per_worker = 25
+        total_spans = num_workers * spans_per_worker
+        started = threading.Barrier(num_workers + 1)
+        worker_errors: List[BaseException] = []
+
+        def worker_fn(worker_id: int) -> None:
+            try:
+                started.wait(timeout=5.0)
+                for idx in range(spans_per_worker):
+                    with client.span(
+                        f"w{worker_id}_{idx}",
+                        kind="LLM",
+                        input_messages=[{"role": "user", "content": f"m-{worker_id}-{idx}"}],
+                        attributes={"nested": {"worker": worker_id, "idx": idx}},
+                    ) as sp:
+                        sp["output_text"] = f"out-{worker_id}-{idx}"
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        workers = [threading.Thread(target=worker_fn, args=(i,)) for i in range(num_workers)]
+        try:
+            for w in workers:
+                w.start()
+            started.wait(timeout=5.0)
+            time.sleep(0.005)
+            client.close(timeout=5.0)
+            for w in workers:
+                w.join(timeout=10.0)
+                self.assertFalse(w.is_alive())
+            self.assertEqual(worker_errors, [])
+            self.assertFalse(bp._thread.is_alive())
+            self.assertEqual(bp._queue.qsize(), 0)
+            self.assertEqual(len(drops), bp.dropped_spans)
+            self.assertGreaterEqual(len(recorded), bp.exported_spans)
+            self.assertEqual(client.dropped_spans, bp.dropped_spans)
+            self.assertEqual(
+                client.failed_spans, client._sync_failed_spans + bp.failed_spans
+            )
+            self.assertEqual(
+                len(recorded) + client.failed_spans + client.dropped_spans,
+                total_spans,
+            )
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_span_exiting_after_batch_client_close_is_sent_synchronously(self):
+        srv, thr, url, recorded, _ = _start_recording_server()
+        drops: List[Dict[str, Any]] = []
+        client = TrajectClient(
+            url,
+            timeout=2.0,
+            max_retries=0,
+            batch_export=True,
+            batch_flush_secs=60.0,
+            on_drop=lambda span: drops.append(span),
+        )
+        try:
+            with client.span("outlives_close", kind="LLM"):
+                client.close(timeout=2.0)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["name"], "outlives_close")
+            self.assertEqual(client.dropped_spans, 0)
+            self.assertEqual(client.failed_spans, 0)
+            self.assertEqual(len(drops), 0)
+        finally:
+            client.close(timeout=2.0)
+            _stop_mock_server(srv, thr)
+
+    def test_span_docstring_and_output_or_prompt_replacement_sync_and_batch(self):
+        doc = TrajectClient.span.__doc__ or ""
+        self.assertIn("input_messages", doc)
+        self.assertIn("output_text", doc)
+        self.assertIn('sp["input_messages"]', doc)
+
+        for batch_export in (False, True):
+            with self.subTest(batch_export=batch_export):
+                srv, thr, url, recorded, _ = _start_recording_server()
+                client = TrajectClient(
+                    url,
+                    timeout=2.0,
+                    max_retries=0,
+                    batch_export=batch_export,
+                    batch_flush_secs=60.0,
+                )
+                try:
+                    msgs: List[Dict[str, Any]] = [{"role": "user", "content": "initial"}]
+                    with client.span("replace_and_answer", kind="LLM", input_messages=msgs) as sp:
+                        msgs.append({"role": "assistant", "content": "ignored_append"})
+                        sp["output_text"] = "final answer"
+                        sp["input_messages"] = [
+                            {"role": "user", "content": "initial"},
+                            {"role": "user", "content": "updated"},
+                        ]
+                    if client.batch_processor is not None:
+                        client.batch_processor.flush(5.0)
+                finally:
+                    client.close(timeout=2.0)
+                    _stop_mock_server(srv, thr)
+
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(recorded[0]["output_text"], "final answer")
+                self.assertEqual(
+                    recorded[0]["input_messages"],
+                    [
+                        {"role": "user", "content": "initial"},
+                        {"role": "user", "content": "updated"},
+                    ],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

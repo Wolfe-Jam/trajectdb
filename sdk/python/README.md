@@ -29,6 +29,12 @@ with TrajectClient(os.environ["TRAJECTDB_URL"], api_key=os.environ["TRAJECTDB_AP
 | `ingest_span` | POST /api/v1/spans | Write on spans |
 | `ingest_spans` | POST /api/v1/spans/batch | Write on spans |
 
+**Span context manager.** `client.span(...)` copies `input_messages` when the
+`with` block starts (in both sync and batch modes), so messages appended to the
+caller's list inside or after the block are not recorded on that span. Store the
+model answer in `sp["output_text"]`, and assign `sp["input_messages"] = ...`
+inside the block to replace the prompt.
+
 **Training datasets.** The package also installs the
 [`trajectdb_dlpack`](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb_dlpack.py)
 module. It provides `TrajectDbRlvrIterableDataset` for PyTorch,
