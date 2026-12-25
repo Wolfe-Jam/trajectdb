@@ -14170,6 +14170,18 @@ impl TrajectDb {
         cur > 0 && cur < level
     }
 
+    /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
+    /// the minimum active Multi-Raft shard apply level when attached to Multi-Raft shards).
+    #[inline]
+    pub fn advertised_apply_level(&self) -> u32 {
+        let cur = self.multi_raft_active_apply_level.load(Ordering::Acquire);
+        if cur > 0 {
+            cur
+        } else {
+            crate::cluster::apply_level::APPLY_LEVEL_MAX
+        }
+    }
+
     /// Return `true` when branch tenant resolution must keep level-1 bare keys: inside a
     /// replicated apply entry below `LEVEL_BRANCH_QUALIFIED_TENANT`, inside a standalone
     /// replicated migration, or on direct reads against a Multi-Raft shard held below level 2.
@@ -30237,12 +30249,22 @@ impl TrajectDb {
         role: Option<&str>,
         name: &str,
     ) -> Result<Option<String>> {
+        Ok(self
+            .get_prepared_statement_entry(role, name)?
+            .map(|e| e.sql_template))
+    }
+
+    pub(crate) fn get_prepared_statement_entry(
+        &self,
+        role: Option<&str>,
+        name: &str,
+    ) -> Result<Option<PreparedStatementEntry>> {
         let db = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = Self::prepared_stmt_key(role, name);
-        Ok(db.prepared_stmts.get(&key).map(|e| e.sql_template.clone()))
+        Ok(db.prepared_stmts.get(&key).cloned())
     }
 
     pub(crate) fn get_prepared_statement_with_dialect(

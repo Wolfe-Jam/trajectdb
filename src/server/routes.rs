@@ -1445,6 +1445,10 @@ fn dispatch_http_route(
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
                 .with_header("X-TrajectDB-Edge-Sync-Resolution", "1")
                 .with_header("X-TrajectDB-Internal-Dremel", "1")
+                .with_header(
+                    "X-TrajectDB-Apply-Level",
+                    db.advertised_apply_level().to_string(),
+                )
         }
         ("GET", "/readyz") => {
             if db.is_multi_raft_apply_halted() {
@@ -4302,6 +4306,8 @@ fn authorize_existing_voice_session(
     let existing = db
         .get_voice_sessions_by_id(session_id)
         .map_err(|e| (e.http_status(), e.to_string()))?;
+    let check_all_matches =
+        !crate::cluster::apply_level::legacy_voice_session_all_match_auth_active();
     for ex in existing {
         if !preds.is_empty() && !attrs_match_rls(&ex.attributes, &ex.user_id, preds) {
             return Err((
@@ -4312,6 +4318,9 @@ fn authorize_existing_voice_session(
             ));
         }
         validate_trace_write_ownership(db, ex.trace_id, preds, table_name)?;
+        if !check_all_matches {
+            break;
+        }
     }
     Ok(())
 }
@@ -13343,18 +13352,30 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
 /// `INSERT ... FORMAT` row write and for a body that cannot be decompressed or is not UTF-8; the
 /// handler runs no SQL text for those.
 pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, Option<String>)> {
-    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+    clickhouse_http_request_sql_parts(&req.query, &req.headers, &req.body)
+}
+
+pub(crate) fn clickhouse_http_request_sql_parts(
+    query: &str,
+    headers: &std::collections::HashMap<String, String>,
+    raw_body: &[u8],
+) -> Option<(String, Option<String>)> {
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body: std::borrow::Cow<'_, [u8]> = match content_encoding {
         Some(ce) => std::borrow::Cow::Owned(
             crate::server::http::decompress_http_request_body(
-                &req.body,
+                raw_body,
                 ce,
                 crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
             )
             .ok()?,
         ),
-        None => std::borrow::Cow::Borrowed(&req.body),
+        None => std::borrow::Cow::Borrowed(raw_body),
     };
-    let mut sql = parse_query_param(&req.query, "query").unwrap_or_default();
+    let mut sql = parse_query_param(query, "query").unwrap_or_default();
     if parse_clickhouse_http_insert(&sql, &body).is_some() {
         return None;
     }
@@ -13367,8 +13388,93 @@ pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, 
     }
     let (stripped, _) = strip_trailing_clickhouse_format(&sql);
     let prepared =
-        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(&req.query)).ok();
+        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(query)).ok();
     Some((sql, prepared))
+}
+
+/// Decode custom-table rows from a ClickHouse HTTP `POST /` `INSERT ... FORMAT JSONEachRow|Native`
+/// request (decompressing `Content-Encoding` when present) for Multi-Raft leader pre-checks.
+pub(crate) fn decode_clickhouse_http_custom_insert_rows_parts(
+    db: &TrajectDb,
+    query: &str,
+    headers: &std::collections::HashMap<String, String>,
+    raw_body: &[u8],
+) -> Option<(String, Vec<BTreeMap<String, JsonValue>>)> {
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body: std::borrow::Cow<'_, [u8]> = match content_encoding {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                raw_body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(raw_body),
+    };
+    let q_param = parse_query_param(query, "query").unwrap_or_default();
+    let parsed_insert = parse_clickhouse_http_insert(&q_param, &body)?;
+    let (resolved_target, target) =
+        resolve_clickhouse_http_insert_target(db, &parsed_insert.target, &parsed_insert.table_name);
+    if !matches!(resolved_target, Some(ClickHouseHttpInsertTarget::CustomTable)) {
+        return None;
+    }
+    let active_db = parse_query_param(query, "database")
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
+                .map(|(_, v)| v.clone())
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let (database, _) = crate::query::namespace::split_name(&parsed_insert.raw_target, &active_db);
+    if db.custom_tables().check_table_database(&target, database).is_err() {
+        return None;
+    }
+    match parsed_insert.format {
+        ClickHouseHttpInsertFormat::Native => {
+            let (decoded_cols, mut decoded_rows) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(
+                    parsed_insert.payload_bytes,
+                )
+                .ok()?;
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed_insert.explicit_cols,
+                &mut decoded_rows,
+            );
+            Some((target, decoded_rows))
+        }
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let body_ndjson = std::str::from_utf8(parsed_insert.payload_bytes).ok()?.trim();
+            let combined_ndjson: std::borrow::Cow<'_, str> =
+                match parsed_insert.inline_ndjson.as_deref() {
+                    None => std::borrow::Cow::Borrowed(body_ndjson),
+                    Some(trailing) if body_ndjson.is_empty() => {
+                        std::borrow::Cow::Owned(trailing.to_string())
+                    }
+                    Some(trailing) => {
+                        std::borrow::Cow::Owned(format!("{trailing}\n{body_ndjson}"))
+                    }
+                };
+            let mut rows = Vec::new();
+            for line in combined_ndjson.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if let Ok(JsonValue::Object(map)) = json::parse(l) {
+                    rows.push(map);
+                }
+            }
+            Some((target, rows))
+        }
+    }
 }
 
 fn handle_clickhouse_http(

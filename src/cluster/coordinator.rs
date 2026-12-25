@@ -25442,7 +25442,8 @@ fn central_migration_value_check(
     for sql in &sqls {
         stmts.push(crate::query::parser::parse_query(sql).ok()?);
     }
-    let writes_values = |stmt: &Statement| match stmt {
+    let writes_values = |stmt: &Statement| match crate::query::executor::unwrap_explain_analyze(stmt)
+    {
         Statement::InsertInto { .. } | Statement::UpdateTable { .. } => true,
         Statement::AlterTable { actions, .. } => actions
             .iter()
@@ -25528,14 +25529,43 @@ fn central_migration_value_check(
         catalog: None,
         columns: HashMap::new(),
     };
+    // Lazily query shard endpoints' advertised apply level via `GET /health` when a migration
+    // statement writes to a table with an `Enum8`/`Enum16` column so migrations are not refused
+    // for enum values while every reachable shard is still at apply level 1 or 2.
+    let mut probed_enum_apply_level: Option<u32> = None;
+    let probe_shards_apply_level = || -> u32 {
+        let mut max_reported: Option<u32> = None;
+        for (_, ep) in endpoints {
+            if let Ok((200, resp_hdrs, _)) = http_call_pooled_with_headers(
+                state,
+                ep,
+                "GET",
+                "/health",
+                &[],
+                &[],
+                64 * 1024,
+                None,
+                true,
+                state.effective_client_tls(),
+            ) {
+                let ep_level = resp_hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-apply-level"))
+                    .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                    .unwrap_or(2);
+                max_reported = Some(max_reported.map_or(ep_level, |cur| cur.max(ep_level)));
+            }
+        }
+        max_reported.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+    };
     let mut plans: HashMap<String, MigrationTablePlan> = HashMap::new();
     for (idx, stmt) in stmts.iter().enumerate() {
         if writes_values(stmt) {
             // A target the check could not resolve, and why.
             let mut blocked: Option<(MigrationColumns, String)> = None;
-            let checked = crate::query::executor::pre_check_container_text_for_columns(
+            let checked = crate::query::executor::pre_check_container_text_for_columns_with_level(
                 stmt,
-                &mut |table: &str| match migration_columns_for(table, &plans, &mut reader) {
+                &mut |table| match migration_columns_for(table, &plans, &mut reader) {
                     MigrationColumns::Columns(cols) => Some(cols),
                     MigrationColumns::Skip => None,
                     other => {
@@ -25543,6 +25573,7 @@ fn central_migration_value_check(
                         None
                     }
                 },
+                &mut || *probed_enum_apply_level.get_or_insert_with(&probe_shards_apply_level),
             );
             if let Err(e) = checked {
                 return Some(refuse(idx, e));
@@ -55879,4 +55910,175 @@ mod route_fence_cutover_tests {
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
     }
 
+
+    #[test]
+    fn coordinator_migration_enum_check_respects_shard_apply_level() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_coord_mig_enum_level_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Standalone level-3 shard (advertises `X-TrajectDB-Apply-Level: 3` on `/health`):
+        //    coordinator refuses invalid enum INSERT and EXPLAIN ANALYZE INSERT with HTTP 400
+        //    before sending the migration to any replica.
+        let mut cfg = crate::DbConfig::new(dir.join("s3"));
+        cfg.async_secondary_indexing = false;
+        let db3 = crate::engine::TrajectDb::open(cfg).unwrap();
+        db3.query(
+            "CREATE TABLE jobs (id Int64, state Enum8('ok' = 0, 'err' = 1)) ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let srv3 = crate::server::http::spawn_server(db3.clone(), "127.0.0.1:0", 2).unwrap();
+        let mut ring3 = ConsistentHashRing::new(64);
+        ring3.add_shard(0, vec![format!("http://{}", srv3.addr)]);
+        let coord3 =
+            spawn_coordinator_with_config(ring3, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        for (ver, stmt_sql) in [
+            ("v_enum_3a", "INSERT INTO jobs VALUES (1, 'timeout')"),
+            (
+                "v_enum_3b",
+                "EXPLAIN ANALYZE INSERT INTO jobs VALUES (2, 'timeout')",
+            ),
+        ] {
+            let body = format!(r#"{{"version":"{ver}","statements":["{stmt_sql}"]}}"#);
+            let resp = broadcast_admin_all_replicas(
+                coord3.state(),
+                "/api/v1/admin/migrations/record",
+                body.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                resp.status,
+                400,
+                "level-3 shard coordinator must refuse `{stmt_sql}`: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(
+                String::from_utf8_lossy(&resp.body)
+                    .contains("refused by the coordinator before it was sent to any replica"),
+                "{}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(db3.migrations().get_applied(ver).unwrap().is_none());
+        }
+        drop(coord3);
+        drop(srv3);
+        drop(db3);
+
+        // 2. Shards advertising apply level 2 (e.g. during a rolling upgrade with v1.13.2):
+        //    coordinator must NOT refuse the enum migration before sending it to replicas.
+        let l2_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2_addr = l2_listener.local_addr().unwrap().to_string();
+        let l2_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l2_seen_bg = l2_seen.clone();
+        std::thread::spawn(move || {
+            for stream in l2_listener.incoming().take(16) {
+                let Ok(mut s) = stream else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("").to_string();
+                l2_seen_bg.lock().unwrap().push(first_line.clone());
+                let (extra_hdr, body) = if first_line.starts_with("GET /health ") {
+                    (
+                        "X-TrajectDB-Apply-Level: 2\r\n",
+                        r#"{"status":"ok","engine":"trajectdb"}"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/v1/admin/migrations ") {
+                    ("", r#"{"migrations":[]}"#.to_string())
+                } else if first_line.starts_with("POST /api/v1/query ") {
+                    if req_str.contains("SHOW TABLES") {
+                        (
+                            "",
+                            r#"{"columns":["table_name","engine","description"],"rows":[["jobs","MergeTree",""]]}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "",
+                            r#"{"columns":["name","type"],"rows":[["id","Int64"],["state","Enum8('ok' = 0, 'err' = 1)"]]}"#.to_string(),
+                        )
+                    }
+                } else {
+                    ("", r#"{"status":"applied","created_inverses":[]}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut ring2 = ConsistentHashRing::new(64);
+        ring2.add_shard(0, vec![format!("http://{l2_addr}")]);
+        let coord2 =
+            spawn_coordinator_with_config(ring2, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let l2_body =
+            br#"{"version":"v_enum_l2","statements":["INSERT INTO jobs VALUES (1, 'timeout')"]}"#;
+        let l2_resp = broadcast_admin_all_replicas(
+            coord2.state(),
+            "/api/v1/admin/migrations/record",
+            l2_body,
+            &[],
+        );
+        assert_eq!(
+            l2_resp.status,
+            200,
+            "level-2 shards coordinator must allow enum migration: {}",
+            String::from_utf8_lossy(&l2_resp.body)
+        );
+        assert!(
+            l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("GET /health ")),
+            "coordinator must probe /health for shard apply level: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        assert!(
+            l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/admin/migrations/record ")),
+            "migration must reach level-2 shard: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        // 3. Zero-literal statements (e.g. `USE analytics` + `UPDATE items SET n = n + 1` or
+        //    `INSERT INTO items SELECT ...`) must not eagerly resolve target table columns or fail
+        //    with a false missing-table 400.
+        l2_seen.lock().unwrap().clear();
+        let zero_lit_body = br#"{"version":"v_zero_lit","statements":["USE analytics","UPDATE items SET n = n + 1","INSERT INTO items VALUES (1 + 2, now())","ALTER TABLE items UPDATE n = n + 1 WHERE id > 0"]}"#;
+        let zero_lit_resp = broadcast_admin_all_replicas(
+            coord2.state(),
+            "/api/v1/admin/migrations/record",
+            zero_lit_body,
+            &[],
+        );
+        assert_eq!(
+            zero_lit_resp.status,
+            200,
+            "zero-literal migration must not fail catalog lookup: {}",
+            String::from_utf8_lossy(&zero_lit_resp.body)
+        );
+        assert!(
+            !l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query ") || r.starts_with("GET /health ")),
+            "zero-literal migration must not query catalog or /health: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        drop(coord2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
