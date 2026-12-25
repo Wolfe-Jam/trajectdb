@@ -41807,7 +41807,12 @@ fn handle_coordinator_mcp(
         }
         return match method {
             "server/discover" => coord_mcp_ok(id, crate::server::routes::mcp_discover_result_json()),
-            "tools/list" => coord_mcp_ok(id, crate::server::routes::mcp_modern_tools_list_json()),
+            "tools/list" => coord_mcp_ok(
+                id,
+                crate::server::routes::mcp_modern_tools_list_json(
+                    coordinator_mcp_tools_manifest_json(),
+                ),
+            ),
             "tools/call" => crate::server::routes::mcp_modernize_response(coord_mcp_dispatch(
                 state, req, fwd_hdrs, &val, id, method,
             )),

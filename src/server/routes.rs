@@ -17585,16 +17585,17 @@ fn handle_mcp_modern(
     }
     match method {
         "server/discover" => mcp_jsonrpc_ok(id, mcp_discover_result_json()),
-        "tools/list" => mcp_jsonrpc_ok(id, mcp_modern_tools_list_json()),
+        "tools/list" => mcp_jsonrpc_ok(id, mcp_modern_tools_list_json(mcp_tools_manifest_json())),
         "tools/call" => mcp_modernize_response(mcp_dispatch(db, principal, val, id, method)),
         other => mcp_modern_method_not_found(id, other),
     }
 }
 
-/// `tools/list` result for the modern path: the static manifest plus `ttlMs` / `cacheScope`
-/// (SEP-2549) and the common 2026-07-28 result fields.
-pub(crate) fn mcp_modern_tools_list_json() -> JsonValue {
-    let mut result = mcp_tools_manifest_json();
+/// `tools/list` result for the modern path: the caller's own manifest (the node and the
+/// coordinator serve different tools) plus `ttlMs` / `cacheScope` (SEP-2549) and the common
+/// 2026-07-28 result fields.
+pub(crate) fn mcp_modern_tools_list_json(manifest: JsonValue) -> JsonValue {
+    let mut result = manifest;
     mcp_cacheable(&mut result);
     mcp_complete_result(&mut result);
     result
