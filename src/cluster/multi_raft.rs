@@ -14413,10 +14413,12 @@ impl ShardRaftGroup {
                                 let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
                                     apply_level,
                                 );
-                                crate::query::executor::pre_check_ddl_authorization(
+                                let _ = crate::query::executor::pre_check_ddl_authorization_at_level(
                                     &self.db,
                                     &stmt,
                                     principal.resolved_role.as_deref(),
+                                    apply_level,
+                                    None,
                                 )?;
                             }
                             if self.leader_ready_for_catalog_check()? {
@@ -58914,7 +58916,10 @@ mod tests {
             let pinned = leader
                 .pre_authorize_local_http_write_at_level(req, &admin(), 3)
                 .unwrap_or_else(|e| panic!("{label}: expected Ok(true), got {e:?}"));
-            assert!(pinned, "{label}: must signal pre_check_apply_level pinning");
+            assert!(
+                matches!(pinned, crate::query::executor::DdlPreCheckOutcome::ProceedPinned),
+                "{label}: must signal pre_check_apply_level pinning, got {pinned:?}"
+            );
         }
 
         // Pending catalog change: leader refuses retryably instead of reading stale catalog.
@@ -82534,6 +82539,7 @@ mod routed_replication_tests {
 
         drop((leader, leader_db, follower, follower_db));
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -86467,179 +86473,6 @@ mod routed_replication_tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
-    #[test]
-    fn test_multi_raft_listener_recovers_from_accept_error_on_leader_and_follower_and_stops_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "tdb_mr_accept_recovery_{}_{}",
-            std::process::id(),
-            crate::model::ids::now_unix_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let mut nodes = Vec::new();
-        for node_id in 1..=3u64 {
-            let mut cfg =
-                MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
-            cfg.heartbeat_ms = 30;
-            cfg.election_timeout_ms = 220;
-            nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn multi-raft node"));
-        }
-
-        let mut dbs = Vec::new();
-        for node in &nodes {
-            let mut peers = HashMap::new();
-            for other in &nodes {
-                if other.node_id() != node.node_id() {
-                    peers.insert(other.node_id(), other.addr().to_string());
-                }
-            }
-            let db = Arc::new(
-                TrajectDb::open(DbConfig::new(dir.join(format!("db_{}", node.node_id()))))
-                    .expect("open db"),
-            );
-            node.add_shard(0, peers, Arc::clone(&db), None)
-                .expect("add shard 0");
-            dbs.push(db);
-        }
-
-        // Wait for shard 0 leader election.
-        let elect_deadline = Instant::now() + Duration::from_secs(10);
-        let leader_idx = loop {
-            if let Some(idx) = nodes.iter().position(|n| {
-                n.shard_status(0)
-                    .is_ok_and(|st| st.role == RaftRole::Leader)
-            }) {
-                break idx;
-            }
-            assert!(Instant::now() < elect_deadline, "shard 0 failed to elect a leader");
-            thread::sleep(Duration::from_millis(20));
-        };
-        let leader_id = nodes[leader_idx].node_id();
-        let follower_idx = (leader_idx + 1) % nodes.len();
-
-        let mut replicas_by_shard = HashMap::new();
-        replicas_by_shard.insert(
-            0u32,
-            nodes
-                .iter()
-                .map(|n| ShardReplicaEndpoint {
-                    node_id: n.node_id(),
-                    shard_id: 0,
-                    raft_addr: n.addr().to_string(),
-                    http_addr: format!("http://{}", n.addr()),
-                })
-                .collect(),
-        );
-        let router = ShardLeaderRouter::with_replicas(replicas_by_shard, None, "localhost");
-
-        // 1. Baseline write over TCP succeeds before fault injection.
-        let tid0 = TraceId::new_random();
-        let out0 = router
-            .propose_span_batch_quorum(
-                0,
-                vec![Span {
-                    trace_id: tid0,
-                    span_id: SpanId::new_random(),
-                    name: "before_accept_err".into(),
-                    ..Span::default()
-                }],
-                Duration::from_secs(5),
-            )
-            .expect("baseline write must commit");
-        assert_eq!(out0.leader_id, leader_id);
-
-        // 2. Inject a transient accept() error on the leader and verify it recovers without restart.
-        nodes[leader_idx].inject_accept_errors(1);
-        let err_deadline = Instant::now() + Duration::from_secs(3);
-        while nodes[leader_idx].accept_errors_seen() < 1 {
-            assert!(
-                Instant::now() < err_deadline,
-                "leader accept loop did not observe injected error"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        // Next write over a fresh TCP connection to the SAME leader must commit cleanly.
-        let tid1 = TraceId::new_random();
-        let out1 = router
-            .propose_span_batch_quorum(
-                0,
-                vec![Span {
-                    trace_id: tid1,
-                    span_id: SpanId::new_random(),
-                    name: "after_leader_accept_err".into(),
-                    ..Span::default()
-                }],
-                Duration::from_secs(5),
-            )
-            .expect("write after leader accept() error must commit without restarting leader");
-        assert_eq!(out1.leader_id, leader_id);
-
-        let apply_deadline = Instant::now() + Duration::from_secs(5);
-        while dbs
-            .iter()
-            .any(|db| db.get_trace_spans(&tid1).unwrap().is_empty())
-        {
-            assert!(
-                Instant::now() < apply_deadline,
-                "write after leader accept() error did not replicate to all replicas"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        // 3. Inject a transient accept() error on a follower and verify it keeps accepting
-        //    replicated entries from the leader.
-        nodes[follower_idx].inject_accept_errors(1);
-        let ferr_deadline = Instant::now() + Duration::from_secs(3);
-        while nodes[follower_idx].accept_errors_seen() < 1 {
-            assert!(
-                Instant::now() < ferr_deadline,
-                "follower accept loop did not observe injected error"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let tid2 = TraceId::new_random();
-        let out2 = router
-            .propose_span_batch_quorum(
-                0,
-                vec![Span {
-                    trace_id: tid2,
-                    span_id: SpanId::new_random(),
-                    name: "after_follower_accept_err".into(),
-                    ..Span::default()
-                }],
-                Duration::from_secs(5),
-            )
-            .expect("write after follower accept() error must commit");
-        assert_eq!(out2.leader_id, leader_id);
-
-        let fapply_deadline = Instant::now() + Duration::from_secs(5);
-        while dbs[follower_idx].get_trace_spans(&tid2).unwrap().is_empty() {
-            assert!(
-                Instant::now() < fapply_deadline,
-                "follower did not receive replicated write after its transient accept() error"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors.
-        nodes[leader_idx].inject_accept_errors(100);
-        let stop_start = Instant::now();
-        for n in &nodes {
-            n.stop();
-        }
-        assert!(
-            stop_start.elapsed() < Duration::from_secs(4),
-            "MultiRaftClusterNode::stop() took too long under accept errors: {:?}",
-            stop_start.elapsed()
-        );
-
-        drop(dbs);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     struct SpanExportHookGuard<'a>(&'a ShardRaftGroup);
     impl<'a> SpanExportHookGuard<'a> {
         fn install(

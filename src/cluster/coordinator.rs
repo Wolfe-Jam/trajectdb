@@ -17817,6 +17817,22 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             {
                 continue;
             }
+            // An unaliased dotted column projection (`SELECT attributes.priority`) is emitted by
+            // shards under its last segment (`priority`), so an exact-case `ORDER BY priority`
+            // already refers to that projected column; avoid injecting a hidden `priority` alias
+            // that would evaluate to NULL on spans while keeping case-mismatched references
+            // (`SELECT attributes.COST_USD ... ORDER BY cost_usd`) routed to the source column.
+            if sel.projections.iter().any(|p| {
+                matches!(
+                    p,
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Column(c),
+                        alias: None,
+                    } if c.rsplit('.').next() == Some(ob.column.as_str())
+                )
+            }) {
+                continue;
+            }
             if let Some(ob_sql) = ob
                 .expr
                 .as_ref()
@@ -27814,6 +27830,17 @@ fn select_has_unmergeable_cross_shard_ops_ex(
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(&ob.column))
             {
+                continue;
+            }
+            if sel.projections.iter().any(|p| {
+                matches!(
+                    p,
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Column(c),
+                        alias: None,
+                    } if c.rsplit('.').next() == Some(ob.column.as_str())
+                )
+            }) {
                 continue;
             }
             if let Some(ob_sql) = ob

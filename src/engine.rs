@@ -30300,22 +30300,6 @@ impl TrajectDb {
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
     }
 
-    pub(crate) fn get_prepared_statement_with_dialect(
-        &self,
-        role: Option<&str>,
-        name: &str,
-    ) -> Result<Option<(String, crate::query::lexer::SqlDialect)>> {
-        let db = self
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let key = Self::prepared_stmt_key(role, name);
-        Ok(db
-            .prepared_stmts
-            .get(&key)
-            .map(|e| (e.sql_template.clone(), e.sql_dialect)))
-    }
-
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
         self.execute_prepared_as_role_in_session(name, params, None, DEFAULT_TX_SESSION)
     }
@@ -36495,6 +36479,7 @@ impl TrajectDb {
                     && crate::cluster::apply_level::current_apply_level()
                         >= crate::cluster::apply_level::APPLY_LEVEL_MAX
                     && !crate::cluster::apply_level::capture_apply_context().is_active()
+                    && !crate::cluster::apply_level::legacy_span_path_top_n_active()
                     && !crate::query::executor::similar_to_partial_scope_active()
                     && exclude_migrated_ring.is_none()
                     && cache_enabled
