@@ -18332,6 +18332,14 @@ fn handle_admin_record_migration(
         if !replicated {
             for (idx, parsed_stmt) in parsed_stmts.iter().enumerate() {
                 if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(parsed_stmt)
+                    .and_then(|()| {
+                        crate::query::executor::pre_check_rollup_view_create_with_db(
+                            db,
+                            parsed_stmt,
+                            role,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                    })
                 {
                     // The intent above is already recorded, so record the outcome too, as the
                     // statement-failure path below does.
@@ -18365,6 +18373,14 @@ fn handle_admin_record_migration(
                     };
                     if let Err(e) =
                         crate::query::executor::pre_check_incremental_mv_create(&parsed_down)
+                            .and_then(|()| {
+                                crate::query::executor::pre_check_rollup_view_create_with_db(
+                                    db,
+                                    &parsed_down,
+                                    role,
+                                    crate::query::lexer::SqlDialect::Standard,
+                                )
+                            })
                     {
                         let err_msg = format!(
                             "migration '{version}' 'down' entry {}/{} failed: {e}",
@@ -30106,6 +30122,45 @@ fn exec_list_rollup_views_json(
     m.insert("count".into(), JsonValue::Int(views.len() as i64));
     m.insert("views".into(), JsonValue::Array(views));
     Ok(JsonValue::Object(m))
+}
+
+/// Leader-side JSON pre-check for `POST /api/v1/streaming/rollups` and MCP rollup `create`:
+/// rejects empty or duplicate `group_by` / `group_by_fields` dimensions before committing to the
+/// Multi-Raft log while level-1/2 apply stays identical to `v1.13.2`.
+pub(crate) fn pre_check_rollup_view_json(
+    db: Option<&TrajectDb>,
+    principal: Option<&AuthenticatedPrincipal>,
+    val: &JsonValue,
+) -> crate::error::Result<()> {
+    if json_opt_bool(val, "if_not_exists", false).unwrap_or(false)
+        && let Some(db) = db
+        && let Ok(name) = json_req_str(val, &["name", "view_name"], "name")
+    {
+        let name = name.trim();
+        let eff_tenant = if let Some(principal) = principal {
+            json_opt_tenant(val)
+                .ok()
+                .and_then(|req| resolve_v190_tenant_filter(db, principal, req.as_deref()).ok())
+                .map(Option::unwrap_or_default)
+        } else {
+            json_opt_tenant(val).ok().map(Option::unwrap_or_default)
+        };
+        if let Some(eff_tenant) = eff_tenant
+            && db
+                .list_rollup_views(Some(&eff_tenant))
+                .is_ok_and(|existing| {
+                    existing
+                        .iter()
+                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                })
+        {
+            return Ok(());
+        }
+    }
+    let group_by_fields =
+        parse_string_array_opt(val, &["group_by", "group_by_fields"], 64, "group_by")?
+            .unwrap_or_default();
+    crate::streaming::incremental_mv::validate_rollup_group_by_fields(&group_by_fields)
 }
 
 fn exec_create_rollup_view_json(

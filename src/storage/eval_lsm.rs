@@ -3968,7 +3968,7 @@ impl EvalLsmStore {
         Ok(best)
     }
 
-    fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn get_exact(&self, ns: LsmNamespace, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.get_exact_entry(ns, key)?.map(|e| e.payload))
     }
 
@@ -7330,11 +7330,17 @@ impl EvalLsmStore {
     }
 
     pub fn put_voice_session(&mut self, sess: &VoiceSession) -> Result<()> {
+        self.put_voice_session_raw(sess, sess.encode_bin())
+    }
+
+    /// Store pre-encoded `VoiceSession` bytes unchanged (used by WAL replay so crash recovery
+    /// preserves the exact level-1/2/3 payload written at commit time).
+    pub fn put_voice_session_raw(&mut self, sess: &VoiceSession, raw_bytes: Vec<u8>) -> Result<()> {
         self.put_raw(
             LsmNamespace::VoiceSession,
             &sess.lsm_key(),
             sess.end_ns.max(sess.start_ns),
-            sess.encode_bin(),
+            raw_bytes,
         )
     }
 
@@ -7398,11 +7404,17 @@ impl EvalLsmStore {
     }
 
     pub fn put_voice_turn(&mut self, turn: &VoiceTurn) -> Result<()> {
+        self.put_voice_turn_raw(turn, turn.encode_bin())
+    }
+
+    /// Store pre-encoded `VoiceTurn` bytes unchanged (used by WAL replay so crash recovery
+    /// preserves the exact level-1/2/3 payload written at commit time).
+    pub fn put_voice_turn_raw(&mut self, turn: &VoiceTurn, raw_bytes: Vec<u8>) -> Result<()> {
         self.put_raw(
             LsmNamespace::VoiceTurn,
             &turn.lsm_key(),
             turn.speech_end_ns.max(turn.speech_start_ns),
-            turn.encode_bin(),
+            raw_bytes,
         )
     }
 

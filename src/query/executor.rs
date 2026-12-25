@@ -25893,6 +25893,112 @@ pub(crate) fn pre_check_incremental_mv_create(stmt: &Statement) -> Result<()> {
     Ok(())
 }
 
+/// Leader-side check run before a Multi-Raft entry or migration statement carrying a
+/// `CREATE ROLLUP VIEW` (directly, inside `EXPLAIN [ANALYZE|ESTIMATE]`, or inside `PREPARE`)
+/// is proposed. Validates that `GROUP BY` dimension names are non-empty and distinct so new
+/// leaders refuse invalid definitions before the Raft log while level-1/2 apply stays identical to
+/// `v1.13.2`.
+pub(crate) fn pre_check_rollup_view_create(stmt: &Statement) -> Result<()> {
+    pre_check_rollup_view_create_inner(None, stmt, None, crate::query::lexer::SqlDialect::Standard, 0)
+}
+
+/// Same as [`pre_check_rollup_view_create`], also resolving `EXECUTE <prepared>` wrappers against
+/// `db`'s prepared-statement catalog on the shard leader before proposing.
+pub(crate) fn pre_check_rollup_view_create_with_db(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    pre_check_rollup_view_create_inner(Some(db), stmt, active_role, dialect, 0)
+}
+
+fn pre_check_rollup_view_create_inner(
+    db: Option<&TrajectDb>,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+    depth: usize,
+) -> Result<()> {
+    if depth >= 8 {
+        return Ok(());
+    }
+    match stmt {
+        Statement::CreateRollupView {
+            name,
+            if_not_exists,
+            tenant,
+            group_by_fields,
+            ..
+        } => {
+            if *if_not_exists
+                && let Some(db) = db
+                && let Ok(eff_tenant) =
+                    resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+            {
+                let eff_tenant = eff_tenant.unwrap_or_default();
+                if db
+                    .list_rollup_views(Some(&eff_tenant))
+                    .is_ok_and(|existing| {
+                        existing
+                            .iter()
+                            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            crate::streaming::incremental_mv::validate_rollup_group_by_fields(group_by_fields)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            pre_check_rollup_view_create_inner(db, inner, active_role, dialect, depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            let max_idx = max_prepared_placeholder_index(sql_template);
+            let parsed = if max_idx == 0 {
+                crate::query::parser::parse_query_with_dialect(sql_template, dialect).ok()
+            } else {
+                let num_params: Vec<String> = (1..=max_idx).map(|i| i.to_string()).collect();
+                crate::security::bind_prepared_params(sql_template, &num_params)
+                    .ok()
+                    .and_then(|s| crate::query::parser::parse_query_with_dialect(&s, dialect).ok())
+                    .or_else(|| {
+                        let str_params: Vec<String> = (1..=max_idx)
+                            .map(|i| format!("{PREPARED_PARAM_STR_SENTINEL}_{i}"))
+                            .collect();
+                        crate::security::bind_prepared_params(sql_template, &str_params)
+                            .ok()
+                            .and_then(|s| {
+                                crate::query::parser::parse_query_with_dialect(&s, dialect).ok()
+                            })
+                    })
+            };
+            if let Some(inner) = parsed {
+                pre_check_rollup_view_create_inner(db, &inner, active_role, dialect, depth + 1)?;
+            }
+            Ok(())
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let Some(db) = db else {
+                return Ok(());
+            };
+            let Ok(Some(template)) = db.get_prepared_statement(active_role, name) else {
+                return Ok(());
+            };
+            let Ok(bound) = crate::security::bind_prepared_params(&template, params) else {
+                return Ok(());
+            };
+            let Ok(inner) = crate::query::parser::parse_query_with_dialect(&bound, dialect) else {
+                return Ok(());
+            };
+            pre_check_rollup_view_create_inner(Some(db), &inner, active_role, dialect, depth + 1)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn build_mv_def_from_select(
     name: &str,
     target_table: Option<String>,
@@ -46389,12 +46495,10 @@ fn execute_select_leaf_inner(
                         crate::multimodal::voice::legacy_voice_telemetry_defaults_active();
                     r.insert(
                         "language".into(),
-                        if s.language.is_empty() {
-                            if legacy_voice {
-                                JsonValue::String("en-US".into())
-                            } else {
-                                JsonValue::Null
-                            }
+                        if legacy_voice {
+                            JsonValue::String(s.language)
+                        } else if s.language.is_empty() {
+                            JsonValue::Null
                         } else {
                             JsonValue::String(s.language)
                         },
@@ -46459,12 +46563,10 @@ fn execute_select_leaf_inner(
                     );
                     r.insert(
                         "hangup_reason".into(),
-                        if s.hangup_reason.is_empty() {
-                            if legacy_voice {
-                                JsonValue::String("completed".into())
-                            } else {
-                                JsonValue::Null
-                            }
+                        if legacy_voice {
+                            JsonValue::String(s.hangup_reason)
+                        } else if s.hangup_reason.is_empty() {
+                            JsonValue::Null
                         } else {
                             JsonValue::String(s.hangup_reason)
                         },
@@ -46528,14 +46630,12 @@ fn execute_select_leaf_inner(
                     let tts_ttfb = t.known_tts_ttfb_ms();
                     let v2v_lat = t.known_v2v_latency_ms();
                     let asr_conf = t.known_asr_confidence();
-                    let stage_val = |v: Option<f64>| {
-                        v.map(JsonValue::Float).unwrap_or_else(|| {
-                            if legacy_voice {
-                                JsonValue::Float(0.0)
-                            } else {
-                                JsonValue::Null
-                            }
-                        })
+                    let stage_val = |raw: f64, v: Option<f64>| {
+                        if legacy_voice {
+                            JsonValue::Float(if raw.is_finite() { raw } else { 0.0 })
+                        } else {
+                            v.map(JsonValue::Float).unwrap_or(JsonValue::Null)
+                        }
                     };
                     let mut r = BTreeMap::new();
                     r.insert("turn_id".into(), JsonValue::String(t.turn_id));
@@ -46569,11 +46669,11 @@ fn execute_select_leaf_inner(
                         "speech_end_ns".into(),
                         JsonValue::Int(t.speech_end_ns as i64),
                     );
-                    r.insert("vad_eou_ms".into(), stage_val(vad_eou));
-                    r.insert("stt_latency_ms".into(), stage_val(stt_lat));
-                    r.insert("llm_ttft_ms".into(), stage_val(llm_ttft));
-                    r.insert("tts_ttfb_ms".into(), stage_val(tts_ttfb));
-                    r.insert("v2v_latency_ms".into(), stage_val(v2v_lat));
+                    r.insert("vad_eou_ms".into(), stage_val(t.vad_eou_ms, vad_eou));
+                    r.insert("stt_latency_ms".into(), stage_val(t.stt_latency_ms, stt_lat));
+                    r.insert("llm_ttft_ms".into(), stage_val(t.llm_ttft_ms, llm_ttft));
+                    r.insert("tts_ttfb_ms".into(), stage_val(t.tts_ttfb_ms, tts_ttfb));
+                    r.insert("v2v_latency_ms".into(), stage_val(t.v2v_latency_ms, v2v_lat));
                     r.insert("duration_ms".into(), JsonValue::Float(t.duration_ms));
                     r.insert("interrupted".into(), JsonValue::Bool(t.interrupted));
                     r.insert(
@@ -46600,12 +46700,10 @@ fn execute_select_leaf_inner(
                     );
                     r.insert(
                         "emotion".into(),
-                        if t.emotion.is_empty() {
-                            if legacy_voice {
-                                JsonValue::String("neutral".into())
-                            } else {
-                                JsonValue::Null
-                            }
+                        if legacy_voice {
+                            JsonValue::String(t.emotion)
+                        } else if t.emotion.is_empty() {
+                            JsonValue::Null
                         } else {
                             JsonValue::String(t.emotion)
                         },
@@ -132617,53 +132715,57 @@ fn try_execute_cbo_hybrid_search(
             }
             // Reject wrong-width ranking queries when visible rows have stored embeddings but
             // none match the query width, computing available dimensions strictly from visible rows.
-            let mut visible_matched_w = 0usize;
-            let mut visible_mismatched_rows = 0usize;
-            let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
-            for (sp, _) in allowed_map.values() {
-                if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
-                    if emb.len() == qvec.len() {
-                        visible_matched_w += 1;
-                    } else {
-                        visible_mismatched_rows += 1;
-                        visible_mismatched_dims.insert(emb.len());
+            // Gated on LEVEL_VECTOR_WIDTH_MISMATCH_ERROR during Multi-Raft apply so level-1/2
+            // replicated DML (e.g., INSERT ... SELECT) preserves v1.13.2 semantics.
+            if !crate::cluster::apply_level::legacy_vector_width_mismatch_active() {
+                let mut visible_matched_w = 0usize;
+                let mut visible_mismatched_rows = 0usize;
+                let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
+                for (sp, _) in allowed_map.values() {
+                    if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
+                        if emb.len() == qvec.len() {
+                            visible_matched_w += 1;
+                        } else {
+                            visible_mismatched_rows += 1;
+                            visible_mismatched_dims.insert(emb.len());
+                        }
                     }
                 }
-            }
-            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
-                let dims_list: Vec<String> = visible_mismatched_dims
-                    .iter()
-                    .map(usize::to_string)
-                    .collect();
-                qctx.release_memory(allowed_ids_bytes);
-                return Err(DbError::InvalidArgument(format!(
-                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
-                    qvec.len(),
-                    dims_list.join(", ")
-                )));
-            }
-            if visible_matched_w > 0 && visible_mismatched_rows > 0 {
-                let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
-                let mut meta = std::collections::BTreeMap::new();
-                meta.insert(
-                    "vector_leg_matched_rows".into(),
-                    JsonValue::Int(visible_matched_w as i64),
-                );
-                meta.insert(
-                    "vector_leg_total_rows".into(),
-                    JsonValue::Int(total_with_vec as i64),
-                );
-                meta.insert(
-                    "vector_leg_mismatched_rows".into(),
-                    JsonValue::Int(visible_mismatched_rows as i64),
-                );
-                meta.insert(
-                    "vector_leg_coverage".into(),
-                    JsonValue::String(format!(
-                        "vector leg covered {visible_matched_w} of {total_with_vec} rows"
-                    )),
-                );
-                prefilter_extra_json = Some(JsonValue::Object(meta));
+                if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
+                    let dims_list: Vec<String> = visible_mismatched_dims
+                        .iter()
+                        .map(usize::to_string)
+                        .collect();
+                    qctx.release_memory(allowed_ids_bytes);
+                    return Err(DbError::InvalidArgument(format!(
+                        "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                        qvec.len(),
+                        dims_list.join(", ")
+                    )));
+                }
+                if visible_matched_w > 0 && visible_mismatched_rows > 0 {
+                    let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
+                    let mut meta = std::collections::BTreeMap::new();
+                    meta.insert(
+                        "vector_leg_matched_rows".into(),
+                        JsonValue::Int(visible_matched_w as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_total_rows".into(),
+                        JsonValue::Int(total_with_vec as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_mismatched_rows".into(),
+                        JsonValue::Int(visible_mismatched_rows as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_coverage".into(),
+                        JsonValue::String(format!(
+                            "vector leg covered {visible_matched_w} of {total_with_vec} rows"
+                        )),
+                    );
+                    prefilter_extra_json = Some(JsonValue::Object(meta));
+                }
             }
         }
 
@@ -132766,12 +132868,14 @@ fn try_execute_cbo_hybrid_search(
         Ok((rows_out, prefilter_extra_json))
     };
 
-    let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-        indexes_arc.read().ok().is_some_and(|idx| {
-            idx.vector_partitions.keys().any(|&d| d != qv.len())
-                || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-        })
-    });
+    let has_other_vector_widths =
+        !crate::cluster::apply_level::legacy_vector_width_mismatch_active()
+            && spec.query_vector.as_deref().is_some_and(|qv| {
+                indexes_arc.read().ok().is_some_and(|idx| {
+                    idx.vector_partitions.keys().any(|&d| d != qv.len())
+                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+                })
+            });
 
     // Disable IndexFirst (fall back to prefilter scan) when:
     // - `needed_k > DEFAULT_HYBRID_MAX_OVERFETCH` (fixes `OFFSET >= 8192`)

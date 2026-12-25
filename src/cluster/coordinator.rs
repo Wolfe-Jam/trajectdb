@@ -25462,12 +25462,25 @@ fn central_migration_value_check(
             crate::query::parser::parse_query(sql).ok().map(|stmt| (idx, stmt))
         })
         .collect();
-    let down_has_view = down_stmts
-        .iter()
-        .any(|(_, s)| matches!(s, Statement::CreateClickHouseMv { .. }));
+    let is_view_or_rollup = |s: &Statement| -> bool {
+        let mut cur = s;
+        for _ in 0..8 {
+            match cur {
+                Statement::CreateClickHouseMv { .. }
+                | Statement::CreateRollupView { .. }
+                | Statement::PrepareStmt { .. } => return true,
+                Statement::Explain(inner)
+                | Statement::ExplainAnalyze(inner)
+                | Statement::ExplainEstimate(inner) => cur = inner,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let down_has_view = down_stmts.iter().any(|(_, s)| is_view_or_rollup(s));
     let needs_check = stmts
         .iter()
-        .any(|s| matches!(s, Statement::CreateClickHouseMv { .. }) || writes_values(s));
+        .any(|s| is_view_or_rollup(s) || writes_values(s));
     if !needs_check && !down_has_view {
         return None;
     }
@@ -25489,12 +25502,16 @@ fn central_migration_value_check(
         )
     };
     for (idx, stmt) in stmts.iter().enumerate() {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Some(refuse(idx, e));
         }
     }
     for (idx, stmt) in &down_stmts {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Some(HttpResponse::error_json(
                 400,
                 &format!(
@@ -55724,6 +55741,63 @@ mod route_fence_cutover_tests {
         )));
         assert!(json_val_is_truthy(&JsonValue::UInt(u64::MAX)));
         assert!(!json_val_is_truthy(&JsonValue::UInt(0)));
+    }
+
+    #[test]
+    fn coordinator_central_migration_check_refuses_rollup_only_duplicate_group_by() {
+        let (stub_ep, _seen) = spawn_route_stub(|_| (200, r#"{"applied":false}"#.to_string()));
+        let (coord, _stale) = stale_ring_coordinator(&stub_ep);
+        let st: &CoordinatorState = coord.state();
+        let endpoints = vec![(0u32, stub_ep)];
+
+        // Rollup-only migration with duplicate GROUP BY must be caught and refused with 400.
+        let bad_up = br#"{"version":"20261224_coord_rollup_up","statements":["CREATE ROLLUP VIEW v_coord_bad BUCKET 60s GROUP BY model, model METRICS COUNT"]}"#;
+        let refused_up = central_migration_value_check(
+            st,
+            &endpoints,
+            &[],
+            bad_up,
+            "20261224_coord_rollup_up",
+        )
+        .expect("coordinator must refuse rollup-only migration with duplicate GROUP BY");
+        assert_eq!(refused_up.status, 400);
+        let body_up = String::from_utf8_lossy(&refused_up.body);
+        assert!(
+            body_up.contains("duplicate field"),
+            "expected duplicate field refusal, got: {body_up}"
+        );
+
+        // Rollup-only `down` statement with duplicate GROUP BY must also be caught and refused.
+        let bad_down = br#"{"version":"20261224_coord_rollup_down","statements":["CREATE TABLE t_coord_ok (id Int64) ENGINE = MergeTree ORDER BY id"],"down":["CREATE ROLLUP VIEW v_coord_down_bad BUCKET 60s GROUP BY model, MODEL METRICS COUNT"]}"#;
+        let refused_down = central_migration_value_check(
+            st,
+            &endpoints,
+            &[],
+            bad_down,
+            "20261224_coord_rollup_down",
+        )
+        .expect("coordinator must refuse rollup-only down entry with duplicate GROUP BY");
+        assert_eq!(refused_down.status, 400);
+        let body_down = String::from_utf8_lossy(&refused_down.body);
+        assert!(
+            body_down.contains("duplicate field"),
+            "expected duplicate field down refusal, got: {body_down}"
+        );
+
+        // Positive control: valid rollup-only migration passes coordinator check.
+        let ok_body = br#"{"version":"20261224_coord_rollup_ok","statements":["CREATE ROLLUP VIEW v_coord_ok BUCKET 60s GROUP BY model METRICS COUNT"]}"#;
+        assert!(
+            central_migration_value_check(
+                st,
+                &endpoints,
+                &[],
+                ok_body,
+                "20261224_coord_rollup_ok",
+            )
+            .is_none(),
+            "valid rollup-only migration must pass coordinator check"
+        );
+        drop(coord);
     }
 
     #[test]

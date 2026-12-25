@@ -2768,6 +2768,7 @@ thread_local! {
     static REPLICATED_PURGE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
     static IN_SNAPSHOT_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SNAPSHOT_INSTALL_APPLY_LEVEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `true` while the current thread executes a statement applied from a replicated log. The
@@ -2780,6 +2781,11 @@ pub(crate) fn in_replicated_apply() -> bool {
 /// `true` while the current thread is installing a Multi-Raft snapshot (legacy or streamed).
 pub(crate) fn in_snapshot_install() -> bool {
     IN_SNAPSHOT_INSTALL.get()
+}
+
+#[allow(dead_code)]
+pub(crate) fn snapshot_install_apply_level() -> Option<u32> {
+    SNAPSHOT_INSTALL_APPLY_LEVEL.get()
 }
 
 /// Leader timestamp (Unix nanoseconds) recorded in the replicated entry applied on this thread:
@@ -2964,17 +2970,20 @@ impl Drop for ReplicatedApplyGuard {
 /// Restore the enclosing snapshot-install context on early return or unwind.
 pub(crate) struct SnapshotInstallGuard {
     prev: bool,
+    prev_level: Option<u32>,
 }
 
 impl SnapshotInstallGuard {
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn enter_with_apply_level(level: Option<u32>) -> Self {
         let prev = IN_SNAPSHOT_INSTALL.replace(true);
-        Self { prev }
+        let prev_level = SNAPSHOT_INSTALL_APPLY_LEVEL.replace(level);
+        Self { prev, prev_level }
     }
 }
 
 impl Drop for SnapshotInstallGuard {
     fn drop(&mut self) {
+        SNAPSHOT_INSTALL_APPLY_LEVEL.set(self.prev_level);
         IN_SNAPSHOT_INSTALL.set(self.prev);
     }
 }
@@ -6878,6 +6887,7 @@ impl TrajectDb {
         let has_rollups_at_open = has_rollup_views.load(Ordering::Acquire);
         let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
         let replay_apply_level = load_replay_apply_level(&storage_root);
+        rollup_engine.set_shard_apply_level(replay_apply_level);
         let allow_replay_eqver = replay_apply_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
@@ -7875,11 +7885,11 @@ impl TrajectDb {
                 }
                 WalRecordType::VoiceSession => {
                     let vs = VoiceSession::decode_bin(&entry.payload)?;
-                    eval_lsm.put_voice_session(&vs)?;
+                    eval_lsm.put_voice_session_raw(&vs, entry.payload)?;
                 }
                 WalRecordType::VoiceTurn => {
                     let vt = VoiceTurn::decode_bin(&entry.payload)?;
-                    eval_lsm.put_voice_turn(&vt)?;
+                    eval_lsm.put_voice_turn_raw(&vt, entry.payload)?;
                     if !config.disable_inmem_secondary_indexes {
                         let sid = vt
                             .span_id
@@ -10078,6 +10088,14 @@ impl TrajectDb {
                         continue;
                     };
                     if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(&parsed)
+                        .and_then(|()| {
+                            crate::query::executor::pre_check_rollup_view_create_with_db(
+                                self,
+                                &parsed,
+                                role,
+                                crate::query::lexer::SqlDialect::Standard,
+                            )
+                        })
                     {
                         let msg = format!(
                             "migration '{}' statement {}/{} failed: {e}",
@@ -14272,6 +14290,9 @@ impl TrajectDb {
         if self.read_only || self.stateless_s3().is_some() {
             return Ok(());
         }
+        // Finish any in-flight level-N rollup background fills before snapshotting rollups and
+        // adopting a higher apply level, so later WAL replay never mixes rows from two levels.
+        self.wait_for_pending_rollup_backfills();
         // Strict global lock order:
         // `tde_transition_lock` -> `mv_catalog.source_cut` -> `memtable_flush_gate` -> `inner`.
         self.wait_bg_flush_done()?;
@@ -14338,7 +14359,13 @@ impl TrajectDb {
         }
         shards.insert(shard_id, level);
         self.raft_apply_level.store(new_min, Ordering::Release);
+        self.rollup_engine.set_shard_apply_level(Some(new_min));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rollup_shard_apply_level(&self) -> Option<u32> {
+        self.rollup_engine.shard_apply_level()
     }
 
     /// An untagged mount is eligible only in non-replicated mode. A rejected successor
@@ -20545,9 +20572,9 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        db.wal
-            .append(WalRecordType::VoiceSession, &session.encode_bin())?;
-        db.eval_lsm.put_voice_session(&session)?;
+        let encoded = session.encode_bin();
+        db.wal.append(WalRecordType::VoiceSession, &encoded)?;
+        db.eval_lsm.put_voice_session_raw(&session, encoded)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(session)
     }
@@ -20597,8 +20624,9 @@ impl TrajectDb {
                 turn.generated_text = clean;
             }
         }
-        db.wal.append(WalRecordType::VoiceTurn, &turn.encode_bin())?;
-        db.eval_lsm.put_voice_turn(&turn)?;
+        let encoded = turn.encode_bin();
+        db.wal.append(WalRecordType::VoiceTurn, &encoded)?;
+        db.eval_lsm.put_voice_turn_raw(&turn, encoded)?;
 
         let sid = turn
             .span_id
@@ -20936,8 +20964,18 @@ impl TrajectDb {
         let chunk_index = db.eval_lsm.next_media_chunk_index(track_id)?;
         let ts_ns = track.start_ns.saturating_add(start_ms.saturating_mul(1_000_000));
         let raw_len = raw_bytes.len() as u64;
+        let allow_pcm16_aliases = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_AUDIO_PCM_ALIASES,
+        );
+        let use_ceil_end_ms = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_AUDIO_CEIL_END_MS,
+        );
         let is_pcm16_audio = track.modality.eq_ignore_ascii_case("AUDIO")
-            && is_pcm16_codec_alias(&track.codec);
+            && if allow_pcm16_aliases {
+                is_pcm16_codec_alias(&track.codec)
+            } else {
+                track.codec.eq_ignore_ascii_case("pcm16")
+            };
         let is_visual = track.modality.eq_ignore_ascii_case("VIDEO")
             || track.modality.eq_ignore_ascii_case("SCREEN");
 
@@ -20958,15 +20996,28 @@ impl TrajectDb {
         let mut encoded_bytes = 0u64;
 
         if is_pcm16_audio {
-            let sr = track.sample_rate_hz.unwrap_or(16_000).max(1);
-            let ch = track.channels.unwrap_or(1).max(1);
+            let (sr, ch) = if use_ceil_end_ms {
+                (
+                    track.sample_rate_hz.unwrap_or(16_000).max(1),
+                    track.channels.unwrap_or(1).max(1),
+                )
+            } else {
+                (
+                    track.sample_rate_hz.unwrap_or(16_000),
+                    track.channels.unwrap_or(1),
+                )
+            };
             let (analysis, peak) = analyze_pcm16_with_peak(raw_bytes, sr, ch);
-            let total_frames = (raw_bytes.len() / 2) / (ch as usize);
-            if inferred_end_ms <= start_ms && total_frames > 0 {
-                // Use ceiling milliseconds so fractional-ms chunks (e.g. 1024 frames @ 24 kHz)
-                // are not truncated during range selection and WAV export.
-                let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
-                inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
+            if use_ceil_end_ms {
+                let total_frames = (raw_bytes.len() / 2) / (ch as usize);
+                if inferred_end_ms <= start_ms && total_frames > 0 {
+                    // Use ceiling milliseconds so fractional-ms chunks (e.g. 1024 frames @ 24 kHz)
+                    // are not truncated during range selection and WAV export.
+                    let ceil_ms = ((total_frames as u128) * 1000).div_ceil(sr as u128) as u64;
+                    inferred_end_ms = start_ms.saturating_add(ceil_ms.max(1));
+                }
+            } else if inferred_end_ms <= start_ms && analysis.duration_ms > 0 {
+                inferred_end_ms = start_ms + analysis.duration_ms;
             }
             rms_dbfs = Some(analysis.rms_dbfs);
             speech_ratio = Some(analysis.speech_ratio);
@@ -21065,7 +21116,10 @@ impl TrajectDb {
                 track.last_keyframe_dhash = Some(dh);
             }
         } else {
-            if track.modality.eq_ignore_ascii_case("AUDIO") && inferred_end_ms <= start_ms {
+            if use_ceil_end_ms
+                && track.modality.eq_ignore_ascii_case("AUDIO")
+                && inferred_end_ms <= start_ms
+            {
                 let codec_low = track.codec.trim().to_ascii_lowercase();
                 if matches!(
                     codec_low.as_str(),
@@ -30460,14 +30514,14 @@ impl TrajectDb {
                     if let Ok(vs) = VoiceSession::decode_bin(&entry.payload) {
                         db.wal
                             .append(WalRecordType::VoiceSession, &entry.payload)?;
-                        db.eval_lsm.put_voice_session(&vs)?;
+                        db.eval_lsm.put_voice_session_raw(&vs, entry.payload)?;
                         applied += 1;
                     }
                 }
                 WalRecordType::VoiceTurn => {
                     if let Ok(vt) = VoiceTurn::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::VoiceTurn, &entry.payload)?;
-                        db.eval_lsm.put_voice_turn(&vt)?;
+                        db.eval_lsm.put_voice_turn_raw(&vt, entry.payload)?;
                         if !db.config.disable_inmem_secondary_indexes
                             && let Ok(mut idx) = db.indexes.write()
                         {
@@ -60535,6 +60589,7 @@ impl RollupBackfillRunner {
         fills: &[RollupBackfill],
         source: RollupFillSource,
         replicated: bool,
+        budget_mode: crate::streaming::incremental_mv::RollupBudgetMode,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool> {
         if fills.is_empty() {
@@ -60551,7 +60606,8 @@ impl RollupBackfillRunner {
             }
             for fill in fills {
                 if self.rollup_engine.is_fill_current(fill) {
-                    self.rollup_engine.backfill_batch(fill, batch)?;
+                    self.rollup_engine
+                        .backfill_batch_with_budget(fill, batch, budget_mode)?;
                 }
             }
             #[cfg(test)]
@@ -60657,6 +60713,7 @@ impl RollupBackfillRunner {
         fill: RollupBackfill,
         source: RollupFillSource,
         misses_cold: bool,
+        budget_mode: crate::streaming::incremental_mv::RollupBudgetMode,
         coord: Arc<RollupBgFillCoordinator>,
     ) {
         let key = (fill.tenant_id().to_string(), fill.name().to_string());
@@ -60683,6 +60740,7 @@ impl RollupBackfillRunner {
             std::slice::from_ref(&fill),
             source,
             true,
+            budget_mode,
             Some(&coord.shutting_down),
         ) {
             Ok(false) => {
@@ -61973,6 +62031,7 @@ impl TrajectDb {
                 let _ = self.set_rollup_index_entry(&key, false);
                 return Err(e);
             }
+            let bg_budget_mode = self.rollup_engine.budget_mode();
             let coord = Arc::clone(&self.rollup_bg_fills);
             coord.begin(&key);
             let runner = self.rollup_backfill_runner();
@@ -61987,7 +62046,13 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            bg_budget_mode,
+                            coord_for_worker,
+                        );
                     }
                 })
             {
@@ -62005,7 +62070,13 @@ impl TrajectDb {
                         && let Some((runner, fill, source, coord_for_worker)) = guard.take()
                     {
                         drop(guard);
-                        runner.run_background(fill, source, misses_cold, coord_for_worker);
+                        runner.run_background(
+                            fill,
+                            source,
+                            misses_cold,
+                            bg_budget_mode,
+                            coord_for_worker,
+                        );
                     } else {
                         coord.finish(&key);
                     }
@@ -62106,8 +62177,9 @@ impl TrajectDb {
     /// `ROLLUP_RECORD_SPILL_THRESHOLD` spans the fill has fed, which depends only on the
     /// pinned snapshot and not on node-local memory.
     fn fill_rollup_views(&self, fills: &[RollupBackfill], source: RollupFillSource) -> Result<()> {
+        let budget_mode = self.rollup_engine.budget_mode();
         self.rollup_backfill_runner()
-            .fill_rollup_views(fills, source, in_rollup_replicated_apply(), None)
+            .fill_rollup_views(fills, source, in_rollup_replicated_apply(), budget_mode, None)
             .map(|_| ())
     }
 
@@ -77590,5 +77662,914 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&tomb_bak);
+    }
+
+    #[test]
+    fn audio_pcm16_aliases_and_ceil_end_ms_gated_on_level_3() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_AUDIO_CEIL_END_MS, LEVEL_AUDIO_PCM_ALIASES,
+        };
+        use crate::multimodal::{ChunkEncoding, MediaTrack};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_audio_l3_gate_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId::new_random();
+
+        let mk_track = |id: &str, codec: &str, sr: u32| MediaTrack {
+            track_id: id.into(),
+            trace_id: tid,
+            session_id: "s_audio".into(),
+            user_id: "u_audio".into(),
+            track_name: id.into(),
+            modality: "AUDIO".into(),
+            codec: codec.into(),
+            sample_rate_hz: Some(sr),
+            channels: Some(1),
+            width: None,
+            height: None,
+            fps: None,
+            start_ns: 1_700_000_000_000_000_000,
+            total_duration_ms: 0,
+            raw_bytes_total: 0,
+            stored_bytes_total: 0,
+            dedup_chunks: 0,
+            silence_chunks: 0,
+            delta_chunks: 0,
+            chunks: Vec::new(),
+            last_keyframe_hash: None,
+            last_keyframe_dhash: None,
+            attributes: BTreeMap::new(),
+        };
+
+        // 1024 frames @ 24 kHz PCM16: floor duration = 42 ms, ceiling duration = 43 ms.
+        let mut pcm_1024_nonzero = vec![0u8; 1024 * 2];
+        for i in 0..1024usize {
+            let sample = (i as i16).wrapping_mul(37);
+            pcm_1024_nonzero[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+        }
+        // Silent 160-frame PCM16 chunk (all zeroes).
+        let pcm_silence = vec![0u8; 160 * 2];
+        // 1-frame PCM16 chunk @ 16 kHz: floor duration = 0 ms, ceiling duration = 1 ms.
+        let pcm_1frame = 1000i16.to_le_bytes().to_vec();
+        // 3 frames @ 8 kHz G.711 mu-law / A-law: ceiling duration = 1 ms.
+        let g711_bytes = vec![0x7fu8; 3];
+
+        // Part 3: PCM16 aliases ("pcm_s16le", "s16le", "l16", "pcm") store RawLz4 below level 3
+        // (matching v1.13.2) and take the PCM16 path at level 3; WAV export always accepts them.
+        for alias in ["pcm_s16le", "s16le", "l16", "pcm"] {
+            let l2_id = format!("trk_l2_{alias}");
+            let l3_id = format!("trk_l3_{alias}");
+            db.create_media_track(mk_track(&l2_id, alias, 24_000)).unwrap();
+            db.create_media_track(mk_track(&l3_id, alias, 24_000)).unwrap();
+
+            for legacy_lvl in [1u32, LEVEL_AUDIO_PCM_ALIASES - 1] {
+                let id_lvl = format!("trk_l{legacy_lvl}_{alias}");
+                if legacy_lvl == 1 {
+                    db.create_media_track(mk_track(&id_lvl, alias, 24_000)).unwrap();
+                }
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 60 + legacy_lvl as u64, || {
+                    let _lvl = ApplyLevelScope::enter(legacy_lvl);
+                    let chunk = db
+                        .append_media_chunk(&id_lvl, 0, 0, &pcm_silence, None, None)
+                        .unwrap();
+                    assert_eq!(
+                        chunk.encoding,
+                        ChunkEncoding::RawLz4,
+                        "level {legacy_lvl} alias {alias} must store RawLz4 like v1.13.2"
+                    );
+                    assert_eq!(chunk.rms_dbfs, None);
+                    assert_eq!(chunk.speech_ratio, None);
+                    assert!(!chunk.is_silence);
+                    assert_eq!(chunk.end_ms, 0);
+                });
+                // Read-only WAV export keeps alias support at every apply level.
+                let wav = db.slice_media_track_wav(&id_lvl, 0, 1000).unwrap();
+                assert!(wav.len() >= 44 && &wav[..4] == b"RIFF");
+            }
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 65, || {
+                let _l3 = ApplyLevelScope::enter(LEVEL_AUDIO_PCM_ALIASES);
+                let chunk = db
+                    .append_media_chunk(&l3_id, 0, 0, &pcm_silence, None, None)
+                    .unwrap();
+                assert_eq!(
+                    chunk.encoding,
+                    ChunkEncoding::SilenceDtx,
+                    "level 3 alias {alias} must take the PCM16 silence path"
+                );
+                assert!(chunk.rms_dbfs.is_some());
+                assert!(chunk.speech_ratio.is_some());
+                assert!(chunk.is_silence);
+                assert_eq!(chunk.end_ms, 7);
+            });
+        }
+
+        // Part 2: Rounded-up ceiling end_ms for exact "pcm16" and G.711 mulaw/alaw gated on level 3.
+        db.create_media_track(mk_track("trk_pcm_l2", "pcm16", 24_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_pcm_l3", "pcm16", 24_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_pcm1_l2", "pcm16", 16_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_pcm1_l3", "pcm16", 16_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_mulaw_l2", "mulaw", 8_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_mulaw_l3", "mulaw", 8_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_alaw_l2", "alaw", 8_000))
+            .unwrap();
+        db.create_media_track(mk_track("trk_alaw_l3", "alaw", 8_000))
+            .unwrap();
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 66, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_AUDIO_CEIL_END_MS - 1);
+            let c_frac = db
+                .append_media_chunk("trk_pcm_l2", 0, 0, &pcm_1024_nonzero, None, None)
+                .unwrap();
+            assert_eq!(c_frac.end_ms, 42, "level 2 pcm16 must use v1.13.2 floor duration");
+
+            let c_one = db
+                .append_media_chunk("trk_pcm1_l2", 0, 0, &pcm_1frame, None, None)
+                .unwrap();
+            assert_eq!(c_one.end_ms, 0, "level 2 1-frame pcm16 must keep end_ms == 0 like v1.13.2");
+
+            let c_mu = db
+                .append_media_chunk("trk_mulaw_l2", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_mu.end_ms, 0, "level 2 mulaw must not infer ceiling end_ms");
+
+            let c_al = db
+                .append_media_chunk("trk_alaw_l2", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_al.end_ms, 0, "level 2 alaw must not infer ceiling end_ms");
+        });
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 67, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_AUDIO_CEIL_END_MS);
+            let c_frac = db
+                .append_media_chunk("trk_pcm_l3", 0, 0, &pcm_1024_nonzero, None, None)
+                .unwrap();
+            assert_eq!(c_frac.end_ms, 43, "level 3 pcm16 must infer ceiling duration");
+
+            let c_one = db
+                .append_media_chunk("trk_pcm1_l3", 0, 0, &pcm_1frame, None, None)
+                .unwrap();
+            assert_eq!(c_one.end_ms, 1, "level 3 1-frame pcm16 must infer ceil end_ms == 1");
+
+            let c_mu = db
+                .append_media_chunk("trk_mulaw_l3", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_mu.end_ms, 1, "level 3 mulaw must infer ceiling end_ms");
+
+            let c_al = db
+                .append_media_chunk("trk_alaw_l3", 0, 0, &g711_bytes, None, None)
+                .unwrap();
+            assert_eq!(c_al.end_ms, 1, "level 3 alaw must infer ceiling end_ms");
+        });
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn standalone_apply_migrations_dir_uses_level_3_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_standalone_migrate_lvl3_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let mig_dir = dir.join("migrations");
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+        let mut sp = Span::default();
+        sp.trace_id = TraceId::new_random();
+        sp.span_id = SpanId::new_random();
+        sp.name = "mig_vec_seed".into();
+        sp.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        sp.start_ns = 1_700_000_000_000_000_000;
+        sp.end_ns = sp.start_ns + 100;
+        db.ingest_span(sp).unwrap();
+
+        let vs = crate::multimodal::voice::VoiceSession::from_json(
+            &crate::codec::json::parse(r#"{"session_id":"vs_mig_l3","language":""}"#).unwrap(),
+        )
+        .unwrap();
+        db.put_voice_session(vs).unwrap();
+
+        // 1. Standalone migration enforces level-3 rollup duplicate GROUP BY rejection.
+        std::fs::write(
+            mig_dir.join("001_bad_rollup.sql"),
+            "CREATE ROLLUP VIEW v_mig_dup BUCKET 60s GROUP BY model, model METRICS COUNT;
+",
+        )
+        .unwrap();
+        let err = db
+            .apply_migrations_dir(&mig_dir, None)
+            .expect_err("standalone migration must reject duplicate rollup GROUP BY at level 3");
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.contains("duplicate field")),
+            "unexpected migration rollup error: {err:?}"
+        );
+        std::fs::remove_file(mig_dir.join("001_bad_rollup.sql")).unwrap();
+
+        // 2. Standalone migration enforces level-3 vector width mismatch error.
+        std::fs::write(
+            mig_dir.join("002_bad_vec.sql"),
+            "CREATE TABLE mig_dst (name String) ENGINE = MergeTree ORDER BY name;
+             INSERT INTO mig_dst (name) VALUES ('seed');
+             DELETE FROM mig_dst WHERE name IN (SELECT name FROM spans ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ASC LIMIT 1);
+",
+        )
+        .unwrap();
+        let vec_err = db
+            .apply_migrations_dir(&mig_dir, None)
+            .expect_err("standalone migration must enforce level-3 vector width error");
+        assert!(
+            vec_err.to_string().contains("vector query dimension 8"),
+            "unexpected migration vector error: {vec_err:?}"
+        );
+        std::fs::remove_file(mig_dir.join("002_bad_vec.sql")).unwrap();
+
+        // 3. Standalone migration sees level-3 NULL for empty voice session language.
+        std::fs::write(
+            mig_dir.join("003_voice_l3.sql"),
+            "CREATE MATERIALIZED VIEW mv_mig_voice_l3 AS SELECT session_id, language FROM voice_sessions WHERE session_id = 'vs_mig_l3' AND language IS NULL;
+",
+        )
+        .unwrap();
+        db.apply_migrations_dir(&mig_dir, None)
+            .expect("standalone level-3 voice migration must succeed");
+        let mv_rows = db.query("SELECT session_id FROM mv_mig_voice_l3").unwrap();
+        assert_eq!(
+            mv_rows.rows.len(),
+            1,
+            "level-3 standalone migration must treat empty voice language as NULL"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_wal_replay_preserves_level2_empty_strings_and_negative_latencies() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_VOICE_TELEMETRY_NULLS};
+        use crate::multimodal::voice::{VoiceSession, VoiceTurn};
+        use crate::storage::eval_lsm::LsmNamespace;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_voice_wal_replay_l2_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let db_dir = dir.join("db");
+
+        let (vs_key, vt_key, live_vs_raw, live_vt_raw) = {
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            let (vs_key, vt_key) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 201, || {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_VOICE_TELEMETRY_NULLS - 1);
+                    let vs = VoiceSession::from_json(
+                        &crate::codec::json::parse(
+                            r#"{"session_id":"vs_wal_l2","language":"","hangup_reason":""}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    let vs = db.put_voice_session(vs).unwrap();
+
+                    let vt = VoiceTurn::from_json(
+                        &crate::codec::json::parse(
+                            r#"{"turn_id":"vt_wal_l2","session_id":"vs_wal_l2","speaker":"custom_bot","emotion":"","vad_eou_ms":-5.0,"v2v_latency_ms":-9.0}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    let vt = db.put_voice_turn(vt).unwrap();
+                    (vs.lsm_key(), vt.lsm_key())
+                });
+            let inner = db.inner.read().unwrap();
+            let vs_raw = inner
+                .eval_lsm
+                .get_exact(LsmNamespace::VoiceSession, &vs_key)
+                .unwrap()
+                .expect("live voice session raw bytes");
+            let vt_raw = inner
+                .eval_lsm
+                .get_exact(LsmNamespace::VoiceTurn, &vt_key)
+                .unwrap()
+                .expect("live voice turn raw bytes");
+            drop(inner);
+            // Drop WITHOUT flushing eval_lsm so reopen replays both rows from the WAL!
+            drop(db);
+            (vs_key, vt_key, vs_raw, vt_raw)
+        };
+
+        let reopened = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+        {
+            let inner = reopened.inner.read().unwrap();
+            let replayed_vs_raw = inner
+                .eval_lsm
+                .get_exact(LsmNamespace::VoiceSession, &vs_key)
+                .unwrap()
+                .expect("replayed voice session raw bytes");
+            let replayed_vt_raw = inner
+                .eval_lsm
+                .get_exact(LsmNamespace::VoiceTurn, &vt_key)
+                .unwrap()
+                .expect("replayed voice turn raw bytes");
+            assert_eq!(
+                replayed_vs_raw, live_vs_raw,
+                "WAL replay must preserve VoiceSession level-2 bytes verbatim"
+            );
+            assert_eq!(
+                replayed_vt_raw, live_vt_raw,
+                "WAL replay must preserve VoiceTurn level-2 bytes verbatim"
+            );
+        }
+
+        // Subsequent level-2 SQL query after crash recovery must read identical "" and negative values.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 202, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_VOICE_TELEMETRY_NULLS - 1);
+            let qs = reopened
+                .query_as_role_replicated_apply(
+                    "SELECT language, hangup_reason FROM voice_sessions WHERE session_id = 'vs_wal_l2'",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(qs.rows.len(), 1);
+            assert_eq!(qs.rows[0][0], JsonValue::String(String::new()));
+            assert_eq!(qs.rows[0][1], JsonValue::String(String::new()));
+
+            let qt = reopened
+                .query_as_role_replicated_apply(
+                    "SELECT speaker, emotion, vad_eou_ms, v2v_latency_ms FROM voice_turns WHERE turn_id = 'vt_wal_l2'",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(qt.rows.len(), 1);
+            assert_eq!(qt.rows[0][0], JsonValue::String("USER".into()));
+            assert_eq!(qt.rows[0][1], JsonValue::String(String::new()));
+            assert_eq!(qt.rows[0][2].as_f64(), Some(-5.0));
+            assert_eq!(qt.rows[0][3].as_f64(), Some(-9.0));
+        });
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollup_level2_to_level3_adoption_restarted_replicas_match_and_preserve_history_above_256mib() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        const SEC: u64 = 1_000_000_000;
+        let hll_metrics: Vec<RollupMetricSpec> = (0..128)
+            .map(|m| RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: format!("u{m}"),
+            })
+            .collect();
+        let mk_span = |idx: u64| -> Span {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("sp_{idx}"),
+                start_ns: (idx + 1) * SEC,
+                end_ns: (idx + 1) * SEC + 10,
+                model: format!("m_{idx:05}"),
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String("t_adopt".into()));
+            sp
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rollup_l2_l3_restart_parity_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let dir_a = dir.join("rep_a_270");
+        let dir_b = dir.join("rep_b_290");
+        let def = RollupViewDef {
+            name: "v_adopt_300".into(),
+            tenant_id: "t_adopt".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: hll_metrics,
+            max_groups_per_view: 4_000,
+            created_ns: 1,
+        };
+        // 1,020 groups ~= 270 MiB; 1,100 groups ~= 291 MiB; 1,140 groups ~= 302 MiB.
+        let batch_270: Vec<Span> = (0..1_020u64).map(mk_span).collect();
+        let batch_290: Vec<Span> = (1_020..1_100u64).map(mk_span).collect();
+        let batch_300: Vec<Span> = (1_100..1_140u64).map(mk_span).collect();
+        let l3_next: Vec<Span> = vec![mk_span(1_140)];
+
+        let lvl2 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1;
+        let lvl3 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION;
+        let mut rep_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+        let mut rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+        rep_a.note_raft_apply_level(0, lvl2).unwrap();
+        rep_b.note_raft_apply_level(0, lvl2).unwrap();
+
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.create_rollup_view(def.clone()).unwrap();
+            });
+            rep.wait_for_pending_rollup_backfills();
+        }
+        // Ingest up to ~270 MiB on both, then restart Replica A at 270 MiB.
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 2, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.ingest_spans(batch_270.clone()).unwrap();
+            });
+        }
+        rep_a.persist_rollup_state().unwrap();
+        drop(rep_a);
+        rep_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+
+        // Ingest up to ~290 MiB on both, then restart Replica B at 290 MiB.
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 3, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.ingest_spans(batch_290.clone()).unwrap();
+            });
+        }
+        rep_b.persist_rollup_state().unwrap();
+        drop(rep_b);
+        rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+
+        // Ingest up to ~300 MiB on both, then adopt level 3 and add one new minute.
+        for rep in [&rep_a, &rep_b] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 4, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                rep.ingest_spans(batch_300.clone()).unwrap();
+            });
+            rep.note_raft_apply_level(0, lvl3).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 5, || {
+                let _l3 = ApplyLevelScope::enter(lvl3);
+                rep.ingest_spans(l3_next.clone()).unwrap();
+            });
+        }
+
+        let st_a = rep_a.rollup_engine.view_stats("v_adopt_300", "t_adopt").unwrap();
+        let st_b = rep_b.rollup_engine.view_stats("v_adopt_300", "t_adopt").unwrap();
+        assert_eq!(st_a.active_groups, 1_141);
+        assert_eq!(st_b.active_groups, 1_141);
+        assert_eq!(
+            rep_a.rollup_engine.retained_from_bucket_ns("v_adopt_300", "t_adopt").unwrap(),
+            None
+        );
+        assert_eq!(
+            rep_b.rollup_engine.retained_from_bucket_ns("v_adopt_300", "t_adopt").unwrap(),
+            None
+        );
+
+        let res_a = rep_a.query_rollup_view("v_adopt_300", "t_adopt", None, None).unwrap();
+        let res_b = rep_b.query_rollup_view("v_adopt_300", "t_adopt", None, None).unwrap();
+        assert_eq!(res_a.rows.len(), 1_141);
+        assert_eq!(res_a.rows, res_b.rows);
+        drop(rep_a);
+        drop(rep_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_server_upgrade_delete_trace_preserves_rollup_view_above_limits() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        const SEC: u64 = 1_000_000_000;
+        let hll_metrics: Vec<RollupMetricSpec> = (0..128)
+            .map(|m| RollupMetricSpec::UniqHll {
+                field: "user_id".into(),
+                alias: format!("u{m}"),
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_single_upgrade_delete_rollup_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let def = RollupViewDef {
+            name: "v_big_upgrade".into(),
+            tenant_id: "t_single_del".into(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: hll_metrics,
+            max_groups_per_view: 4_000,
+            created_ns: 1,
+        };
+        let mut deleted_tid = TraceId::new_random();
+        let spans: Vec<Span> = (0..1_100u64)
+            .map(|idx| {
+                let tid = TraceId::new_random();
+                if idx == 500 {
+                    deleted_tid = tid;
+                }
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("sp_{idx}"),
+                    start_ns: (idx + 1) * SEC,
+                    end_ns: (idx + 1) * SEC + 10,
+                    model: format!("m_{idx:05}"),
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("tenant_id".into(), JsonValue::String("t_single_del".into()));
+                sp
+            })
+            .collect();
+
+        // Populate a pre-upgrade >256 MiB view (~291 MiB) and persist snapshot without a Raft
+        // apply-level file so reopen runs as a standalone single server in Direct mode.
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let lvl2 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1;
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+                let _l2 = ApplyLevelScope::enter(lvl2);
+                db.create_rollup_view(def.clone()).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+            });
+            db.wait_for_pending_rollup_backfills();
+            db.persist_rollup_state().unwrap();
+            drop(db);
+        }
+
+        // Reopen as standalone single server (Direct mode), delete 1 trace via SQL DELETE,
+        // and verify all remaining 1,099 minutes are preserved without byte-limit eviction!
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(
+            db.rollup_engine.budget_mode(),
+            crate::streaming::incremental_mv::RollupBudgetMode::Direct
+        );
+        let pre = db.query_rollup_view("v_big_upgrade", "t_single_del", None, None).unwrap();
+        assert_eq!(pre.rows.len(), 1_100);
+
+        let del_sql = format!("DELETE FROM spans WHERE trace_id = '{}'", deleted_tid.to_hex());
+        db.query(&del_sql).unwrap();
+
+        let post = db.query_rollup_view("v_big_upgrade", "t_single_del", None, None).unwrap();
+        assert_eq!(
+            post.rows.len(),
+            1_099,
+            "deleting 1 trace on a single server with a >256 MiB upgraded view must preserve all 1,099 other minutes"
+        );
+        assert_eq!(
+            db.rollup_engine
+                .retained_from_bucket_ns("v_big_upgrade", "t_single_del")
+                .unwrap(),
+            None
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollup_replica_restart_and_mid_fill_parity_above_256mib_l2_and_512mib_l3() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION,
+        };
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        const SEC: u64 = 1_000_000_000;
+        let hll_metrics = || -> Vec<RollupMetricSpec> {
+            (0..128)
+                .map(|m| RollupMetricSpec::UniqHll {
+                    field: "user_id".into(),
+                    alias: format!("u{m}"),
+                })
+                .collect()
+        };
+        let mk_hll_span = |tenant: &str, idx: u64| -> Span {
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("sp_{idx}");
+            sp.start_ns = (idx + 1) * SEC;
+            sp.end_ns = sp.start_ns + 10;
+            sp.model = format!("m_{idx:05}");
+            sp.attributes
+                .insert("tenant_id".into(), JsonValue::String(tenant.into()));
+            sp
+        };
+
+        // --- Case 1: Level 2 above 256 MiB per view (1,100 groups * ~265 KiB ~= 291 MiB > 256 MiB) ---
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_rollup_rep_parity_l2_{}_{}",
+                std::process::id(),
+                SpanId::new_random().to_hex()
+            ));
+            let dir_a = dir.join("rep_a");
+            let dir_b = dir.join("rep_b");
+            let def = RollupViewDef {
+                name: "v_l2_big".into(),
+                tenant_id: "t_rep_l2".into(),
+                time_bucket_ns: SEC,
+                group_by_fields: vec!["model".into()],
+                where_filters: Vec::new(),
+                metrics: hll_metrics(),
+                max_groups_per_view: 4_000,
+                created_ns: 1,
+            };
+            let spans: Vec<Span> = (0..1_100u64).map(|i| mk_hll_span("t_rep_l2", i)).collect();
+
+            let rep_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+            let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            let lvl2 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1;
+            rep_a.note_raft_apply_level(0, lvl2).unwrap();
+            rep_b.note_raft_apply_level(0, lvl2).unwrap();
+
+            for rep in [&rep_a, &rep_b] {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 301, || {
+                    let _l2 = ApplyLevelScope::enter(lvl2);
+                    rep.create_rollup_view(def.clone()).unwrap();
+                });
+                rep.wait_for_pending_rollup_backfills();
+                rep.persist_rollup_state().unwrap();
+            }
+
+            // Apply all 1,100 spans (~291 MiB > 256 MiB) at level 2 on both replicas.
+            for chunk in spans.chunks(200) {
+                for rep in [&rep_a, &rep_b] {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 302, || {
+                        let _l2 = ApplyLevelScope::enter(lvl2);
+                        rep.ingest_spans(chunk.to_vec()).unwrap();
+                    });
+                }
+            }
+
+            // Force rep_b to reopen with unsaved rollup batches (replaying all 1,100 spans from WAL).
+            drop(rep_b);
+            let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            let a_wal = rep_a.query_rollup_view("v_l2_big", "t_rep_l2", None, None).unwrap();
+            let b_wal = rep_b.query_rollup_view("v_l2_big", "t_rep_l2", None, None).unwrap();
+            assert_eq!(a_wal.rows.len(), 1_100);
+            assert_eq!(
+                b_wal.rows.len(),
+                a_wal.rows.len(),
+                "level-2 replica reopened with unsaved WAL batches (>256 MiB) must match peer"
+            );
+
+            // Simulate reopen mid-fill / rebuild on rep_b: mark needing rebuild and rebuild at open.
+            rep_b.rollup_engine.mark_all_views_needing_rebuild().unwrap();
+            rep_b.persist_rollup_state().unwrap();
+            drop(rep_b);
+            let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            let b_mid = rep_b.query_rollup_view("v_l2_big", "t_rep_l2", None, None).unwrap();
+            assert_eq!(
+                b_mid.rows.len(),
+                a_wal.rows.len(),
+                "level-2 replica rebuilt at open (>256 MiB) must match peer"
+            );
+
+            drop(rep_a);
+            drop(rep_b);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // --- Case 2: Level 3 above 512 MiB per tenant (3 views * 750 groups * ~265 KiB ~= 596 MiB > 512 MiB) ---
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_rollup_rep_parity_l3_{}_{}",
+                std::process::id(),
+                SpanId::new_random().to_hex()
+            ));
+            let dir_a = dir.join("rep_a");
+            let dir_b = dir.join("rep_b");
+            let defs: Vec<RollupViewDef> = (0..3)
+                .map(|vi| RollupViewDef {
+                    name: format!("v_l3_big_{vi}"),
+                    tenant_id: "t_rep_l3".into(),
+                    time_bucket_ns: SEC,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: hll_metrics(),
+                    max_groups_per_view: 4_000,
+                    created_ns: 1,
+                })
+                .collect();
+            let spans: Vec<Span> = (0..750u64).map(|i| mk_hll_span("t_rep_l3", i)).collect();
+
+            let rep_a = TrajectDb::open(DbConfig::new(&dir_a)).unwrap();
+            let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            let lvl3 = LEVEL_ROLLUP_BUDGET_AND_VALIDATION;
+            rep_a.note_raft_apply_level(0, lvl3).unwrap();
+            rep_b.note_raft_apply_level(0, lvl3).unwrap();
+
+            for rep in [&rep_a, &rep_b] {
+                for def in &defs {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 401, || {
+                        let _l3 = ApplyLevelScope::enter(lvl3);
+                        rep.create_rollup_view(def.clone()).unwrap();
+                    });
+                }
+                rep.wait_for_pending_rollup_backfills();
+                rep.persist_rollup_state().unwrap();
+            }
+
+            // Apply 750 spans across all 3 views (~596 MiB total > 512 MiB tenant cap, each ~199 MiB < 256 MiB view cap).
+            for chunk in spans.chunks(200) {
+                for rep in [&rep_a, &rep_b] {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 402, || {
+                        let _l3 = ApplyLevelScope::enter(lvl3);
+                        rep.ingest_spans(chunk.to_vec()).unwrap();
+                    });
+                }
+            }
+
+            // Reopen rep_b with unsaved WAL rollup batches AND verify snapshot-install level-1 scope
+            // never overrides shard level-3 rollup limits.
+            drop(rep_b);
+            let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            for def in &defs {
+                let qa = rep_a.query_rollup_view(&def.name, "t_rep_l3", None, None).unwrap();
+                let qb = rep_b.query_rollup_view(&def.name, "t_rep_l3", None, None).unwrap();
+                assert_eq!(qa.rows.len(), 750);
+                assert_eq!(
+                    qb.rows.len(),
+                    qa.rows.len(),
+                    "level-3 replica reopened with unsaved WAL batches (>512 MiB tenant) must match peer for {}",
+                    def.name
+                );
+            }
+
+            // Simulate reopen mid-fill / rebuild on rep_b at level 3 (>512 MiB tenant total)
+            // starting from an empty snapshot (`loaded_bytes == 0`) so Direct mode would evict!
+            let empty_rebuild_eng = crate::streaming::incremental_mv::IncrementalRollupEngine::new();
+            for def in &defs {
+                empty_rebuild_eng.create_view(def.clone()).unwrap();
+                empty_rebuild_eng.mark_needs_rebuild("t_rep_l3", &def.name);
+            }
+            empty_rebuild_eng
+                .save_snapshot(&rep_b.rollup_snapshot_path(), None)
+                .unwrap();
+            drop(rep_b);
+            let rep_b = TrajectDb::open(DbConfig::new(&dir_b)).unwrap();
+            for def in &defs {
+                let qa = rep_a.query_rollup_view(&def.name, "t_rep_l3", None, None).unwrap();
+                let qb = rep_b.query_rollup_view(&def.name, "t_rep_l3", None, None).unwrap();
+                assert_eq!(qa.rows.len(), 750);
+                assert_eq!(
+                    qb.rows.len(),
+                    qa.rows.len(),
+                    "level-3 replica rebuilt at open (>512 MiB tenant) must match peer for {}",
+                    def.name
+                );
+            }
+
+            // Verify snapshot-install keeps `Replicated` mode even under temporary level-1 scope.
+            {
+                let _snap = SnapshotInstallGuard::enter_with_apply_level(Some(lvl3));
+                let _l1 = ApplyLevelScope::enter(crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1);
+                assert_eq!(
+                    rep_b.rollup_engine.budget_mode(),
+                    crate::streaming::incremental_mv::RollupBudgetMode::Replicated
+                );
+            }
+
+            drop(rep_a);
+            drop(rep_b);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn single_server_upgrade_inline_snapshot_protects_small_view_and_loaded_history() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ROLLUP_BUDGET_AND_VALIDATION};
+        use crate::streaming::incremental_mv::{
+            rollup_record_runs_dir, RollupMetricSpec, RollupViewDef,
+        };
+
+        const SEC: u64 = 1_000_000_000;
+        const MIN: u64 = 60 * SEC;
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_upgrade_inline_small_view_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let db_dir = dir.join("db");
+
+        let hll_metrics = || -> Vec<RollupMetricSpec> {
+            (0..128)
+                .map(|m| RollupMetricSpec::UniqHll {
+                    field: "user_id".into(),
+                    alias: format!("u{m}"),
+                })
+                .collect()
+        };
+
+        // 1. Seed a pre-upgrade-equivalent inline snapshot containing 3 large views (>512 MiB
+        //    total in memory: 3 * 750 * ~265 KiB ~= 596 MiB) plus 1 small view `a_errors`
+        //    (alphabetically first) with 5 distinct 1-minute buckets.
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            // Create views under level-2 scope temporarily only to simulate pre-upgrade v1.13.2
+            // state where no byte cap existed, WITHOUT writing any `raft_apply_level.state` file
+            // so the reopened DB runs as a standalone single server (`Direct` mode)!
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 501, || {
+                let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+                db.create_rollup_view(RollupViewDef {
+                    name: "a_errors".into(),
+                    tenant_id: "t_up".into(),
+                    time_bucket_ns: MIN,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![RollupMetricSpec::count()],
+                    max_groups_per_view: 1_000,
+                    created_ns: 1,
+                })
+                .unwrap();
+                for vi in 1..=3 {
+                    db.create_rollup_view(RollupViewDef {
+                        name: format!("z_large_{vi}"),
+                        tenant_id: "t_up".into(),
+                        time_bucket_ns: MIN,
+                        group_by_fields: vec!["model".into()],
+                        where_filters: Vec::new(),
+                        metrics: hll_metrics(),
+                        max_groups_per_view: 4_000,
+                        created_ns: 1,
+                    })
+                    .unwrap();
+                }
+            });
+            db.wait_for_pending_rollup_backfills();
+
+            let mut spans = Vec::with_capacity(750);
+            for i in 0..750u64 {
+                let mut sp = Span::default();
+                sp.trace_id = TraceId::new_random();
+                sp.span_id = SpanId::new_random();
+                sp.name = format!("up_{i}");
+                sp.start_ns = (1 + (i % 5)) * MIN;
+                sp.end_ns = sp.start_ns + 10;
+                sp.model = format!("m_{i:04}");
+                sp.attributes
+                    .insert("tenant_id".into(), JsonValue::String("t_up".into()));
+                spans.push(sp);
+            }
+            for chunk in spans.chunks(200) {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 502, || {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_ROLLUP_BUDGET_AND_VALIDATION - 1);
+                    db.ingest_spans(chunk.to_vec()).unwrap();
+                });
+            }
+            db.persist_rollup_state().unwrap();
+            // Confirm this snapshot used the inline format (zero `.tagp` aggregate page files).
+            let runs_dir = rollup_record_runs_dir(&db_dir.join("streaming").join("incremental_mvs.timv"));
+            if runs_dir.exists() {
+                let tagp_count = std::fs::read_dir(&runs_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".tagp"))
+                    .count();
+                assert_eq!(tagp_count, 0, "upgrade fixture must use the inline snapshot format");
+            }
+            drop(db);
+        }
+
+        // 2. Reopen as a standalone single server (`Direct` mode, no raft_apply_level.state) via
+        //    `TrajectDb::open` and ingest 1 new group in a new minute (minute 6).
+        let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+        assert!(db.rollup_engine.shard_apply_level().is_none());
+        let mut new_sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "new_minute_sp".into(),
+            start_ns: 6 * MIN,
+            end_ns: 6 * MIN + 10,
+            model: "m_new_min_6".into(),
+            ..Default::default()
+        };
+        new_sp
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("t_up".into()));
+        db.ingest_span(new_sp).unwrap();
+
+        // 3. `a_errors` must keep ALL 750 original groups across all 5 buckets PLUS the 1 new
+        //    group in minute 6 (751 groups total, 0 overflow drops) and answer reads cleanly!
+        let stats_small = db.rollup_engine.view_stats("a_errors", "t_up").unwrap();
+        assert_eq!(stats_small.cardinality_overflow_drops, 0);
+        assert_eq!(stats_small.active_groups, 751);
+        let res = db
+            .query_rollup_view("a_errors", "t_up", None, None)
+            .expect("small view a_errors must remain readable with all buckets intact");
+        assert_eq!(res.rows.len(), 751);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
