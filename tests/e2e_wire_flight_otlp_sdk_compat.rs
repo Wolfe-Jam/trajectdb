@@ -4082,3 +4082,108 @@ fn quantified_regex_delete_aborts_on_cancel_and_deadline_without_mutating_rows()
         vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]]
     );
 }
+
+
+#[test]
+fn bare_pg_user_relation_requires_table_grant_for_select_and_explain() {
+    use std::collections::HashSet;
+
+    let check_denied = |db: &TrajectDb, kind: &str| {
+        let sel_err = db
+            .query_as_role("SELECT * FROM pg_user", Some("reader"))
+            .expect_err(&format!("{kind}: reader without grant on pg_user must fail SELECT"));
+        let sel_msg = sel_err.to_string().to_ascii_lowercase();
+        assert!(
+            sel_msg.contains("permission denied") && sel_msg.contains("on table 'pg_user'"),
+            "{kind}: expected table-grant permission denied on SELECT, got {sel_err:?}"
+        );
+        let exp_err = db
+            .query_as_role("EXPLAIN SELECT * FROM pg_user", Some("reader"))
+            .expect_err(&format!("{kind}: reader without grant on pg_user must fail EXPLAIN"));
+        let exp_msg = exp_err.to_string().to_ascii_lowercase();
+        assert!(
+            exp_msg.contains("permission denied") && exp_msg.contains("on table 'pg_user'"),
+            "{kind}: expected table-grant permission denied on EXPLAIN, got {exp_err:?}"
+        );
+    };
+
+    let setup_db = |tag: &str| -> (std::path::PathBuf, TrajectDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_user_guard_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let allowed: HashSet<String> = ["spans".to_string(), "scores".to_string()]
+            .into_iter()
+            .collect();
+        db.create_role(trajectdb::security::RoleDef {
+            role_name: "reader".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: allowed,
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        (dir, db)
+    };
+
+    // 1. MergeTree custom table named `pg_user`
+    {
+        let (dir, db) = setup_db("mergetree");
+        db.query("CREATE TABLE pg_user (id Int64, uname String) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO pg_user VALUES (1, 'alice')").unwrap();
+        check_denied(&db, "mergetree");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Relational user table named `pg_user`
+    {
+        let (dir, db) = setup_db("relational");
+        db.query("CREATE TABLE pg_user (id INT PRIMARY KEY, uname TEXT)")
+            .unwrap();
+        db.query("INSERT INTO pg_user VALUES (1, 'alice')").unwrap();
+        check_denied(&db, "relational");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Incremental materialized view named `pg_user`
+    {
+        let (dir, db) = setup_db("inc_mv");
+        db.query(
+            "CREATE MATERIALIZED VIEW pg_user ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        assert!(
+            db.mv_catalog().get_mv("pg_user").unwrap().is_some(),
+            "expected pg_user to register as an incremental materialized view"
+        );
+        check_denied(&db, "incremental_mv");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. Snapshot materialized view named `pg_user`
+    {
+        let (dir, db) = setup_db("snap_mv");
+        db.query("CREATE MATERIALIZED VIEW pg_user AS SELECT 1 AS id")
+            .unwrap();
+        assert!(
+            db.mv_catalog().get_mv("pg_user").unwrap().is_none(),
+            "expected pg_user to register as a snapshot materialized view in eval_lsm"
+        );
+        check_denied(&db, "snapshot_mv");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

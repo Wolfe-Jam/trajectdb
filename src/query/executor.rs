@@ -1121,26 +1121,110 @@ fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
     )
 }
 
-fn user_relation_exists_for_bare_pg(db: &TrajectDb, name_lower: &str) -> bool {
+#[cfg(test)]
+struct DbInnerReadHook {
+    fired: Arc<std::sync::atomic::AtomicBool>,
+    writer_done: Arc<std::sync::atomic::AtomicBool>,
+    writer_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic test hook: after taking a `DbInner` read lock, spawns a background thread
+    /// that calls `db.inner.write()` and waits up to 5 s for `db.inner.try_read()` to return
+    /// `WouldBlock`. Any subsequent nested `db.inner.read()` while the guard is still held
+    /// blocks behind the queued writer instead of silently succeeding.
+    static DB_INNER_READ_HOOK: std::cell::RefCell<Option<DbInnerReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct DbInnerReadHookGuard;
+
+#[cfg(test)]
+impl Drop for DbInnerReadHookGuard {
+    fn drop(&mut self) {
+        DB_INNER_READ_HOOK.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn arm_db_inner_read_hook(
+    fired: Arc<std::sync::atomic::AtomicBool>,
+    writer_done: Arc<std::sync::atomic::AtomicBool>,
+    writer_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+) -> DbInnerReadHookGuard {
+    DB_INNER_READ_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(DbInnerReadHook {
+            fired,
+            writer_done,
+            writer_handle,
+        });
+    });
+    DbInnerReadHookGuard
+}
+
+#[cfg(test)]
+fn maybe_fire_db_inner_read_hook(db: &TrajectDb) {
+    let hook = DB_INNER_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    let Some(hook) = hook else {
+        return;
+    };
+    hook.fired.store(true, std::sync::atomic::Ordering::Release);
+    let inner = Arc::clone(&db.inner);
+    let writer_done = Arc::clone(&hook.writer_done);
+    let writer_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_started_bg = Arc::clone(&writer_started);
+    let handle = std::thread::spawn(move || {
+        writer_started_bg.store(true, std::sync::atomic::Ordering::Release);
+        let _w = inner.write().expect("queued test writer lock");
+        writer_done.store(true, std::sync::atomic::Ordering::Release);
+    });
+    if let Ok(mut slot) = hook.writer_handle.lock() {
+        *slot = Some(handle);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if writer_started.load(std::sync::atomic::Ordering::Acquire)
+            && matches!(db.inner.try_read(), Err(std::sync::TryLockError::WouldBlock))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(db.inner.try_read(), Err(std::sync::TryLockError::WouldBlock)),
+        "queued DbInner writer did not cause try_read() to return WouldBlock within 5s"
+    );
+}
+
+fn user_relation_exists_for_bare_pg_locked(
+    db: &TrajectDb,
+    guard: &crate::engine::DbInner,
+    name_lower: &str,
+) -> bool {
     if resolve_custom_table_name(db, name_lower).is_some()
         || db.mv_catalog().get_mv(name_lower).ok().flatten().is_some()
     {
         return true;
     }
-    if db
-        .list_user_table_schemas()
+    if guard
+        .eval_lsm
+        .all_user_table_schemas()
+        .unwrap_or_default()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(name_lower))
     {
         return true;
     }
-    if let Ok(guard) = db.inner.read()
-        && guard
-            .eval_lsm
-            .get_materialized_view(name_lower)
-            .ok()
-            .flatten()
-            .is_some()
+    if guard
+        .eval_lsm
+        .get_materialized_view(name_lower)
+        .ok()
+        .flatten()
+        .is_some()
     {
         return true;
     }
@@ -8011,6 +8095,8 @@ fn enforce_explain_table_access_inner(
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    #[cfg(test)]
+    maybe_fire_db_inner_read_hook(db);
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::InvalidArgument(format!(
             "permission denied: unknown role '{role_name}'"
@@ -8068,7 +8154,7 @@ fn enforce_explain_table_access_inner(
                 .strip_prefix("information_schema.")
                 .is_some_and(crate::server::pgwire::is_known_virtual_information_schema_table)
             || (is_bare_virtual_pg_catalog_table_lower(effective_lower)
-                && !user_relation_exists_for_bare_pg(db, effective_lower))))
+                && !user_relation_exists_for_bare_pg_locked(db, &guard, effective_lower))))
         || matches!(
         effective_lower,
         "system.tables"
@@ -21961,7 +22047,29 @@ fn eval_dict_get_lookup(
     res
 }
 
+#[cfg(test)]
+thread_local! {
+    static TL_CUSTOM_TABLE_BEFORE_ROW_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn fire_custom_table_before_row_read_hook() {
+    let hook = TL_CUSTOM_TABLE_BEFORE_ROW_READ_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<CallerIdentity> {
+    resolve_caller_identity_with_inner(db, active_role, None)
+}
+
+fn resolve_caller_identity_with_inner(
+    db: &TrajectDb,
+    active_role: Option<&str>,
+    held_inner: Option<&crate::engine::DbInner>,
+) -> Result<CallerIdentity> {
     let Some(role_name) = active_role else {
         return Ok(CallerIdentity {
             role_name: None,
@@ -21970,10 +22078,16 @@ fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<
             tenant_scope: None,
         });
     };
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let _owned_guard;
+    let guard: &crate::engine::DbInner = if let Some(inner) = held_inner {
+        inner
+    } else {
+        _owned_guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        &_owned_guard
+    };
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::PermissionDenied(format!(
             "permission denied: unknown role '{role_name}'"
@@ -22027,6 +22141,15 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<Vec<String>>> {
+    resolve_merkle_tenant_scope_candidates_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_merkle_tenant_scope_candidates_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<Option<Vec<String>>> {
     let req_clean: Option<String> = match requested_tenant {
         Some(raw) => {
             let t = raw.trim();
@@ -22044,10 +22167,15 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         return Ok(req_clean.map(|t| vec![t]));
     };
 
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let owned_guard = match held {
+        Some(_) => None,
+        None => Some(
+            db.inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+        ),
+    };
+    let guard: &crate::engine::DbInner = held.unwrap_or_else(|| owned_guard.as_deref().unwrap());
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::PermissionDenied(format!(
             "permission denied: unknown role '{role_name}'"
@@ -22270,8 +22398,17 @@ pub(crate) fn resolve_merkle_tenant_scope(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<String>> {
+    resolve_merkle_tenant_scope_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_merkle_tenant_scope_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<Option<String>> {
     Ok(
-        resolve_merkle_tenant_scope_candidates(db, requested_tenant, active_role)?
+        resolve_merkle_tenant_scope_candidates_with_inner(db, requested_tenant, active_role, held)?
             .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
     )
 }
@@ -22376,15 +22513,24 @@ pub(crate) fn resolve_branch_tenant_scope_full(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<Option<crate::engine::BranchTenantScope>> {
+    resolve_branch_tenant_scope_full_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_branch_tenant_scope_full_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<Option<crate::engine::BranchTenantScope>> {
     if db.use_legacy_branch_tenant_keys() {
         return Ok(
-            resolve_merkle_tenant_scope(db, requested_tenant, active_role)?.map(|t| {
-                crate::engine::BranchTenantScope {
+            resolve_merkle_tenant_scope_with_inner(db, requested_tenant, active_role, held)?.map(
+                |t| crate::engine::BranchTenantScope {
                     canonical: t.clone(),
                     filter_spec: t,
                     legacy_bare: None,
-                }
-            }),
+                },
+            ),
         );
     }
 
@@ -22409,10 +22555,15 @@ pub(crate) fn resolve_branch_tenant_scope_full(
         }));
     };
 
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let owned_guard = match held {
+        Some(_) => None,
+        None => Some(
+            db.inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+        ),
+    };
+    let guard: &crate::engine::DbInner = held.unwrap_or_else(|| owned_guard.as_deref().unwrap());
     let Some(role) = guard.get_role_effective(role_name)? else {
         return Err(DbError::PermissionDenied(format!(
             "permission denied: unknown role '{role_name}'"
@@ -22502,14 +22653,22 @@ fn resolve_branch_tenant_scope_required(
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
 ) -> Result<crate::engine::BranchTenantScope> {
+    resolve_branch_tenant_scope_required_with_inner(db, requested_tenant, active_role, None)
+}
+
+fn resolve_branch_tenant_scope_required_with_inner(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+    held: Option<&crate::engine::DbInner>,
+) -> Result<crate::engine::BranchTenantScope> {
     Ok(
-        resolve_branch_tenant_scope_full(db, requested_tenant, active_role)?.unwrap_or_else(|| {
-            crate::engine::BranchTenantScope {
+        resolve_branch_tenant_scope_full_with_inner(db, requested_tenant, active_role, held)?
+            .unwrap_or_else(|| crate::engine::BranchTenantScope {
                 canonical: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
                 filter_spec: crate::storage::branching::DEFAULT_TENANT_ID.to_string(),
                 legacy_bare: None,
-            }
-        }),
+            }),
     )
 }
 
@@ -41814,6 +41973,8 @@ fn execute_select_leaf_inner(
         .inner
         .read()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    #[cfg(test)]
+    maybe_fire_db_inner_read_hook(db);
 
     // Lazily populate spill directory / KMS KeyRing / threshold for queries with JOIN, GROUP BY,
     // or ORDER BY when not already explicitly set on `qctx` (zero overhead on simple point queries,
@@ -41941,7 +42102,7 @@ fn execute_select_leaf_inner(
                     .strip_prefix("information_schema.")
                     .is_some_and(crate::server::pgwire::is_known_virtual_information_schema_table)
                 || (is_bare_virtual_pg_catalog_table_lower(&table_name_lower)
-                    && !user_relation_exists_for_bare_pg(db, &table_name_lower))))
+                    && !user_relation_exists_for_bare_pg_locked(db, &guard, &table_name_lower))))
             || matches!(
             table_name_lower.as_str(),
             "system.tables"
@@ -42189,11 +42350,20 @@ fn execute_select_leaf_inner(
         .or(qctx.branch.as_deref())
         .filter(|&b| b != crate::storage::branching::MAIN_BRANCH)
         .map(str::to_string);
-    if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
-        let _ = db.branches.get_branch(br_name, &br_tenant)?;
-    }
+    let non_main_branch_scope: Option<crate::engine::BranchTenantScope> =
+        if let Some(ref br_name) = non_main_branch {
+            let br_scope = resolve_branch_tenant_scope_required_with_inner(
+                db,
+                None,
+                active_role,
+                Some(&guard),
+            )?;
+            let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+            let _ = db.branches.get_branch(br_name, &br_tenant)?;
+            Some(br_scope)
+        } else {
+            None
+        };
     let is_stateless_s3 = db.is_stateless_s3();
     let has_special_proj = stmt.projections.iter().any(|p| match p {
         SelectItem::Expr { expr, .. } => match expr {
@@ -45574,8 +45744,10 @@ fn execute_select_leaf_inner(
     }
 
     if let Some(ref br_name) = non_main_branch {
-        let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-        let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+        let br_scope = non_main_branch_scope
+            .as_ref()
+            .expect("branch scope resolved for non-main branch");
+        let br_tenant = db.resolve_existing_branch_tenant(br_name, br_scope);
         let view = db.branches.resolve_branch_view(
             br_name,
             &br_tenant,
@@ -46076,7 +46248,6 @@ fn execute_select_leaf_inner(
             _ => unreachable!(),
         }
     } else {
-        let guard = guard_opt.as_ref().unwrap();
         match &stmt.from {
             TableRef::Spans
             | TableRef::Traces
@@ -46108,7 +46279,7 @@ fn execute_select_leaf_inner(
                     && stmt.sample.is_none()
                     && !stmt_has_window(&stmt)
                     && let Some(fast_res) = try_eval_scores_fast_agg(
-                        &guard.eval_lsm,
+                        &mut guard_opt,
                         &score_filter,
                         &stmt,
                         &ctx,
@@ -46153,11 +46324,17 @@ fn execute_select_leaf_inner(
                 let mut scores = if score_stat_empty {
                     Vec::new()
                 } else {
-                    guard.eval_lsm.query_scores_filtered(&eff_filter)?
+                    guard_opt
+                        .as_ref()
+                        .unwrap()
+                        .eval_lsm
+                        .query_scores_filtered(&eff_filter)?
                 };
                 if let Some(ref br_name) = non_main_branch {
-                    let br_scope = resolve_branch_tenant_scope_required(db, None, active_role)?;
-                    let br_tenant = db.resolve_existing_branch_tenant(br_name, &br_scope);
+                    let br_scope = non_main_branch_scope
+                        .as_ref()
+                        .expect("branch scope resolved for non-main branch");
+                    let br_tenant = db.resolve_existing_branch_tenant(br_name, br_scope);
                     let view = db.branches.resolve_branch_view(br_name, &br_tenant, &[], &scores)?;
                     scores = view.evals;
                 }
@@ -46222,6 +46399,7 @@ fn execute_select_leaf_inner(
                 (cols, rows)
             }
         TableRef::Datasets => {
+            let guard = guard_opt.as_ref().unwrap();
             let dss = guard.eval_lsm.all_datasets()?;
             let cols = vec!["name".into(), "version".into(), "parent_version".into(), "item_count".into(), "description".into()];
             let rows = dss
@@ -46239,6 +46417,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::DatasetNamed { name, version } => {
+            let guard = guard_opt.as_ref().unwrap();
             let ds = guard
                 .eval_lsm
                 .get_dataset(name, *version)?
@@ -46261,6 +46440,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Experiments => {
+            let guard = guard_opt.as_ref().unwrap();
             let exps = guard.eval_lsm.all_experiments()?;
             let cols = vec!["experiment_id".into(), "name".into(), "dataset_name".into(), "agent_name".into(), "agent_version".into(), "model".into()];
             let rows = exps
@@ -46280,6 +46460,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Checkpoints => {
+            let guard = guard_opt.as_ref().unwrap();
             let cps = guard.eval_lsm.all_checkpoints()?;
             let cols = vec!["checkpoint_id".into(), "trace_id".into(), "step_index".into(), "cassettes".into()];
             let rows = cps
@@ -46296,6 +46477,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Memories => {
+            let guard = guard_opt.as_ref().unwrap();
             let mems = guard.eval_lsm.all_memories()?;
             let cols = vec!["memory_id".into(), "tier".into(), "user_id".into(), "agent_name".into(), "confidence".into(), "active".into(), "content".into()];
             let rows = mems
@@ -46321,6 +46503,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Generations => {
+            let guard = guard_opt.as_ref().unwrap();
             let gens = guard.eval_lsm.all_generations()?;
             let cols = vec!["generation_id".into(), "parent_generation_id".into(), "model_name".into(), "training_method".into(), "training_dataset_ref".into()];
             let rows = gens
@@ -46339,6 +46522,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::RlSignals => {
+            let guard = guard_opt.as_ref().unwrap();
             let sigs = guard.eval_lsm.all_rl_signals()?;
             let cols = vec!["signal_id".into(), "trace_id".into(), "rollout_group_id".into(), "generation_id".into(), "prm_reward".into(), "outcome_reward".into(), "kl_divergence".into()];
             let rows = sigs
@@ -46361,6 +46545,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::SensorFrames => {
+            let guard = guard_opt.as_ref().unwrap();
             let frames = guard.eval_lsm.all_sensor_frames()?;
             let cols = vec!["frame_id".into(), "embodiment_id".into(), "episode_id".into(), "step_index".into(), "vla_latency_ms".into(), "safety_interlock".into(), "battery_pct".into(), "thermal_c".into(), "reward".into()];
             let rows = frames
@@ -46385,6 +46570,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::Plans => {
+            let guard = guard_opt.as_ref().unwrap();
             let plans = guard.eval_lsm.all_plans()?;
             let cols = vec!["plan_id".into(), "trace_id".into(), "agent_name".into(), "version".into(), "step_count".into(), "mean_prediction_error".into(), "goal".into()];
             let rows = plans
@@ -46406,6 +46592,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::MediaAssets => {
+            let guard = guard_opt.as_ref().unwrap();
             let assets = guard.eval_lsm.all_media_assets()?;
             let cols = vec![
                 "asset_id".into(),
@@ -46447,6 +46634,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::ComputerActions => {
+            let guard = guard_opt.as_ref().unwrap();
             let acts = guard.eval_lsm.all_computer_actions()?;
             let cols = vec![
                 "action_id".into(),
@@ -46495,6 +46683,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::VoiceSessions => {
+            let guard = guard_opt.as_ref().unwrap();
             let sessions = guard.eval_lsm.all_voice_sessions()?;
             let cols = vec![
                 "session_id".into(),
@@ -46649,6 +46838,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::VoiceTurns => {
+            let guard = guard_opt.as_ref().unwrap();
             let turns = guard.eval_lsm.all_voice_turns()?;
             let cols = vec![
                 "turn_id".into(),
@@ -46832,6 +47022,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::MediaTracks => {
+            let guard = guard_opt.as_ref().unwrap();
             let tracks = guard.eval_lsm.all_media_tracks()?;
             // Chunk blobs are deduplicated across every tenant, so `dedup_chunks`,
             // `stored_bytes_total` and `compression_ratio` reveal whether another track already
@@ -46947,6 +47138,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::StorageTiers => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "segment_id".into(),
                 "file_name".into(),
@@ -46975,6 +47167,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::QueryLog => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "timestamp_ns".into(),
                 "elapsed_ms".into(),
@@ -47008,6 +47201,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::TableStats => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "table_name".into(),
                 "column_name".into(),
@@ -47034,6 +47228,7 @@ fn execute_select_leaf_inner(
             (cols, rows)
         }
         TableRef::AttributeCatalog => {
+            let guard = guard_opt.as_ref().unwrap();
             let cols = vec![
                 "attr_key".into(),
                 "value_type".into(),
@@ -47272,7 +47467,7 @@ fn execute_select_leaf_inner(
                             if mv_def.source_table == MvSourceTable::Scores
                                 && let Some(role_name) = active_role
                             {
-                                for p in guard.policies_for_role_effective(role_name)? {
+                                for p in guard_opt.as_ref().unwrap().policies_for_role_effective(role_name)? {
                                     if p.table_name == "scores" {
                                         required_mv_policies.push(p);
                                     }
@@ -47281,7 +47476,7 @@ fn execute_select_leaf_inner(
                         }
                         MvSourceTable::Custom(src_tbl) => {
                             if let Some(role_name) = active_role {
-                                for p in guard.policies_for_role_effective(role_name)? {
+                                for p in guard_opt.as_ref().unwrap().policies_for_role_effective(role_name)? {
                                     if p.table_name.eq_ignore_ascii_case(src_tbl)
                                         || p.table_name == "*"
                                     {
@@ -47389,6 +47584,8 @@ fn execute_select_leaf_inner(
                         caller_id.tenant_scope.as_deref(),
                     )?;
                 }
+                #[cfg(test)]
+                fire_custom_table_before_row_read_hook();
                 prepare_numeric_predicates(&mut stmt, Some(&schema))?;
                 let mut cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
                 ctx.bind_subscript_types(&schema, stmt.from_alias.as_deref().unwrap_or(&actual_name));
@@ -47668,6 +47865,7 @@ fn execute_select_leaf_inner(
                             &stmt,
                             &ctx,
                             qctx,
+                            &mut guard_opt,
                             start,
                         )? {
                             return Ok(fast_res);
@@ -48070,6 +48268,7 @@ fn execute_select_leaf_inner(
                         &ct_preds,
                         &stmt,
                         &ctx,
+                        &mut guard_opt,
                         start,
                     )?
                 {
@@ -48114,6 +48313,7 @@ fn execute_select_leaf_inner(
                         caller_is_admin,
                         &rls_policies,
                         &span_rls_policies,
+                        &mut guard_opt,
                         start,
                     )?
                 {
@@ -48170,6 +48370,7 @@ fn execute_select_leaf_inner(
                         &rls_policies,
                         &span_rls_policies,
                         &ctx,
+                        &mut guard_opt,
                         start,
                     )?
                 {
@@ -48203,6 +48404,7 @@ fn execute_select_leaf_inner(
                         &actual_name,
                         ctes,
                         active_role,
+                        &mut guard_opt,
                         start,
                     )?
                 {
@@ -48240,6 +48442,7 @@ fn execute_select_leaf_inner(
                         &span_rls_policies,
                         &ctx,
                         qctx,
+                        &mut guard_opt,
                         start,
                     )?
                 {
@@ -48919,7 +49122,8 @@ fn execute_select_leaf_inner(
                     )?;
                 }
                 (cols, rows)
-            } else if let Some(mv) = guard.eval_lsm.get_materialized_view(&low)? {
+            } else if let Some(mv) = guard_opt.as_ref().unwrap().eval_lsm.get_materialized_view(&low)? {
+                let guard = guard_opt.as_ref().unwrap();
                 if let Some(role_name) = active_role
                     && let Some(role) = guard.get_role_effective(role_name)?
                     && !role.is_superuser
@@ -49019,7 +49223,7 @@ fn execute_select_leaf_inner(
                     }
                     (cols, rows)
                 }
-            } else if let Some(ut) = load_effective_table_in(guard, session_id, &low)? {
+            } else if let Some(ut) = load_effective_table_in(guard_opt.as_ref().unwrap(), session_id, &low)? {
                 if stmt.joins.is_empty() {
                     prepare_user_predicate(&mut stmt.where_clause, &ut.columns)?;
                 }
@@ -49095,7 +49299,7 @@ fn execute_select_leaf_inner(
                 if lake_exists {
                     let (scope_opt, is_super, _) = resolve_lake_tenant_scope_locked(
                         db,
-                        guard,
+                        guard_opt.as_ref().unwrap(),
                         None,
                         active_role,
                         Some(view_name),
@@ -75985,7 +76189,7 @@ fn extract_eval_score_filter(
 /// with `count()`, `sum/avg/min/max/stddev(value_num)`, `countIf(pass = true/false/1/0)`,
 /// `PASS_AT_K(pass, k)`, `PASS_POW_K(pass, k)`, post-agg arithmetic / `CASE`, `HAVING`, `ORDER BY`, `LIMIT`!
 fn try_eval_scores_fast_agg(
-    eval_lsm: &crate::storage::eval_lsm::EvalLsmStore,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     filter: &crate::storage::eval_lsm::EvalScoreFilter,
     stmt: &SelectStmt,
     ctx: &EvalContext,
@@ -76496,7 +76700,12 @@ fn try_eval_scores_fast_agg(
         order_rewrites.push((ScoreOrdKey::Synth(rw), ob.desc, ob.nulls_first));
     }
 
-    let groups: Vec<EvalScoreGroupAgg> = eval_lsm.aggregate_scores_filtered(filter, group_by)?;
+    let groups: Vec<EvalScoreGroupAgg> = guard_opt
+        .as_ref()
+        .expect("DbInner read guard must be held for score aggregation")
+        .eval_lsm
+        .aggregate_scores_filtered(filter, group_by)?;
+    drop(guard_opt.take());
 
     let eval_leaf = |lf: ScoreLeaf, g: &EvalScoreGroupAgg| -> JsonValue {
         match lf {
@@ -76704,6 +76913,7 @@ fn try_custom_table_fast_agg(
     stmt: &SelectStmt,
     eval_ctx: &EvalContext,
     qctx: &QueryExecutionContext,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{CtBivarKind, CustomFastAgg, CustomGroupKey};
@@ -77702,6 +77912,7 @@ fn try_custom_table_fast_agg(
         && fast_aggs.iter().all(|a| matches!(a, CustomFastAgg::CountStar))
     {
         if let Some(cnt) = db.custom_tables().count_rows_fast(table, apply_final)? {
+            drop(guard_opt.take());
             let row = vec![JsonValue::Int(cnt as i64); out_names.len()];
             let rows = if stmt.offset > 0 || stmt.limit == Some(0) {
                 Vec::new()
@@ -78136,6 +78347,14 @@ fn try_custom_table_fast_agg(
         return Ok(None);
     };
     crate::storage::custom_tables::ct_query_check()?;
+    let (_, seg_pruned, seg_scanned) = db
+        .custom_tables()
+        .explain_segment_counts(table, ct_preds, apply_final)
+        .unwrap_or((1, 0, 1));
+    // All table rows and segment counts have been read and no `Ok(None)` fallback remains;
+    // release the outer `DbInner` read lock before evaluating `HAVING`, `SELECT`, or `ORDER BY`
+    // expressions that may acquire `DbInner::read()`.
+    drop(guard_opt.take());
     let mut fast_agg_scratch = QueryScratch::new(qctx);
     if qctx.max_memory_bytes > 0 && !is_in_replicated_apply() {
         let mut batch_bytes = 0usize;
@@ -78712,10 +78931,6 @@ fn try_custom_table_fast_agg(
         TL_CT_FAST_STATS_HITS.with(|c| c.set(c.get().saturating_add(1)));
     }
 
-    let (_, seg_pruned, seg_scanned) = db
-        .custom_tables()
-        .explain_segment_counts(table, ct_preds, apply_final)
-        .unwrap_or((1, 0, 1));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
@@ -79375,6 +79590,7 @@ fn try_custom_table_bm25_topk(
     ct_preds: &[CtColPred],
     stmt: &SelectStmt,
     ctx: &EvalContext,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     if stmt.order_by.len() != 1 {
@@ -79523,6 +79739,7 @@ fn try_custom_table_bm25_topk(
             stats_map.insert(key, other_stats);
         }
     }
+    drop(guard_opt.take());
     let mut local_extras = ctx
         .extras
         .as_deref()
@@ -85024,6 +85241,7 @@ fn try_execute_copart_ctseg_join_agg(
     stmt_limit: Option<usize>,
     stmt_offset: usize,
     deferred_dim: Option<&DeferredDimFetch<'_>>,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
 ) -> Result<Option<(Vec<Vec<JsonValue>>, bool)>> {
     use crate::storage::custom_tables::{
         CtJoinTileCol, CtTypedCol, ct_bitset_int_from_keys, ct_worker_count, dict_bytes_year_lut,
@@ -85553,6 +85771,7 @@ fn try_execute_copart_ctseg_join_agg(
             };
             all_rows.extend(rows);
         }
+        drop(guard_opt.take());
         return Ok(Some((all_rows, false)));
     }
 
@@ -85568,6 +85787,7 @@ fn try_execute_copart_ctseg_join_agg(
         let d_tbl = global_dims[d_pk].unwrap();
         let num_slots = d_tbl.row_count;
         if num_slots == 0 {
+            drop(guard_opt.take());
             return Ok(Some((Vec::new(), true)));
         }
         let c_desc_ref = c_desc.as_slice();
@@ -85761,6 +85981,9 @@ fn try_execute_copart_ctseg_join_agg(
                 }
             }
         }
+        if deferred_dim.is_none() {
+            drop(guard_opt.take());
+        }
         let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
         for (w, &bits) in merged_seen.iter().enumerate() {
             let mut m = bits;
@@ -85883,6 +86106,7 @@ fn try_execute_copart_ctseg_join_agg(
             } else {
                 None
             };
+            drop(guard_opt.take());
             let rows: Vec<Vec<JsonValue>> = active_out
                 .into_iter()
                 .map(|(d_row, v_opt)| {
@@ -86853,6 +87077,7 @@ fn try_execute_copart_ctseg_join_agg(
                 }
             }
         }
+        drop(guard_opt.take());
         let Some(accs) = merged else {
             return Ok(Some((make_empty_ungrouped_rows(), false)));
         };
@@ -86881,6 +87106,7 @@ fn try_execute_copart_ctseg_join_agg(
             }
         }
     }
+    drop(guard_opt.take());
     let rows: Vec<Vec<JsonValue>> = merged
         .into_values()
         .filter_map(|(gkeys, accs)| {
@@ -86930,6 +87156,7 @@ fn try_stream_probe_ctseg_join_rows(
     stmt_limit: Option<usize>,
     stmt_offset: usize,
     deferred_dim: Option<&DeferredDimFetch<'_>>,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
 ) -> Result<Option<(Vec<Vec<JsonValue>>, bool)>> {
     use crate::storage::custom_tables::{CtJoinTileCol, CtTypedCol};
     use std::sync::Mutex;
@@ -87170,6 +87397,7 @@ fn try_stream_probe_ctseg_join_rows(
 
             let num_slots = slot_rep_flat.len() / n_rels;
             if num_slots == 0 {
+                drop(guard_opt.take());
                 return Ok(Some((Vec::new(), true)));
             }
             let folded_lookup = CtJoinLookup::build_int_pairs(&key_to_slot_pairs);
@@ -87399,6 +87627,9 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                 }
 
+                if deferred_dim.is_none() {
+                    drop(guard_opt.take());
+                }
                 // Collect active `(slot, Option<f64>)` with optional pre-materialization `HAVING`!
                 let simple_having = having_pred.and_then(VjHavingPred::as_simple_agg0_f64_cmp);
                 let mut active_out: Vec<(usize, Option<f64>)> = Vec::new();
@@ -87536,6 +87767,7 @@ fn try_stream_probe_ctseg_join_rows(
                     } else {
                         None
                     };
+                    drop(guard_opt.take());
                     let rows: Vec<Vec<JsonValue>> = active_out
                         .into_iter()
                         .map(|(slot, v_opt)| {
@@ -87702,6 +87934,7 @@ fn try_stream_probe_ctseg_join_rows(
                 if !streamed {
                     return Ok(None);
                 }
+                drop(guard_opt.take());
                 let partials = pool
                     .into_inner()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88043,6 +88276,7 @@ fn try_stream_probe_ctseg_join_rows(
                 if !streamed {
                     return Ok(None);
                 }
+                drop(guard_opt.take());
                 let partials = pool
                     .into_inner()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88328,6 +88562,7 @@ fn try_stream_probe_ctseg_join_rows(
         if !streamed {
             return Ok(None);
         }
+        drop(guard_opt.take());
         let partials = pool
             .into_inner()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88448,6 +88683,7 @@ fn try_stream_probe_ctseg_join_rows(
         if !streamed {
             return Ok(None);
         }
+        drop(guard_opt.take());
         let partials = pool
             .into_inner()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -88738,6 +88974,7 @@ fn try_stream_probe_ctseg_join_rows(
             if !streamed {
                 return Ok(None);
             }
+            drop(guard_opt.take());
             let partials = pool
                 .into_inner()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -89001,6 +89238,7 @@ fn try_stream_probe_ctseg_join_rows(
                     }
                 }
                 if all_ok {
+                    drop(guard_opt.take());
                     if global_null_seen && global_null_any {
                         global_total += global_null_sum;
                         global_any = true;
@@ -89209,6 +89447,7 @@ fn try_stream_probe_ctseg_join_rows(
                 }
             }
             if all_ok {
+                drop(guard_opt.take());
                 if global_null_seen {
                     let avals = vec![if global_null_any {
                         JsonValue::Float(global_null_sum)
@@ -89309,6 +89548,7 @@ fn try_stream_probe_ctseg_join_rows(
                     },
                 )?;
                 if streamed {
+                    drop(guard_opt.take());
                     let parts = pool
                         .into_inner()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -89604,6 +89844,7 @@ fn try_stream_probe_ctseg_join_rows(
     if !streamed {
         return Ok(None);
     }
+    drop(guard_opt.take());
     let partials = pool
         .into_inner()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -89657,6 +89898,7 @@ fn try_execute_ctseg_distinct_join_count(
     caller_is_admin: bool,
     from_rls_policies: &[RlsPolicy],
     span_rls_policies: &[RlsPolicy],
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{CtColPred, CustomTableEngine, CustomTableSchema};
@@ -89776,13 +90018,20 @@ fn try_execute_ctseg_distinct_join_count(
         return Ok(None);
     };
 
-    // Upfront RBAC & RLS collection for table B (table A already checked by caller).
+    // Upfront RBAC & RLS collection for table B (table A already checked by caller),
+    // reusing the caller's held `DbInner` read guard when present.
     let mut b_rls_policies: Vec<RlsPolicy> = Vec::new();
     if let Some(role_name) = active_role {
-        let r_guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _owned_guard;
+        let r_guard: &crate::engine::DbInner = if let Some(held) = guard_opt.as_deref() {
+            held
+        } else {
+            _owned_guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            &_owned_guard
+        };
         let Some(role) = r_guard.get_role_effective(role_name)? else {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied: unknown role '{role_name}'"
@@ -89802,7 +90051,6 @@ fn try_execute_ctseg_distinct_join_count(
                 }
             }
         }
-        drop(r_guard);
     }
 
     // Load schemas & enforce `check_owner_access` upfront on BOTH tables BEFORE any bail-out!
@@ -90182,6 +90430,7 @@ fn try_execute_ctseg_distinct_join_count(
         }
     };
 
+    drop(guard_opt.take());
     let col_name = proj_alias
         .clone()
         .unwrap_or_else(|| default_expr_name(proj_expr));
@@ -90226,6 +90475,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     from_rls_policies: &[RlsPolicy],
     span_rls_policies: &[RlsPolicy],
     ctx: &EvalContext,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     let ctx_extras = ctx.extras.as_deref();
@@ -90307,14 +90557,20 @@ fn try_execute_vectorized_ctseg_join_agg(
         return Ok(None);
     }
 
-    // Check RBAC & load per-table RLS policies under ONE brief `db.inner` read lock (then drop!).
+    // Check RBAC & load per-table RLS policies reusing the caller's held `DbInner` read guard.
     let mut per_rel_rls: Vec<Vec<RlsPolicy>> = vec![Vec::new(); n_rels];
     per_rel_rls[0] = from_rls_policies.to_vec();
     if let Some(role_name) = active_role {
-        let r_guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _owned_guard;
+        let r_guard: &crate::engine::DbInner = if let Some(held) = guard_opt.as_deref() {
+            held
+        } else {
+            _owned_guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            &_owned_guard
+        };
         let Some(role) = r_guard.get_role_effective(role_name)? else {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied: unknown role '{role_name}'"
@@ -90341,7 +90597,6 @@ fn try_execute_vectorized_ctseg_join_agg(
                 }
             }
         }
-        drop(r_guard);
     }
 
     // Pass 1: Load schemas & enforce `check_owner_access` on EVERY owned/tenant-scoped table upfront
@@ -92149,6 +92404,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                     let inter: Vec<i64> =
                         prev.iter().copied().filter(|k| kset.contains(k)).collect();
                     if inter.is_empty() {
+                        drop(guard_opt.take());
                         return Ok(Some(finalize_empty(
                             out_names,
                             &out_exprs,
@@ -92228,6 +92484,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             return Ok(None);
         };
         if p_tbl.row_count == 0 {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -92254,6 +92511,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         }
                     }
                     if keys.is_empty() {
+                        drop(guard_opt.take());
                         return Ok(Some(finalize_empty(
                             out_names,
                             &out_exprs,
@@ -92266,6 +92524,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                         let inter: Vec<i64> =
                             prev.iter().copied().filter(|k| set.contains(k)).collect();
                         if inter.is_empty() {
+                            drop(guard_opt.take());
                             return Ok(Some(finalize_empty(
                                 out_names,
                                 &out_exprs,
@@ -92721,6 +92980,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             loaded
         };
         if tbl.row_count == 0 {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -92767,6 +93027,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                 }
             }
             if surviving.is_empty() {
+                drop(guard_opt.take());
                 return Ok(Some(finalize_empty(
                     out_names,
                     &out_exprs,
@@ -92803,6 +93064,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 }
                             }
                             if keys.is_empty() {
+                                drop(guard_opt.take());
                                 return Ok(Some(finalize_empty(
                                     out_names,
                                     &out_exprs,
@@ -92827,6 +93089,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 }
                             }
                             if keys.is_empty() {
+                                drop(guard_opt.take());
                                 return Ok(Some(finalize_empty(
                                     out_names,
                                     &out_exprs,
@@ -92839,6 +93102,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 let inter: Vec<i64> =
                                     prev.iter().copied().filter(|k| set.contains(k)).collect();
                                 if inter.is_empty() {
+                                    drop(guard_opt.take());
                                     return Ok(Some(finalize_empty(
                                         out_names,
                                         &out_exprs,
@@ -92867,6 +93131,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             }
                         }
                         if keys.is_empty() {
+                            drop(guard_opt.take());
                             return Ok(Some(finalize_empty(
                                 out_names,
                                 &out_exprs,
@@ -92882,6 +93147,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 .cloned()
                                 .collect();
                             if inter.is_empty() {
+                                drop(guard_opt.take());
                                 return Ok(Some(finalize_empty(
                                     out_names,
                                     &out_exprs,
@@ -93210,7 +93476,9 @@ fn try_execute_vectorized_ctseg_join_agg(
                 stmt.limit,
                 stmt.offset,
                 deferred_fetch_view.as_ref(),
+                guard_opt,
             )? {
+                drop(guard_opt.take());
                 if already_sorted_limited {
                     return Ok(Some(QueryResult {
                         columns: out_names,
@@ -93258,6 +93526,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             return Ok(None);
         };
         if c_tbl.row_count == 0 {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -93295,6 +93564,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if c_surv.is_empty() {
+            drop(guard_opt.take());
             return Ok(Some(finalize_empty(
                 out_names,
                 &out_exprs,
@@ -93390,6 +93660,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             if stride == 1 {
                 let est_active = active_rows[root_dim].len();
                 if est_active == 0 {
+                    drop(guard_opt.take());
                     return Ok(Some(finish_rows(Vec::new())));
                 }
                 p_branches.push(PlainBranch {
@@ -93467,6 +93738,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
             let est_active = tuple_rows.len() / stride;
             if est_active == 0 {
+                drop(guard_opt.take());
                 return Ok(Some(finish_rows(Vec::new())));
             }
             let lookup = match dim_key {
@@ -93559,6 +93831,7 @@ fn try_execute_vectorized_ctseg_join_agg(
         if !streamed {
             return Ok(None);
         }
+        drop(guard_opt.take());
         let chunks = out_chunks
             .into_inner()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -93600,7 +93873,9 @@ fn try_execute_vectorized_ctseg_join_agg(
             stmt.limit,
             stmt.offset,
             deferred_fetch_view.as_ref(),
+            guard_opt,
         )? {
+            drop(guard_opt.take());
             if already_sorted_limited {
                 return Ok(Some(QueryResult {
                     columns: out_names,
@@ -93650,6 +93925,7 @@ fn try_execute_vectorized_ctseg_join_agg(
     else {
         return Ok(None);
     };
+    drop(guard_opt.take());
     if probe_tbl.row_count == 0 {
         return Ok(Some(finalize_empty(
             out_names,
@@ -94880,6 +95156,7 @@ fn compute_ctseg_left_join_key_counts(
     left_actual_override: Option<&str>,
     ctes: &CteMap,
     active_role: Option<&str>,
+    held_inner: Option<&crate::engine::DbInner>,
 ) -> Result<Option<(CtLeftJoinCounts, String, Vec<bool>)>> {
     use crate::storage::custom_tables::{
         CtColPred, CtJoinTileCol, CustomTableEngine, CustomTableSchema,
@@ -94947,16 +95224,27 @@ fn compute_ctseg_left_join_key_counts(
     };
 
     // Upfront RBAC, tenant-scope & RLS (fail-closed before any fast-path bail-out!).
-    let caller_id = resolve_caller_identity(db, active_role)?;
+    // Reuse the caller's held `DbInner` read guard when present; otherwise acquire it once and
+    // keep it held across both policy checks and table scans so concurrent policy/table updates
+    // remain serialized.
+    let _owned_guard;
+    let r_guard: &crate::engine::DbInner = if let Some(held) = held_inner {
+        held
+    } else {
+        _owned_guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        #[cfg(test)]
+        maybe_fire_db_inner_read_hook(db);
+        &_owned_guard
+    };
+    let caller_id = resolve_caller_identity_with_inner(db, active_role, Some(r_guard))?;
     let mut left_rls: Vec<RlsPolicy> = Vec::new();
     let mut right_rls: Vec<RlsPolicy> = Vec::new();
     let mut span_rls: Vec<RlsPolicy> = Vec::new();
     let mut caller_is_admin = active_role.is_none();
     if let Some(role_name) = active_role {
-        let r_guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let Some(role) = r_guard.get_role_effective(role_name)? else {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied: unknown role '{role_name}'"
@@ -94987,7 +95275,6 @@ fn compute_ctseg_left_join_key_counts(
                 }
             }
         }
-        drop(r_guard);
     }
 
     let left_schema = db.custom_tables().describe_table(&left_actual)?;
@@ -95758,7 +96045,7 @@ fn try_execute_vectorized_ctseg_left_join_histogram(
 
     // Execute core `.ctseg` LEFT OUTER JOIN counter (also validates inner query + RBAC/RLS!).
     let Some((counts, _left_k_col, inner_proj_is_count)) =
-        compute_ctseg_left_join_key_counts(db, inner, None, ctes, active_role)?
+        compute_ctseg_left_join_key_counts(db, inner, None, ctes, active_role, None)?
     else {
         return Ok(None);
     };
@@ -95889,6 +96176,7 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     left_actual: &str,
     ctes: &CteMap,
     active_role: Option<&str>,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     let mut out_names: Vec<String> = Vec::with_capacity(stmt.projections.len());
@@ -95922,11 +96210,18 @@ fn try_execute_vectorized_ctseg_left_join_count_agg(
     let mut inner_clone = stmt.clone();
     inner_clone.limit = None;
     inner_clone.offset = 0;
-    let Some((counts, _left_k_col, proj_is_count)) =
-        compute_ctseg_left_join_key_counts(db, &inner_clone, Some(left_actual), ctes, active_role)?
+    let Some((counts, _left_k_col, proj_is_count)) = compute_ctseg_left_join_key_counts(
+        db,
+        &inner_clone,
+        Some(left_actual),
+        ctes,
+        active_role,
+        guard_opt.as_deref(),
+    )?
     else {
         return Ok(None);
     };
+    drop(guard_opt.take());
 
     let mut rows: Vec<Vec<JsonValue>> = Vec::new();
     match counts {
@@ -96102,6 +96397,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     span_rls_policies: &[RlsPolicy],
     ctx: &EvalContext,
     qctx: &QueryExecutionContext,
+    guard_opt: &mut Option<std::sync::RwLockReadGuard<'_, crate::engine::DbInner>>,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
     use crate::storage::custom_tables::{
@@ -96183,13 +96479,20 @@ fn try_execute_vectorized_ctseg_left_join_agg(
     }
 
     // Upfront RBAC & RLS collection for right table (left table already checked by caller, but
-    // verify `check_owner_access` on BOTH tables before any fast-path bail-out!).
+    // verify `check_owner_access` on BOTH tables before any fast-path bail-out!), reusing the
+    // caller's held `DbInner` read guard when present.
     let mut right_rls_policies: Vec<RlsPolicy> = Vec::new();
     if let Some(role_name) = active_role {
-        let r_guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _owned_guard;
+        let r_guard: &crate::engine::DbInner = if let Some(held) = guard_opt.as_deref() {
+            held
+        } else {
+            _owned_guard = db
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            &_owned_guard
+        };
         let Some(role) = r_guard.get_role_effective(role_name)? else {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied: unknown role '{role_name}'"
@@ -96209,7 +96512,6 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             }
         }
-        drop(r_guard);
     }
 
     let left_schema = db.custom_tables().describe_table(left_actual)?;
@@ -98055,6 +98357,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
 
     let mut rows: Vec<Vec<JsonValue>> = Vec::new();
     if is_ungrouped {
+        drop(guard_opt.take());
         let mut merged: Vec<LjAcc> = agg_specs.iter().map(LjAcc::new_for).collect();
         for st in states {
             if let LjWorkerState::Ungrouped(accs) = st {
@@ -98087,6 +98390,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 }
             }
         }
+        drop(guard_opt.take());
         // Order groups deterministically by ascending `Vec<TypedGroupKey>` (matching generic
         // `execute_aggregation`'s `BTreeMap<Vec<TypedGroupKey>, _>` iteration order) and use it as
         // the strict total-order tie-breaker for `ORDER BY` + `LIMIT` so neither hash iteration
@@ -98441,15 +98745,22 @@ fn try_execute_vectorized_ctseg_row_number_topk(
     }
 
     // Upfront RBAC, owner/tenant_scope, and RLS enforcement (fail-closed BEFORE any bail-out!).
-    let caller_id = resolve_caller_identity(db, active_role)?;
+    // Acquire `DbInner` read lock once and keep it held through the `.ctseg` scan so policy and
+    // table-state updates stay serialized with the row read, then drop it before outer evaluation.
+    let mut rn_inner_guard = Some(
+        db.inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?,
+    );
+    #[cfg(test)]
+    maybe_fire_db_inner_read_hook(db);
+    let caller_id =
+        resolve_caller_identity_with_inner(db, active_role, rn_inner_guard.as_deref())?;
     let mut table_rls: Vec<RlsPolicy> = Vec::new();
     let mut span_rls: Vec<RlsPolicy> = Vec::new();
     let mut caller_is_admin = active_role.is_none();
     if let Some(role_name) = active_role {
-        let r_guard = db
-            .inner
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let r_guard = rn_inner_guard.as_ref().unwrap();
         let Some(role) = r_guard.get_role_effective(role_name)? else {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied: unknown role '{role_name}'"
@@ -98472,7 +98783,6 @@ fn try_execute_vectorized_ctseg_row_number_topk(
                 }
             }
         }
-        drop(r_guard);
     }
     let schema = db.custom_tables().describe_table(&actual_table)?;
     if !caller_id.is_admin && (schema.owner_role.is_some() || schema.tenant_scope.is_some()) {
@@ -98687,6 +98997,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
 
     // Short-circuit impossible `rn <= 0` / `rn < 1` after RBAC/RLS checks.
     if max_k_raw <= 0 {
+        drop(rn_inner_guard.take());
         TL_CT_ROW_NUMBER_TOPK_HITS.with(|c| c.set(c.get().saturating_add(1)));
         return Ok(Some(QueryResult {
             columns: out_names,
@@ -98986,6 +99297,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         if !streamed {
             return Ok(None);
         }
+        drop(rn_inner_guard.take());
 
         let total_est: usize = shards
             .iter()
@@ -99126,6 +99438,7 @@ fn try_execute_vectorized_ctseg_row_number_topk(
         if !streamed {
             return Ok(None);
         }
+        drop(rn_inner_guard.take());
 
         let eval_ctx = EvalContext::default();
         let outer_alias_prefix = outer.from_alias.as_deref();
@@ -135739,6 +136052,7 @@ mod tests {
                 &hav_stmt,
                 &EvalContext::default(),
                 &QueryExecutionContext::default(),
+                &mut None,
                 Instant::now(),
             )
             .unwrap()
@@ -135762,6 +136076,7 @@ mod tests {
                         &hav_stmt,
                         &EvalContext::default(),
                         &QueryExecutionContext::default(),
+                        &mut None,
                         Instant::now(),
                     )
                     .unwrap()
@@ -136050,6 +136365,7 @@ mod tests {
             &[],
             &[],
             &vj_ctx,
+            &mut None,
             Instant::now(),
         )
         .unwrap()
@@ -136087,6 +136403,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &mut None,
                 Instant::now(),
             )
             .unwrap()
@@ -136119,6 +136436,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &mut None,
                 Instant::now(),
             )
             .unwrap()
@@ -136144,6 +136462,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &mut None,
                 Instant::now(),
             )
             .unwrap()
@@ -136178,6 +136497,7 @@ mod tests {
                 &[],
                 &[],
                 &vj_ctx,
+                &mut None,
                 Instant::now(),
             )
             .unwrap()
@@ -148972,6 +149292,809 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn open_unhooked_test_db(tag: &str) -> (std::path::PathBuf, Arc<TrajectDb>) {
+        let dir = test_temp_dir(tag);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        (dir, Arc::new(TrajectDb::open(cfg).unwrap()))
+    }
+
+    fn run_with_queued_writer_check<F>(
+        db: &Arc<TrajectDb>,
+        label: &str,
+        run_query: F,
+    ) where
+        F: Fn(&TrajectDb) -> Result<QueryResult> + Send + Sync + 'static,
+    {
+        let expected = run_query(db)
+            .unwrap_or_else(|e| panic!("unhooked baseline failed for {label}: {e:?}"));
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+            let res = run_query(&db_bg);
+            let _ = tx.send(res);
+        });
+
+        let actual = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!("{label} timed out after 10s with a queued DbInner writer (nested read lock)")
+            })
+            .unwrap_or_else(|e| panic!("hooked query failed for {label}: {e:?}"));
+        runner.join().expect("query test thread panicked");
+
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().expect("queued writer thread panicked");
+        }
+        assert!(
+            fired.load(std::sync::atomic::Ordering::Acquire),
+            "DbInner read-lock hook must fire for {label}"
+        );
+        assert!(
+            writer_done.load(std::sync::atomic::Ordering::Acquire),
+            "queued DbInner writer must finish for {label}"
+        );
+        assert_eq!(actual.columns, expected.columns, "columns mismatch for {label}");
+        assert_eq!(actual.rows, expected.rows, "rows mismatch for {label}");
+    }
+
+    fn create_test_role(
+        db: &TrajectDb,
+        name: &str,
+        is_superuser: bool,
+        can_write: bool,
+        tables: &[&str],
+    ) {
+        db.create_role(crate::security::RoleDef {
+            role_name: name.into(),
+            is_superuser,
+            can_write,
+            can_admin: is_superuser,
+            allowed_tables: tables.iter().map(|s| (*s).to_string()).collect(),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_select_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_reader");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        run_with_queued_writer_check(&db, "SELECT pg_class as reader", |d| {
+            d.query_as_role("SELECT relname FROM pg_class ORDER BY relname", Some("reader"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_select_as_superuser() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_su");
+        create_test_role(&db, "su_admin", true, true, &["*"]);
+        run_with_queued_writer_check(&db, "SELECT pg_class as superuser", |d| {
+            d.query_as_role("SELECT relname FROM pg_class ORDER BY relname", Some("su_admin"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_select_via_set_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_set_role");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+
+        let db_base = Arc::clone(&db);
+        let expected = std::thread::spawn(move || {
+            db_base.query("SET ROLE reader").unwrap();
+            db_base
+                .query("SELECT relname FROM pg_class ORDER BY relname")
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            db_bg.query("SET ROLE reader").unwrap();
+            let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+            let res = db_bg.query("SELECT relname FROM pg_class ORDER BY relname");
+            let _ = tx.send(res);
+        });
+
+        let actual = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("SET ROLE reader + SELECT pg_class timed out after 10s with queued writer")
+            .unwrap();
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(actual.columns, expected.columns);
+        assert_eq!(actual.rows, expected.rows);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_pg_class_explain_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_pg_class_explain");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        run_with_queued_writer_check(&db, "EXPLAIN SELECT pg_class as reader", |d| {
+            d.query_as_role("EXPLAIN SELECT relname FROM pg_class", Some("reader"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_branch_pg_class_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_branch_pg_class");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        db.query("CREATE BRANCH 'b1' DESCRIPTION 'x'").unwrap();
+        run_with_queued_writer_check(&db, "SELECT pg_class on branch b1 as reader", |d| {
+            d.query_as_role_on_branch(
+                "SELECT relname FROM pg_class ORDER BY relname",
+                Some("b1"),
+                Some("reader"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_branch_scores_as_reader() {
+        let (dir, db) = open_unhooked_test_db("no_nested_branch_scores");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        let tid = crate::model::ids::TraceId::new_random();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-branch-1".into(),
+            trace_id: tid,
+            span_id: None,
+            name: "accuracy".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        db.query("CREATE BRANCH 'b1' DESCRIPTION 'x'").unwrap();
+        run_with_queued_writer_check(&db, "SELECT name FROM scores BRANCH b1 as reader", |d| {
+            d.query_as_role("SELECT name FROM scores BRANCH 'b1' ORDER BY name", Some("reader"))
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_custom_join_ab_db(tag: &str) -> (std::path::PathBuf, Arc<TrajectDb>) {
+        let (dir, db) = open_unhooked_test_db(tag);
+        create_test_role(&db, "star_role", false, false, &["*"]);
+        db.query("CREATE TABLE a (k Int64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE b (k Int64, w Int64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO a VALUES (1, 'alpha'), (2, 'beta')").unwrap();
+        db.query("INSERT INTO b VALUES (1, 10, 'alpha'), (2, 20, 'beta')")
+            .unwrap();
+        db.custom_tables().flush_table("a").unwrap();
+        db.custom_tables().flush_table("b").unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_count_star_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_cnt");
+        run_with_queued_writer_check(&db, "custom JOIN count(*) with role", |d| {
+            d.query_as_role(
+                "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_count_distinct_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_cnt_dist");
+        run_with_queued_writer_check(&db, "custom JOIN count(DISTINCT) with role", |d| {
+            d.query_as_role(
+                "SELECT count(DISTINCT x.s) FROM a AS x JOIN b AS y ON x.s = y.s",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_left_join_group_count_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_ljoin_grp");
+        run_with_queued_writer_check(&db, "custom LEFT JOIN GROUP BY count with role", |d| {
+            d.query_as_role(
+                "SELECT x.k, count(y.w) FROM a AS x LEFT JOIN b AS y ON x.k = y.k GROUP BY x.k ORDER BY x.k",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_left_join_having_sum_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_ljoin_having");
+        run_with_queued_writer_check(&db, "custom LEFT JOIN HAVING sum with role", |d| {
+            d.query_as_role(
+                "SELECT sum(y.w) FROM a AS x LEFT JOIN b AS y ON x.k = y.k HAVING sum(y.w) > 0",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_agg_regclass_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_ct_agg_regclass");
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1), (2)").unwrap();
+        db.custom_tables().flush_table("orders").unwrap();
+        run_with_queued_writer_check(&db, "custom agg ::regclass no role", |d| {
+            d.query("SELECT count(*), 'orders'::regclass FROM orders")
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_scores_agg_regclass_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_scores_agg_regclass");
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        let tid = crate::model::ids::TraceId::new_random();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-reg-1".into(),
+            trace_id: tid,
+            span_id: None,
+            name: "s1".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        run_with_queued_writer_check(&db, "scores agg ::regclass no role", |d| {
+            d.query("SELECT count(*), 'orders'::regclass FROM scores")
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_scores_agg_merkle_lca_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_scores_agg_merkle_lca");
+        let tid1 = crate::model::ids::TraceId::new_random();
+        let tid2 = crate::model::ids::TraceId::new_random();
+        let mk_span = |tid| crate::model::span::Span {
+            trace_id: tid,
+            span_id: crate::model::ids::SpanId::new_random(),
+            name: "llm".into(),
+            kind: crate::model::span::SpanKind::Llm,
+            model: "m1".into(),
+            start_ns: 1_780_000_000_000_000_000,
+            end_ns: 1_780_000_000_000_001_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..crate::model::span::Span::default()
+        };
+        db.ingest_spans(vec![mk_span(tid1), mk_span(tid2)]).unwrap();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-lca-1".into(),
+            trace_id: tid1,
+            span_id: None,
+            name: "s1".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        let sql = format!(
+            "SELECT count(*), MERKLE_LCA('{}', '{}') FROM scores",
+            tid1.to_hex(),
+            tid2.to_hex()
+        );
+        run_with_queued_writer_check(&db, "scores agg MERKLE_LCA no role", move |d| {
+            d.query(&sql)
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_replicated_apply_level2_delete_in_pg_class() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let (dir, db) = open_unhooked_test_db("no_nested_repl_l2_pg_class");
+        create_test_role(&db, "writer_star", false, true, &["*"]);
+        db.query_as_role(
+            "CREATE TABLE own (name String) ENGINE = MergeTree() ORDER BY name",
+            Some("writer_star"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO own VALUES ('spans'), ('zzz')",
+            Some("writer_star"),
+        )
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 824, || {
+                let _level = ApplyLevelScope::enter(2);
+                let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+                let res = db_bg.query_as_role(
+                    "DELETE FROM own WHERE name IN (SELECT relname FROM pg_class)",
+                    Some("writer_star"),
+                );
+                let _ = tx.send(res);
+            });
+        });
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("level-2 replicated DELETE IN (SELECT relname FROM pg_class) timed out after 10s with queued writer")
+            .unwrap();
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            db.query("SELECT name FROM own ORDER BY name").unwrap().rows,
+            vec![vec![JsonValue::String("zzz".into())]],
+            "level-2 replicated DELETE must delete spans and keep zzz"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_replicated_apply_level1_delete_in_pg_class_not_found() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let (dir, db) = open_unhooked_test_db("no_nested_repl_l1_pg_class");
+        create_test_role(&db, "writer_star", false, true, &["*"]);
+        db.query_as_role(
+            "CREATE TABLE own (name String) ENGINE = MergeTree() ORDER BY name",
+            Some("writer_star"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO own VALUES ('spans'), ('zzz')",
+            Some("writer_star"),
+        )
+        .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 825, || {
+                let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+                let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+                let res = db_bg.query_as_role(
+                    "DELETE FROM own WHERE name IN (SELECT relname FROM pg_class)",
+                    Some("writer_star"),
+                );
+                let _ = tx.send(res);
+            });
+        });
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("level-1 replicated DELETE IN (SELECT relname FROM pg_class) must not time out");
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            matches!(res, Err(DbError::NotFound(_))),
+            "level-1 replicated apply must preserve NotFound for bare pg_class, got {res:?}"
+        );
+        assert_eq!(
+            db.query("SELECT name FROM own ORDER BY name").unwrap().rows,
+            vec![
+                vec![JsonValue::String("spans".into())],
+                vec![JsonValue::String("zzz".into())],
+            ],
+            "level-1 NotFound must leave own untouched"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn db_inner_custom_table_holds_read_lock_blocks_create_policy_until_rows_read() {
+        let (dir, db) = open_unhooked_test_db("ct_holds_lock_blocks_create_policy");
+        create_test_role(&db, "reader", false, false, &["secret_rows"]);
+        db.query(
+            "CREATE TABLE secret_rows (id Int64, tenant String) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO secret_rows VALUES (1, 't1'), (2, 't2')")
+            .unwrap();
+        db.custom_tables().flush_table("secret_rows").unwrap();
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+
+        let db_q = Arc::clone(&db);
+        let query_handle = std::thread::spawn(move || {
+            TL_CUSTOM_TABLE_BEFORE_ROW_READ_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+                }));
+            });
+            db_q.query_as_role(
+                "SELECT id, tenant FROM secret_rows ORDER BY id",
+                Some("reader"),
+            )
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("query must reach custom-table row-read boundary after reading policies");
+
+        let policy_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let policy_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let db_p = Arc::clone(&db);
+        let ps = Arc::clone(&policy_started);
+        let pd = Arc::clone(&policy_done);
+        let policy_handle = std::thread::spawn(move || {
+            ps.store(true, std::sync::atomic::Ordering::Release);
+            let res = db_p.query(
+                "CREATE POLICY p_t1 ON secret_rows FOR reader USING (tenant = 't1')",
+            );
+            pd.store(true, std::sync::atomic::Ordering::Release);
+            res
+        });
+
+        while !policy_started.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !policy_done.load(std::sync::atomic::Ordering::Acquire),
+            "CREATE POLICY must wait while a custom-table query has read policies and has not yet finished reading rows"
+        );
+
+        let _ = resume_tx.send(());
+        let q_res = query_handle
+            .join()
+            .expect("query thread panicked")
+            .expect("in-flight custom-table query must succeed");
+        assert_eq!(
+            q_res.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::String("t1".into())],
+                vec![JsonValue::Int(2), JsonValue::String("t2".into())],
+            ],
+            "in-flight query must observe the pre-policy snapshot"
+        );
+
+        policy_handle
+            .join()
+            .expect("CREATE POLICY thread panicked")
+            .expect("CREATE POLICY must succeed once the in-flight query finishes reading rows");
+        assert!(policy_done.load(std::sync::atomic::Ordering::Acquire));
+
+        let after_res = db
+            .query_as_role(
+                "SELECT id, tenant FROM secret_rows ORDER BY id",
+                Some("reader"),
+            )
+            .unwrap();
+        assert_eq!(
+            after_res.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("t1".into())]],
+            "subsequent query must enforce the newly created row policy"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_agg_having_regclass_no_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_ct_agg_having_regclass");
+        db.query("CREATE TABLE orders (k Int64, v Int64) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 10), (1, 20), (2, 5)")
+            .unwrap();
+        db.custom_tables().flush_table("orders").unwrap();
+        run_with_queued_writer_check(&db, "custom agg HAVING+SELECT ::regclass no role", |d| {
+            d.query(
+                "SELECT k, count(*), 'orders'::regclass FROM orders GROUP BY k HAVING 'orders'::regclass IS NOT NULL ORDER BY k",
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_row_number_topk_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_rn_topk");
+        let before = vectorized_perf_path_hits();
+        let baseline = db
+            .query_as_role(
+                "SELECT k, w FROM (SELECT k, w, ROW_NUMBER() OVER (PARTITION BY k ORDER BY w DESC) AS rn FROM b WHERE w IS NOT NULL) sub WHERE rn <= 1 ORDER BY k",
+                Some("star_role"),
+            )
+            .unwrap();
+        let after = vectorized_perf_path_hits();
+        assert!(
+            after.ct_row_number_topk_hits > before.ct_row_number_topk_hits,
+            "query must engage try_execute_vectorized_ctseg_row_number_topk"
+        );
+        assert_eq!(baseline.rows.len(), 2);
+        run_with_queued_writer_check(&db, "custom ROW_NUMBER topk with role", |d| {
+            d.query_as_role(
+                "SELECT k, w FROM (SELECT k, w, ROW_NUMBER() OVER (PARTITION BY k ORDER BY w DESC) AS rn FROM b WHERE w IS NOT NULL) sub WHERE rn <= 1 ORDER BY k",
+                Some("star_role"),
+            )
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_replicated_apply_level1_custom_join_with_role() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let (dir, db) = setup_custom_join_ab_db("no_nested_repl_l1_ct_join");
+        let expected = db
+            .query_as_role(
+                "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k",
+                Some("star_role"),
+            )
+            .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 826, || {
+                let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+                let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+                let res = db_bg.query_as_role(
+                    "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k",
+                    Some("star_role"),
+                );
+                let _ = tx.send(res);
+            });
+        });
+
+        let actual = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("level-1 replicated custom JOIN with role must not time out")
+            .unwrap();
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(actual.rows, expected.rows);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_replicated_apply_level1_branch_read_with_role() {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MIN, ApplyLevelScope};
+
+        let (dir, db) = open_unhooked_test_db("no_nested_repl_l1_branch_read");
+        create_test_role(&db, "reader", false, false, &["spans", "scores"]);
+        let tid = crate::model::ids::TraceId::new_random();
+        db.put_scores(vec![crate::model::eval::EvalScore {
+            score_id: "sc-l1-br-1".into(),
+            trace_id: tid,
+            span_id: None,
+            name: "s1".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            rationale: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 0,
+        }])
+        .unwrap();
+        db.query("CREATE BRANCH feat_l1 FROM main").unwrap();
+
+        let expected = db
+            .query_as_role("SELECT count(*) FROM scores BRANCH 'feat_l1'", Some("reader"))
+            .unwrap();
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_handle = Arc::new(std::sync::Mutex::new(None));
+
+        let db_bg = Arc::clone(&db);
+        let fired_bg = Arc::clone(&fired);
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer_handle_bg = Arc::clone(&writer_handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 827, || {
+                let _level = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
+                let _arm = arm_db_inner_read_hook(fired_bg, writer_done_bg, writer_handle_bg);
+                let res = db_bg.query_as_role(
+                    "SELECT count(*) FROM scores BRANCH 'feat_l1'",
+                    Some("reader"),
+                );
+                let _ = tx.send(res);
+            });
+        });
+
+        let actual = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("level-1 replicated branch read with role must not time out")
+            .unwrap();
+        runner.join().unwrap();
+        if let Some(wh) = writer_handle.lock().unwrap().take() {
+            wh.join().unwrap();
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert!(writer_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(actual.rows, expected.rows);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_having_regclass_with_role() {
+        let (dir, db) = setup_custom_join_ab_db("no_nested_ct_join_having_regclass");
+        run_with_queued_writer_check(&db, "custom JOIN HAVING ::regclass with role", |d| {
+            d.query_as_role(
+                "SELECT x.k, count(*) FROM a AS x JOIN b AS y ON x.k = y.k GROUP BY x.k HAVING 'a'::regclass IS NOT NULL ORDER BY x.k",
+                Some("star_role"),
+            )
+        });
+        run_with_queued_writer_check(
+            &db,
+            "custom JOIN empty filter HAVING ::regclass with role",
+            |d| {
+                d.query_as_role(
+                    "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k WHERE x.k = 999999 HAVING 'a'::regclass IS NOT NULL",
+                    Some("star_role"),
+                )
+            },
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_inner_no_nested_read_custom_join_vectorized_tracks_and_empty_short_circuit_with_role() {
+        let (dir, db) = open_unhooked_test_db("no_nested_ct_join_vec_tracks");
+        create_test_role(&db, "star_role", false, false, &["*"]);
+        db.query("CREATE TABLE a (k Int64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE b (k Int64, w Float64, s String) ENGINE = MergeTree() ORDER BY k")
+            .unwrap();
+        // Two disjoint flushed segments on both tables exercise Track 0 co-partitioned join as well
+        // as Track 1 streaming probe and early empty short-circuit paths.
+        db.query("INSERT INTO a VALUES (1, 'alpha'), (2, 'beta')")
+            .unwrap();
+        db.query("INSERT INTO b VALUES (1, 10.0, 'alpha'), (2, 20.0, 'beta')")
+            .unwrap();
+        db.custom_tables().flush_table("a").unwrap();
+        db.custom_tables().flush_table("b").unwrap();
+        db.query("INSERT INTO a VALUES (101, 'gamma'), (102, 'delta')")
+            .unwrap();
+        db.query("INSERT INTO b VALUES (101, 30.0, 'gamma'), (102, 40.0, 'delta')")
+            .unwrap();
+        db.custom_tables().flush_table("a").unwrap();
+        db.custom_tables().flush_table("b").unwrap();
+
+        run_with_queued_writer_check(
+            &db,
+            "vectorized custom JOIN GROUP BY HAVING ORDER BY with role",
+            |d| {
+                d.query_as_role(
+                    "SELECT x.k, sum(y.w) AS total_w FROM a AS x JOIN b AS y ON x.k = y.k GROUP BY x.k HAVING sum(y.w) > 15 ORDER BY total_w DESC LIMIT 2",
+                    Some("star_role"),
+                )
+            },
+        );
+        run_with_queued_writer_check(
+            &db,
+            "vectorized custom JOIN early empty short-circuit with role",
+            |d| {
+                d.query_as_role(
+                    "SELECT count(*) FROM a AS x JOIN b AS y ON x.k = y.k WHERE x.k = 999999 HAVING count(*) >= 0",
+                    Some("star_role"),
+                )
+            },
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn left_join_int_literal_replicated_apply() {
