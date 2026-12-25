@@ -19201,18 +19201,12 @@ fn migration_inverse_would_drop_clickhouse_mv(db: &TrajectDb, name: &str) -> boo
             .is_some()
 }
 
-/// `X-TrajectDB-Error-Class` for the reply to a migration whose statement failed with
-/// `stmt_err`. `inverse_local_class` is the class of the first inverse (an automatic `DROP` or a
-/// `down` statement) that failed on this replica for a reason other than `deterministic_client`,
-/// if any. A statement error tagged `deterministic_client`, at any HTTP status, lets Multi-Raft
-/// apply advance, which is only correct when this replica also ran every inverse it owed. When an
-/// inverse failed for a local reason the reply carries that class instead
-/// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
-/// Returns `true` when `stmt_err` is a deterministic level-3+ `ANALYZE TABLE` RBAC
+/// Returns `true` when `stmt_err` is a deterministic level-3+ `ANALYZE TABLE` RBAC/RLS/cross-tenant
 /// `PermissionDenied` refusal (directly or via `EXPLAIN*` / `EXECUTE`), matching
 /// `is_deterministic_analyze_table_http_permission_refusal` on `/api/v1/query`, `/`, and `/mcp`.
-/// Below `LEVEL_ANALYZE_TABLE_SCOPED_ROLE` this always returns `false`, and local-state error
-/// texts (`keyring is locked`, `read-only replica`, `unknown role`, etc.) are excluded.
+/// Below `LEVEL_ANALYZE_TABLE_SCOPED_ROLE` this always returns `false`; local-state error texts
+/// (`keyring is locked`, `read-only replica`, `unknown role`, etc.) and node-local KMS/TDE or
+/// `ExternalAccessPolicy` denials stay excluded.
 fn is_deterministic_migration_analyze_permission_refusal(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -19229,13 +19223,19 @@ fn is_deterministic_migration_analyze_permission_refusal(
         return false;
     }
     let low = msg.to_ascii_lowercase();
-    !(low.contains("keyring is locked")
+    let is_local_state = low.contains("keyring is locked")
         || low.contains("key ring is locked")
         || low.contains("read-only replica")
         || low.contains("unknown role")
         || low.contains("unknown caller_role")
-        || low.contains("does not exist")
-        || !low.contains("permission denied"))
+        || low.contains("does not exist");
+    let is_deterministic_rbac_or_rls = low.contains("permission denied")
+        || low.contains("cross-tenant access denied")
+        || low.contains("outside its rls tenant scope")
+        || low.contains("lacks select privilege")
+        || low.contains("lacks an authorized tenant rls policy")
+        || low == "object access denied";
+    is_deterministic_rbac_or_rls && !is_local_state
 }
 
 fn migration_stmt_error_class(
@@ -19249,6 +19249,13 @@ fn migration_stmt_error_class(
     }
 }
 
+/// `X-TrajectDB-Error-Class` for the reply to a migration whose statement failed with
+/// `stmt_err`. `inverse_local_class` is the class of the first inverse (an automatic `DROP` or a
+/// `down` statement) that failed on this replica for a reason other than `deterministic_client`,
+/// if any. A statement error tagged `deterministic_client`, at any HTTP status, lets Multi-Raft
+/// apply advance, which is only correct when this replica also ran every inverse it owed. When an
+/// inverse failed for a local reason the reply carries that class instead
+/// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
 fn migration_failure_reply_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -34927,6 +34934,10 @@ mod edge_sync_tests {
             "permission denied: role 'ops' must be SUPERUSER for direct external URI scans"
                 .into(),
         );
+        let cross_tenant_ext = DbError::PermissionDenied(
+            "cross-tenant access denied: tenant 'tenant_a' cannot access external table 'ext_b'"
+                .into(),
+        );
         {
             let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
@@ -34943,16 +34954,41 @@ mod edge_sync_tests {
                 migration_failure_reply_class(&perm_ok, false, None),
                 "permission_denied"
             );
+            for det_msg in [
+                "cross-tenant access denied: tenant 'tenant_a' cannot access external table 'ext_b'",
+                "role 'ops' cannot query external tables for tenant 'tenant_b' outside its RLS tenant scope",
+                "role 'ops' lacks SELECT privilege on table 'spans'",
+                "role 'ops' lacks an authorized tenant RLS policy in a multi-tenant deployment",
+                "object access denied",
+            ] {
+                let det_err = DbError::PermissionDenied(det_msg.into());
+                assert_eq!(
+                    migration_failure_reply_class(&det_err, true, None),
+                    "deterministic_client",
+                    "deterministic RBAC/RLS ANALYZE refusal must be deterministic_client at level 3: {det_msg}"
+                );
+                assert_eq!(
+                    migration_failure_reply_class(&det_err, false, None),
+                    "permission_denied",
+                    "non-ANALYZE refusal must remain permission_denied: {det_msg}"
+                );
+            }
             for local_msg in [
                 "permission denied: keyring is locked",
                 "permission denied: read-only replica",
                 "permission denied: unknown role 'ops'",
+                "TEXT01 external catalog is KMS TDE-encrypted but no KeyRing was provided",
+                "encrypted .tivf raw-id block requires active master key",
+                "local filesystem external access is disabled (allowed_local_roots is empty)",
+                "local external path '/tmp/ext.parquet' is outside all allowed_local_roots",
+                "external bucket 'lake-prod' denied by access policy",
+                "external access policy bound to tenant 'tenant_a' denied access for tenant 'tenant_b'",
             ] {
                 let local_err = DbError::PermissionDenied(local_msg.into());
                 assert_eq!(
                     migration_failure_reply_class(&local_err, true, None),
                     "permission_denied",
-                    "local-state error must never become deterministic_client: {local_msg}"
+                    "local-state/KMS/external-policy error must never become deterministic_client: {local_msg}"
                 );
             }
         }
@@ -34962,6 +34998,11 @@ mod edge_sync_tests {
                 migration_failure_reply_class(&perm_ok, true, None),
                 "permission_denied",
                 "below level 3, ANALYZE TABLE PermissionDenied must remain permission_denied"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&cross_tenant_ext, true, None),
+                "permission_denied",
+                "below level 3, cross-tenant external ANALYZE refusal must remain permission_denied"
             );
         }
     }
