@@ -520,13 +520,13 @@ fn e2e_compaction_budget_survives_vacuum_repack() {
     let dir = make_temp_dir("vacuum_keeps_budget");
     let mut cfg = DbConfig::new(&dir);
     cfg.compaction_index_max_bytes = Some(16 * 1024 * 1024);
-    cfg.compaction_index_per_tenant_max_bytes = Some(4 * 1024 * 1024);
+    cfg.compaction_index_per_tenant_max_bytes = Some(3 * 1024 * 1024);
     let db = TrajectDb::open(cfg).expect("open db with explicit budget");
 
     assert_eq!(
         db.compaction_index_mem_stats().expect("stats before vacuum"),
-        (0, 16_777_216, 4_194_304),
-        "initial explicit budget must be 16 MiB total / 4 MiB per tenant"
+        (0, 16_777_216, 3_145_728),
+        "initial explicit budget must be 16 MiB total / 3 MiB per tenant"
     );
 
     let span = Span {
@@ -559,7 +559,7 @@ fn e2e_compaction_budget_survives_vacuum_repack() {
 
     assert_eq!(
         db.compaction_index_mem_stats().expect("stats after vacuum"),
-        (0, 16_777_216, 4_194_304),
+        (0, 16_777_216, 3_145_728),
         "VACUUM repack must preserve compaction index total and per-tenant limits"
     );
     let metrics = db.prometheus_metrics().expect("metrics after vacuum");
@@ -568,8 +568,8 @@ fn e2e_compaction_budget_survives_vacuum_repack() {
         "metrics must still report 16777216 after VACUUM: {metrics}"
     );
     assert!(
-        metrics.contains("trajectdb_compaction_index_per_tenant_limit_bytes 4194304\n"),
-        "metrics must still report 4194304 after VACUUM: {metrics}"
+        metrics.contains("trajectdb_compaction_index_per_tenant_limit_bytes 3145728\n"),
+        "metrics must still report 3145728 after VACUUM: {metrics}"
     );
 
     let (status, body) = post_compaction_record_resp(
@@ -668,9 +668,9 @@ fn e2e_compaction_explicit_budget_413_names_options_and_isolates_tenants() {
     );
     assert_eq!(status, 413, "expected 413 on per-tenant cap overflow: {body}");
     assert!(
-        body.contains("--compaction-index-max-mb")
-            && body.contains("--compaction-index-per-tenant-max-mb"),
-        "per-tenant 413 must name both options, got: {body}"
+        body.contains("; raise --compaction-index-max-mb or --compaction-index-per-tenant-max-mb")
+            && !body.contains("  "),
+        "per-tenant 413 must cleanly name both options without extra spaces, got: {body}"
     );
 
     // Fill tenant-a within its 4 MiB share, confirm second record overflows tenant-a, and confirm
@@ -686,9 +686,9 @@ fn e2e_compaction_explicit_budget_413_names_options_and_isolates_tenants() {
     );
     assert_eq!(st_a2, 413, "tenant-a second edge must overflow per-tenant cap: {body_a2}");
     assert!(
-        body_a2.contains("--compaction-index-max-mb")
-            && body_a2.contains("--compaction-index-per-tenant-max-mb"),
-        "per-tenant 413 must name both options, got: {body_a2}"
+        body_a2.contains("; raise --compaction-index-max-mb or --compaction-index-per-tenant-max-mb")
+            && !body_a2.contains("  "),
+        "per-tenant 413 must cleanly name both options without extra spaces, got: {body_a2}"
     );
 
     let (st_b1, body_b1) = post_compaction_record_resp(
@@ -714,9 +714,10 @@ fn e2e_compaction_explicit_budget_413_names_options_and_isolates_tenants() {
     );
     assert_eq!(st_tot, 413, "5th tenant must hit 16 MiB total cap: {body_tot}");
     assert!(
-        body_tot.contains("--compaction-index-max-mb")
-            && body_tot.contains("--compaction-index-per-tenant-max-mb"),
-        "total-budget 413 must name both options, got: {body_tot}"
+        body_tot.contains("; raise --compaction-index-max-mb")
+            && !body_tot.contains("--compaction-index-per-tenant-max-mb")
+            && !body_tot.contains("  "),
+        "total-budget 413 must cleanly name only --compaction-index-max-mb without extra spaces, got: {body_tot}"
     );
 
     drop(db);
@@ -745,6 +746,13 @@ fn e2e_compaction_explicit_budget_413_names_options_and_isolates_tenants() {
     let pt_metrics = db_pt.prometheus_metrics().expect("per-tenant-only metrics");
     assert!(pt_metrics.contains("trajectdb_compaction_index_limit_bytes +Inf\n"));
     assert!(pt_metrics.contains("trajectdb_compaction_index_per_tenant_limit_bytes 4194304\n"));
+    db_pt
+        .set_compaction_index_budget(usize::MAX, None)
+        .expect("reset budget to unlimited");
+    assert_eq!(
+        db_pt.compaction_index_mem_stats().expect("unlimited reset stats"),
+        (0, usize::MAX, usize::MAX)
+    );
     drop(db_pt);
     let _ = fs::remove_dir_all(&dir_pt_only);
 }

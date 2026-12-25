@@ -2462,12 +2462,12 @@ impl CompactionEdgeIndex {
         let tenant_cap = self.effective_per_tenant_cap();
         if tenant_used.saturating_add(delta_mem) > tenant_cap {
             return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}'                  ({tenant_used} + {delta_mem} > {tenant_cap} bytes); raise                  --compaction-index-max-mb or --compaction-index-per-tenant-max-mb"
+                "compaction edge index per-tenant memory budget exceeded for tenant '{tenant_id}' ({tenant_used} + {delta_mem} > {tenant_cap} bytes); raise --compaction-index-max-mb or --compaction-index-per-tenant-max-mb"
             )));
         }
         if self.approx_mem_bytes.saturating_add(delta_mem) > self.max_mem_bytes {
             return Err(DbError::PayloadTooLarge(format!(
-                "compaction edge index memory budget exceeded ({} + {} > {} bytes); raise                  --compaction-index-max-mb or --compaction-index-per-tenant-max-mb",
+                "compaction edge index memory budget exceeded ({} + {} > {} bytes); raise --compaction-index-max-mb",
                 self.approx_mem_bytes, delta_mem, self.max_mem_bytes
             )));
         }
@@ -13677,6 +13677,19 @@ mod tests {
         assert!(leftover.is_empty(), "staging dir was not cleaned up: {leftover:?}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_compaction_index_budget_unlimited_keeps_per_tenant_unlimited() {
+        let dir = std::env::temp_dir().join(format!("tdb_cidx_unlim_{}", SpanId::new_random()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = MerkleDagStore::open(&dir).expect("open store");
+        store.set_compaction_index_budget(16 * 1024 * 1024, Some(4 * 1024 * 1024));
+        assert_eq!(store.compaction_index_mem_stats(), (0, 16_777_216, 4_194_304));
+        store.set_compaction_index_budget(usize::MAX, None);
+        assert_eq!(store.compaction_index_mem_stats(), (0, usize::MAX, usize::MAX));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
