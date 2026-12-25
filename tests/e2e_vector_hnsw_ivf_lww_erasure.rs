@@ -6118,3 +6118,276 @@ fn turn_tenant_cannot_see_foreign_span() {
         "KeptExisting turn must not stamp its tenant tag onto an untagged span's kept vector, got {hits_untagged_a:?}"
     );
 }
+
+#[test]
+fn full_flush_persists_vector_partitions_before_main_index() {
+    let live_tmp = TempDirGuard::new("vec_part_order_live");
+    let copy_tmp = TempDirGuard::new("vec_part_order_copy");
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let t_x = TraceId::new_random();
+    let s_x = SpanId::new_random();
+    let t_k = TraceId::new_random();
+    let s_k = SpanId::new_random();
+
+    {
+        let db = open_at(live_tmp.path(), 1);
+        db.ingest_spans(vec![
+            mk_span(
+                t_x,
+                s_x,
+                "alice",
+                "erased_dim3",
+                Some(vec![1.0, 0.0, 0.0]),
+                1_000,
+                None,
+                None,
+            ),
+            mk_span(
+                t_k,
+                s_k,
+                "bob",
+                "kept_dim2",
+                Some(vec![0.0, 1.0]),
+                2_000,
+                None,
+                None,
+            ),
+        ])
+        .unwrap();
+        wait_for_auto_flush(&db);
+        db.flush().unwrap();
+
+        db.purge_trace(&t_x).unwrap();
+        // Trigger non-index auto-flush after erasure so stale index files are cleared.
+        db.ingest_spans(vec![mk_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "carol",
+            "no_embed_trigger",
+            None,
+            3_000,
+            None,
+            None,
+        )])
+        .unwrap();
+        wait_for_auto_flush(&db);
+
+        let d2_blocker = live_tmp.path().join("indexes").join("vectors_d2.thnsw");
+        if d2_blocker.is_file() {
+            fs::remove_file(&d2_blocker).unwrap();
+        }
+        fs::create_dir_all(&d2_blocker).unwrap();
+        assert!(
+            db.flush().is_err(),
+            "full flush must fail when vectors_d2.thnsw is blocked by a directory"
+        );
+        copy_dir_recursive(live_tmp.path(), copy_tmp.path());
+    }
+
+    fs::remove_dir_all(copy_tmp.path().join("indexes").join("vectors_d2.thnsw")).unwrap();
+    let db2 = open_at(copy_tmp.path(), 10_000);
+
+    let (st_k, txt_k, j_k) = post_json(&db2, "/api/v1/vectors/search", r#"{"vector":[0.0,1.0],"k":10}"#);
+    assert_eq!(st_k, 200, "{txt_k}");
+    let hits_k = hit_span_ids(&j_k);
+    assert!(
+        hits_k.contains(&s_k.to_hex()),
+        "kept dim-2 span K must be found after interrupted full flush: {txt_k}"
+    );
+    assert!(
+        !hits_k.contains(&s_x.to_hex()),
+        "erased dim-3 span X must not appear in dim-2 search: {txt_k}"
+    );
+
+    let (st_x, txt_x, j_x) =
+        post_json(&db2, "/api/v1/vectors/search", r#"{"vector":[1.0,0.0,0.0],"k":10}"#);
+    assert_eq!(st_x, 200, "{txt_x}");
+    let hits_x = hit_span_ids(&j_x);
+    assert!(
+        !hits_x.contains(&s_x.to_hex()),
+        "erased dim-3 span X must never be returned after interrupted full flush: {txt_x}"
+    );
+}
+
+#[test]
+fn replayed_erasure_invalidates_stale_vector_index_on_auto_flush() {
+    let open_at = |p: &Path, flush_rows: usize| {
+        let mut cfg = DbConfig::new(p);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.span_memtable_flush_rows = flush_rows;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let list_wal_files = |dir: &Path| -> Vec<String> {
+        let wal_dir = dir.join("wal");
+        if !wal_dir.exists() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = fs::read_dir(&wal_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    };
+
+    enum ErasureStmt {
+        DeleteUser,
+        PurgeTrace,
+        DeleteFromSpans,
+    }
+
+    let cases: &[(&str, ErasureStmt, usize)] = &[
+        ("delete_user_inline", ErasureStmt::DeleteUser, 1),
+        ("purge_trace_inline", ErasureStmt::PurgeTrace, 1),
+        ("delete_from_spans_inline", ErasureStmt::DeleteFromSpans, 1),
+        ("delete_user_bg", ErasureStmt::DeleteUser, 1_024),
+        ("purge_trace_bg", ErasureStmt::PurgeTrace, 1_024),
+        ("delete_from_spans_bg", ErasureStmt::DeleteFromSpans, 1_024),
+    ];
+
+    for (label, stmt, trigger_rows) in cases {
+        let live_tmp = TempDirGuard::new(&format!("vec_replay_erase_live_{label}"));
+        let copy1_tmp = TempDirGuard::new(&format!("vec_replay_erase_copy1_{label}"));
+        let copy2_tmp = TempDirGuard::new(&format!("vec_replay_erase_copy2_{label}"));
+
+        let t_x = TraceId::new_random();
+        let s_x = SpanId::new_random();
+        let t_k = TraceId::new_random();
+        let s_k = SpanId::new_random();
+
+        // Phase 1: persist X and K, erase X, then simulate hard stop before any further flush.
+        {
+            let db = open_at(live_tmp.path(), 10_000);
+            db.ingest_spans(vec![
+                mk_span(
+                    t_x,
+                    s_x,
+                    "alice",
+                    "erased_x",
+                    Some(vec![1.0, 0.0, 0.0, 0.0]),
+                    1_000,
+                    None,
+                    None,
+                ),
+                mk_span(
+                    t_k,
+                    s_k,
+                    "bob",
+                    "kept_k",
+                    Some(vec![0.0, 1.0, 0.0, 0.0]),
+                    2_000,
+                    None,
+                    None,
+                ),
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            match stmt {
+                ErasureStmt::DeleteUser => {
+                    db.query("DELETE USER 'alice'").unwrap();
+                }
+                ErasureStmt::PurgeTrace => {
+                    db.query(&format!("PURGE TRACE '{}'", t_x.to_hex())).unwrap();
+                }
+                ErasureStmt::DeleteFromSpans => {
+                    db.query("DELETE FROM spans WHERE user_id = 'alice'").unwrap();
+                }
+            }
+            copy_dir_recursive(live_tmp.path(), copy1_tmp.path());
+        }
+
+        let old_wal_files = list_wal_files(copy1_tmp.path());
+        assert!(
+            !old_wal_files.is_empty(),
+            "{label}: expected WAL file(s) containing the erasure before reopen"
+        );
+
+        // Phase 2: reopen (replaying erasure from WAL), trigger auto-flush until old WAL files
+        // are pruned, then simulate a second hard stop.
+        {
+            let db1 = open_at(copy1_tmp.path(), *trigger_rows);
+            let batch: Vec<Span> = (0..*trigger_rows)
+                .map(|i| {
+                    mk_span(
+                        TraceId::new_random(),
+                        SpanId::new_random(),
+                        "carol",
+                        "auto_flush_trigger",
+                        None,
+                        3_000 + i as u64,
+                        None,
+                        None,
+                    )
+                })
+                .collect();
+            db1.ingest_spans(batch).unwrap();
+            wait_for_auto_flush(&db1);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let cur = list_wal_files(copy1_tmp.path());
+                if old_wal_files.iter().all(|old| !cur.contains(old)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let remaining_wal = list_wal_files(copy1_tmp.path());
+            for old in &old_wal_files {
+                assert!(
+                    !remaining_wal.contains(old),
+                    "{label}: old WAL file {old} must be pruned after auto-flush (remaining: {remaining_wal:?})"
+                );
+            }
+            copy_dir_recursive(copy1_tmp.path(), copy2_tmp.path());
+        }
+
+        // Phase 3: reopen after second hard stop; K must be searchable and X must never return.
+        let db2 = open_at(copy2_tmp.path(), 10_000);
+
+        let (st_x, txt_x, j_x) = post_json(
+            &db2,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":10}"#,
+        );
+        assert_eq!(st_x, 200, "{label}: {txt_x}");
+        let hits_x = hit_span_ids(&j_x);
+        assert!(
+            !hits_x.contains(&s_x.to_hex()),
+            "{label}: erased span X must not return in vector search after two hard stops: {txt_x}"
+        );
+        assert!(
+            hits_x.contains(&s_k.to_hex()),
+            "{label}: kept span K must remain searchable when querying X vector: {txt_x}"
+        );
+
+        let (st_k, txt_k, j_k) = post_json(
+            &db2,
+            "/api/v1/vectors/search",
+            r#"{"vector":[0.0,1.0,0.0,0.0],"k":10}"#,
+        );
+        assert_eq!(st_k, 200, "{label}: {txt_k}");
+        let hits_k = hit_span_ids(&j_k);
+        assert!(
+            hits_k.contains(&s_k.to_hex()),
+            "{label}: kept span K must be found after two hard stops: {txt_k}"
+        );
+        assert!(
+            !hits_k.contains(&s_x.to_hex()),
+            "{label}: erased span X must not appear in K search after two hard stops: {txt_k}"
+        );
+    }
+}
