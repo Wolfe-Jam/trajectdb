@@ -2384,6 +2384,19 @@ impl BranchCatalog {
         Ok(())
     }
 
+    /// Return `true` when encryption is required for this catalog and no unlocked master key ring
+    /// is available, or when the catalog lock cannot be read.
+    pub(crate) fn is_missing_required_key_ring(&self) -> bool {
+        match self.inner.read() {
+            Ok(g) => {
+                g.key_ring.as_ref().is_some_and(KeyRing::is_master_locked)
+                    || (g.require_encryption
+                        && !g.key_ring.as_ref().is_some_and(KeyRing::has_master_key))
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Explicitly persist the catalog to `<data_dir>/branches/catalog.json` via atomic
     /// temp-file + `sync_all()` + rename + parent directory `sync_all()`.
     pub fn flush(&self) -> Result<()> {

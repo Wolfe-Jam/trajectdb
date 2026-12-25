@@ -6343,14 +6343,71 @@ enum AppliedEntryError {
     Codec(String),
 }
 
+struct RaftApplyLocalState {
+    blocked_before_entry: bool,
+    db: Arc<TrajectDb>,
+}
+
+std::thread_local! {
+    static CURRENT_RAFT_APPLY_LOCAL_STATE: std::cell::RefCell<Option<RaftApplyLocalState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ScopedRaftApplyLocalState {
+    prev: Option<RaftApplyLocalState>,
+}
+
+impl ScopedRaftApplyLocalState {
+    fn enter(db: Arc<TrajectDb>) -> Self {
+        let blocked_before_entry = db.blocked_by_own_state();
+        let prev = CURRENT_RAFT_APPLY_LOCAL_STATE.with(|c| {
+            c.borrow_mut().replace(RaftApplyLocalState {
+                blocked_before_entry,
+                db,
+            })
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyLocalState {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = CURRENT_RAFT_APPLY_LOCAL_STATE.try_with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Return `true` when `low` (already lowercased) matches a read-only or locked-keyring message
+/// and, inside an active apply scope, this server is actually in a blocked local state either
+/// before or after the entry ran. Outside an apply scope, a phrase match returns `true`.
+fn is_local_blocked_state_phrase(low: &str) -> bool {
+    let matches_phrase = low.contains("keyring is locked")
+        || low.contains("key ring is locked")
+        || low.contains("read-only replica");
+    if !matches_phrase {
+        return false;
+    }
+    let scope = CURRENT_RAFT_APPLY_LOCAL_STATE
+        .try_with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|s| (s.blocked_before_entry, Arc::clone(&s.db)))
+        })
+        .ok();
+    match scope {
+        Some(Some((blocked_before, db))) => blocked_before || db.blocked_by_own_state(),
+        Some(None) | None => true,
+    }
+}
+
 impl AppliedEntryError {
     /// Return `true` when `err` reflects a transient local replica condition (locked KMS KeyRing
     /// or read-only replica mode) that must NEVER be skipped on any node (leader or follower).
     fn is_transient_local_state_error(err: &DbError) -> bool {
         let low = err.to_string().to_ascii_lowercase();
-        low.contains("keyring is locked")
-            || low.contains("key ring is locked")
-            || low.contains("read-only replica")
+        is_local_blocked_state_phrase(&low)
     }
 
     /// Return `true` when `err` is a deterministic ownership or role-privilege denial
@@ -7289,11 +7346,7 @@ fn is_recorded_migration_statement_error(
             path.trim_end_matches('/'),
             "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
         )
-        && !body_low.is_some_and(|low| {
-            low.contains("keyring is locked")
-                || low.contains("key ring is locked")
-                || low.contains("read-only replica")
-        })
+        && !body_low.is_some_and(is_local_blocked_state_phrase)
         && crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_MIGRATION_STATEMENT_ERRORS,
         )
@@ -7416,11 +7469,7 @@ fn is_recorded_iceberg_purge_unsupported_error(
     status == 501
         && err_class == Some("deterministic_client")
         && is_iceberg_drop_table_http_write(method, path)
-        && !body_low.is_some_and(|low| {
-            low.contains("keyring is locked")
-                || low.contains("key ring is locked")
-                || low.contains("read-only replica")
-        })
+        && !body_low.is_some_and(is_local_blocked_state_phrase)
         && crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2,
         )
@@ -7439,6 +7488,92 @@ fn is_recorded_iceberg_purge_unsupported_error(
 /// (a statement or inverse that raised a query execution error) return `Ok(())`, so the
 /// failure is recorded as the entry's outcome and unauthorized, malformed or failing committed
 /// entries cannot permanently wedge the shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Untagged400FaultKind {
+    Storage,
+    ResourceExhausted,
+    NotFound,
+}
+
+/// Strip a leading ClickHouse HTTP exception prefix (`Code: <number>. DB::Exception: `,
+/// already lowercased) only at the very start of `low`.
+fn strip_leading_clickhouse_exception_prefix(low: &str) -> Option<&str> {
+    let rest = low.strip_prefix("code: ")?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    rest[digits_len..].strip_prefix(". db::exception: ")
+}
+
+fn untagged_400_fault_at_start(low: &str) -> Option<Untagged400FaultKind> {
+    if low.starts_with("i/o error:")
+        || low.starts_with("storage error:")
+        || low.starts_with("data corruption:")
+        || low.starts_with("lock poisoned:")
+        || low.starts_with("timeout exceeded:")
+        || low.starts_with("unavailable:")
+    {
+        Some(Untagged400FaultKind::Storage)
+    } else if low.starts_with("resource exhausted:") {
+        Some(Untagged400FaultKind::ResourceExhausted)
+    } else if low.starts_with("not found:") {
+        Some(Untagged400FaultKind::NotFound)
+    } else {
+        None
+    }
+}
+
+fn untagged_400_fault_anywhere(low: &str) -> Option<Untagged400FaultKind> {
+    if low.contains("i/o error:")
+        || low.contains("storage error:")
+        || low.contains("data corruption:")
+        || low.contains("lock poisoned:")
+        || low.contains("timeout exceeded:")
+        || low.contains("unavailable:")
+    {
+        Some(Untagged400FaultKind::Storage)
+    } else if low.contains("resource exhausted:") {
+        Some(Untagged400FaultKind::ResourceExhausted)
+    } else if low.contains("not found:") {
+        Some(Untagged400FaultKind::NotFound)
+    } else {
+        None
+    }
+}
+
+/// Inspect an untagged HTTP 400 body for a server-side fault prefix.
+///
+/// When the body uses a known server error shape (JSON string `error`, JSON object
+/// `error.message`, or a plain `Code: <number>. DB::Exception: ...` body), strips a leading
+/// ClickHouse exception prefix once at the very start and checks whether the error text starts
+/// with one of the eight fault prefixes (case-insensitive). Any other body shape falls back to
+/// searching the whole body.
+fn classify_untagged_400_body_fault(
+    body_str: &str,
+    body_low: &str,
+) -> Option<Untagged400FaultKind> {
+    if let Ok(JsonValue::Object(obj)) = crate::codec::json::parse(body_str) {
+        let extracted = match obj.get("error") {
+            Some(JsonValue::String(s)) => Some(s.as_str()),
+            Some(JsonValue::Object(err_obj)) => {
+                err_obj.get("message").and_then(JsonValue::as_str)
+            }
+            _ => None,
+        };
+        if let Some(msg) = extracted {
+            let msg_low = msg.to_ascii_lowercase();
+            let core = strip_leading_clickhouse_exception_prefix(&msg_low).unwrap_or(&msg_low);
+            return untagged_400_fault_at_start(core);
+        }
+        return untagged_400_fault_anywhere(body_low);
+    }
+    if let Some(core) = strip_leading_clickhouse_exception_prefix(body_low) {
+        return untagged_400_fault_at_start(core);
+    }
+    untagged_400_fault_anywhere(body_low)
+}
+
 fn classify_local_http_write_response(
     method: &str,
     path: &str,
@@ -7508,9 +7643,7 @@ fn classify_local_http_write_response(
                 // Explicit deterministic client error header takes precedence over body substring
                 // scanning so echoed user SQL tokens (e.g. `'storage error: x'`) never wedge apply.
                 if let Some(ref low) = body_low
-                    && (low.contains("keyring is locked")
-                        || low.contains("key ring is locked")
-                        || low.contains("read-only replica"))
+                    && is_local_blocked_state_phrase(low)
                 {
                     return Err(DbError::PermissionDenied(format!(
                         "Multi-Raft LocalHttpWrite {method} {path} blocked by local replica state (HTTP {}): {}",
@@ -7579,10 +7712,7 @@ fn classify_local_http_write_response(
     if resp.status == 400
         && let Some(ref low) = body_low
     {
-        if low.contains("keyring is locked")
-            || low.contains("key ring is locked")
-            || low.contains("read-only replica")
-        {
+        if is_local_blocked_state_phrase(low) {
             return Err(DbError::PermissionDenied(format!(
                 "Multi-Raft LocalHttpWrite {method} {path} blocked by local replica state (HTTP 400): {}",
                 body_str.as_deref().unwrap_or("")
@@ -7595,39 +7725,31 @@ fn classify_local_http_write_response(
             || low.contains("parse error:")
             || low.contains("syntax error");
         if err_class.is_none() && !is_sql_parse_err {
-            if low.contains("i/o error:")
-                || low.contains("storage error:")
-                || low.contains("data corruption:")
-                || low.contains("lock poisoned:")
-                || low.contains("timeout exceeded:")
-                || low.contains("unavailable:")
-            {
-                return Err(DbError::Storage(format!(
-                    "Multi-Raft LocalHttpWrite {method} {path} surfaced node-local error in HTTP 400: {}",
-                    body_str.as_deref().unwrap_or("")
-                )));
-            }
-            if low.contains("resource exhausted:") {
-                return Err(DbError::ResourceExhausted(format!(
-                    "Multi-Raft LocalHttpWrite {method} {path} surfaced ResourceExhausted in HTTP 400: {}",
-                    body_str.as_deref().unwrap_or("")
-                )));
-            }
-            if !is_locally_proposed && low.contains("not found:") {
-                return Err(DbError::NotFound(format!(
-                    "Multi-Raft follower LocalHttpWrite {method} {path} surfaced NotFound in HTTP 400: {}",
-                    body_str.as_deref().unwrap_or("")
-                )));
+            let bs = body_str.as_deref().unwrap_or("");
+            match classify_untagged_400_body_fault(bs, low) {
+                Some(Untagged400FaultKind::Storage) => {
+                    return Err(DbError::Storage(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} surfaced node-local error in HTTP 400: {bs}"
+                    )));
+                }
+                Some(Untagged400FaultKind::ResourceExhausted) => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "Multi-Raft LocalHttpWrite {method} {path} surfaced ResourceExhausted in HTTP 400: {bs}"
+                    )));
+                }
+                Some(Untagged400FaultKind::NotFound) if !is_locally_proposed => {
+                    return Err(DbError::NotFound(format!(
+                        "Multi-Raft follower LocalHttpWrite {method} {path} surfaced NotFound in HTTP 400: {bs}"
+                    )));
+                }
+                _ => {}
             }
         }
     }
     if resp.status == 403 || resp.status == 404 {
         let bs = body_str.as_deref().unwrap_or("");
         let low = body_low.as_deref().unwrap_or("");
-        if low.contains("keyring is locked")
-            || low.contains("key ring is locked")
-            || low.contains("read-only replica")
-        {
+        if is_local_blocked_state_phrase(low) {
             return Err(DbError::PermissionDenied(format!(
                 "Multi-Raft LocalHttpWrite {method} {path} blocked by local replica state (HTTP {}): {}",
                 resp.status, bs
@@ -7851,9 +7973,7 @@ fn is_deterministic_analyze_table_http_permission_refusal(
     let low = std::str::from_utf8(&resp.body)
         .unwrap_or("")
         .to_ascii_lowercase();
-    if low.contains("keyring is locked")
-        || low.contains("key ring is locked")
-        || low.contains("read-only replica")
+    if is_local_blocked_state_phrase(&low)
         || low.contains("unknown role")
         || low.contains("unknown caller_role")
         || low.contains("does not exist")
@@ -12826,6 +12946,7 @@ impl ShardRaftGroup {
             }
             _ => None,
         };
+        let _local_state_scope = ScopedRaftApplyLocalState::enter(Arc::clone(&self.db));
         match self.apply_single_entry_inner(
             cmd,
             envelope,
@@ -31182,6 +31303,192 @@ mod tests {
                 "{halted}"
             );
         }
+    }
+
+    #[test]
+    fn untagged_400_classifier_checks_fault_prefix_not_embedded_client_text() {
+        let flags = (true, true, true);
+        let phrases = [
+            ("storage error: x", false),
+            ("unavailable: x", false),
+            ("i/o error: x", false),
+            ("data corruption: x", false),
+            ("lock poisoned: x", false),
+            ("timeout exceeded: x", false),
+            ("resource exhausted: x", false),
+            ("not found: x", true),
+        ];
+
+        let json_error_resp = |msg: &str| HttpResponse::error_json(400, msg);
+        let iceberg_msg_resp = |msg: &str| {
+            let body = format!(
+                r#"{{"error":{{"code":400,"message":{},"type":"BadRequestException"}}}}"#,
+                JsonValue::String(msg.into()).to_canonical_string()
+            );
+            HttpResponse::json(400, body)
+        };
+        let plain_ch_resp = |msg: &str| {
+            HttpResponse::bytes(
+                400,
+                "text/plain",
+                format!("Code: 1002. DB::Exception: {msg}
+").into_bytes(),
+            )
+        };
+
+        for (phrase, follower_only) in phrases {
+            let embedded = format!("Invalid argument: '{phrase}'");
+            for (kind, resp) in [
+                ("json_error", json_error_resp(&embedded)),
+                ("json_error_message", iceberg_msg_resp(&embedded)),
+                ("plain_ch", plain_ch_resp(&embedded)),
+            ] {
+                for is_local in [false, true] {
+                    assert!(
+                        classify_local_http_write_response(
+                            "POST",
+                            "/v1/namespaces/acme/tables",
+                            &resp,
+                            flags,
+                            is_local,
+                        )
+                        .is_ok(),
+                        "embedded {phrase:?} in {kind} must be recorded (local={is_local})"
+                    );
+                }
+            }
+
+            let prefixed_ch = format!("Code: 1002. DB::Exception: {phrase}");
+            for (kind, resp) in [
+                ("json_error", json_error_resp(phrase)),
+                ("json_error_ch_prefix", json_error_resp(&prefixed_ch)),
+                ("json_error_message", iceberg_msg_resp(phrase)),
+                ("json_error_message_ch_prefix", iceberg_msg_resp(&prefixed_ch)),
+                ("plain_ch", plain_ch_resp(phrase)),
+            ] {
+                for is_local in [false, true] {
+                    let res = classify_local_http_write_response(
+                        "POST",
+                        "/v1/namespaces/acme/tables",
+                        &resp,
+                        flags,
+                        is_local,
+                    );
+                    if follower_only && is_local {
+                        assert!(
+                            res.is_ok(),
+                            "leading {phrase:?} in {kind} must be recorded on proposer"
+                        );
+                    } else {
+                        assert!(
+                            res.is_err(),
+                            "leading {phrase:?} in {kind} must halt (local={is_local})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // A fake DB::Exception marker embedded inside a client error message is recorded.
+        let fake_ch = "Invalid argument: 'DB::Exception: storage error: x'";
+        for (kind, resp) in [
+            ("json_error", json_error_resp(fake_ch)),
+            ("json_error_message", iceberg_msg_resp(fake_ch)),
+            ("plain_ch", plain_ch_resp(fake_ch)),
+        ] {
+            for is_local in [false, true] {
+                assert!(
+                    classify_local_http_write_response(
+                        "POST",
+                        "/v1/namespaces/acme/tables",
+                        &resp,
+                        flags,
+                        is_local,
+                    )
+                    .is_ok(),
+                    "embedded DB::Exception in {kind} must be recorded (local={is_local})"
+                );
+            }
+        }
+
+        // Unknown body shape still falls back to searching the whole body.
+        let unknown_body = HttpResponse::json(400, r#"{"status":"storage error: x"}"#.to_string());
+        for is_local in [false, true] {
+            assert!(
+                matches!(
+                    classify_local_http_write_response(
+                        "POST",
+                        "/v1/namespaces/acme/tables",
+                        &unknown_body,
+                        flags,
+                        is_local,
+                    ),
+                    Err(DbError::Storage(_))
+                ),
+                "unknown body shape must still halt (local={is_local})"
+            );
+        }
+
+        // Iceberg create-table refusal with embedded fault phrase applied from the log by a
+        // non-proposer follower records HTTP 400 and does not halt.
+        let dir = temp_dir("follower_iceberg_embedded_phrase");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))
+        .unwrap();
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key".into(),
+        };
+        let mk_entry = |index: u64, path: &str, body: &[u8]| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            }
+            .to_bytes(),
+        };
+        let ns_out = group
+            .apply_single_entry(
+                &mk_entry(1, "/v1/namespaces", br#"{"namespace":["acme"]}"#),
+                false,
+            )
+            .expect("create acme namespace");
+        assert_eq!(ns_out.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        let tbl_out = group
+            .apply_single_entry(
+                &mk_entry(
+                    2,
+                    "/v1/namespaces/acme/tables",
+                    br#"{"name":"storage error: x"}"#,
+                ),
+                false,
+            )
+            .expect("follower must record Iceberg 400 refusal instead of halting");
+        assert_eq!(tbl_out.http_response.as_ref().map(|(s, _)| *s), Some(400));
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn create_id_table(
@@ -85011,6 +85318,268 @@ mod routed_replication_tests {
         assert_eq!(db_f.export_scores_for_trace(&score_only_tid).unwrap().len(), 1);
 
         drop((group_f, db_f, group, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_single_entry_halts_only_when_server_is_actually_blocked() {
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let dir = temp_dir("apply_single_entry_local_state");
+        let admin_rp = || ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "api_key".into(),
+        };
+        let http_entry = |index: u64, method: &str, path: &str, body: &[u8]| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_rp()),
+            }
+            .to_bytes(),
+        };
+
+        // 1. Unlocked writable server: refused entries echoing local-state phrases are recorded
+        // on both proposer and follower instead of halting apply.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("writable_db"))).unwrap());
+            assert!(!db.blocked_by_own_state());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("writable_raft"),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            let mut idx = 1u64;
+            for phrase in ["read-only replica", "key ring is locked", "keyring is locked"] {
+                let body = format!(r#"{{"source":"{phrase}","target":"main"}}"#);
+                for is_local in [true, false] {
+                    let outcome = group
+                        .apply_single_entry(
+                            &http_entry(idx, "POST", "/api/v1/branches/merge", body.as_bytes()),
+                            is_local,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "unlocked writable server must record refusal for {phrase:?} (local={is_local}): {e:?}"
+                            )
+                        });
+                    assert_eq!(
+                        outcome.http_response.as_ref().map(|(status, _)| *status),
+                        Some(400),
+                        "expected HTTP 400 recorded for {phrase:?} (local={is_local})"
+                    );
+                    idx += 1;
+                }
+            }
+            drop(group);
+            drop(db);
+        }
+
+        // 2. Locked master KeyRing, missing custom_tables ring, missing branches ring, and
+        // missing streaming_alerts ring: apply_single_entry returns Err and records nothing,
+        // both as proposer and as follower.
+        {
+            let master_key = derive_key_from_secret("apply-local-state-tde-secret");
+            let kr = KeyRing::new(1, master_key);
+            let mut cfg = DbConfig::new(dir.join("tde_db"));
+            cfg.key_ring = Some(kr.clone());
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            db.query("CREATE TABLE t_enc (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO t_enc (id) VALUES (1)").unwrap();
+            assert!(!db.blocked_by_own_state());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("tde_raft"),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            let insert_entry = |index: u64| RaftLogEntry {
+                index,
+                term: 1,
+                command: MultiRaftCmd::insert_custom_rows(
+                    0,
+                    "t_enc".to_string(),
+                    r#"[{"id":2}]"#.to_string(),
+                    None,
+                )
+                .to_bytes(),
+            };
+
+            // 2a. Locked master KeyRing.
+            kr.lock_and_zeroize().unwrap();
+            assert!(db.blocked_by_own_state());
+            for (i, is_local) in [(1, true), (2, false)] {
+                let err = match group.apply_single_entry(&insert_entry(i), is_local) {
+                    Err(e) => e,
+                    Ok(_) => panic!("locked KeyRing must return Err instead of recording"),
+                };
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "locked KeyRing (local={is_local}) got {err:?}"
+                );
+            }
+            kr.restore_master_key(1, master_key).unwrap();
+            assert!(!db.blocked_by_own_state());
+
+            // 2b. Missing custom_tables store key ring while DB master KeyRing stays unlocked.
+            db.custom_tables().set_key_ring(None);
+            assert!(db.blocked_by_own_state());
+            for (i, is_local) in [(3, true), (4, false)] {
+                let err = match group.apply_single_entry(&insert_entry(i), is_local) {
+                    Err(e) => e,
+                    Ok(_) => panic!("missing custom_tables key ring must return Err"),
+                };
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "missing custom_tables key ring (local={is_local}) got {err:?}"
+                );
+            }
+            db.custom_tables().set_key_ring(Some(kr.clone()));
+            assert!(!db.blocked_by_own_state());
+
+            // 2c. Missing branches store key ring while DB master KeyRing stays unlocked.
+            let branch_kr = KeyRing::new(1, master_key);
+            db.branches.set_key_ring(Some(branch_kr.clone())).unwrap();
+            branch_kr.lock_and_zeroize().unwrap();
+            assert!(db.blocked_by_own_state());
+            for (i, is_local) in [(5, true), (6, false)] {
+                let err = match group.apply_single_entry(
+                    &http_entry(
+                        i,
+                        "POST",
+                        "/api/v1/branches",
+                        br#"{"name":"branch-while-locked","tenant_id":"default"}"#,
+                    ),
+                    is_local,
+                ) {
+                    Err(e) => e,
+                    Ok(_) => panic!("locked branches key ring must return Err"),
+                };
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "locked branches key ring (local={is_local}) got {err:?}"
+                );
+            }
+            branch_kr.restore_master_key(1, master_key).unwrap();
+            assert!(!db.blocked_by_own_state());
+
+            // 2d. Missing streaming_alerts store key ring while DB master KeyRing stays unlocked.
+            let alert_kr = KeyRing::new(1, master_key);
+            db.streaming_alerts
+                .set_key_ring(Some(alert_kr.clone()))
+                .unwrap();
+            alert_kr.lock_and_zeroize().unwrap();
+            assert!(db.blocked_by_own_state());
+            for (i, is_local) in [(7, true), (8, false)] {
+                let err = match group.apply_single_entry(
+                    &http_entry(
+                        i,
+                        "POST",
+                        "/api/v1/alerts",
+                        br#"{"name":"alert_locked","metric":"latency_ms","condition":"GT","threshold":100,"tenant_id":"default"}"#,
+                    ),
+                    is_local,
+                ) {
+                    Err(e) => e,
+                    Ok(_) => panic!("locked streaming_alerts key ring must return Err"),
+                };
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "locked streaming_alerts key ring (local={is_local}) got {err:?}"
+                );
+            }
+            alert_kr.restore_master_key(1, master_key).unwrap();
+            assert!(!db.blocked_by_own_state());
+
+            drop(group);
+            drop(db);
+        }
+
+        // 3. Opened read_only: apply_single_entry returns Err and records nothing, both as
+        // proposer and as follower.
+        {
+            let ro_data = dir.join("ro_db");
+            {
+                let init_db = TrajectDb::open(DbConfig::new(&ro_data)).unwrap();
+                init_db
+                    .query("CREATE TABLE t_ro (id Int64) ENGINE = MergeTree ORDER BY id")
+                    .unwrap();
+            }
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(&ro_data).with_read_only(true)).unwrap(),
+            );
+            assert!(db.blocked_by_own_state());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("ro_raft"),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            let ro_insert = |index: u64| RaftLogEntry {
+                index,
+                term: 1,
+                command: MultiRaftCmd::insert_custom_rows(
+                    0,
+                    "t_ro".to_string(),
+                    r#"[{"id":1}]"#.to_string(),
+                    None,
+                )
+                .to_bytes(),
+            };
+            for (i, is_local) in [(1, true), (2, false)] {
+                let err = match group.apply_single_entry(&ro_insert(i), is_local) {
+                    Err(e) => e,
+                    Ok(_) => panic!("read-only replica must return Err on insert_custom_rows"),
+                };
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "read-only insert_custom_rows (local={is_local}) got {err:?}"
+                );
+                let err_http = match group.apply_single_entry(
+                    &http_entry(
+                        i + 10,
+                        "POST",
+                        "/api/v1/branches",
+                        br#"{"name":"ro-branch","tenant_id":"default"}"#,
+                    ),
+                    is_local,
+                ) {
+                    Err(e) => e,
+                    Ok(_) => panic!("read-only replica must return Err on HTTP write"),
+                };
+                assert!(
+                    matches!(err_http, DbError::PermissionDenied(_)),
+                    "read-only HTTP write (local={is_local}) got {err_http:?}"
+                );
+            }
+            drop(group);
+            drop(db);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

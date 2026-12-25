@@ -5218,6 +5218,19 @@ impl StreamingAlertEngine {
         Ok(())
     }
 
+    /// Return `true` when encryption is required for this alert engine and no unlocked master key
+    /// ring is available, or when the key ring lock cannot be read.
+    pub(crate) fn is_missing_required_key_ring(&self) -> bool {
+        match self.key_ring.read() {
+            Ok(g) => {
+                g.as_ref().is_some_and(KeyRing::is_master_locked)
+                    || (self.require_encryption.load(Ordering::Acquire)
+                        && !g.as_ref().is_some_and(KeyRing::has_master_key))
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Register a new continuous alert rule (returns error if `(tenant_id, name)` already exists).
     pub fn add_rule(&self, rule: AlertRule) -> Result<()> {
         self.create_rule(rule, false)?;
