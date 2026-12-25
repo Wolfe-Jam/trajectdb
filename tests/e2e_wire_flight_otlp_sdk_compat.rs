@@ -4092,16 +4092,18 @@ fn bare_pg_user_relation_requires_table_grant_for_select_and_explain() {
         let sel_err = db
             .query_as_role("SELECT * FROM pg_user", Some("reader"))
             .expect_err(&format!("{kind}: reader without grant on pg_user must fail SELECT"));
+        let sel_msg = sel_err.to_string().to_ascii_lowercase();
         assert!(
-            sel_err.to_string().to_ascii_lowercase().contains("permission denied"),
-            "{kind}: expected permission denied on SELECT, got {sel_err:?}"
+            sel_msg.contains("permission denied") && sel_msg.contains("on table 'pg_user'"),
+            "{kind}: expected table-grant permission denied on SELECT, got {sel_err:?}"
         );
         let exp_err = db
             .query_as_role("EXPLAIN SELECT * FROM pg_user", Some("reader"))
             .expect_err(&format!("{kind}: reader without grant on pg_user must fail EXPLAIN"));
+        let exp_msg = exp_err.to_string().to_ascii_lowercase();
         assert!(
-            exp_err.to_string().to_ascii_lowercase().contains("permission denied"),
-            "{kind}: expected permission denied on EXPLAIN, got {exp_err:?}"
+            exp_msg.contains("permission denied") && exp_msg.contains("on table 'pg_user'"),
+            "{kind}: expected table-grant permission denied on EXPLAIN, got {exp_err:?}"
         );
     };
 
