@@ -7438,13 +7438,13 @@ impl TrajectDb {
                             branches.raise_catalog_seq_at_least(marker.catalog_seq, !read_only)?;
                         }
                         if branches.has_any_overlays() {
-                            let target = SpanUserMatch::purge(uid);
+                            let target = user_target;
                             let erased_main_stores = (entry.lsn > flushed_lsn)
-                                .then_some((&columnar, span_memtable.as_slice()));
+                                .then_some((&columnar, purge_spans_slice));
                             // Always inspect live main stores (even when `entry.lsn <= flushed_lsn`) so
                             // surviving spans of other users on flushed segments keep shared-trace
                             // overlay evals intact during crash recovery.
-                            let live_main_stores = Some((&columnar, span_memtable.as_slice()));
+                            let live_main_stores = Some((&columnar, purge_spans_slice));
                             for marker in &purge.branch_overlay_markers {
                                 if !marker.scope.allows_any() {
                                     continue;
