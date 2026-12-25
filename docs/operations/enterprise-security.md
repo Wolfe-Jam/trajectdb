@@ -406,8 +406,8 @@ In this release a role-less proposal without an `admin_assertion` is still accep
 
 When a Multi-Raft shard leader replicates a built-in `INSERT INTO spans` or `INSERT INTO scores` statement, it writes a leader-generated envelope carrying top-level `_tdb_raft_materialized_*` keys into the Raft log so every replica applies identical rows. Client request bodies must not supply any top-level JSON key starting with `_tdb_raft_materialized_` (including Unicode-escaped spellings such as `\u005ftdb_raft_materialized_*`):
 
-- The coordinator refuses any such JSON body in `POST /api/v1/query`, `POST /api/v1/flight/query`, `POST /api/v1/arrow/query`, and `POST /api/v1/export/parquet` with HTTP `400` (read-only callers receive HTTP `403`).
-- A Multi-Raft shard leader refuses any such JSON body on `POST /api/v1/query` and `POST /` right after authentication with HTTP `400` (`InvalidArgument`) before appending to the Raft log.
+- The coordinator refuses any such JSON body in `POST /api/v1/query`, `POST /api/v1/flight/query`, `POST /api/v1/arrow/query`, and `POST /api/v1/export/parquet` with HTTP `400` (requests marked read-only receive HTTP `403`).
+- A Multi-Raft shard leader refuses any such JSON body on `/api/v1/query` and `/` (for any HTTP method) right after authentication and before appending the final request body to the Raft log with HTTP `400` (`InvalidArgument`).
 - SQL text that mentions `_tdb_raft_materialized_` inside a string literal or identifier is unaffected because validation inspects parsed top-level JSON keys rather than raw request bytes.
 
 **Mixed versions and existing log entries.** An older coordinator paired with an upgraded shard leader is covered because the leader rejects these keys before the log; while a shard leader runs an earlier release, upgrade shard leaders so `POST /raft/group/<id>/propose` enforces the same refusal. Apply behavior for entries already in the Raft log does not change, so replays and earlier-release replicas continue to apply committed entries identically.

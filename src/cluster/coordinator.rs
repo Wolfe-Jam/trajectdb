@@ -55998,17 +55998,20 @@ mod route_fence_cutover_tests {
         let r6 = send("key-a", "/api/v1/arrow/query", &[], &arrow_body);
         assert_eq!(r6.status, 400, "arrow body: {}", String::from_utf8_lossy(&r6.body));
 
-        // 7. Read-only caller receives 403
+        // 7. A request marked read-only receives 403 even when the SQL statement is a read
+        let ro_read_body = format!(
+            r#"{{"query":"SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s5","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
         let r7 = send(
             "key-a",
             "/api/v1/query",
             &[("x-trajectdb-read-only", "1")],
-            &insert_body,
+            &ro_read_body,
         );
         assert_eq!(
             r7.status,
             403,
-            "read-only caller must get 403: {}",
+            "read-only request must get 403: {}",
             String::from_utf8_lossy(&r7.body)
         );
 
