@@ -6069,7 +6069,7 @@ fn span_prefilter_keeps(
     if ctx.has_eval_error() {
         return false;
     }
-    let policy_unread = deferred_policy_value(sp, policies, extensions)
+    let policy_unread = deferred_policy_value_with_case_folding(sp, policies, extensions, true)
         || policies.iter().any(|pol| {
             is_core_payload_col_name(&pol.filter_column.to_ascii_lowercase())
                 || rls_policy_cell(row, pol).is_some_and(is_cdc_attr_placeholder)
@@ -6123,21 +6123,38 @@ pub(crate) fn with_trajectory_prefilter_legacy<R>(legacy: bool, f: impl FnOnce()
 
 /// A policy on an offloaded attribute must see the decoded value. Inspect
 /// only its keys and extension aliases, rather than walking the entire row.
+#[cfg(test)]
 fn deferred_policy_value(
     sp: &Span,
     policies: &[RlsPolicy],
     extensions: &[BuiltinColumnExtension],
 ) -> bool {
+    deferred_policy_value_with_case_folding(
+        sp,
+        policies,
+        extensions,
+        !crate::cluster::apply_level::legacy_span_policy_before_prefilter_active(),
+    )
+}
+
+fn deferred_policy_value_with_case_folding(
+    sp: &Span,
+    policies: &[RlsPolicy],
+    extensions: &[BuiltinColumnExtension],
+    case_insensitive: bool,
+) -> bool {
     let deferred = |name: &str| {
-        sp.attributes
-            .get(name)
-            .or_else(|| {
+        let cell = sp.attributes.get(name).or_else(|| {
+            if case_insensitive {
                 sp.attributes
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(name))
                     .map(|(_, v)| v)
-            })
-            .is_some_and(is_cdc_attr_placeholder)
+            } else {
+                None
+            }
+        });
+        cell.is_some_and(is_cdc_attr_placeholder)
     };
     policies.iter().any(|p| {
         deferred(&p.filter_column)
@@ -19649,11 +19666,11 @@ impl ComparisonSources {
 
 #[derive(Clone)]
 pub(crate) struct EvalContext {
-    fulltext_hits: HashMap<String, HashSet<(TraceId, SpanId)>>,
-    fulltext_traces: HashMap<String, HashSet<TraceId>>,
-    vector_hits: HashMap<String, HashSet<(TraceId, SpanId)>>,
-    vector_traces: HashMap<String, HashSet<TraceId>>,
-    trajectory_traces: HashMap<String, HashSet<TraceId>>,
+    fulltext_hits: Arc<HashMap<String, HashSet<(TraceId, SpanId)>>>,
+    fulltext_traces: Arc<HashMap<String, HashSet<TraceId>>>,
+    vector_hits: Arc<HashMap<String, HashSet<(TraceId, SpanId)>>>,
+    vector_traces: Arc<HashMap<String, HashSet<TraceId>>>,
+    trajectory_traces: Arc<HashMap<String, HashSet<TraceId>>>,
     in_subqueries: HashMap<String, HashSet<TypedGroupKey>>,
     tuple_in_subqueries: HashMap<String, Arc<TupleSubquerySet>>,
     exists_flags: HashMap<String, bool>,
@@ -19684,11 +19701,11 @@ pub(crate) struct EvalContext {
 impl Default for EvalContext {
     fn default() -> Self {
         Self {
-            fulltext_hits: HashMap::new(),
-            fulltext_traces: HashMap::new(),
-            vector_hits: HashMap::new(),
-            vector_traces: HashMap::new(),
-            trajectory_traces: HashMap::new(),
+            fulltext_hits: Arc::new(HashMap::new()),
+            fulltext_traces: Arc::new(HashMap::new()),
+            vector_hits: Arc::new(HashMap::new()),
+            vector_traces: Arc::new(HashMap::new()),
+            trajectory_traces: Arc::new(HashMap::new()),
             in_subqueries: HashMap::new(),
             tuple_in_subqueries: HashMap::new(),
             exists_flags: HashMap::new(),
@@ -19856,15 +19873,16 @@ impl EvalContext {
         self.eval_failed.load(AtomicOrdering::Relaxed)
     }
 
-    /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots
-    /// and empty subquery/hit maps so probe errors never propagate to the main query context.
+    /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots,
+    /// empty subquery maps, and O(1) shared search-hit maps so `MATCHES`, `SIMILAR TO`, and
+    /// `TRAJECTORY` conjuncts keep exact match visibility while probe errors stay isolated.
     fn for_prefilter_probe(&self) -> Self {
         let mut probe = Self {
-            fulltext_hits: HashMap::new(),
-            fulltext_traces: HashMap::new(),
-            vector_hits: HashMap::new(),
-            vector_traces: HashMap::new(),
-            trajectory_traces: HashMap::new(),
+            fulltext_hits: Arc::clone(&self.fulltext_hits),
+            fulltext_traces: Arc::clone(&self.fulltext_traces),
+            vector_hits: Arc::clone(&self.vector_hits),
+            vector_traces: Arc::clone(&self.vector_traces),
+            trajectory_traces: Arc::clone(&self.trajectory_traces),
             in_subqueries: HashMap::new(),
             tuple_in_subqueries: HashMap::new(),
             exists_flags: HashMap::new(),
@@ -41275,8 +41293,8 @@ fn execute_select_leaf_inner(
                         sp_set.insert((tid, sid));
                         tr_set.insert(tid);
                     }
-                    ctx.fulltext_hits.insert(q.clone(), sp_set);
-                    ctx.fulltext_traces.insert(q.clone(), tr_set);
+                    Arc::make_mut(&mut ctx.fulltext_hits).insert(q.clone(), sp_set);
+                    Arc::make_mut(&mut ctx.fulltext_traces).insert(q.clone(), tr_set);
                 } else if db.stateless_s3().is_some() {
                     stateless_pending_ft_queries.push(q.clone());
                 } else {
@@ -41294,8 +41312,8 @@ fn execute_select_leaf_inner(
                         sp_set.insert((h.trace_id, h.span_id));
                         tr_set.insert(h.trace_id);
                     }
-                    ctx.vector_hits.insert(q.clone(), sp_set);
-                    ctx.vector_traces.insert(q.clone(), tr_set);
+                    Arc::make_mut(&mut ctx.vector_hits).insert(q.clone(), sp_set);
+                    Arc::make_mut(&mut ctx.vector_traces).insert(q.clone(), tr_set);
                 }
             }
         }
@@ -41374,8 +41392,8 @@ fn execute_select_leaf_inner(
                     sp_set.insert((tid, sid));
                     tr_set.insert(tid);
                 }
-                ctx.fulltext_hits.insert(q.clone(), sp_set);
-                ctx.fulltext_traces.insert(q, tr_set);
+                Arc::make_mut(&mut ctx.fulltext_hits).insert(q.clone(), sp_set);
+                Arc::make_mut(&mut ctx.fulltext_traces).insert(q, tr_set);
             }
             guard = db
                 .inner
@@ -42054,6 +42072,8 @@ fn execute_select_leaf_inner(
         }
     }
 
+    let legacy_span_prefilter =
+        crate::cluster::apply_level::legacy_span_policy_before_prefilter_active();
     let policy_needs_payload = rls_policies.iter().any(|p| {
         expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
     });
@@ -42329,8 +42349,8 @@ fn execute_select_leaf_inner(
                         tr_set.insert(m.trace_id);
                     }
                 }
-                ctx.fulltext_hits.insert(q.clone(), sp_set);
-                ctx.fulltext_traces.insert(q, tr_set);
+                Arc::make_mut(&mut ctx.fulltext_hits).insert(q.clone(), sp_set);
+                Arc::make_mut(&mut ctx.fulltext_traces).insert(q, tr_set);
             }
         }
 
@@ -44252,8 +44272,6 @@ fn execute_select_leaf_inner(
             } else {
                 None
             };
-            let legacy_span_prefilter =
-                crate::cluster::apply_level::legacy_span_policy_before_prefilter_active();
             let prefilter_probe: std::cell::RefCell<Option<EvalContext>> =
                 std::cell::RefCell::new(None);
             let passes_pre_where = |sp: &Span| {
@@ -44551,7 +44569,7 @@ fn execute_select_leaf_inner(
         for mut sp in loaded_spans {
             if !legacy_traj_eval {
                 let defer_policy = span_policy_needs_payload
-                    || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+                    || deferred_policy_value_with_case_folding(&sp, &span_rls_policies, &span_extensions, !legacy_span_prefilter);
                 if defer_policy
                     && let Some(ref mh) = merkle_handle_opt
                 {
@@ -44617,7 +44635,7 @@ fn execute_select_leaf_inner(
                     for sp in &mut loaded_spans {
                         let hydrate_for_rls = check_span_rls
                             && (span_policy_needs_payload
-                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
+                                || deferred_policy_value_with_case_folding(sp, &span_rls_policies, &span_extensions, !legacy_span_prefilter));
                         if hydrate_for_rls || needs_attr_hydrate(sp) {
                             let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
                             if hbytes > 0 {
@@ -44763,7 +44781,7 @@ fn execute_select_leaf_inner(
                     for mut sp in loaded_spans {
                         qctx.check()?;
                         let defer_policy = policy_needs_payload
-                            || deferred_policy_value(&sp, &rls_policies, &span_extensions);
+                            || deferred_policy_value_with_case_folding(&sp, &rls_policies, &span_extensions, !legacy_span_prefilter);
                         if can_prefilter_where && !defer_policy && !cheap_conjuncts.is_empty() {
                             let pre_row = span_to_row_with_exts(&sp, &span_extensions);
                             if !visible_and_matches(&pre_row, &rls_policies, &cheap_conjuncts, &ctx) {
@@ -99395,9 +99413,10 @@ fn compile_trajectory_rls_pred(
     if span_rls_policies.is_empty() {
         return Some(None);
     }
+    let deferred_ci = !crate::cluster::apply_level::legacy_span_policy_before_prefilter_active();
     if memtable_snap
         .iter()
-        .any(|sp| deferred_policy_value(sp, span_rls_policies, span_extensions))
+        .any(|sp| deferred_policy_value_with_case_folding(sp, span_rls_policies, span_extensions, deferred_ci))
     {
         return None;
     }
@@ -99524,7 +99543,7 @@ fn evaluate_trajectory_patterns_columnar(
         let cand = collect_candidate_trace_ids(matching_segs, memtable_snap, qctx)?;
         if cand.is_empty() {
             for (pat_str, _) in parsed_pats {
-                ctx.trajectory_traces.insert(pat_str, HashSet::new());
+                Arc::make_mut(&mut ctx.trajectory_traces).insert(pat_str, HashSet::new());
             }
             return Ok(true);
         }
@@ -99905,7 +99924,7 @@ fn evaluate_trajectory_patterns_columnar(
                 tr_set.insert(*tid);
             }
         }
-        ctx.trajectory_traces.insert(pat_str, tr_set);
+        Arc::make_mut(&mut ctx.trajectory_traces).insert(pat_str, tr_set);
     }
     Ok(true)
 }
@@ -99948,7 +99967,7 @@ fn evaluate_trajectory_patterns_over_spans(
                                     tr_set.insert(*tid);
                                 }
                             }
-                            ctx.trajectory_traces.insert(pstr.clone(), tr_set);
+                            Arc::make_mut(&mut ctx.trajectory_traces).insert(pstr.clone(), tr_set);
                         }
                         return Ok(());
                     }
@@ -100009,7 +100028,7 @@ fn evaluate_trajectory_patterns_over_spans(
                 tr_set.insert(*tid);
             }
         }
-        ctx.trajectory_traces.insert(pat_str, tr_set);
+        Arc::make_mut(&mut ctx.trajectory_traces).insert(pat_str, tr_set);
     }
     Ok(())
 }
@@ -135293,6 +135312,116 @@ mod tests {
             db.query("SELECT count() FROM t").unwrap().rows[0][0],
             JsonValue::Int(1)
         );
+
+        // Case-insensitive offloaded policy attribute (`COHORT` policy vs 3,000-byte `cohort`
+        // attribute flushed to FastCDC): levels 1 and 2 keep exact-key v1.13.2 lookup (0 deleted)
+        // while direct, standalone migration, and level 3 hydrate and match (1 deleted), on both
+        // the applying thread and ScopedWorkerPool workers.
+        let long_cohort = "c".repeat(3000);
+        db.create_role(crate::security::RoleDef {
+            role_name: "cohort_dml".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".to_string(), "t_cohort".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_cohort_ci".into(),
+            table_name: "spans".into(),
+            role_name: "cohort_dml".into(),
+            filter_column: "COHORT".into(),
+            filter_value: long_cohort.clone(),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.query_as_role(
+            "CREATE TABLE t_cohort (id String) ENGINE = MergeTree ORDER BY id",
+            Some("cohort_dml"),
+        )
+        .unwrap();
+        let mut sp_cohort = mk_span(3, "gamma", "10", "u-cohort");
+        sp_cohort
+            .attributes
+            .insert("cohort".into(), JsonValue::String(long_cohort));
+        db.ingest_spans(vec![sp_cohort]).unwrap();
+        db.flush().unwrap();
+
+        let del_cohort = "DELETE FROM t_cohort WHERE id IN (SELECT name FROM spans)";
+        let reset_t_cohort = || {
+            db.query_as_role("DELETE FROM t_cohort WHERE 1 = 1", Some("cohort_dml"))
+                .unwrap();
+            db.query_as_role("INSERT INTO t_cohort VALUES ('s-3')", Some("cohort_dml"))
+                .unwrap();
+        };
+
+        // Direct and standalone migration: level-3 case-insensitive hydration matches s-3 (1 deleted).
+        reset_t_cohort();
+        assert_eq!(
+            db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+            JsonValue::Int(1)
+        );
+        reset_t_cohort();
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                JsonValue::Int(1)
+            );
+        }
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 82, || {
+            for level in [1u32, 2u32] {
+                reset_t_cohort();
+                let _lv = ApplyLevelScope::enter(level);
+                assert_eq!(
+                    db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                    JsonValue::Int(0),
+                    "level={level} main thread must keep v1.13.2 exact-key deferred_policy_value"
+                );
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        assert_eq!(
+                            db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                            JsonValue::Int(0),
+                            "level={level} worker must keep v1.13.2 exact-key deferred_policy_value"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_POLICY_BEFORE_PREFILTER);
+                reset_t_cohort();
+                assert_eq!(
+                    db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                    JsonValue::Int(1),
+                    "level=3 main thread must hydrate case-insensitive COHORT policy"
+                );
+                reset_t_cohort();
+                let helper_ran = AtomicBool::new(false);
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        assert_eq!(
+                            db.query_as_role(del_cohort, Some("cohort_dml")).unwrap().rows[0][1],
+                            JsonValue::Int(1),
+                            "level=3 worker must hydrate case-insensitive COHORT policy"
+                        );
+                        helper_ran.store(true, Ordering::SeqCst);
+                    }
+                });
+                assert!(helper_ran.load(Ordering::SeqCst));
+            }
+        });
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -137298,8 +137427,8 @@ mod tests {
         // (compiled, recorded evaluation error) under a `budget`-byte query context.
         let compile = |expr: &Expr, budget: usize| {
             let mut ctx = EvalContext::default();
-            ctx.fulltext_hits.insert("needle".into(), hits.clone());
-            ctx.vector_hits.insert("needle".into(), hits.clone());
+            Arc::make_mut(&mut ctx.fulltext_hits).insert("needle".into(), hits.clone());
+            Arc::make_mut(&mut ctx.vector_hits).insert("needle".into(), hits.clone());
             ctx.extras = Some(Box::new(EvalContextExtras {
                 qctx: Some(QueryExecutionContext::new(None, budget, None)),
                 ..Default::default()

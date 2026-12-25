@@ -1203,7 +1203,18 @@ fn row_policy_runs_before_span_prefilter_wires_and_join() {
         r#"{"query":"SELECT count(*) FROM spans AS s WHERE s.project_id <> 'alpha' AND s.start_ns > s.user_id"}"#,
     );
     assert_eq!(st_rest, 200, "REST HTTP aliased predicate: {body_rest}");
-    assert!(body_rest.contains("[0]") || body_rest.contains("0"), "REST body: {body_rest}");
+    let rest_doc = trajectdb::codec::json::parse(&body_rest)
+        .unwrap_or_else(|e| panic!("invalid REST JSON ({e}): {body_rest}"));
+    let rest_rows = rest_doc
+        .get("rows")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing rows in REST JSON: {body_rest}"));
+    assert_eq!(rest_rows.len(), 1, "REST HTTP expected 1 row: {body_rest}");
+    assert_eq!(
+        rest_rows[0].get("COUNT(*)"),
+        Some(&JsonValue::Int(0)),
+        "REST HTTP aliased predicate exact count: {body_rest}"
+    );
     http.stop();
 
     let mut pg_cfg = PgWireConfig::new("127.0.0.1:0");
@@ -1224,4 +1235,199 @@ fn row_policy_runs_before_span_prefilter_wires_and_join() {
     }
     drop(session);
     pg.stop();
+}
+
+
+#[test]
+fn row_policy_prefilter_probe_preserves_fulltext_and_trajectory_hits_under_lww_and_spilled_policy() {
+    // 1. LWW `_version`-ed spans (`lww_active == true`) with MATCHES and compound OR predicates.
+    {
+        let dir = Temp::new("prefilter-probe-lww-matches");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.create_role(restricted_role("lww_ft", false, &["spans"]))
+            .unwrap();
+        db.query("CREATE POLICY p_lww_ft ON spans FOR lww_ft USING (tenant_id = 'a')")
+            .unwrap();
+
+        let make_ver = |trace_byte: u8, span_byte: u8, ver: i64, tenant: &str, model: &str, out: &str| {
+            let mut sp = rich_span(span_byte, trace_byte, "p", tenant, "prod", model, "u");
+            sp.kind = trajectdb::model::span::SpanKind::Llm;
+            sp.output_text = out.into();
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+
+        // Visible winning spans (one matching `'needle'`, one not matching `'needle'`), plus a
+        // superseded v1 and a filtered-out tenant-b span whose non-numeric model must not error.
+        db.ingest_spans(vec![
+            make_ver(21, 21, 1, "a", "3", "needle payload visible"),
+            make_ver(24, 24, 1, "a", "4", "other payload visible"),
+            make_ver(22, 22, 1, "a", "gpt-4o", "needle old version"),
+            make_ver(22, 22, 2, "b", "7", "needle superseded by tenant b"),
+            make_ver(23, 23, 1, "b", "gpt-4o", "needle filtered out"),
+        ])
+        .unwrap();
+
+        let check = |db: &TrajectDb, stage: &str| {
+            let su_match = count(
+                db,
+                "SELECT count() FROM spans AS s WHERE attributes.tenant_id = 'a' AND MATCHES 'needle'",
+                None,
+            );
+            let su_not_match = count(
+                db,
+                "SELECT count() FROM spans AS s WHERE attributes.tenant_id = 'a' AND NOT MATCHES 'needle'",
+                None,
+            );
+            assert_eq!(su_match, JsonValue::Int(1), "{stage}: superuser MATCHES");
+            assert_eq!(su_not_match, JsonValue::Int(1), "{stage}: superuser NOT MATCHES");
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE MATCHES 'needle'",
+                    Some("lww_ft"),
+                ),
+                su_match,
+                "{stage}: LWW + RLS + MATCHES must match superuser"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE NOT MATCHES 'needle'",
+                    Some("lww_ft"),
+                ),
+                su_not_match,
+                "{stage}: LWW + RLS + NOT MATCHES must match superuser"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE MATCHES 'needle' OR s.model > 5",
+                    Some("lww_ft"),
+                ),
+                JsonValue::Int(1),
+                "{stage}: LWW + RLS + MATCHES OR numeric comparison must keep visible match without error"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT count() FROM spans AS s WHERE TRAJECTORY 'LLM(span-21)'",
+                    Some("lww_ft"),
+                ),
+                JsonValue::Int(1),
+                "{stage}: LWW + RLS + TRAJECTORY must preserve visible matching span"
+            );
+        };
+        check(&db, "memtable");
+        db.flush().unwrap();
+        check(&db, "after flush");
+    }
+
+    // 2. Spilled 3 KB policy attribute (`cohort`) AND payload policy column (`output_text`)
+    //    (`policy_unread == true`) with MATCHES and compound OR predicates.
+    {
+        let dir = Temp::new("prefilter-probe-unread-matches");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let cohort_a = "a".repeat(3000);
+        let cohort_b = "b".repeat(3000);
+
+        db.create_role(restricted_role("cohort_ft", false, &["spans"]))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_cohort_ft".into(),
+            table_name: "spans".into(),
+            role_name: "cohort_ft".into(),
+            filter_column: "cohort".into(),
+            filter_value: cohort_a.clone(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        db.create_role(restricted_role("output_ft", false, &["spans"]))
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_output_ft".into(),
+            table_name: "spans".into(),
+            role_name: "output_ft".into(),
+            filter_column: "output_text".into(),
+            filter_value: "needle visible output".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let mut s1 = rich_span(31, 31, "alpha", "a", "prod", "3", "u1");
+        s1.kind = trajectdb::model::span::SpanKind::Llm;
+        s1.output_text = "needle visible output".into();
+        s1.attributes.insert("cohort".into(), text(&cohort_a));
+
+        let mut s1_other = rich_span(33, 33, "alpha", "a", "prod", "4", "u3");
+        s1_other.output_text = "plain visible output".into();
+        s1_other.attributes.insert("cohort".into(), text(&cohort_a));
+
+        let mut s2 = rich_span(32, 32, "beta", "b", "dev", "gpt-4o", "u2");
+        s2.output_text = "needle other output".into();
+        s2.attributes.insert("cohort".into(), text(&cohort_b));
+
+        db.ingest_spans(vec![s1, s1_other, s2]).unwrap();
+
+        let su_cohort_pred = format!("attributes.cohort = '{cohort_a}'");
+        let check = |db: &TrajectDb, stage: &str| {
+            for (role, su_pred, exp_match, exp_not_match) in [
+                ("cohort_ft", su_cohort_pred.as_str(), 1, 1),
+                ("output_ft", "s.output_text = 'needle visible output'", 1, 0),
+            ] {
+                let su_match = count(
+                    db,
+                    &format!("SELECT count() FROM spans AS s WHERE {su_pred} AND MATCHES 'needle'"),
+                    None,
+                );
+                let su_not_match = count(
+                    db,
+                    &format!("SELECT count() FROM spans AS s WHERE {su_pred} AND NOT MATCHES 'needle'"),
+                    None,
+                );
+                assert_eq!(su_match, JsonValue::Int(exp_match), "{stage} ({role}): superuser MATCHES");
+                assert_eq!(su_not_match, JsonValue::Int(exp_not_match), "{stage} ({role}): superuser NOT MATCHES");
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE MATCHES 'needle'",
+                        Some(role),
+                    ),
+                    su_match,
+                    "{stage} ({role}): unread policy + MATCHES must match superuser"
+                );
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE NOT MATCHES 'needle'",
+                        Some(role),
+                    ),
+                    su_not_match,
+                    "{stage} ({role}): unread policy + NOT MATCHES must match superuser"
+                );
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE MATCHES 'needle' OR s.model > 5",
+                        Some(role),
+                    ),
+                    JsonValue::Int(1),
+                    "{stage} ({role}): unread policy + MATCHES OR numeric comparison must keep visible match without error"
+                );
+                assert_eq!(
+                    count(
+                        db,
+                        "SELECT count() FROM spans AS s WHERE TRAJECTORY 'LLM(span-31)'",
+                        Some(role),
+                    ),
+                    JsonValue::Int(1),
+                    "{stage} ({role}): unread policy + TRAJECTORY must return visible matching span"
+                );
+            }
+        };
+        check(&db, "memtable");
+        db.flush().unwrap();
+        check(&db, "after flush");
+    }
 }
