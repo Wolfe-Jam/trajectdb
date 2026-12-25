@@ -380,3 +380,354 @@ fn multi_raft_checks_all_voters_even_with_one_read_endpoint() {
     );
     c.check_repaired();
 }
+
+/// Plain HTTP/1.1 POST returning the status code and body.
+fn http_post(addr: &str, path: &str, content_type: &str, body: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .ok()?;
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, resp_body) = raw.split_once("\r\n\r\n")?;
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, resp_body.to_string()))
+}
+
+fn raft_group_status(raft_addr: &str, shard_id: u32) -> JsonValue {
+    let (code, body) = http_get(raft_addr, &format!("/raft/group/{shard_id}/status"))
+        .unwrap_or_else(|| panic!("GET {raft_addr}/raft/group/{shard_id}/status failed"));
+    assert_eq!(code, 200, "{raft_addr}: {body}");
+    json::parse(&body).unwrap()
+}
+
+fn wait_for_shard_leader(raft_addrs: &[String], shard_id: u32) -> String {
+    let mut leader = String::new();
+    wait_until(
+        Duration::from_secs(30),
+        &format!("shard {shard_id} Raft leader"),
+        || {
+            for addr in raft_addrs {
+                if let Some((200, body)) = http_get(addr, &format!("/raft/group/{shard_id}/status"))
+                    && let Ok(st) = json::parse(&body)
+                    && st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                    && st
+                        .get("commit_index")
+                        .and_then(JsonValue::as_u64)
+                        .unwrap_or(0)
+                        >= 1
+                {
+                    leader = addr.clone();
+                    return true;
+                }
+            }
+            false
+        },
+    );
+    leader
+}
+
+fn assert_no_replica_apply_errors(raft_addrs: &[String], shard_id: u32) {
+    for addr in raft_addrs {
+        let st = raft_group_status(addr, shard_id);
+        assert_eq!(
+            st.get("apply_error_count").and_then(JsonValue::as_u64),
+            Some(0),
+            "shard {shard_id} voter {addr} recorded apply error: {st:?}"
+        );
+        assert!(
+            st.get("last_apply_error").is_none(),
+            "shard {shard_id} voter {addr} halted apply: {st:?}"
+        );
+    }
+}
+
+#[test]
+fn sql_parse_errors_are_answered_before_raft_log() {
+    let mut c = Cluster::fixture();
+    let raft: Vec<String> = (0..3).map(|_| free_addr()).collect();
+    let peers = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+    for (i, addr) in raft.iter().enumerate() {
+        let data = c.dir.join(format!("parse_raft{i}"));
+        let node_id = (i + 1).to_string();
+        let url = c.spawn(&[
+            "serve",
+            "--data",
+            data.to_str().unwrap(),
+            "--multi-raft-shard-id",
+            "0",
+            "--multi-raft-node-id",
+            &node_id,
+            "--multi-raft-bind",
+            addr,
+            "--multi-raft-peers",
+            &peers,
+            "--multi-raft-heartbeat-ms",
+            "40",
+            "--multi-raft-election-timeout-ms",
+            "300",
+        ]);
+        c.endpoints.push(url);
+    }
+    for url in &c.endpoints {
+        wait_healthy(url);
+    }
+    let leader = wait_for_shard_leader(&raft, 0);
+    // Wait until every voter has applied the initial entries so commit_index is stable.
+    wait_until(Duration::from_secs(15), "shard 0 voters caught up", || {
+        let ci = raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        ci >= 1
+            && raft.iter().all(|addr| {
+                raft_group_status(addr, 0)
+                    .get("last_applied")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0)
+                    >= ci
+            })
+    });
+
+    let map = format!(
+        "0=1@{}|{}+2@{}|{}+3@{}|{}",
+        c.endpoints[0], raft[0], c.endpoints[1], raft[1], c.endpoints[2], raft[2]
+    );
+    let reads = format!("0={}|{}|{}", c.endpoints[0], c.endpoints[1], c.endpoints[2]);
+    c.start_coordinator(&["--multi-raft-shards", &map, "--shards", &reads]);
+    let coord_addr = c.coord.strip_prefix("http://").unwrap().to_string();
+
+    let commit_before = raft_group_status(&leader, 0)
+        .get("commit_index")
+        .and_then(JsonValue::as_u64)
+        .unwrap();
+
+    // 1. Invalid SQL via coordinator `POST /api/v1/query` returns 400 before the log.
+    let bad_body = r#"{"query":"'read-only replica'"}"#;
+    let (code, resp) = http_post(&coord_addr, "/api/v1/query", "application/json", bad_body)
+        .expect("POST /api/v1/query via coordinator");
+    assert_eq!(code, 400, "coordinator /api/v1/query bad SQL: {resp}");
+    assert_eq!(
+        raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64),
+        Some(commit_before),
+        "commit_index must not advance on /api/v1/query parse error"
+    );
+    assert_no_replica_apply_errors(&raft, 0);
+
+    // 2. Direct `apply_local_http_write` to leader `/raft/group/0/propose` returns 400 before the log.
+    let bad_b64 = trajectdb::codec::base64::base64_encode(bad_body.as_bytes());
+    let propose_body = format!(
+        r#"{{"op":"apply_local_http_write","method":"POST","path":"/api/v1/query","query":"","body_b64":"{bad_b64}","headers":{{"content-type":"application/json"}}}}"#
+    );
+    let (code, resp) = http_post(
+        &leader,
+        "/raft/group/0/propose",
+        "application/json",
+        &propose_body,
+    )
+    .expect("POST /raft/group/0/propose");
+    assert_eq!(code, 400, "direct leader propose bad SQL: {resp}");
+    assert_eq!(
+        raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64),
+        Some(commit_before),
+        "commit_index must not advance on direct propose parse error"
+    );
+    assert_no_replica_apply_errors(&raft, 0);
+
+    // 3. ClickHouse HTTP `TRUNCATE TABLE t 'read-only replica'` via coordinator returns 400 before the log.
+    let (code, resp) = http_post(
+        &coord_addr,
+        "/",
+        "text/plain",
+        "TRUNCATE TABLE t 'read-only replica'",
+    )
+    .expect("POST / ClickHouse HTTP bad TRUNCATE");
+    assert_eq!(code, 400, "ClickHouse HTTP bad TRUNCATE: {resp}");
+    assert_eq!(
+        raft_group_status(&leader, 0)
+            .get("commit_index")
+            .and_then(JsonValue::as_u64),
+        Some(commit_before),
+        "commit_index must not advance on ClickHouse HTTP bad TRUNCATE"
+    );
+    assert_no_replica_apply_errors(&raft, 0);
+
+    // 4. Valid SQL and named-database rewrites continue to succeed.
+    let (code, resp) = http_post(
+        &coord_addr,
+        "/api/v1/query",
+        "application/json",
+        r#"{"query":"CREATE DATABASE analytics"}"#,
+    )
+    .expect("CREATE DATABASE analytics");
+    assert_eq!(code, 200, "CREATE DATABASE analytics failed: {resp}");
+    let (code, resp) = http_post(
+        &coord_addr,
+        "/api/v1/query?database=analytics",
+        "application/json",
+        r#"{"query":"CREATE TABLE db_items (db String DEFAULT currentDatabase()) ENGINE = MergeTree ORDER BY db"}"#,
+    )
+    .expect("CREATE TABLE with named-database rewrite");
+    assert_eq!(code, 200, "named-database CREATE TABLE failed: {resp}");
+
+    // 5. Subsequent span write succeeds and replicates to all three voters.
+    let trace_id = "0102030405060708090a0b0c0d0e0f10";
+    let span_id = "1112131415161718";
+    let span_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"after-parse-err","kind":"INTERNAL","start_time_ns":1700000000000000000,"end_time_ns":1700000001000000000}}"#
+    );
+    let (code, resp) = http_post(&coord_addr, "/api/v1/spans", "application/json", &span_body)
+        .expect("POST /api/v1/spans");
+    assert!(
+        code == 200 || code == 201,
+        "span write after parse error failed ({code}): {resp}"
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "all 3 voters store the span",
+        || {
+            raft.iter().all(|addr| {
+                raft_group_status(addr, 0)
+                    .get("total_spans")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0)
+                    >= 1
+            })
+        },
+    );
+    assert_no_replica_apply_errors(&raft, 0);
+}
+
+#[test]
+fn clickhouse_bad_truncate_leaves_two_shard_logs_unchanged() {
+    let mut c = Cluster::fixture();
+    let mut shard_rafts: Vec<Vec<String>> = Vec::new();
+    let mut shard_http: Vec<Vec<String>> = Vec::new();
+
+    for shard_id in 0..2u32 {
+        let raft: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let peers = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+        let mut urls = Vec::new();
+        for (i, addr) in raft.iter().enumerate() {
+            let data = c.dir.join(format!("s{shard_id}_r{i}"));
+            let node_id = (i + 1).to_string();
+            let sid = shard_id.to_string();
+            let url = c.spawn(&[
+                "serve",
+                "--data",
+                data.to_str().unwrap(),
+                "--multi-raft-shard-id",
+                &sid,
+                "--multi-raft-node-id",
+                &node_id,
+                "--multi-raft-bind",
+                addr,
+                "--multi-raft-peers",
+                &peers,
+                "--multi-raft-heartbeat-ms",
+                "40",
+                "--multi-raft-election-timeout-ms",
+                "300",
+            ]);
+            urls.push(url);
+        }
+        shard_rafts.push(raft);
+        shard_http.push(urls);
+    }
+    for urls in &shard_http {
+        for url in urls {
+            wait_healthy(url);
+        }
+    }
+    let leaders: Vec<String> = (0..2u32)
+        .map(|sid| wait_for_shard_leader(&shard_rafts[sid as usize], sid))
+        .collect();
+    for sid in 0..2u32 {
+        let leader = &leaders[sid as usize];
+        let voters = &shard_rafts[sid as usize];
+        wait_until(
+            Duration::from_secs(15),
+            &format!("shard {sid} voters caught up"),
+            || {
+                let ci = raft_group_status(leader, sid)
+                    .get("commit_index")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                ci >= 1
+                    && voters.iter().all(|addr| {
+                        raft_group_status(addr, sid)
+                            .get("last_applied")
+                            .and_then(JsonValue::as_u64)
+                            .unwrap_or(0)
+                            >= ci
+                    })
+            },
+        );
+    }
+
+    let map = format!(
+        "0=1@{}|{}+2@{}|{}+3@{}|{},1=1@{}|{}+2@{}|{}+3@{}|{}",
+        shard_http[0][0],
+        shard_rafts[0][0],
+        shard_http[0][1],
+        shard_rafts[0][1],
+        shard_http[0][2],
+        shard_rafts[0][2],
+        shard_http[1][0],
+        shard_rafts[1][0],
+        shard_http[1][1],
+        shard_rafts[1][1],
+        shard_http[1][2],
+        shard_rafts[1][2],
+    );
+    let reads = format!(
+        "0={}|{}|{},1={}|{}|{}",
+        shard_http[0][0],
+        shard_http[0][1],
+        shard_http[0][2],
+        shard_http[1][0],
+        shard_http[1][1],
+        shard_http[1][2],
+    );
+    c.start_coordinator(&["--multi-raft-shards", &map, "--shards", &reads]);
+    let coord_addr = c.coord.strip_prefix("http://").unwrap().to_string();
+
+    let commits_before: Vec<u64> = (0..2u32)
+        .map(|sid| {
+            raft_group_status(&leaders[sid as usize], sid)
+                .get("commit_index")
+                .and_then(JsonValue::as_u64)
+                .unwrap()
+        })
+        .collect();
+
+    let (code, resp) = http_post(
+        &coord_addr,
+        "/",
+        "text/plain",
+        "TRUNCATE TABLE t 'read-only replica'",
+    )
+    .expect("POST / ClickHouse HTTP bad TRUNCATE across two shards");
+    assert_eq!(code, 400, "2-shard ClickHouse HTTP bad TRUNCATE: {resp}");
+
+    for sid in 0..2u32 {
+        assert_eq!(
+            raft_group_status(&leaders[sid as usize], sid)
+                .get("commit_index")
+                .and_then(JsonValue::as_u64),
+            Some(commits_before[sid as usize]),
+            "shard {sid} commit_index must remain unchanged"
+        );
+        assert_no_replica_apply_errors(&shard_rafts[sid as usize], sid);
+    }
+}

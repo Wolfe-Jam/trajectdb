@@ -10748,7 +10748,7 @@ fn parse_ident_or_quoted_bytes(b: &[u8], i: usize) -> Option<(String, usize)> {
 /// Qualify an unqualified `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <tbl>` with `active_db`
 /// so custom tables created under `?database=<db>` / `X-ClickHouse-Database: <db>` are registered
 /// in `system.tables` under that database!
-fn qualify_create_table_with_database(sql: &str, active_db: &str) -> String {
+pub(crate) fn qualify_create_table_with_database(sql: &str, active_db: &str) -> String {
     if active_db.is_empty() || active_db.eq_ignore_ascii_case("default") {
         return sql.to_string();
     }
@@ -10799,7 +10799,11 @@ fn qualify_create_table_with_database(sql: &str, active_db: &str) -> String {
 
 /// Replace unquoted `currentDatabase()` / `database()` function calls outside SQL strings and
 /// comments with the active HTTP database literal when `active_db != "default"`.
-fn replace_current_database_calls(sql: &str, active_db: &str, clickhouse_dialect: bool) -> String {
+pub(crate) fn replace_current_database_calls(
+    sql: &str,
+    active_db: &str,
+    clickhouse_dialect: bool,
+) -> String {
     if active_db.is_empty() || active_db.eq_ignore_ascii_case("default") {
         return sql.to_string();
     }
