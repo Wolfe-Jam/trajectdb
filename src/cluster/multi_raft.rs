@@ -9269,6 +9269,15 @@ impl ShardRaftGroup {
     }
 
     /// Peers listed by the apply results check while this replica is leader.
+    /// Return the recorded `(status, body)` for an applied `ApplyLocalHttpWrite` log index, if
+    /// still retained in the shard's applied-response ring buffer.
+    pub fn applied_http_response(&self, index: u64) -> Option<(u16, Vec<u8>)> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|rt| rt.applied_http_responses.get(&index).cloned())
+    }
+
     pub fn apply_results_mismatch_peers(&self) -> Vec<u64> {
         self.runtime
             .lock()
@@ -13772,91 +13781,32 @@ impl ShardRaftGroup {
                         "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership".into(),
                     ));
                 }
-                let tid_hex = tid.to_hex();
-                for (col, expected) in &preds {
-                    if col == "trace_id" && !tid_hex.eq_ignore_ascii_case(expected) {
-                        return Err(DbError::PermissionDenied(format!(
-                            "cross-tenant write to 'spans' rejected: trace_id '{tid_hex}' violates policy 'trace_id={expected}'"
-                        )));
+                if let Err((status, msg)) = crate::server::routes::validate_trace_write_ownership(
+                    &self.db, tid, &preds, "spans",
+                ) {
+                    let allow_for_caller_branch_erase = status == 403
+                        && !msg.contains("violates policy 'trace_id=")
+                        && self.effective_apply_level()
+                            >= crate::cluster::apply_level::LEVEL_GDPR_BRANCH_OVERLAY_ERASURE
+                        && match crate::server::routes::resolve_branch_overlay_erase_scope(
+                            &self.db, principal,
+                        ) {
+                            Ok(scope) => self.db.has_trace_overlay_in_scope(&tid, &scope)?,
+                            Err((st, emsg)) => {
+                                return Err(match st {
+                                    403 => DbError::PermissionDenied(emsg),
+                                    503 => DbError::ResourceExhausted(emsg),
+                                    _ => DbError::Storage(format!("HTTP {st}: {emsg}")),
+                                });
+                            }
+                        };
+                    if !allow_for_caller_branch_erase {
+                        return Err(match status {
+                            403 => DbError::PermissionDenied(msg),
+                            503 => DbError::ResourceExhausted(msg),
+                            _ => DbError::Storage(format!("HTTP {status}: {msg}")),
+                        });
                     }
-                }
-                let spans = self.db.get_trace_spans(&tid)?;
-                let attr_eq = |attrs: &BTreeMap<String, JsonValue>, key: &str, expected: &str| {
-                    attrs.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case(key)
-                            && match v {
-                                JsonValue::String(s) => s.trim() == expected,
-                                JsonValue::Int(i) => i.to_string() == expected,
-                                _ => false,
-                            }
-                    })
-                };
-                if !spans.is_empty()
-                    && !spans.iter().all(|sp| {
-                        preds.iter().all(|(col, expected)| match col.as_str() {
-                            "project_id" => {
-                                attr_eq(&sp.attributes, "project_id", expected)
-                                    || attr_eq(&sp.attributes, "project.id", expected)
-                                    || attr_eq(&sp.attributes, "fi.project_id", expected)
-                            }
-                            "user_id" => {
-                                sp.user_id == *expected
-                                    || attr_eq(&sp.attributes, "user_id", expected)
-                            }
-                            "agent_name" => {
-                                sp.agent_name == *expected
-                                    || attr_eq(&sp.attributes, "agent_name", expected)
-                            }
-                            "session_id" | "trace_session_id" => {
-                                sp.session_id == *expected
-                                    || attr_eq(&sp.attributes, "session_id", expected)
-                                    || attr_eq(&sp.attributes, "trace_session_id", expected)
-                            }
-                            "conversation_id" => {
-                                sp.conversation_id == *expected
-                                    || attr_eq(&sp.attributes, "conversation_id", expected)
-                            }
-                            "experiment_id" => {
-                                sp.experiment_id == *expected
-                                    || attr_eq(&sp.attributes, "experiment_id", expected)
-                            }
-                            "dataset_item_id" => {
-                                sp.dataset_item_id == *expected
-                                    || attr_eq(&sp.attributes, "dataset_item_id", expected)
-                            }
-                            "generation_id" => {
-                                sp.generation_id == *expected
-                                    || attr_eq(&sp.attributes, "generation_id", expected)
-                            }
-                            "rollout_group_id" => {
-                                sp.rollout_group_id == *expected
-                                    || attr_eq(&sp.attributes, "rollout_group_id", expected)
-                            }
-                            "embodiment_id" => {
-                                sp.embodiment_id == *expected
-                                    || attr_eq(&sp.attributes, "embodiment_id", expected)
-                            }
-                            "model" => {
-                                sp.model == *expected || attr_eq(&sp.attributes, "model", expected)
-                            }
-                            "provider" => {
-                                sp.provider == *expected
-                                    || attr_eq(&sp.attributes, "provider", expected)
-                            }
-                            "name" => {
-                                sp.name == *expected || attr_eq(&sp.attributes, "name", expected)
-                            }
-                            "trace_id" => {
-                                sp.trace_id.to_hex().eq_ignore_ascii_case(expected)
-                                    || sp.display_trace_id().eq_ignore_ascii_case(expected)
-                            }
-                            other => attr_eq(&sp.attributes, other, expected),
-                        })
-                    })
-                {
-                    return Err(DbError::PermissionDenied(format!(
-                        "cross-tenant write to 'spans' rejected: trace '{tid_hex}' belongs to another tenant"
-                    )));
                 }
             }
             return Ok(false);
@@ -31364,6 +31314,127 @@ mod tests {
         )?;
         assert!(outcome.apply_error.is_none(), "{:?}", outcome.apply_error);
         assert_eq!(count()?, Some(0), "the user's cold span must be erased");
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn node_local_erasure_blocker_halts_apply_for_scoped_tenant_role_at_level_3() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_GDPR_BRANCH_OVERLAY_ERASURE;
+        use crate::security::{RlsPolicy, RoleDef};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let dir = temp_dir("gdpr_detached_cold_tenant_l3");
+        let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let tid = TraceId::new_random();
+        let old_ns = 1_700_000_000_000_000_000u64;
+        {
+            let mut cfg = DbConfig::new(dir.join("db"));
+            cfg.cold_store = Some(cold.clone());
+            let db = TrajectDb::open(cfg)?;
+            db.create_role(RoleDef {
+                role_name: "admin_b".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: old_ns,
+            })?;
+            db.create_policy(RlsPolicy {
+                policy_name: "p_admin_b".into(),
+                table_name: "spans".into(),
+                role_name: "admin_b".into(),
+                filter_column: "project_id".into(),
+                filter_value: "tenant_b".into(),
+                created_ns: old_ns,
+            })?;
+            let mut attrs = BTreeMap::new();
+            attrs.insert("project_id".into(), JsonValue::String("tenant_b".into()));
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                user_id: "u-cold-b".into(),
+                name: "call_b".into(),
+                start_ns: old_ns,
+                end_ns: old_ns + 1000,
+                attributes: attrs,
+                ..Span::default()
+            })?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "cold_tenant_l3".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: Vec::new(),
+                created_ns: old_ns,
+            })?;
+            let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+            assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+
+        // Reopen without cold object store: `get_trace_spans(&tid)` returns empty because the cold
+        // segment is detached, yet scoped DELETE /api/v1/traces/{tid} at level 3 MUST halt apply
+        // with `DbError::Storage` instead of returning 200 and skipping the erasure!
+        let group = purge_test_group(&dir)?;
+        assert!(
+            group.db.get_trace_spans(&tid)?.is_empty(),
+            "precondition: detached cold segment makes get_trace_spans return empty"
+        );
+        let scoped_admin = ReplicatedPrincipal {
+            actor: "admin_b".into(),
+            resolved_role: Some("admin_b".into()),
+            is_admin: true,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["tenant_b".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "DELETE".into(),
+            path: format!("/api/v1/traces/{}", tid.to_hex()),
+            query: String::new(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(scoped_admin),
+        };
+        let entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: cmd.to_log_bytes_issued(
+                LEVEL_GDPR_BRANCH_OVERLAY_ERASURE,
+                None,
+                LogEnvelopeFlags::default(),
+            ),
+        };
+        for locally_proposed in [false, true] {
+            match group.apply_single_entry(&entry, locally_proposed) {
+                Ok(outcome) => panic!(
+                    "scoped tenant DELETE (proposer={locally_proposed}) advanced apply on a                      detached cold segment: apply_error={:?} http={:?}",
+                    outcome.apply_error,
+                    outcome.http_response.map(|(status, _)| status)
+                ),
+                Err(err) => assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "scoped tenant DELETE (proposer={locally_proposed}) must halt with Storage: {err}"
+                ),
+            }
+        }
+        // Attach the cold store and verify the same level-3 entry now applies and erases the span.
+        group.db.attach_cold_object_store(cold.clone())?;
+        assert_eq!(group.db.get_trace_spans(&tid)?.len(), 1);
+        let outcome = group.apply_single_entry(&entry, false)?;
+        assert!(outcome.apply_error.is_none(), "{:?}", outcome.apply_error);
+        assert_eq!(outcome.http_response.map(|(s, _)| s), Some(200));
+        assert!(group.db.get_trace_spans(&tid)?.is_empty());
+
         drop(group);
         let _ = fs::remove_dir_all(dir);
         Ok(())

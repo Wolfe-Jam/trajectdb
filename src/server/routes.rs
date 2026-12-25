@@ -2360,25 +2360,73 @@ fn handle_dynamic_routes(
             Ok(ok) => ok,
             Err(e) => return refuse(e.http_status(), &e.to_string()),
         };
-        if !unscoped_admin {
-            let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
-                Ok(p) => p,
-                Err((st, msg)) => return refuse(st, &msg),
+        if unscoped_admin {
+            return match db.purge_trace_with_branch_scope(
+                &tid,
+                &crate::engine::BranchOverlayEraseScope::All,
+            ) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
             };
-            if preds.is_empty() {
+        }
+        let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
+            Ok(p) => p,
+            Err((st, msg)) => return refuse(st, &msg),
+        };
+        if preds.is_empty() {
+            return refuse(
+                403,
+                "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership",
+            );
+        }
+        let tid_hex = tid.to_hex();
+        for (col, expected) in &preds {
+            if col == "trace_id" && !tid_hex.eq_ignore_ascii_case(expected) {
                 return refuse(
                     403,
-                    "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership",
+                    &format!(
+                        "cross-tenant write to 'spans' rejected: trace_id '{tid_hex}' violates policy 'trace_id={expected}'"
+                    ),
                 );
             }
+        }
+        if crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active() {
             if let Err((st, msg)) = validate_trace_write_ownership(db, tid, &preds, "spans") {
                 return refuse(st, &msg);
             }
+            return match db.purge_trace_with_branch_scope(
+                &tid,
+                &crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()),
+            ) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
         }
-        return match db.purge_trace(&tid) {
-            Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        let branch_scope = match resolve_branch_overlay_erase_scope(db, principal) {
+            Ok(scope) => scope,
+            Err((st, msg)) => return refuse(st, &msg),
         };
+        let main_spans = match db.get_trace_spans(&tid) {
+            Ok(s) => s,
+            Err(e) => return refuse(e.http_status(), &e.to_string()),
+        };
+        if main_spans.iter().all(|sp| span_matches_rls_preds(sp, &preds)) {
+            return match db.purge_trace_with_branch_scope(&tid, &branch_scope) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
+        }
+        // Main has foreign rows: keep main untouched, erase caller-namespace branch rows, and
+        // return the v1.13.2 HTTP 403 answer.
+        if let Err(e) = db.erase_foreign_main_branch_overlays_scoped(&tid, &branch_scope) {
+            return refuse(e.http_status(), &e.to_string());
+        }
+        return refuse(
+            403,
+            &format!(
+                "cross-tenant write to 'spans' rejected: trace '{tid_hex}' belongs to another tenant"
+            ),
+        );
     }
 
     // GET /api/v1/traces/<id> — lossless dashed UUID & arbitrary trace IDs + stateless S3 support!
@@ -3975,7 +4023,7 @@ fn span_matches_rls_preds(sp: &Span, preds: &[(String, String)]) -> bool {
     })
 }
 
-fn validate_trace_write_ownership(
+pub(crate) fn validate_trace_write_ownership(
     db: &TrajectDb,
     trace_id: TraceId,
     preds: &[(String, String)],
@@ -4007,6 +4055,33 @@ fn validate_trace_write_ownership(
         ));
     }
     Ok(())
+}
+
+/// Resolve the caller's authorized branch namespaces for scoped branch-overlay erasure.
+/// Always fails closed to `BranchOverlayEraseScope::Tenants(Vec::new())` (never `All`) when an
+/// RLS-bound caller lacks an authorized branch tenant namespace.
+pub(crate) fn resolve_branch_overlay_erase_scope(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<crate::engine::BranchOverlayEraseScope, (u16, String)> {
+    if !principal.is_superuser
+        && let Some(rn) = principal.resolved_role.as_deref()
+        && db
+            .role_is_rls_bound(rn)
+            .map_err(|e| (e.http_status(), e.to_string()))?
+    {
+        return crate::query::executor::resolve_rls_branch_overlay_erase_scope(db, rn)
+            .map_err(|e| (e.http_status(), e.to_string()));
+    }
+    match resolve_branch_tenant_filter_scoped(db, principal, None) {
+        Ok(opt) => Ok(
+            crate::engine::BranchOverlayEraseScope::from_branch_tenant_scope(opt.as_ref()),
+        ),
+        Err(crate::error::DbError::PermissionDenied(_)) => {
+            Ok(crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()))
+        }
+        Err(e) => Err((e.http_status(), e.to_string())),
+    }
 }
 
 fn key_matches_rls_col(key: &str, col: &str) -> bool {
