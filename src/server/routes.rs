@@ -16453,40 +16453,52 @@ fn handle_attribute_values(
     }
 }
 
-fn handle_post_annotation(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    resolved_role: Option<&str>,
-) -> HttpResponse {
-    let Ok(s) = std::str::from_utf8(&req.body) else {
-        return HttpResponse::error_json(400, "invalid utf8");
+/// Parsed `POST /api/v1/annotations` JSON body and resolved trace/span IDs under the active
+/// apply-level ID semantics (`LEVEL_ARBITRARY_RAW_IDS`).
+pub(crate) struct ParsedAnnotationRequestIds {
+    pub(crate) val: JsonValue,
+    pub(crate) allow_raw_ids: bool,
+    pub(crate) trace_id: TraceId,
+    pub(crate) raw_trace_id: Option<String>,
+    pub(crate) span_id: Option<SpanId>,
+    pub(crate) raw_span_id: Option<String>,
+}
+
+/// Parse a `POST /api/v1/annotations` body into its trace and optional span IDs using the active
+/// apply level (`LEVEL_ARBITRARY_RAW_IDS`). Shared by the route handler and the Multi-Raft leader
+/// pre-check so both interpret level-1 and level-2+ IDs identically.
+pub(crate) fn parse_annotation_request_ids(
+    body: &[u8],
+) -> std::result::Result<ParsedAnnotationRequestIds, &'static str> {
+    let Ok(s) = std::str::from_utf8(body) else {
+        return Err("invalid utf8");
     };
     let Ok(val) = json::parse(s) else {
-        return HttpResponse::error_json(400, "invalid json");
+        return Err("invalid json");
     };
     let allow_raw_ids = !crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS,
     );
-    let (tid, raw_tid) = if allow_raw_ids {
+    let (trace_id, raw_trace_id) = if allow_raw_ids {
         let Some(tid_s) = val
             .get("trace_id")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return HttpResponse::error_json(400, "missing trace_id");
+            return Err("missing trace_id");
         };
         TraceId::parse_lossless(tid_s)
     } else {
         let Some(tid_s) = val.get("trace_id").and_then(|v| v.as_str()) else {
-            return HttpResponse::error_json(400, "missing trace_id");
+            return Err("missing trace_id");
         };
         let Ok(tid) = TraceId::parse_flexible(tid_s) else {
-            return HttpResponse::error_json(400, "invalid trace_id");
+            return Err("invalid trace_id");
         };
         (tid, None)
     };
-    let (span_id, raw_sid): (Option<SpanId>, Option<String>) = match val.get("span_id") {
+    let (span_id, raw_span_id): (Option<SpanId>, Option<String>) = match val.get("span_id") {
         None | Some(JsonValue::Null) => (None, None),
         Some(v) => match v.as_str().map(str::trim) {
             Some("") => (None, None),
@@ -16501,12 +16513,38 @@ fn handle_post_annotation(
                 } else {
                     match SpanId::parse_flexible(sid_s) {
                         Ok(sid) => (Some(sid), None),
-                        Err(_) => return HttpResponse::error_json(400, "invalid span_id"),
+                        Err(_) => return Err("invalid span_id"),
                     }
                 }
             }
-            None => return HttpResponse::error_json(400, "invalid span_id"),
+            None => return Err("invalid span_id"),
         },
+    };
+    Ok(ParsedAnnotationRequestIds {
+        val,
+        allow_raw_ids,
+        trace_id,
+        raw_trace_id,
+        span_id,
+        raw_span_id,
+    })
+}
+
+fn handle_post_annotation(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+) -> HttpResponse {
+    let ParsedAnnotationRequestIds {
+        val,
+        allow_raw_ids,
+        trace_id: tid,
+        raw_trace_id: raw_tid,
+        span_id,
+        raw_span_id: raw_sid,
+    } = match parse_annotation_request_ids(&req.body) {
+        Ok(parsed) => parsed,
+        Err(msg) => return HttpResponse::error_json(400, msg),
     };
     if let Err(e) = db.authorize_annotation_write(tid, span_id, resolved_role) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
