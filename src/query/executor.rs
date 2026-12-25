@@ -8888,18 +8888,6 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
     active_role: Option<&str>,
 ) -> Result<bool> {
     let legacy = crate::cluster::apply_level::legacy_analyze_table_scoped_role_active();
-    let caller_is_superuser = match active_role {
-        None => true,
-        Some(role_name) => {
-            let guard = db
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            guard
-                .get_role_effective(role_name)?
-                .is_some_and(|r| r.is_superuser)
-        }
-    };
     let mut pending_prepared: HashMap<
         String,
         Option<(String, crate::query::lexer::SqlDialect)>,
@@ -9034,8 +9022,7 @@ pub(crate) fn pre_check_migration_analyze_table_batch(
                     ) {
                         Ok(()) => {}
                         Err(DbError::NotFound(_))
-                            if caller_is_superuser
-                                && (*may_create_hidden_objects || *has_created_or_renamed) => {}
+                            if *may_create_hidden_objects || *has_created_or_renamed => {}
                         Err(e) => return Err(e),
                     }
                 }

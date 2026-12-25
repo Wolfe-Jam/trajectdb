@@ -18604,6 +18604,13 @@ fn handle_admin_record_migration(
             )
             .and_then(|()| db.query_in_session_replicated_apply(stmt, role, &mig_session));
             if let Err(e) = run {
+                // Classify before running inverses so a prepared statement used by `EXECUTE`
+                // is still present even if a `down` entry deallocates it.
+                let is_analyze_table_stmt =
+                    crate::query::executor::resolve_analyze_table_stmt(db, parsed_stmt, role)
+                        .ok()
+                        .flatten()
+                        .is_some();
                 // Read before the rollback below: whether a transaction is still open after the
                 // failing statement (or after a refused pre-check, which ran nothing).
                 let tx_open = db.in_transaction_in(&mig_session);
@@ -18630,10 +18637,18 @@ fn handle_admin_record_migration(
                 let mut rolled_back_inverses = Vec::new();
                 let mut inverse_local_class: Option<&'static str> = None;
                 for inv in &inverses_rev {
+                    let inv_is_analyze = crate::query::parser::parse_query(inv)
+                        .ok()
+                        .and_then(|p| {
+                            crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some();
                     match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
                         Ok(_) => rolled_back_inverses.push(inv.clone()),
                         Err(inv_err) => {
-                            let cls = migration_error_class(&inv_err);
+                            let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
                             if cls != "deterministic_client" && inverse_local_class.is_none() {
                                 inverse_local_class = Some(cls);
                             }
@@ -18674,7 +18689,7 @@ fn handle_admin_record_migration(
                 )
                 .with_header(
                     "X-TrajectDB-Error-Class",
-                    migration_failure_reply_class(&e, inverse_local_class),
+                    migration_failure_reply_class(&e, is_analyze_table_stmt, inverse_local_class),
                 );
             }
             if stmt_irreversible {
@@ -18732,10 +18747,18 @@ fn handle_admin_record_migration(
             // recording the failure while it keeps an object the other replicas removed.
             let mut inverse_local_class: Option<&'static str> = None;
             for inv in &inverses_rev {
+                let inv_is_analyze = crate::query::parser::parse_query(inv)
+                    .ok()
+                    .and_then(|p| {
+                        crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
                 match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
                     Ok(_) => rolled_back_inverses.push(inv.clone()),
                     Err(inv_err) => {
-                        let cls = migration_error_class(&inv_err);
+                        let cls = migration_stmt_error_class(&inv_err, inv_is_analyze);
                         if cls != "deterministic_client" && inverse_local_class.is_none() {
                             inverse_local_class = Some(cls);
                         }
@@ -19185,11 +19208,53 @@ fn migration_inverse_would_drop_clickhouse_mv(db: &TrajectDb, name: &str) -> boo
 /// apply advance, which is only correct when this replica also ran every inverse it owed. When an
 /// inverse failed for a local reason the reply carries that class instead
 /// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
+/// Returns `true` when `stmt_err` is a deterministic level-3+ `ANALYZE TABLE` RBAC
+/// `PermissionDenied` refusal (directly or via `EXPLAIN*` / `EXECUTE`), matching
+/// `is_deterministic_analyze_table_http_permission_refusal` on `/api/v1/query`, `/`, and `/mcp`.
+/// Below `LEVEL_ANALYZE_TABLE_SCOPED_ROLE` this always returns `false`, and local-state error
+/// texts (`keyring is locked`, `read-only replica`, `unknown role`, etc.) are excluded.
+fn is_deterministic_migration_analyze_permission_refusal(
+    stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
+) -> bool {
+    if !is_analyze_table_stmt {
+        return false;
+    }
+    let crate::error::DbError::PermissionDenied(msg) = stmt_err else {
+        return false;
+    };
+    if !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+    ) {
+        return false;
+    }
+    let low = msg.to_ascii_lowercase();
+    !(low.contains("keyring is locked")
+        || low.contains("key ring is locked")
+        || low.contains("read-only replica")
+        || low.contains("unknown role")
+        || low.contains("unknown caller_role")
+        || low.contains("does not exist")
+        || !low.contains("permission denied"))
+}
+
+fn migration_stmt_error_class(
+    stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
+) -> &'static str {
+    if is_deterministic_migration_analyze_permission_refusal(stmt_err, is_analyze_table_stmt) {
+        "deterministic_client"
+    } else {
+        migration_error_class(stmt_err)
+    }
+}
+
 fn migration_failure_reply_class(
     stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
     inverse_local_class: Option<&'static str>,
 ) -> &'static str {
-    let class = migration_error_class(stmt_err);
+    let class = migration_stmt_error_class(stmt_err, is_analyze_table_stmt);
     if class == "deterministic_client" {
         migration_inverse_failure_class(inverse_local_class)
     } else {
@@ -19542,9 +19607,20 @@ fn handle_admin_rollback_migration(
                     "inverse_executed".into(),
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
+                let rb_is_analyze = crate::query::parser::parse_query(sql)
+                    .ok()
+                    .and_then(|p| {
+                        crate::query::executor::resolve_analyze_table_stmt(db, &p, role)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
                 resp.insert("error".into(), JsonValue::String(err_msg));
                 return HttpResponse::json(500, JsonValue::Object(resp).to_canonical_string())
-                    .with_header("X-TrajectDB-Error-Class", migration_error_class(&e));
+                    .with_header(
+                        "X-TrajectDB-Error-Class",
+                        migration_stmt_error_class(&e, rb_is_analyze),
+                    );
             }
         }
     }
@@ -34808,33 +34884,86 @@ mod edge_sync_tests {
         // An inverse that failed for a local reason overrides a deterministic statement class at
         // any HTTP status, so the replica halts instead of keeping an object the others dropped.
         let exec = DbError::QueryExec("unknown SQL function f".into());
-        assert_eq!(migration_failure_reply_class(&exec, None), "deterministic_client");
         assert_eq!(
-            migration_failure_reply_class(&exec, Some("storage_io")),
+            migration_failure_reply_class(&exec, false, None),
+            "deterministic_client"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&exec, false, Some("storage_io")),
             "storage_io"
         );
         let parse = DbError::QueryParse("syntax".into());
         assert_eq!(parse.http_status(), 400, "precondition: a 4xx statement error");
         assert_eq!(
-            migration_failure_reply_class(&parse, Some("storage_io")),
+            migration_failure_reply_class(&parse, false, Some("storage_io")),
             "storage_io",
             "a 4xx statement error with a locally failed inverse carries the local class"
         );
-        assert_eq!(migration_failure_reply_class(&parse, None), "deterministic_client");
+        assert_eq!(
+            migration_failure_reply_class(&parse, false, None),
+            "deterministic_client"
+        );
         let missing = DbError::NotFound("missing".into());
         assert_eq!(
-            migration_failure_reply_class(&missing, Some("lock_poisoned")),
+            migration_failure_reply_class(&missing, false, Some("lock_poisoned")),
             "lock_poisoned"
         );
         for cls in ["permission_denied", "conflict", "payload_too_large"] {
             assert_eq!(
-                migration_failure_reply_class(&parse, Some(cls)),
+                migration_failure_reply_class(&parse, false, Some(cls)),
                 "node_local",
                 "inverse class '{cls}' must map to a class that halts below HTTP 500"
             );
         }
         let io = DbError::Storage("disk".into());
-        assert_eq!(migration_failure_reply_class(&io, Some("timeout")), "storage_io");
+        assert_eq!(
+            migration_failure_reply_class(&io, false, Some("timeout")),
+            "storage_io"
+        );
+        // Level-3+ ANALYZE TABLE PermissionDenied refusals are deterministic across replicas,
+        // while below level 3, non-ANALYZE statements, and local-state error texts stay
+        // `permission_denied`.
+        let perm_ok = DbError::PermissionDenied(
+            "permission denied: role 'ops' must be SUPERUSER for direct external URI scans"
+                .into(),
+        );
+        {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ANALYZE_TABLE_SCOPED_ROLE,
+            );
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, true, None),
+                "deterministic_client"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, true, Some("storage_io")),
+                "storage_io"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, false, None),
+                "permission_denied"
+            );
+            for local_msg in [
+                "permission denied: keyring is locked",
+                "permission denied: read-only replica",
+                "permission denied: unknown role 'ops'",
+            ] {
+                let local_err = DbError::PermissionDenied(local_msg.into());
+                assert_eq!(
+                    migration_failure_reply_class(&local_err, true, None),
+                    "permission_denied",
+                    "local-state error must never become deterministic_client: {local_msg}"
+                );
+            }
+        }
+        for low_level in [1u32, 2u32] {
+            let _low = crate::cluster::apply_level::ApplyLevelScope::enter(low_level);
+            assert_eq!(
+                migration_failure_reply_class(&perm_ok, true, None),
+                "permission_denied",
+                "below level 3, ANALYZE TABLE PermissionDenied must remain permission_denied"
+            );
+        }
     }
 
     /// A migration whose statement raises a query execution error answers 500 tagged

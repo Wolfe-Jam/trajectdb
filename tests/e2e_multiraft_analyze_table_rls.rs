@@ -342,6 +342,64 @@ fn commit_cmd(nodes: &[Option<Arc<MultiRaftClusterNode>>], cmd: MultiRaftCmd) ->
     }
 }
 
+fn commit_cmd_expect_status(
+    nodes: &[Option<Arc<MultiRaftClusterNode>>],
+    cmd: MultiRaftCmd,
+    expected_status: u16,
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let (leader_idx, _) = wait_for_leader(nodes, Duration::from_secs(6));
+        let group = nodes[leader_idx]
+            .as_ref()
+            .expect("leader present")
+            .shard_group(0)
+            .expect("shard 0 group");
+        match group.propose_cmd_local(cmd.clone(), None) {
+            Ok(Ok((idx, term, n))) => {
+                if let Ok(res) = group.wait_for_commit(idx, term, n, Duration::from_secs(10)) {
+                    assert_eq!(
+                        res.http_status,
+                        Some(expected_status),
+                        "expected HTTP status {expected_status} at idx={idx}, got {:?}: {:?}",
+                        res.http_status,
+                        res.http_body_b64
+                    );
+                    wait_all_applied(nodes, idx, Duration::from_secs(10));
+                    return idx;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for commit response at idx={idx}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(Err(_not_leader)) => {
+                assert!(Instant::now() < deadline, "timed out retrying NotLeader");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(DbError::ResourceExhausted(_)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("unexpected propose_cmd_local error: {e}"),
+        }
+    }
+}
+
+fn commit_span_write(nodes: &[Option<Arc<MultiRaftClusterNode>>], id_byte: u8, name: &str) -> u64 {
+    let span = Span {
+        trace_id: TraceId([id_byte; 16]),
+        span_id: SpanId([id_byte; 8]),
+        step_index: 0,
+        start_ns: 1_700_000_000_000_000_000 + u64::from(id_byte) * 1_000,
+        end_ns: 1_700_000_000_000_001_000 + u64::from(id_byte) * 1_000,
+        name: name.into(),
+        user_id: "u1".into(),
+        ..Default::default()
+    };
+    commit_cmd(nodes, MultiRaftCmd::from_spans(0, &[span]))
+}
+
 fn commit_ddl(nodes: &[Option<Arc<MultiRaftClusterNode>>], sql: &str) -> u64 {
     commit_cmd(nodes, MultiRaftCmd::execute_ddl(0, sql.to_string(), None))
 }
@@ -2145,8 +2203,8 @@ fn multiraft_level1_leader_keeps_kill_query_rls_refusal_while_scoping_analyze_an
 }
 
 #[test]
-fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execute_refusal() {
-    let dir = make_temp_dir("mig_l3_view_after_create_and_exec");
+fn multiraft_level3_migration_analyze_view_after_create_and_committed_403_parity() {
+    let dir = make_temp_dir("mig_l3_view_after_create_and_403");
     let root_key = "root-mig-fu-key";
     let ops_key = "ops-mig-fu-key";
     let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
@@ -2166,34 +2224,40 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
     );
     commit_ddl(&nodes, "INSERT INTO payroll VALUES (1, 500000)");
 
-    // Pre-existing view `v_existing` whose underlying table `sales.orders_recreate` is dropped
-    // before the migration recreates it and runs `ANALYZE TABLE v_existing`.
-    commit_ddl(
-        &nodes,
-        "CREATE TABLE sales.orders_recreate (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id",
-    );
-    commit_ddl(
-        &nodes,
-        "CREATE VIEW v_existing AS SELECT id FROM sales.orders_recreate",
-    );
-    commit_ddl(&nodes, "DROP TABLE sales.orders_recreate");
+    // Pre-existing views for 1b (recreate missing table) — both superuser and non-superuser admin.
+    for (tbl, view) in [
+        ("sales.orders_recreate", "v_existing"),
+        ("sales.orders_recreate_ops", "v_existing_ops"),
+    ] {
+        commit_ddl(
+            &nodes,
+            &format!("CREATE TABLE {tbl} (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id"),
+        );
+        commit_ddl(&nodes, &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"));
+        commit_ddl(&nodes, &format!("DROP TABLE {tbl}"));
+    }
 
-    // Pre-existing view `v_renamed` whose target table `sales.orders_renamed` is produced via
-    // `RENAME TABLE` earlier in the migration.
-    commit_ddl(
-        &nodes,
-        "CREATE TABLE sales.orders_renamed_src (id Int64) ENGINE = MergeTree ORDER BY id",
-    );
-    commit_ddl(&nodes, "INSERT INTO sales.orders_renamed_src VALUES (42)");
-    commit_ddl(
-        &nodes,
-        "CREATE TABLE sales.orders_renamed (id Int64) ENGINE = MergeTree ORDER BY id",
-    );
-    commit_ddl(
-        &nodes,
-        "CREATE VIEW v_renamed AS SELECT id FROM sales.orders_renamed",
-    );
-    commit_ddl(&nodes, "DROP TABLE sales.orders_renamed");
+    // Pre-existing views for 1c (RENAME TABLE provides missing table) — both superuser and non-superuser admin.
+    for (src_tbl, dst_tbl, view) in [
+        ("sales.orders_renamed_src", "sales.orders_renamed", "v_renamed"),
+        (
+            "sales.orders_renamed_src_ops",
+            "sales.orders_renamed_ops",
+            "v_renamed_ops",
+        ),
+    ] {
+        commit_ddl(
+            &nodes,
+            &format!("CREATE TABLE {src_tbl} (id Int64) ENGINE = MergeTree ORDER BY id"),
+        );
+        commit_ddl(&nodes, &format!("INSERT INTO {src_tbl} VALUES (42)"));
+        commit_ddl(
+            &nodes,
+            &format!("CREATE TABLE {dst_tbl} (id Int64) ENGINE = MergeTree ORDER BY id"),
+        );
+        commit_ddl(&nodes, &format!("CREATE VIEW {view} AS SELECT id FROM {dst_tbl}"));
+        commit_ddl(&nodes, &format!("DROP TABLE {dst_tbl}"));
+    }
 
     // Pre-existing view `v_existing_deny` referencing both a dropped table `sales.orders_perm2`
     // and ungranted `payroll`, used as a negative control for non-superuser `ops_admin`.
@@ -2206,6 +2270,17 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
         "CREATE VIEW v_existing_deny AS SELECT o.id, p.salary FROM sales.orders_perm2 o JOIN payroll p ON o.id = p.id",
     );
     commit_ddl(&nodes, "DROP TABLE sales.orders_perm2");
+
+    // Pre-existing outer views reading missing inner views that will be created as external
+    // `parquet(...)` views inside non-superuser `ops_admin` migrations (direct and via `EXECUTE`).
+    for (inner_v, outer_v) in [("v_inner", "v_outer"), ("v_inner_ex", "v_outer_ex")] {
+        commit_ddl(
+            &nodes,
+            &format!("CREATE TABLE {inner_v} (id Int64) ENGINE = MergeTree ORDER BY id"),
+        );
+        commit_ddl(&nodes, &format!("CREATE VIEW {outer_v} AS SELECT * FROM {inner_v}"));
+        commit_ddl(&nodes, &format!("DROP TABLE {inner_v}"));
+    }
 
     for db in dbs.iter().flatten() {
         db.create_role(RoleDef {
@@ -2224,12 +2299,26 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
             can_write: true,
             can_admin: true,
             allowed_tables: HashSet::from([
+                "orders_recreate_ops".to_string(),
+                "sales.orders_recreate_ops".to_string(),
+                "v_existing_ops".to_string(),
+                "orders_renamed_src_ops".to_string(),
+                "sales.orders_renamed_src_ops".to_string(),
+                "orders_renamed_ops".to_string(),
+                "sales.orders_renamed_ops".to_string(),
+                "v_renamed_ops".to_string(),
                 "orders_perm".to_string(),
                 "orders_perm2".to_string(),
                 "v_deny_join".to_string(),
                 "v_existing_deny".to_string(),
-                "sneaky_v".to_string(),
-                "dummy_t".to_string(),
+                "v_inner".to_string(),
+                "v_outer".to_string(),
+                "v_inner2".to_string(),
+                "v_outer2".to_string(),
+                "v_inner_ex".to_string(),
+                "v_outer_ex".to_string(),
+                "v_inner_ea".to_string(),
+                "v_outer_ea".to_string(),
             ]),
             api_key: Some(ops_key.into()),
             created_ns: 1,
@@ -2238,7 +2327,7 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
     }
 
     // 1a. Single migration creating `sales.orders`, a view `v_new` over it, and analyzing `v_new`
-    //     must succeed at level 3 (matching prior-release behavior).
+    //     must succeed at level 3.
     commit_cmd(
         &nodes,
         migration_http_cmd_with_token(
@@ -2255,39 +2344,65 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
         );
     }
 
-    // 1b. Existing view `v_existing` whose missing table `sales.orders_recreate` is recreated in
-    //     the migration before `ANALYZE TABLE v_existing` must succeed at level 3.
+    // 1b. Existing view whose missing table is recreated in the migration before `ANALYZE TABLE`
+    //     must succeed at level 3 for BOTH superuser and non-superuser `ops_admin`.
     commit_cmd(
         &nodes,
         migration_http_cmd_with_token(
             "/api/v1/admin/migrations/record",
-            r#"{"version":"m_recreate_existing_view_table","statements":["CREATE TABLE sales.orders_recreate (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id","INSERT INTO sales.orders_recreate VALUES (10, 500)","ANALYZE TABLE v_existing"]}"#,
+            r#"{"version":"m_recreate_existing_view_table_su","statements":["CREATE TABLE sales.orders_recreate (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id","INSERT INTO sales.orders_recreate VALUES (10, 500)","ANALYZE TABLE v_existing"]}"#,
             superuser_principal(),
             Some(root_key),
+        ),
+    );
+    commit_cmd(
+        &nodes,
+        migration_http_cmd_with_token(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"m_recreate_existing_view_table_ops","statements":["CREATE TABLE sales.orders_recreate_ops (id Int64, amount Int64) ENGINE = MergeTree ORDER BY id","INSERT INTO sales.orders_recreate_ops VALUES (11, 600)","ANALYZE TABLE v_existing_ops"]}"#,
+            scoped_admin_principal("ops_admin"),
+            Some(ops_key),
         ),
     );
     for (i, db) in dbs.iter().flatten().enumerate() {
         assert!(
             table_stats_count_for(db, "v_existing") > 0,
-            "node {i}: migration recreating missing table for existing view must populate table_stats"
+            "node {i}: superuser recreate-table migration must populate table_stats"
+        );
+        assert!(
+            table_stats_count_for(db, "v_existing_ops") > 0,
+            "node {i}: non-superuser ops_admin recreate-table migration must populate table_stats"
         );
     }
 
-    // 1c. Existing view `v_renamed` whose missing target table is provided by `RENAME TABLE`
-    //     earlier in the migration must also succeed at level 3.
+    // 1c. Existing view whose missing target table is provided by `RENAME TABLE` earlier in the
+    //     migration must succeed at level 3 for BOTH superuser and non-superuser `ops_admin`.
     commit_cmd(
         &nodes,
         migration_http_cmd_with_token(
             "/api/v1/admin/migrations/record",
-            r#"{"version":"m_rename_existing_view_table","statements":["RENAME TABLE sales.orders_renamed_src TO sales.orders_renamed","ANALYZE TABLE v_renamed"]}"#,
+            r#"{"version":"m_rename_existing_view_table_su","statements":["RENAME TABLE sales.orders_renamed_src TO sales.orders_renamed","ANALYZE TABLE v_renamed"]}"#,
             superuser_principal(),
             Some(root_key),
+        ),
+    );
+    commit_cmd(
+        &nodes,
+        migration_http_cmd_with_token(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"m_rename_existing_view_table_ops","statements":["RENAME TABLE sales.orders_renamed_src_ops TO sales.orders_renamed_ops","ANALYZE TABLE v_renamed_ops"]}"#,
+            scoped_admin_principal("ops_admin"),
+            Some(ops_key),
         ),
     );
     for (i, db) in dbs.iter().flatten().enumerate() {
         assert!(
             table_stats_count_for(db, "v_renamed") > 0,
-            "node {i}: migration renaming table for existing view must populate table_stats"
+            "node {i}: superuser rename-table migration must populate table_stats"
+        );
+        assert!(
+            table_stats_count_for(db, "v_renamed_ops") > 0,
+            "node {i}: non-superuser ops_admin rename-table migration must populate table_stats"
         );
     }
 
@@ -2298,9 +2413,8 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
         .shard_group(0)
         .expect("leader group");
 
-    // Negative controls for (1): missing permission on `payroll` MUST still be refused on the
-    // leader even after an earlier `CREATE TABLE` in the same migration (both for a newly created
-    // view and for an already-existing view).
+    // Negative controls for (1): missing permission on `payroll` is refused early on the leader
+    // even after an earlier `CREATE TABLE` in the same migration (for both new and existing views).
     let err_new_view_perm = leader_group
         .propose_cmd_local(
             migration_http_cmd_with_token(
@@ -2339,58 +2453,68 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
         "expected permission refusal for v_existing_deny, got {err_existing_view_perm:?}"
     );
 
-    // 2. For an admin role that is NOT superuser (`ops_admin`), keep refusing an unknown
-    //    `ANALYZE TABLE` target even after `EXECUTE` (and even if an earlier statement also
-    //    created another table) so an ungranted view created via `EXECUTE` cannot enter the log
-    //    and halt followers on apply.
-    let err_non_su_exec = leader_group
-        .propose_cmd_local(
-            migration_http_cmd_with_token(
-                "/api/v1/admin/migrations/record",
-                r#"{"version":"m_deny_non_su_execute","statements":["PREPARE p_sneaky AS CREATE VIEW sneaky_v AS SELECT * FROM payroll","EXECUTE p_sneaky","ANALYZE TABLE sneaky_v"]}"#,
-                scoped_admin_principal("ops_admin"),
-                Some(ops_key),
-            ),
-            None,
-        )
-        .expect_err("non-superuser admin must keep target refusal after EXECUTE");
-    assert!(
-        matches!(err_non_su_exec, DbError::NotFound(_)),
-        "expected NotFound refusal for non-superuser admin after EXECUTE, got {err_non_su_exec:?}"
-    );
-
-    let err_non_su_create_then_exec = leader_group
-        .propose_cmd_local(
-            migration_http_cmd_with_token(
-                "/api/v1/admin/migrations/record",
-                r#"{"version":"m_deny_non_su_create_exec","statements":["CREATE TABLE dummy_t (id Int64) ENGINE = MergeTree ORDER BY id","PREPARE p_sneaky2 AS CREATE VIEW sneaky_v AS SELECT * FROM payroll","EXECUTE p_sneaky2","ANALYZE TABLE sneaky_v"]}"#,
-                scoped_admin_principal("ops_admin"),
-                Some(ops_key),
-            ),
-            None,
-        )
-        .expect_err("non-superuser admin must keep target refusal after CREATE TABLE + EXECUTE");
-    assert!(
-        matches!(err_non_su_create_then_exec, DbError::NotFound(_)),
-        "expected NotFound refusal for non-superuser admin after CREATE + EXECUTE, got {err_non_su_create_then_exec:?}"
-    );
-
-    // Positive control for (2): a superuser migration using `EXECUTE` before `ANALYZE TABLE`
-    // continues to succeed at level 3.
-    commit_cmd(
-        &nodes,
-        migration_http_cmd_with_token(
-            "/api/v1/admin/migrations/record",
-            r#"{"version":"m_allow_su_execute","statements":["PREPARE p_su_hid AS CREATE TABLE su_hid_tbl (id Int64) ENGINE = MergeTree ORDER BY id","EXECUTE p_su_hid","INSERT INTO su_hid_tbl VALUES (7)","ANALYZE TABLE su_hid_tbl"]}"#,
-            superuser_principal(),
-            Some(root_key),
+    // 2. Committed level-3 `ANALYZE TABLE` PermissionDenied refusals inside migrations MUST return
+    //    HTTP 403 tagged `deterministic_client`, leave ZERO halted followers (`last_apply_error`
+    //    empty), and allow subsequent span writes to apply cleanly on all 3 servers:
+    //    (a) Existing `v_outer` reading newly created `v_inner` over `parquet(...)`
+    //    (b) Both `v_inner2` (over `parquet(...)`) and `v_outer2` created in the same migration
+    //    (c) Same behind `EXECUTE` (both `CREATE VIEW` and `ANALYZE TABLE` via `PREPARE`/`EXECUTE`)
+    //    (d) Same behind `EXPLAIN ANALYZE`
+    let committed_403_cases = [
+        (
+            101u8,
+            "span-after-existing-outer-403",
+            r#"{"version":"m_403_existing_outer","statements":["CREATE VIEW v_inner AS SELECT * FROM parquet('/tmp/tdb_no_such_ext.parquet')","ANALYZE TABLE v_outer"]}"#,
         ),
-    );
-    for (i, db) in dbs.iter().flatten().enumerate() {
-        assert!(
-            table_stats_count_for(db, "su_hid_tbl") > 0,
-            "node {i}: superuser EXECUTE + ANALYZE TABLE migration must populate table_stats"
+        (
+            102u8,
+            "span-after-both-views-403",
+            r#"{"version":"m_403_both_views","statements":["CREATE VIEW v_inner2 AS SELECT * FROM parquet('/tmp/tdb_no_such_ext.parquet')","CREATE VIEW v_outer2 AS SELECT * FROM v_inner2","ANALYZE TABLE v_outer2"]}"#,
+        ),
+        (
+            103u8,
+            "span-after-execute-403",
+            r#"{"version":"m_403_behind_execute","statements":["PREPARE p_mk_in_ex AS CREATE VIEW v_inner_ex AS SELECT * FROM parquet('/tmp/tdb_no_such_ext.parquet')","EXECUTE p_mk_in_ex","PREPARE p_an_out_ex AS ANALYZE TABLE v_outer_ex","EXECUTE p_an_out_ex"]}"#,
+        ),
+        (
+            104u8,
+            "span-after-explain-analyze-403",
+            r#"{"version":"m_403_behind_explain_analyze","statements":["CREATE VIEW v_inner_ea AS SELECT * FROM parquet('/tmp/tdb_no_such_ext.parquet')","CREATE VIEW v_outer_ea AS SELECT * FROM v_inner_ea","EXPLAIN ANALYZE ANALYZE TABLE v_outer_ea"]}"#,
+        ),
+    ];
+
+    for (span_id_byte, span_name, body) in &committed_403_cases {
+        commit_cmd_expect_status(
+            &nodes,
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                body,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+            403,
         );
+        for (i, n) in nodes.iter().flatten().enumerate() {
+            let st = n.shard_status(0).expect("status");
+            assert!(
+                st.last_apply_error.is_none() && st.apply_error_count == 0,
+                "node {i} must not halt after 403 migration ({span_name}): {st:?}"
+            );
+        }
+        // Verify the cluster keeps applying subsequent writes on all 3 servers.
+        commit_span_write(&nodes, *span_id_byte, span_name);
+        for (i, db) in dbs.iter().flatten().enumerate() {
+            let res = db
+                .query(&format!(
+                    "SELECT count(*) FROM spans WHERE name = '{span_name}'"
+                ))
+                .expect("query span after 403 migration");
+            assert_eq!(
+                res.rows[0][0].as_i64(),
+                Some(1),
+                "node {i} must apply follow-up span write {span_name} after 403 migration"
+            );
+        }
     }
 
     for (i, n) in nodes.iter().flatten().enumerate() {
@@ -2408,6 +2532,67 @@ fn multiraft_level3_migration_analyze_view_after_create_and_non_superuser_execut
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn multiraft_migration_prepare_execute_create_table_analyze_non_superuser_all_levels() {
+    // Non-superuser admin (`can_admin: true, is_superuser: false`) running a migration with
+    // `PREPARE` + `EXECUTE` (`CREATE TABLE`) + `ANALYZE TABLE` must succeed at apply levels
+    // 1, 2, AND 3 (preserving v1.13.2 behavior across rolling upgrades and at level 3).
+    for level in [1u32, 2u32, 3u32] {
+        let dir = make_temp_dir(&format!("mig_ops_exec_all_levels_l{level}"));
+        let ops_key = "ops-exec-all-levels-key";
+        let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+        let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+        let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+        for &(id, ref addr) in &addrs {
+            let (node, db) = spawn_replica(&dir, id, addr, &addrs, Some(level), level == 1);
+            nodes.push(Some(node));
+            dbs.push(Some(db));
+        }
+        wait_all_apply_level(&nodes, level, Duration::from_secs(12));
+
+        for db in dbs.iter().flatten() {
+            db.create_role(RoleDef {
+                role_name: "ops_admin".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["ops_exec_tbl".to_string()]),
+                api_key: Some(ops_key.into()),
+                created_ns: 1,
+            })
+            .expect("create ops_admin");
+        }
+
+        commit_cmd(
+            &nodes,
+            migration_http_cmd_with_token(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"m_ops_exec_create_analyze","statements":["PREPARE p_ops_tbl AS CREATE TABLE ops_exec_tbl (id Int64) ENGINE = MergeTree ORDER BY id","EXECUTE p_ops_tbl","INSERT INTO ops_exec_tbl VALUES (7)","ANALYZE TABLE ops_exec_tbl"]}"#,
+                scoped_admin_principal("ops_admin"),
+                Some(ops_key),
+            ),
+        );
+        for (i, db) in dbs.iter().flatten().enumerate() {
+            assert!(
+                table_stats_count_for(db, "ops_exec_tbl") > 0,
+                "level={level} node {i}: non-superuser PREPARE+EXECUTE+ANALYZE migration must populate table_stats"
+            );
+        }
+        for (i, n) in nodes.iter().flatten().enumerate() {
+            let st = n.shard_status(0).expect("status");
+            assert!(
+                st.last_apply_error.is_none() && st.apply_error_count == 0,
+                "level={level} node {i} must stay healthy: {st:?}"
+            );
+        }
+
+        for n in nodes.drain(..).flatten() {
+            n.stop();
+        }
+        dbs.clear();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
 #[test]
 fn multiraft_analyze_table_single_quoted_ident_levels_1_and_2_parser_branch() {
     // Directly guards the level-1/2 branch in `Parser::parse_statement` for `ANALYZE TABLE`
