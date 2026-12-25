@@ -14245,6 +14245,15 @@ impl ShardRaftGroup {
             analyze_prechecked = true;
         }
 
+        // Local stream source consumers are disabled on Multi-Raft replicas so all writes
+        // replicate through Raft consensus (`TrajectDb::register_stream_source` rejects them at apply).
+        // Refuse `POST /api/v1/streaming/sources` before proposing so nothing enters the log.
+        if method == "POST" && path == "/api/v1/streaming/sources" {
+            return Err(DbError::PermissionDenied(
+                "multi-raft replica rejects local stream source registration; direct stream consumers are disabled on Multi-Raft replicas so all writes replicate through Raft consensus".into(),
+            ));
+        }
+
         // Any remaining mutating REST method/path requires `can_write`.
         if matches!(method, "DELETE" | "PUT" | "PATCH") && !principal.can_write {
             return Err(DbError::PermissionDenied(
@@ -14274,7 +14283,6 @@ impl ShardRaftGroup {
                     | "/api/v1/edge/sync"
                     | "/api/v1/compaction/record"
                     | "/api/v1/streaming/rollups"
-                    | "/api/v1/streaming/sources"
                     | "/api/v1/streaming/cdc-sinks"
                     | "/api/v1/cluster/geo/policies"
                     | "/api/v1/lake/external-tables"
@@ -57311,6 +57319,62 @@ mod tests {
         drop(leader);
         drop(db);
         drop(plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A superuser proposing `POST /api/v1/streaming/sources` to a Multi-Raft shard leader is
+    /// refused before the entry enters the Raft log, so `log_len` stays unchanged and no follower
+    /// can halt on the replica guard at apply.
+    #[test]
+    fn stream_source_post_is_refused_before_propose_even_for_superuser() {
+        let dir = temp_dir("stream_source_post_refused_before_propose");
+        let super_token = "stream-src-super-secret".to_string();
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        db.set_api_key(vec![super_token.clone()]).unwrap();
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("leader_raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = leader.trigger_election().unwrap();
+        let log_len_before = leader.status().unwrap().log_len;
+
+        for body in [
+            br#"{"source_id":"k1","tenant_id":"t1","kind":{"type":"kafka","brokers":["127.0.0.1:9092"],"topic":"spans","partitions":[0]}}"#.as_slice(),
+            br#"{"source_id":"k1","tenant_id":"t1","enabled":false,"kind":{"type":"kafka","brokers":["127.0.0.1:9092"],"topic":"spans","partitions":[0]}}"#.as_slice(),
+        ] {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {super_token}"));
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/streaming/sources".into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers,
+                auth_token: Some(super_token.clone()),
+                principal: None,
+            };
+            let err = leader
+                .propose_cmd_local(cmd, None)
+                .expect_err("POST /api/v1/streaming/sources must be refused before propose");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied, got {err:?}"
+            );
+            assert_eq!(
+                leader.status().unwrap().log_len,
+                log_len_before,
+                "refused POST /api/v1/streaming/sources must not enter the Raft log"
+            );
+        }
+
+        drop(leader);
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 
