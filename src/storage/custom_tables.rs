@@ -9364,7 +9364,83 @@ fn coerce_f64_with_specials(val: &JsonValue) -> JsonValue {
     coerce_f64(val)
 }
 
-fn validate_enum_value_for_type(
+pub(crate) fn col_type_contains_enum(ty: &CustomColType) -> bool {
+    match ty {
+        CustomColType::Enum8(_) | CustomColType::Enum16(_) => true,
+        CustomColType::Nullable(inner)
+        | CustomColType::LowCardinality(inner)
+        | CustomColType::Array(inner) => col_type_contains_enum(inner),
+        CustomColType::Tuple(elems) | CustomColType::Variant(elems) => {
+            elems.iter().any(col_type_contains_enum)
+        }
+        CustomColType::Map(kty, vty) => col_type_contains_enum(kty) || col_type_contains_enum(vty),
+        _ => false,
+    }
+}
+
+fn variant_non_enum_member_accepts(ty: &CustomColType, val: &JsonValue) -> bool {
+    match ty {
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            variant_non_enum_member_accepts(inner, val)
+        }
+        CustomColType::Enum8(_) | CustomColType::Enum16(_) => false,
+        CustomColType::Dynamic => true,
+        CustomColType::Variant(elems) => elems
+            .iter()
+            .any(|elem| variant_non_enum_member_accepts(elem, val)),
+        CustomColType::String
+        | CustomColType::FixedString(_)
+        | CustomColType::Uuid
+        | CustomColType::IPv4
+        | CustomColType::IPv6
+        | CustomColType::AggregateFunction(_)
+        | CustomColType::SimpleAggregateFunction(_) => matches!(val, JsonValue::String(_)),
+        CustomColType::Bool => matches!(val, JsonValue::Bool(_)),
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64 => matches!(val, JsonValue::Int(_) | JsonValue::UInt(_)),
+        CustomColType::Int128 | CustomColType::UInt128 => matches!(
+            val,
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::String(_)
+        ),
+        CustomColType::Float32 | CustomColType::Float64 => matches!(
+            val,
+            JsonValue::Float(_) | JsonValue::Int(_) | JsonValue::UInt(_)
+        ),
+        CustomColType::Decimal { .. } => matches!(
+            val,
+            JsonValue::Float(_) | JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::String(_)
+        ),
+        CustomColType::Date
+        | CustomColType::Date32
+        | CustomColType::DateTime(_)
+        | CustomColType::DateTime64(_)
+        | CustomColType::DateTime64Tz(_, _) => matches!(
+            val,
+            JsonValue::String(_) | JsonValue::Int(_) | JsonValue::UInt(_)
+        ),
+        CustomColType::Array(inner) => {
+            !col_type_contains_enum(inner) && matches!(val, JsonValue::Array(_))
+        }
+        CustomColType::Tuple(elems) => {
+            !elems.iter().any(col_type_contains_enum) && matches!(val, JsonValue::Array(_))
+        }
+        CustomColType::Vector(_) => matches!(val, JsonValue::Array(_)),
+        CustomColType::Map(kty, vty) => {
+            !col_type_contains_enum(kty)
+                && !col_type_contains_enum(vty)
+                && matches!(val, JsonValue::Object(_))
+        }
+        CustomColType::Json => matches!(val, JsonValue::Object(_)),
+    }
+}
+
+pub(crate) fn validate_enum_value_for_type(
     col_name: &str,
     ty: &CustomColType,
     val: &JsonValue,
@@ -9400,6 +9476,54 @@ fn validate_enum_value_for_type(
                     validate_enum_value_for_type(col_name, kty, &JsonValue::String(k.clone()))?;
                     validate_enum_value_for_type(col_name, vty, item)?;
                 }
+            }
+            Ok(())
+        }
+        CustomColType::Variant(elems) => {
+            if matches!(val, JsonValue::Null) || !elems.iter().any(col_type_contains_enum) {
+                return Ok(());
+            }
+            if elems
+                .iter()
+                .any(|elem| variant_non_enum_member_accepts(elem, val))
+            {
+                return Ok(());
+            }
+            let mut first_err = None;
+            for elem in elems {
+                if !col_type_contains_enum(elem) {
+                    continue;
+                }
+                let mut unwrapped = elem;
+                while let CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) =
+                    unwrapped
+                {
+                    unwrapped = inner;
+                }
+                let applicable = match unwrapped {
+                    CustomColType::Array(_) | CustomColType::Tuple(_) => {
+                        matches!(val, JsonValue::Array(_))
+                    }
+                    CustomColType::Map(_, _) => matches!(val, JsonValue::Object(_)),
+                    CustomColType::Enum8(_)
+                    | CustomColType::Enum16(_)
+                    | CustomColType::Variant(_) => true,
+                    _ => false,
+                };
+                if !applicable {
+                    continue;
+                }
+                match validate_enum_value_for_type(col_name, elem, val) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
             }
             Ok(())
         }
@@ -17964,6 +18088,14 @@ impl CustomTableStore {
         self.create_table_inner(schema, if_not_exists, true, false)
     }
 
+    /// Return `true` if a custom table with the exact name `name` already exists in `database`.
+    pub(crate) fn table_exists_in_database_exact(&self, name: &str, database: &str) -> Result<bool> {
+        Ok(self
+            .tables
+            .lookup(name, false)?
+            .is_some_and(|st| st.schema.database_name().eq_ignore_ascii_case(database)))
+    }
+
     /// Pre-check ownership rules for `CREATE TABLE [IF NOT EXISTS]` without mutating
     /// the catalog (used by Multi-Raft leaders before proposing `ExecuteDdl`).
     pub(crate) fn check_create_owner_precheck(
@@ -18360,9 +18492,23 @@ impl CustomTableStore {
     /// coercion). The name resolves like an insert (exact, then ASCII case-insensitive); an
     /// unknown table is left to the insert itself to report.
     pub fn reject_undecodable_container_rows(&self, table: &str, rows: &[CustomRow]) -> Result<()> {
+        self.reject_undecodable_container_rows_at_level(
+            table,
+            rows,
+            crate::cluster::apply_level::current_apply_level(),
+        )
+    }
+
+    pub fn reject_undecodable_container_rows_at_level(
+        &self,
+        table: &str,
+        rows: &[CustomRow],
+        apply_level: u32,
+    ) -> Result<()> {
         let Some(state) = self.tables.lookup(table, true)? else {
             return Ok(());
         };
+        let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
         for row in rows {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
@@ -18372,10 +18518,38 @@ impl CustomTableStore {
                     ) {
                         col.reject_invalid_temporal_value(value)?;
                     }
+                    if check_enum {
+                        validate_enum_value_for_type(&col.name, &col.col_type, value)?;
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn reject_invalid_enum_rows(&self, table: &str, rows: &[CustomRow]) -> Result<()> {
+        let Some(state) = self.tables.lookup(table, true)? else {
+            return Ok(());
+        };
+        for row in rows {
+            for col in &state.schema.columns {
+                if let Some(value) = row.get(&col.name) {
+                    validate_enum_value_for_type(&col.name, &col.col_type, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn table_has_enum_column(&self, table: &str) -> Result<bool> {
+        let Some(state) = self.tables.lookup(table, true)? else {
+            return Ok(false);
+        };
+        Ok(state
+            .schema
+            .columns
+            .iter()
+            .any(|c| col_type_contains_enum(&c.col_type)))
     }
 
     /// TRA-238: reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
@@ -41433,6 +41607,10 @@ fn normalize_mutated_row(
     let strict = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    // Inside a committed Multi-Raft entry, store enum values without apply-time refusal at every
+    // level (matching v1.13.2) so computed assignments and crash replays never diverge or halt;
+    // direct writes and leader/coordinator pre-checks enforce declared enum members.
+    let strict_enum = crate::cluster::apply_level::forwarded_apply_level().is_none();
     let strict_temporal = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
@@ -41443,6 +41621,8 @@ fn normalize_mutated_row(
             let changed = original.get(&col.name) != Some(existing);
             if strict && changed {
                 col.reject_undecodable_container_text(existing)?;
+            }
+            if strict_enum && changed {
                 validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
             }
             let normalized_temporal;
@@ -61037,11 +61217,13 @@ impl<'a> CtBlockView<'a> {
         {
             return Ok(None);
         }
-        // Decline fast typed columnar views when a Decimal column block is stored in a string/JSON
-        // encoding (for example, >15-digit Decimal text preserved losslessly as JsonValue::String),
-        // so join, window, filter, and aggregate fast paths expecting Float64 views fall back to
-        // the exact row path instead of reading NULL from `f64_at`.
-        if raw_block_may_hold_string_values(raw)
+        // At apply level 3+ (and direct queries), decline fast typed columnar views when a Decimal
+        // column block is stored in a string/JSON encoding (for example, >15-digit Decimal text
+        // preserved losslessly as JsonValue::String), so join, window, filter, and aggregate fast
+        // paths expecting Float64 views fall back to the exact row path instead of reading NULL
+        // from `f64_at`. Below level 3 during replicated apply, preserve `v1.13.2` columnar views.
+        if !crate::cluster::apply_level::legacy_decimal_string_row_fallback_active()
+            && raw_block_may_hold_string_values(raw)
             && schema
                 .columns
                 .iter()
@@ -133453,6 +133635,9 @@ fn coerce_custom_rows_for_schema(
     let check_container_text = crate::cluster::apply_level::apply_semantics_at_least(
         crate::cluster::apply_level::LEVEL_STRICT_CONTAINER_TEXT,
     ) || crate::cluster::multi_raft::strict_write_values_apply();
+    // Inside a committed Multi-Raft entry, store enum values without apply-time refusal at every
+    // level (matching v1.13.2); direct writes and leader/coordinator pre-checks validate members.
+    let check_enum_values = crate::cluster::apply_level::forwarded_apply_level().is_none();
     let check_temporal_values = crate::cluster::apply_level::apply_semantics_at_least_forwarded(
         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
     );
@@ -133471,6 +133656,8 @@ fn coerce_custom_rows_for_schema(
             if let Some(existing) = row.get(&col.name) {
                 if check_container_text {
                     col.reject_undecodable_container_text(existing)?;
+                }
+                if check_enum_values {
                     validate_enum_value_for_type(&col.name, &col.col_type, existing)?;
                 }
                 let normalized_temporal;
@@ -162317,6 +162504,76 @@ mod fdbp_storage_compact_tests {
                 "normal V2 write should emit TILED_STR_FLAG_PER_TILE_ASCII"
             );
         });
+    }
+
+    #[test]
+    fn enum_validation_variant_consistency() {
+        let e8 = CustomColType::Enum8(vec![("ok".into(), 0), ("err".into(), 1)]);
+        let v_enum_int = CustomColType::Variant(vec![e8.clone(), CustomColType::Int64]);
+        let v_enum_str = CustomColType::Variant(vec![e8.clone(), CustomColType::String]);
+        let v_arr_enum_int = CustomColType::Variant(vec![
+            CustomColType::Array(Box::new(e8.clone())),
+            CustomColType::Int64,
+        ]);
+        let v_map_enum_int = CustomColType::Variant(vec![
+            CustomColType::Map(Box::new(CustomColType::String), Box::new(e8)),
+            CustomColType::Int64,
+        ]);
+        let v_plain = CustomColType::Variant(vec![CustomColType::Int64, CustomColType::String]);
+
+        assert!(col_type_contains_enum(&v_enum_int));
+        assert!(col_type_contains_enum(&v_enum_str));
+        assert!(col_type_contains_enum(&v_arr_enum_int));
+        assert!(col_type_contains_enum(&v_map_enum_int));
+        assert!(!col_type_contains_enum(&v_plain));
+
+        // Variant(Enum8, Int64): null, valid enum label, and Int64 accepted; undeclared label rejected.
+        assert!(validate_enum_value_for_type("v", &v_enum_int, &JsonValue::Null).is_ok());
+        assert!(validate_enum_value_for_type("v", &v_enum_int, &JsonValue::Int(42)).is_ok());
+        assert!(
+            validate_enum_value_for_type("v", &v_enum_int, &JsonValue::String("ok".into())).is_ok()
+        );
+        assert!(
+            validate_enum_value_for_type("v", &v_enum_int, &JsonValue::String("timeout".into()))
+                .is_err()
+        );
+
+        // Variant(Enum8, String): any string is accepted by the String member; undeclared integer rejected.
+        assert!(
+            validate_enum_value_for_type("v", &v_enum_str, &JsonValue::String("anything".into()))
+                .is_ok()
+        );
+        assert!(validate_enum_value_for_type("v", &v_enum_str, &JsonValue::Int(0)).is_ok());
+        assert!(validate_enum_value_for_type("v", &v_enum_str, &JsonValue::Int(99)).is_err());
+
+        // Variant(Array(Enum8), Int64) and Variant(Map(String, Enum8), Int64) validate nested enums.
+        assert!(
+            validate_enum_value_for_type(
+                "v",
+                &v_arr_enum_int,
+                &JsonValue::Array(vec![JsonValue::String("ok".into())])
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_enum_value_for_type(
+                "v",
+                &v_arr_enum_int,
+                &JsonValue::Array(vec![JsonValue::String("timeout".into())])
+            )
+            .is_err()
+        );
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert("k".into(), JsonValue::String("timeout".into()));
+        assert!(
+            validate_enum_value_for_type("v", &v_map_enum_int, &JsonValue::Object(bad_map))
+                .is_err()
+        );
+        let mut ok_map = BTreeMap::new();
+        ok_map.insert("k".into(), JsonValue::String("err".into()));
+        assert!(
+            validate_enum_value_for_type("v", &v_map_enum_int, &JsonValue::Object(ok_map)).is_ok()
+        );
     }
 
 }

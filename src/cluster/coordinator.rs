@@ -18385,6 +18385,22 @@ fn execute_scatter_gather_sql_depth_cancellable_ex(
             {
                 continue;
             }
+            // An unaliased dotted column projection (`SELECT attributes.priority`) is emitted by
+            // shards under its last segment (`priority`), so an exact-case `ORDER BY priority`
+            // already refers to that projected column; avoid injecting a hidden `priority` alias
+            // that would evaluate to NULL on spans while keeping case-mismatched references
+            // (`SELECT attributes.COST_USD ... ORDER BY cost_usd`) routed to the source column.
+            if sel.projections.iter().any(|p| {
+                matches!(
+                    p,
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Column(c),
+                        alias: None,
+                    } if c.rsplit('.').next() == Some(ob.column.as_str())
+                )
+            }) {
+                continue;
+            }
             if let Some(ob_sql) = ob
                 .expr
                 .as_ref()
@@ -19572,6 +19588,15 @@ fn parse_sql_body(body: &[u8]) -> std::result::Result<(String, Option<JsonValue>
         return Err(HttpResponse::error_json(400, "invalid utf8"));
     };
     let parsed_obj = json::parse(s).ok();
+    if let Some(key) = parsed_obj
+        .as_ref()
+        .and_then(crate::server::routes::find_raft_materialized_body_key)
+    {
+        return Err(HttpResponse::error_json(
+            400,
+            &format!("request body must not contain reserved internal field '{key}'"),
+        ));
+    }
     let sql = parsed_obj
         .as_ref()
         .and_then(|v| {
@@ -26014,7 +26039,8 @@ fn central_migration_value_check(
     for sql in &sqls {
         stmts.push(crate::query::parser::parse_query(sql).ok()?);
     }
-    let writes_values = |stmt: &Statement| match stmt {
+    let writes_values = |stmt: &Statement| match crate::query::executor::unwrap_explain_analyze(stmt)
+    {
         Statement::InsertInto { .. } | Statement::UpdateTable { .. } => true,
         Statement::AlterTable { actions, .. } => actions
             .iter()
@@ -26034,12 +26060,25 @@ fn central_migration_value_check(
             crate::query::parser::parse_query(sql).ok().map(|stmt| (idx, stmt))
         })
         .collect();
-    let down_has_view = down_stmts
-        .iter()
-        .any(|(_, s)| matches!(s, Statement::CreateClickHouseMv { .. }));
+    let is_view_or_rollup = |s: &Statement| -> bool {
+        let mut cur = s;
+        for _ in 0..8 {
+            match cur {
+                Statement::CreateClickHouseMv { .. }
+                | Statement::CreateRollupView { .. }
+                | Statement::PrepareStmt { .. } => return true,
+                Statement::Explain(inner)
+                | Statement::ExplainAnalyze(inner)
+                | Statement::ExplainEstimate(inner) => cur = inner,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let down_has_view = down_stmts.iter().any(|(_, s)| is_view_or_rollup(s));
     let needs_check = stmts
         .iter()
-        .any(|s| matches!(s, Statement::CreateClickHouseMv { .. }) || writes_values(s));
+        .any(|s| is_view_or_rollup(s) || writes_values(s));
     if !needs_check && !down_has_view {
         return None;
     }
@@ -26061,12 +26100,16 @@ fn central_migration_value_check(
         )
     };
     for (idx, stmt) in stmts.iter().enumerate() {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Some(refuse(idx, e));
         }
     }
     for (idx, stmt) in &down_stmts {
-        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt)
+            .and_then(|()| crate::query::executor::pre_check_rollup_view_create(stmt))
+        {
             return Some(HttpResponse::error_json(
                 400,
                 &format!(
@@ -26083,14 +26126,43 @@ fn central_migration_value_check(
         catalog: None,
         columns: HashMap::new(),
     };
+    // Lazily query shard endpoints' advertised apply level via `GET /health` when a migration
+    // statement writes to a table with an `Enum8`/`Enum16` column so migrations are not refused
+    // for enum values while every reachable shard is still at apply level 1 or 2.
+    let mut probed_enum_apply_level: Option<u32> = None;
+    let probe_shards_apply_level = || -> u32 {
+        let mut max_reported: Option<u32> = None;
+        for (_, ep) in endpoints {
+            if let Ok((200, resp_hdrs, _)) = http_call_pooled_with_headers(
+                state,
+                ep,
+                "GET",
+                "/health",
+                &[],
+                &[],
+                64 * 1024,
+                None,
+                true,
+                state.effective_client_tls(),
+            ) {
+                let ep_level = resp_hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-apply-level"))
+                    .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                    .unwrap_or(2);
+                max_reported = Some(max_reported.map_or(ep_level, |cur| cur.max(ep_level)));
+            }
+        }
+        max_reported.unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_MAX)
+    };
     let mut plans: HashMap<String, MigrationTablePlan> = HashMap::new();
     for (idx, stmt) in stmts.iter().enumerate() {
         if writes_values(stmt) {
             // A target the check could not resolve, and why.
             let mut blocked: Option<(MigrationColumns, String)> = None;
-            let checked = crate::query::executor::pre_check_container_text_for_columns(
+            let checked = crate::query::executor::pre_check_container_text_for_columns_with_level(
                 stmt,
-                &mut |table: &str| match migration_columns_for(table, &plans, &mut reader) {
+                &mut |table| match migration_columns_for(table, &plans, &mut reader) {
                     MigrationColumns::Columns(cols) => Some(cols),
                     MigrationColumns::Skip => None,
                     other => {
@@ -26098,6 +26170,7 @@ fn central_migration_value_check(
                         None
                     }
                 },
+                &mut || *probed_enum_apply_level.get_or_insert_with(&probe_shards_apply_level),
             );
             if let Err(e) = checked {
                 return Some(refuse(idx, e));
@@ -28336,6 +28409,17 @@ fn select_has_unmergeable_cross_shard_ops_ex(
             {
                 continue;
             }
+            if sel.projections.iter().any(|p| {
+                matches!(
+                    p,
+                    crate::query::ast::SelectItem::Expr {
+                        expr: crate::query::ast::Expr::Column(c),
+                        alias: None,
+                    } if c.rsplit('.').next() == Some(ob.column.as_str())
+                )
+            }) {
+                continue;
+            }
             if let Some(ob_sql) = ob
                 .expr
                 .as_ref()
@@ -28943,6 +29027,13 @@ fn distinct_val_key(v: &JsonValue) -> DistinctValKey {
     }
 }
 
+#[inline]
+fn dremel_minmax_skip_val(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Null)
+        || (matches!(v, JsonValue::Float(f) if f.is_nan())
+            && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
+}
+
 enum MvStateAcc {
     Empty,
     Mv(Box<crate::storage::materialized_views::AggregateState>),
@@ -29024,7 +29115,7 @@ impl MvStateAcc {
                     let want_max = kind == "argMax";
                     let key = m
                         .get("key")
-                        .filter(|k| !matches!(k, JsonValue::Null))
+                        .filter(|k| !dremel_minmax_skip_val(k))
                         .cloned();
                     let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
                     return MvStateAcc::ChArgExtreme { want_max, key, val };
@@ -29070,8 +29161,16 @@ impl MvStateAcc {
                         ),
                     },
                 },
-                "min" => MvStateAcc::ScalarMin(val),
-                "max" => MvStateAcc::ScalarMax(val),
+                "min" => MvStateAcc::ScalarMin(if dremel_minmax_skip_val(&val) {
+                    JsonValue::Null
+                } else {
+                    val
+                }),
+                "max" => MvStateAcc::ScalarMax(if dremel_minmax_skip_val(&val) {
+                    JsonValue::Null
+                } else {
+                    val
+                }),
                 "first" => MvStateAcc::ScalarFirst(val),
                 other => MvStateAcc::Error(format!(
                     "unsupported scalar merge partial state kind '{other}'"
@@ -29132,9 +29231,12 @@ impl MvStateAcc {
                     val: v2,
                 },
             ) if *w1 == w2 => {
-                if let Some(cand_k) = cand_key {
+                if let Some(cand_k) = cand_key
+                    && !dremel_minmax_skip_val(&cand_k)
+                {
                     let take = match key {
                         None => true,
+                        Some(bk) if dremel_minmax_skip_val(bk) => true,
                         Some(bk) => {
                             let ord = cell_sort_cmp(&cand_k, bk);
                             if *w1 {
@@ -29148,6 +29250,11 @@ impl MvStateAcc {
                         *key = Some(cand_k);
                         *val = v2;
                     }
+                } else if key.is_none()
+                    && matches!(val, JsonValue::Null)
+                    && !matches!(v2, JsonValue::Null)
+                {
+                    *val = v2;
                 }
             }
             (MvStateAcc::ChQuantileVals(a), MvStateAcc::ChQuantileVals(b)) => {
@@ -29157,17 +29264,17 @@ impl MvStateAcc {
                 *a = a.saturating_add(b);
             }
             (MvStateAcc::ScalarMin(a), MvStateAcc::ScalarMin(b)) => {
-                if matches!(a, JsonValue::Null)
-                    || (!matches!(b, JsonValue::Null)
-                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Less)
+                if !dremel_minmax_skip_val(&b)
+                    && (dremel_minmax_skip_val(a)
+                        || cell_sort_cmp(&b, a) == std::cmp::Ordering::Less)
                 {
                     *a = b;
                 }
             }
             (MvStateAcc::ScalarMax(a), MvStateAcc::ScalarMax(b)) => {
-                if matches!(a, JsonValue::Null)
-                    || (!matches!(b, JsonValue::Null)
-                        && cell_sort_cmp(&b, a) == std::cmp::Ordering::Greater)
+                if !dremel_minmax_skip_val(&b)
+                    && (dremel_minmax_skip_val(a)
+                        || cell_sort_cmp(&b, a) == std::cmp::Ordering::Greater)
                 {
                     *a = b;
                 }
@@ -29694,7 +29801,13 @@ impl DremelAcc {
                     JsonValue::Array(a) => a,
                     _ => Vec::new(),
                 };
-                if let ForEachOp::Sorted { limit } = op {
+                if matches!(op, ForEachOp::Min | ForEachOp::Max) {
+                    for cell in &mut cells {
+                        if dremel_minmax_skip_val(cell) {
+                            *cell = JsonValue::Null;
+                        }
+                    }
+                } else if let ForEachOp::Sorted { limit } = op {
                     for cell in &mut cells {
                         if let JsonValue::Array(arr) = cell {
                             arr.retain(|item| !matches!(item, JsonValue::Null));
@@ -29806,6 +29919,13 @@ impl DremelAcc {
                 }
                 DremelAcc::FreqMap(freq)
             }
+            DremelAggKind::Min | DremelAggKind::Max => {
+                if dremel_minmax_skip_val(&v) {
+                    DremelAcc::Cell(JsonValue::Null)
+                } else {
+                    DremelAcc::Cell(v)
+                }
+            }
             _ => DremelAcc::Cell(v),
         }
     }
@@ -29854,7 +29974,7 @@ impl DremelAcc {
             }
             DremelAggKind::ArgExtreme { ord_idx, .. } => {
                 let ord_cell = cell_at(ord_idx).cloned().unwrap_or(JsonValue::Null);
-                if matches!(ord_cell, JsonValue::Null) {
+                if dremel_minmax_skip_val(&ord_cell) {
                     Some(DremelAcc::ArgExtreme {
                         val: JsonValue::Null,
                         ord: None,
@@ -34060,11 +34180,12 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::Min => {
-                if matches!(acc[ci].as_cell(), JsonValue::Null) {
-                    if !matches!(incoming, JsonValue::Null) {
+                let skip_in = dremel_minmax_skip_val(incoming);
+                if dremel_minmax_skip_val(acc[ci].as_cell()) {
+                    if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
                     }
-                } else if !matches!(incoming, JsonValue::Null) {
+                } else if !skip_in {
                     match (acc[ci].as_cell(), incoming) {
                         (JsonValue::Int(a), JsonValue::Int(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Int((*a).min(*b)));
@@ -34098,11 +34219,12 @@ fn merge_row_into_dremel_acc_cells(
                 }
             }
             DremelAggKind::Max => {
-                if matches!(acc[ci].as_cell(), JsonValue::Null) {
-                    if !matches!(incoming, JsonValue::Null) {
+                let skip_in = dremel_minmax_skip_val(incoming);
+                if dremel_minmax_skip_val(acc[ci].as_cell()) {
+                    if !skip_in {
                         acc[ci] = DremelAcc::Cell(incoming.clone());
                     }
-                } else if !matches!(incoming, JsonValue::Null) {
+                } else if !skip_in {
                     match (acc[ci].as_cell(), incoming) {
                         (JsonValue::Int(a), JsonValue::Int(b)) => {
                             acc[ci] = DremelAcc::Cell(JsonValue::Int((*a).max(*b)));
@@ -34201,7 +34323,7 @@ fn merge_row_into_dremel_acc_cells(
             }
             DremelAggKind::ArgExtreme { ord_idx, want_max } => {
                 let cand_ord = cell_json(ord_idx);
-                if !matches!(cand_ord, JsonValue::Null)
+                if !dremel_minmax_skip_val(cand_ord)
                     && let DremelAcc::ArgExtreme {
                         ref mut val,
                         ref mut ord,
@@ -34209,6 +34331,7 @@ fn merge_row_into_dremel_acc_cells(
                 {
                     let take = match ord {
                         None => true,
+                        Some(best_ord) if dremel_minmax_skip_val(best_ord) => true,
                         Some(best_ord) => {
                             let cmp = cell_sort_cmp(cand_ord, best_ord);
                             if want_max {
@@ -34369,17 +34492,19 @@ fn merge_row_into_dremel_acc_cells(
                         }
                         match op {
                             ForEachOp::Min => {
-                                if matches!(cells[pos], JsonValue::Null)
-                                    || cell_sort_cmp(item, &cells[pos])
-                                        == std::cmp::Ordering::Less
+                                if !dremel_minmax_skip_val(item)
+                                    && (dremel_minmax_skip_val(&cells[pos])
+                                        || cell_sort_cmp(item, &cells[pos])
+                                            == std::cmp::Ordering::Less)
                                 {
                                     cells[pos] = item.clone();
                                 }
                             }
                             ForEachOp::Max => {
-                                if matches!(cells[pos], JsonValue::Null)
-                                    || cell_sort_cmp(item, &cells[pos])
-                                        == std::cmp::Ordering::Greater
+                                if !dremel_minmax_skip_val(item)
+                                    && (dremel_minmax_skip_val(&cells[pos])
+                                        || cell_sort_cmp(item, &cells[pos])
+                                            == std::cmp::Ordering::Greater)
                                 {
                                     cells[pos] = item.clone();
                                 }
@@ -35058,7 +35183,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float(b);
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float(b);
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Bool(b)) => {
@@ -35078,7 +35207,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Int(a), RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float((a as f64).min(b));
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float((a as f64).min(b));
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Float(a), RawCellRef::Int(b)) => {
@@ -35103,7 +35236,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float(b);
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float(b);
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Empty, RawCellRef::Bool(b)) => {
@@ -35123,7 +35260,11 @@ impl<'a> InlineScalarAcc<'a> {
                     Ok(())
                 }
                 (InlineScalarAcc::Int(a), RawCellRef::Float(b)) => {
-                    *self = InlineScalarAcc::Float((a as f64).max(b));
+                    if !b.is_nan()
+                        || crate::cluster::apply_level::legacy_minmax_skip_nan_active()
+                    {
+                        *self = InlineScalarAcc::Float((a as f64).max(b));
+                    }
                     Ok(())
                 }
                 (InlineScalarAcc::Float(a), RawCellRef::Int(b)) => {
@@ -39826,14 +39967,14 @@ fn eval_derived_leaf_agg(
             "MINMERGE" | "MINIFMERGE" | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
                 cell_vals
                     .into_iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .filter(|v| !dremel_minmax_skip_val(v))
                     .min_by(cell_sort_cmp)
                     .unwrap_or(JsonValue::Null)
             }
             "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE" => {
                 cell_vals
                     .into_iter()
-                    .filter(|v| !matches!(v, JsonValue::Null))
+                    .filter(|v| !dremel_minmax_skip_val(v))
                     .max_by(cell_sort_cmp)
                     .unwrap_or(JsonValue::Null)
             }
@@ -40011,7 +40152,7 @@ fn eval_derived_leaf_agg_inner(
             let mut best: Option<JsonValue> = None;
             for r in group {
                 let v = eval_derived_row_expr(arg, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
+                if dremel_minmax_skip_val(&v) {
                     continue;
                 }
                 if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
@@ -40036,7 +40177,7 @@ fn eval_derived_leaf_agg_inner(
                     continue;
                 }
                 let v = eval_derived_row_expr(val_e, r, ctx, 0);
-                if matches!(v, JsonValue::Null) {
+                if dremel_minmax_skip_val(&v) {
                     continue;
                 }
                 if best.as_ref().is_none_or(|b| cell_sort_cmp(&v, b) == want_ord) {
@@ -40469,7 +40610,7 @@ fn eval_derived_leaf_agg_inner(
                     continue;
                 }
                 let ord_v = eval_derived_row_expr(&args[1], r, ctx, 0);
-                if matches!(ord_v, JsonValue::Null) {
+                if dremel_minmax_skip_val(&ord_v) {
                     continue;
                 }
                 let val_v = eval_derived_row_expr(&args[0], r, ctx, 0);
@@ -56345,6 +56486,63 @@ mod route_fence_cutover_tests {
     }
 
     #[test]
+    fn coordinator_central_migration_check_refuses_rollup_only_duplicate_group_by() {
+        let (stub_ep, _seen) = spawn_route_stub(|_| (200, r#"{"applied":false}"#.to_string()));
+        let (coord, _stale) = stale_ring_coordinator(&stub_ep);
+        let st: &CoordinatorState = coord.state();
+        let endpoints = vec![(0u32, stub_ep)];
+
+        // Rollup-only migration with duplicate GROUP BY must be caught and refused with 400.
+        let bad_up = br#"{"version":"20261224_coord_rollup_up","statements":["CREATE ROLLUP VIEW v_coord_bad BUCKET 60s GROUP BY model, model METRICS COUNT"]}"#;
+        let refused_up = central_migration_value_check(
+            st,
+            &endpoints,
+            &[],
+            bad_up,
+            "20261224_coord_rollup_up",
+        )
+        .expect("coordinator must refuse rollup-only migration with duplicate GROUP BY");
+        assert_eq!(refused_up.status, 400);
+        let body_up = String::from_utf8_lossy(&refused_up.body);
+        assert!(
+            body_up.contains("duplicate field"),
+            "expected duplicate field refusal, got: {body_up}"
+        );
+
+        // Rollup-only `down` statement with duplicate GROUP BY must also be caught and refused.
+        let bad_down = br#"{"version":"20261224_coord_rollup_down","statements":["CREATE TABLE t_coord_ok (id Int64) ENGINE = MergeTree ORDER BY id"],"down":["CREATE ROLLUP VIEW v_coord_down_bad BUCKET 60s GROUP BY model, MODEL METRICS COUNT"]}"#;
+        let refused_down = central_migration_value_check(
+            st,
+            &endpoints,
+            &[],
+            bad_down,
+            "20261224_coord_rollup_down",
+        )
+        .expect("coordinator must refuse rollup-only down entry with duplicate GROUP BY");
+        assert_eq!(refused_down.status, 400);
+        let body_down = String::from_utf8_lossy(&refused_down.body);
+        assert!(
+            body_down.contains("duplicate field"),
+            "expected duplicate field down refusal, got: {body_down}"
+        );
+
+        // Positive control: valid rollup-only migration passes coordinator check.
+        let ok_body = br#"{"version":"20261224_coord_rollup_ok","statements":["CREATE ROLLUP VIEW v_coord_ok BUCKET 60s GROUP BY model METRICS COUNT"]}"#;
+        assert!(
+            central_migration_value_check(
+                st,
+                &endpoints,
+                &[],
+                ok_body,
+                "20261224_coord_rollup_ok",
+            )
+            .is_none(),
+            "valid rollup-only migration must pass coordinator check"
+        );
+        drop(coord);
+    }
+
+    #[test]
     fn coordinator_dremel_group_by_constant_integer_preserves_literal_across_reparse() {
         use crate::query::ast::{Expr, Literal, Statement};
 
@@ -56421,6 +56619,178 @@ mod route_fence_cutover_tests {
         // Tableless subqueries are always allowed.
         let tableless = parse("DELETE FROM events WHERE user_id IN (SELECT 'u1')");
         assert!(!dml_subquery_reads_shard_rows(&tableless, "default", true));
+    }
+
+
+    #[test]
+    fn coordinator_migration_enum_check_respects_shard_apply_level() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_coord_mig_enum_level_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Standalone level-3 shard (advertises `X-TrajectDB-Apply-Level: 3` on `/health`):
+        //    coordinator refuses invalid enum INSERT and EXPLAIN ANALYZE INSERT with HTTP 400
+        //    before sending the migration to any replica.
+        let mut cfg = crate::DbConfig::new(dir.join("s3"));
+        cfg.async_secondary_indexing = false;
+        let db3 = crate::engine::TrajectDb::open(cfg).unwrap();
+        db3.query(
+            "CREATE TABLE jobs (id Int64, state Enum8('ok' = 0, 'err' = 1)) ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let srv3 = crate::server::http::spawn_server(db3.clone(), "127.0.0.1:0", 2).unwrap();
+        let mut ring3 = ConsistentHashRing::new(64);
+        ring3.add_shard(0, vec![format!("http://{}", srv3.addr)]);
+        let coord3 =
+            spawn_coordinator_with_config(ring3, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        for (ver, stmt_sql) in [
+            ("v_enum_3a", "INSERT INTO jobs VALUES (1, 'timeout')"),
+            (
+                "v_enum_3b",
+                "EXPLAIN ANALYZE INSERT INTO jobs VALUES (2, 'timeout')",
+            ),
+        ] {
+            let body = format!(r#"{{"version":"{ver}","statements":["{stmt_sql}"]}}"#);
+            let resp = broadcast_admin_all_replicas(
+                coord3.state(),
+                "/api/v1/admin/migrations/record",
+                body.as_bytes(),
+                &[],
+            );
+            assert_eq!(
+                resp.status,
+                400,
+                "level-3 shard coordinator must refuse `{stmt_sql}`: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(
+                String::from_utf8_lossy(&resp.body)
+                    .contains("refused by the coordinator before it was sent to any replica"),
+                "{}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(db3.migrations().get_applied(ver).unwrap().is_none());
+        }
+        drop(coord3);
+        drop(srv3);
+        drop(db3);
+
+        // 2. Shards advertising apply level 2 (e.g. during a rolling upgrade with v1.13.2):
+        //    coordinator must NOT refuse the enum migration before sending it to replicas.
+        let l2_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2_addr = l2_listener.local_addr().unwrap().to_string();
+        let l2_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l2_seen_bg = l2_seen.clone();
+        std::thread::spawn(move || {
+            for stream in l2_listener.incoming().take(16) {
+                let Ok(mut s) = stream else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("").to_string();
+                l2_seen_bg.lock().unwrap().push(first_line.clone());
+                let (extra_hdr, body) = if first_line.starts_with("GET /health ") {
+                    (
+                        "X-TrajectDB-Apply-Level: 2\r\n",
+                        r#"{"status":"ok","engine":"trajectdb"}"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/v1/admin/migrations ") {
+                    ("", r#"{"migrations":[]}"#.to_string())
+                } else if first_line.starts_with("POST /api/v1/query ") {
+                    if req_str.contains("SHOW TABLES") {
+                        (
+                            "",
+                            r#"{"columns":["table_name","engine","description"],"rows":[["jobs","MergeTree",""]]}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "",
+                            r#"{"columns":["name","type"],"rows":[["id","Int64"],["state","Enum8('ok' = 0, 'err' = 1)"]]}"#.to_string(),
+                        )
+                    }
+                } else {
+                    ("", r#"{"status":"applied","created_inverses":[]}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut ring2 = ConsistentHashRing::new(64);
+        ring2.add_shard(0, vec![format!("http://{l2_addr}")]);
+        let coord2 =
+            spawn_coordinator_with_config(ring2, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let l2_body =
+            br#"{"version":"v_enum_l2","statements":["INSERT INTO jobs VALUES (1, 'timeout')"]}"#;
+        let l2_resp = broadcast_admin_all_replicas(
+            coord2.state(),
+            "/api/v1/admin/migrations/record",
+            l2_body,
+            &[],
+        );
+        assert_eq!(
+            l2_resp.status,
+            200,
+            "level-2 shards coordinator must allow enum migration: {}",
+            String::from_utf8_lossy(&l2_resp.body)
+        );
+        assert!(
+            l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("GET /health ")),
+            "coordinator must probe /health for shard apply level: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        assert!(
+            l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/admin/migrations/record ")),
+            "migration must reach level-2 shard: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        // 3. Zero-literal statements (e.g. `USE analytics` + `UPDATE items SET n = n + 1` or
+        //    `INSERT INTO items SELECT ...`) must not eagerly resolve target table columns or fail
+        //    with a false missing-table 400.
+        l2_seen.lock().unwrap().clear();
+        let zero_lit_body = br#"{"version":"v_zero_lit","statements":["USE analytics","UPDATE items SET n = n + 1","INSERT INTO items VALUES (1 + 2, now())","ALTER TABLE items UPDATE n = n + 1 WHERE id > 0"]}"#;
+        let zero_lit_resp = broadcast_admin_all_replicas(
+            coord2.state(),
+            "/api/v1/admin/migrations/record",
+            zero_lit_body,
+            &[],
+        );
+        assert_eq!(
+            zero_lit_resp.status,
+            200,
+            "zero-literal migration must not fail catalog lookup: {}",
+            String::from_utf8_lossy(&zero_lit_resp.body)
+        );
+        assert!(
+            !l2_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query ") || r.starts_with("GET /health ")),
+            "zero-literal migration must not query catalog or /health: {:?}",
+            l2_seen.lock().unwrap()
+        );
+        drop(coord2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Spawn a real `TrajectDb`-backed HTTP shard listener for coordinator backfill tests.
@@ -56846,4 +57216,420 @@ mod route_fence_cutover_tests {
         stop_dst.store(true, Ordering::Release);
         coord.stop();
     }
+
+    #[test]
+    fn coordinator_derived_table_min_max_and_arg_extremes_skip_nan_at_level_3() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::query::ast::Statement;
+
+        let cols = vec!["id".to_string(), "lbl".to_string(), "x".to_string()];
+        let rows = vec![
+            vec![
+                JsonValue::Int(1),
+                JsonValue::String("low".into()),
+                JsonValue::Float(10.0),
+            ],
+            vec![
+                JsonValue::Int(2),
+                JsonValue::String("nan_row".into()),
+                JsonValue::Float(f64::NAN),
+            ],
+            vec![
+                JsonValue::Int(3),
+                JsonValue::String("high".into()),
+                JsonValue::Float(99.0),
+            ],
+        ];
+        let sql = "SELECT MAX(x) AS mx, MIN(x) AS mn, MAXIF(x, id >= 0) AS mx_if, MINIF(x, id >= 0) AS mn_if,                    argMax(lbl, x) AS amx, argMin(lbl, x) AS amn,                    argMaxIf(lbl, x, id >= 0) AS amx_if, argMinIf(lbl, x, id >= 0) AS amn_if                    FROM (SELECT id, lbl, x FROM t)";
+        let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+            panic!("expected select");
+        };
+
+        // Direct / level-3 evaluation skips NaN in MAX/MIN/argMax/argMin over derived tables.
+        let (_, out) = eval_select_over_derived_table(&sel, &cols, &rows).unwrap();
+        assert_eq!(
+            out,
+            vec![vec![
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+                JsonValue::Float(99.0),
+                JsonValue::Float(10.0),
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+                JsonValue::String("high".into()),
+                JsonValue::String("low".into()),
+            ]],
+            "coordinator derived-table MIN/MAX/argMin/argMax must skip NaN"
+        );
+
+        // All-NaN input returns NULL at level 3 (matching executor row/columnar paths).
+        let nan_only = vec![vec![
+            JsonValue::Int(1),
+            JsonValue::String("only_nan".into()),
+            JsonValue::Float(f64::NAN),
+        ]];
+        let (_, nan_out) = eval_select_over_derived_table(&sel, &cols, &nan_only).unwrap();
+        assert_eq!(
+            nan_out,
+            vec![vec![JsonValue::Null; 8]],
+            "coordinator derived-table all-NaN MIN/MAX/argMin/argMax must return NULL"
+        );
+
+        // Level-2 replicated apply preserves legacy NaN ordering.
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let (_, l2_out) = eval_select_over_derived_table(&sel, &cols, &rows).unwrap();
+            assert!(
+                matches!(l2_out[0][0], JsonValue::Float(f) if f.is_nan()),
+                "level-2 derived-table MAX must preserve legacy NaN, got {:?}",
+                l2_out[0][0]
+            );
+            assert!(
+                matches!(l2_out[0][2], JsonValue::Float(f) if f.is_nan()),
+                "level-2 derived-table MAXIF must preserve legacy NaN, got {:?}",
+                l2_out[0][2]
+            );
+            assert_eq!(
+                l2_out[0][4],
+                JsonValue::String("nan_row".into()),
+                "level-2 derived-table argMax must preserve legacy NaN ordering"
+            );
+            assert_eq!(
+                l2_out[0][6],
+                JsonValue::String("nan_row".into()),
+                "level-2 derived-table argMaxIf must preserve legacy NaN ordering"
+            );
+        }
+    }
+
+    #[test]
+    fn coordinator_dremel_arg_extreme_merge_skips_nan_ord_across_shards() {
+        let kinds = vec![
+            DremelAggKind::Max,
+            DremelAggKind::ArgExtreme {
+                ord_idx: 0,
+                want_max: true,
+            },
+            DremelAggKind::Min,
+            DremelAggKind::ArgExtreme {
+                ord_idx: 2,
+                want_max: false,
+            },
+        ];
+        // Shard 1 sends NaN ordering key (e.g. mixed-version shard); Shard 2 sends finite key.
+        let shard1 = vec![
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+        ];
+        let shard2 = vec![
+            DremelCell::Json(JsonValue::Float(42.0)),
+            DremelCell::Json(JsonValue::String("real_row".into())),
+            DremelCell::Json(JsonValue::Float(7.0)),
+            DremelCell::Json(JsonValue::String("min_row".into())),
+        ];
+        let mut acc = seed_dremel_acc_cells(shard1, &kinds, true, None);
+        merge_row_into_dremel_acc_cells(&mut acc, &shard2, &kinds, None);
+        assert_eq!(acc[0].to_final_json(), JsonValue::Float(42.0));
+        assert_eq!(acc[1].to_final_json(), JsonValue::String("real_row".into()));
+        assert_eq!(acc[2].to_final_json(), JsonValue::Float(7.0));
+        assert_eq!(acc[3].to_final_json(), JsonValue::String("min_row".into()));
+
+        // Reverse order (finite first, NaN second) must produce the exact same result.
+        let shard1_rev = vec![
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+            DremelCell::Json(JsonValue::Float(f64::NAN)),
+            DremelCell::Json(JsonValue::String("nan_row".into())),
+        ];
+        let mut acc_rev = seed_dremel_acc_cells(shard2, &kinds, true, None);
+        merge_row_into_dremel_acc_cells(&mut acc_rev, &shard1_rev, &kinds, None);
+        assert_eq!(acc_rev[0].to_final_json(), JsonValue::Float(42.0));
+        assert_eq!(
+            acc_rev[1].to_final_json(),
+            JsonValue::String("real_row".into())
+        );
+        assert_eq!(acc_rev[2].to_final_json(), JsonValue::Float(7.0));
+        assert_eq!(
+            acc_rev[3].to_final_json(),
+            JsonValue::String("min_row".into())
+        );
+    }
+
+    #[test]
+    fn mv_state_ch_arg_extreme_preserves_val_for_infinite_null_key_and_respects_apply_level() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        let mut inf_obj = BTreeMap::new();
+        inf_obj.insert("__ch_state__".into(), JsonValue::String("argMax".into()));
+        inf_obj.insert("key".into(), JsonValue::Null);
+        inf_obj.insert("val".into(), JsonValue::String("inf_winner".into()));
+        let acc = MvStateAcc::from_json(&JsonValue::Object(inf_obj.clone()));
+        assert_eq!(acc.finalize_for_merge("ARGMAXMERGE", &[]), JsonValue::String("inf_winner".into()));
+
+        let mut empty_obj = BTreeMap::new();
+        empty_obj.insert("__ch_state__".into(), JsonValue::String("argMax".into()));
+        empty_obj.insert("key".into(), JsonValue::Null);
+        empty_obj.insert("val".into(), JsonValue::Null);
+        let acc_empty = MvStateAcc::from_json(&JsonValue::Object(empty_obj.clone()));
+        assert_eq!(acc_empty.finalize_for_merge("ARGMAXMERGE", &[]), JsonValue::Null);
+
+        // Merging empty/all-NaN shard first with infinite-key shard second preserves val.
+        let mut m_order = MvStateAcc::from_json(&JsonValue::Object(empty_obj));
+        m_order.merge_from(MvStateAcc::from_json(&JsonValue::Object(inf_obj)));
+        assert_eq!(m_order.finalize_for_merge("ARGMAXMERGE", &[]), JsonValue::String("inf_winner".into()));
+
+        // At level 3, ScalarMax ignores NaN from one shard and picks finite 50.0 from another;
+        // at level 2, legacy NaN propagation is preserved.
+        let mut s_nan = BTreeMap::new();
+        s_nan.insert("__tdb_scalar_merge__".into(), JsonValue::String("max".into()));
+        s_nan.insert("v".into(), JsonValue::Float(f64::NAN));
+        let mut s_fin = BTreeMap::new();
+        s_fin.insert("__tdb_scalar_merge__".into(), JsonValue::String("max".into()));
+        s_fin.insert("v".into(), JsonValue::Float(50.0));
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            let mut a = MvStateAcc::from_json(&JsonValue::Object(s_nan.clone()));
+            a.merge_from(MvStateAcc::from_json(&JsonValue::Object(s_fin.clone())));
+            assert_eq!(a.finalize_for_merge("MAXMERGE", &[]), JsonValue::Float(50.0));
+        }
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let mut a = MvStateAcc::from_json(&JsonValue::Object(s_nan));
+            a.merge_from(MvStateAcc::from_json(&JsonValue::Object(s_fin)));
+            assert!(matches!(a.finalize_for_merge("MAXMERGE", &[]), JsonValue::Float(f) if f.is_nan()));
+        }
+    }
+
+    #[test]
+    fn coordinator_three_replicas_refuses_internal_materialized_fields_and_preserves_scores() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_refuse_mat_keys_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            db.set_api_key(vec!["admin-key".to_string()]).unwrap();
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            node.add_shard(0, peers, dbs[idx].clone(), None).unwrap();
+        }
+        wait_until("a leader for shard 0", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+            })
+        });
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let st = coord.state();
+
+        let send = |token: &str, path: &str, extra_headers: &[(&str, &str)], body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            for &(k, v) in extra_headers {
+                headers.insert(k.to_string(), v.to_string());
+            }
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            dispatch_coordinator(st, &req)
+        };
+
+        // Setup table `notes`, role `a` with write grant only on `notes`, and an existing score.
+        for ddl in [
+            r#"{"query":"CREATE TABLE notes (v Int64)"}"#,
+            r#"{"query":"CREATE ROLE a API_KEY 'key-a'"}"#,
+            r#"{"query":"GRANT WRITE ON notes TO a"}"#,
+        ] {
+            let resp = send("admin-key", "/api/v1/query", &[], ddl);
+            assert_eq!(
+                resp.status,
+                200,
+                "setup {ddl} failed: HTTP {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        wait_until("notes table and role a replicated to all 3 replicas", || {
+            dbs.iter()
+                .all(|db| db.role_exists("a") && db.query("SELECT count() FROM notes").is_ok())
+        });
+
+        let cust_b_trace = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let seed_score = format!(
+            r#"{{"score_id":"s_keep","trace_id":"{cust_b_trace}","span_id":"1111111111111111","name":"quality","project":"cust-b","value":0.9,"created_ns":100,"version_ns":100}}"#
+        );
+        let seed_resp = send("admin-key", "/api/v1/scores", &[], &seed_score);
+        assert!(
+            (200..300).contains(&seed_resp.status),
+            "seed score failed: HTTP {} {}",
+            seed_resp.status,
+            String::from_utf8_lossy(&seed_resp.body)
+        );
+        wait_until("seeded score visible on all 3 replicas", || {
+            dbs.iter().all(|db| {
+                db.query("SELECT count() FROM scores")
+                    .is_ok_and(|r| r.rows[0][0].as_i64() == Some(1))
+            })
+        });
+
+        // 1. Insert form via POST /api/v1/query -> 400
+        let insert_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s1","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r1 = send("key-a", "/api/v1/query", &[], &insert_body);
+        assert_eq!(r1.status, 400, "insert body: {}", String::from_utf8_lossy(&r1.body));
+
+        // 2. Unicode-escaped key via POST /api/v1/query -> 400
+        let escaped_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","\u005ftdb_raft_materialized_scores":[{{"score":{{"score_id":"s1_esc","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        assert!(escaped_body.contains(r"\u005ftdb_raft_materialized_scores"));
+        let r2 = send("key-a", "/api/v1/query", &[], &escaped_body);
+        assert_eq!(r2.status, 400, "escaped body: {}", String::from_utf8_lossy(&r2.body));
+
+        // 3. Delete form targeting existing score s_keep -> 400
+        let delete_body = format!(
+            r#"{{"query":"PREPARE x AS SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s_keep","trace_id":"{cust_b_trace}","span_id":"1111111111111111","name":"quality","project":"cust-b","value":0,"created_ns":100,"version_ns":500}},"is_deleted":true}}]}}"#
+        );
+        let r3 = send("key-a", "/api/v1/query", &[], &delete_body);
+        assert_eq!(r3.status, 400, "delete body: {}", String::from_utf8_lossy(&r3.body));
+
+        // 4. INSERT INTO notes BRANCH b VALUES (1) with internal field -> 400
+        let branch_insert_body = format!(
+            r#"{{"query":"INSERT INTO notes BRANCH b VALUES (1)","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s2","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r4 = send("key-a", "/api/v1/query", &[], &branch_insert_body);
+        assert_eq!(
+            r4.status,
+            400,
+            "branch insert body: {}",
+            String::from_utf8_lossy(&r4.body)
+        );
+
+        // 5. CHECK TABLE notes with internal field on /api/v1/export/parquet -> 400
+        let parquet_body = format!(
+            r#"{{"query":"CHECK TABLE notes","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s3","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r5 = send("key-a", "/api/v1/export/parquet", &[], &parquet_body);
+        assert_eq!(
+            r5.status,
+            400,
+            "parquet body: {}",
+            String::from_utf8_lossy(&r5.body)
+        );
+
+        // 6. Arrow query endpoint with internal field -> 400
+        let arrow_body = format!(
+            r#"{{"query":"SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s4","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r6 = send("key-a", "/api/v1/arrow/query", &[], &arrow_body);
+        assert_eq!(r6.status, 400, "arrow body: {}", String::from_utf8_lossy(&r6.body));
+
+        // 7. A request marked read-only receives 403 even when the SQL statement is a read
+        let ro_read_body = format!(
+            r#"{{"query":"SELECT 1","_tdb_raft_materialized_scores":[{{"score":{{"score_id":"s5","trace_id":"{cust_b_trace}","name":"quality","value":0,"created_ns":1}},"is_deleted":false}}]}}"#
+        );
+        let r7 = send(
+            "key-a",
+            "/api/v1/query",
+            &[("x-trajectdb-read-only", "1")],
+            &ro_read_body,
+        );
+        assert_eq!(
+            r7.status,
+            403,
+            "read-only request must get 403: {}",
+            String::from_utf8_lossy(&r7.body)
+        );
+
+        // 8. Positive control: SQL string literal containing the prefix succeeds
+        let r_ok = send(
+            "key-a",
+            "/api/v1/query",
+            &[],
+            r#"{"query":"SELECT '_tdb_raft_materialized_scores' AS lit"}"#,
+        );
+        assert_eq!(r_ok.status, 200, "literal query: {}", String::from_utf8_lossy(&r_ok.body));
+
+        // Confirm scores are completely unchanged on every replica.
+        for (idx, db) in dbs.iter().enumerate() {
+            let qr = db.query("SELECT score_id, score FROM scores").unwrap();
+            assert_eq!(
+                qr.rows.len(),
+                1,
+                "replica {idx} must still have exactly 1 score"
+            );
+            assert_eq!(qr.rows[0][0].as_str(), Some("s_keep"), "replica {idx}");
+            assert_eq!(qr.rows[0][1].as_f64(), Some(0.9), "replica {idx}");
+        }
+
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(srvs);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

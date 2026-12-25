@@ -1445,6 +1445,10 @@ fn dispatch_http_route(
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
                 .with_header("X-TrajectDB-Edge-Sync-Resolution", "1")
                 .with_header("X-TrajectDB-Internal-Dremel", "1")
+                .with_header(
+                    "X-TrajectDB-Apply-Level",
+                    db.advertised_apply_level().to_string(),
+                )
         }
         ("GET", "/readyz") => {
             if db.is_multi_raft_apply_halted() {
@@ -2361,25 +2365,73 @@ fn handle_dynamic_routes(
             Ok(ok) => ok,
             Err(e) => return refuse(e.http_status(), &e.to_string()),
         };
-        if !unscoped_admin {
-            let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
-                Ok(p) => p,
-                Err((st, msg)) => return refuse(st, &msg),
+        if unscoped_admin {
+            return match db.purge_trace_with_branch_scope(
+                &tid,
+                &crate::engine::BranchOverlayEraseScope::All,
+            ) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
             };
-            if preds.is_empty() {
+        }
+        let preds = match resolve_ingest_rls_predicates(db, principal, "spans") {
+            Ok(p) => p,
+            Err((st, msg)) => return refuse(st, &msg),
+        };
+        if preds.is_empty() {
+            return refuse(
+                403,
+                "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership",
+            );
+        }
+        let tid_hex = tid.to_hex();
+        for (col, expected) in &preds {
+            if col == "trace_id" && !tid_hex.eq_ignore_ascii_case(expected) {
                 return refuse(
                     403,
-                    "forbidden: DELETE /api/v1/traces requires admin role or tenant-scoped RLS ownership",
+                    &format!(
+                        "cross-tenant write to 'spans' rejected: trace_id '{tid_hex}' violates policy 'trace_id={expected}'"
+                    ),
                 );
             }
+        }
+        if crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active() {
             if let Err((st, msg)) = validate_trace_write_ownership(db, tid, &preds, "spans") {
                 return refuse(st, &msg);
             }
+            return match db.purge_trace_with_branch_scope(
+                &tid,
+                &crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()),
+            ) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
         }
-        return match db.purge_trace(&tid) {
-            Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-            Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+        let branch_scope = match resolve_branch_overlay_erase_scope(db, principal) {
+            Ok(scope) => scope,
+            Err((st, msg)) => return refuse(st, &msg),
         };
+        let main_spans = match db.get_trace_spans(&tid) {
+            Ok(s) => s,
+            Err(e) => return refuse(e.http_status(), &e.to_string()),
+        };
+        if main_spans.iter().all(|sp| span_matches_rls_preds(sp, &preds)) {
+            return match db.purge_trace_with_branch_scope(&tid, &branch_scope) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
+        }
+        // Main has foreign rows: keep main untouched, erase caller-namespace branch rows, and
+        // return the v1.13.2 HTTP 403 answer.
+        if let Err(e) = db.erase_foreign_main_branch_overlays_scoped(&tid, &branch_scope) {
+            return refuse(e.http_status(), &e.to_string());
+        }
+        return refuse(
+            403,
+            &format!(
+                "cross-tenant write to 'spans' rejected: trace '{tid_hex}' belongs to another tenant"
+            ),
+        );
     }
 
     // GET /api/v1/traces/<id> — lossless dashed UUID & arbitrary trace IDs + stateless S3 support!
@@ -3976,7 +4028,7 @@ fn span_matches_rls_preds(sp: &Span, preds: &[(String, String)]) -> bool {
     })
 }
 
-fn validate_trace_write_ownership(
+pub(crate) fn validate_trace_write_ownership(
     db: &TrajectDb,
     trace_id: TraceId,
     preds: &[(String, String)],
@@ -4008,6 +4060,33 @@ fn validate_trace_write_ownership(
         ));
     }
     Ok(())
+}
+
+/// Resolve the caller's authorized branch namespaces for scoped branch-overlay erasure.
+/// Always fails closed to `BranchOverlayEraseScope::Tenants(Vec::new())` (never `All`) when an
+/// RLS-bound caller lacks an authorized branch tenant namespace.
+pub(crate) fn resolve_branch_overlay_erase_scope(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<crate::engine::BranchOverlayEraseScope, (u16, String)> {
+    if !principal.is_superuser
+        && let Some(rn) = principal.resolved_role.as_deref()
+        && db
+            .role_is_rls_bound(rn)
+            .map_err(|e| (e.http_status(), e.to_string()))?
+    {
+        return crate::query::executor::resolve_rls_branch_overlay_erase_scope(db, rn)
+            .map_err(|e| (e.http_status(), e.to_string()));
+    }
+    match resolve_branch_tenant_filter_scoped(db, principal, None) {
+        Ok(opt) => Ok(
+            crate::engine::BranchOverlayEraseScope::from_branch_tenant_scope(opt.as_ref()),
+        ),
+        Err(crate::error::DbError::PermissionDenied(_)) => {
+            Ok(crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()))
+        }
+        Err(e) => Err((e.http_status(), e.to_string())),
+    }
 }
 
 fn key_matches_rls_col(key: &str, col: &str) -> bool {
@@ -4228,6 +4307,8 @@ fn authorize_existing_voice_session(
     let existing = db
         .get_voice_sessions_by_id(session_id)
         .map_err(|e| (e.http_status(), e.to_string()))?;
+    let check_all_matches =
+        !crate::cluster::apply_level::legacy_voice_session_all_match_auth_active();
     for ex in existing {
         if !preds.is_empty() && !attrs_match_rls(&ex.attributes, &ex.user_id, preds) {
             return Err((
@@ -4238,6 +4319,9 @@ fn authorize_existing_voice_session(
             ));
         }
         validate_trace_write_ownership(db, ex.trace_id, preds, table_name)?;
+        if !check_all_matches {
+            break;
+        }
     }
     Ok(())
 }
@@ -8014,6 +8098,21 @@ pub(crate) fn strip_query_sql_param(query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Top-level JSON key prefix reserved for leader-generated Multi-Raft materialized envelopes.
+pub(crate) const RAFT_MATERIALIZED_BODY_KEY_PREFIX: &str = "_tdb_raft_materialized_";
+
+/// Returns the first top-level JSON object key starting with
+/// [`RAFT_MATERIALIZED_BODY_KEY_PREFIX`], if `val` is a JSON object containing one.
+///
+/// Inspects the parsed [`JsonValue`] (after JSON string unescaping such as `\u005f`), never raw
+/// request bytes, so SQL text mentioning the prefix is unaffected.
+pub(crate) fn find_raft_materialized_body_key(val: &JsonValue) -> Option<&str> {
+    val.as_object()?.keys().find_map(|k| {
+        k.starts_with(RAFT_MATERIALIZED_BODY_KEY_PREFIX)
+            .then_some(k.as_str())
+    })
 }
 
 /// Apply a leader-materialized built-in `INSERT INTO spans/scores` envelope during Multi-Raft
@@ -13273,18 +13372,30 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
 /// `INSERT ... FORMAT` row write and for a body that cannot be decompressed or is not UTF-8; the
 /// handler runs no SQL text for those.
 pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, Option<String>)> {
-    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+    clickhouse_http_request_sql_parts(&req.query, &req.headers, &req.body)
+}
+
+pub(crate) fn clickhouse_http_request_sql_parts(
+    query: &str,
+    headers: &std::collections::HashMap<String, String>,
+    raw_body: &[u8],
+) -> Option<(String, Option<String>)> {
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body: std::borrow::Cow<'_, [u8]> = match content_encoding {
         Some(ce) => std::borrow::Cow::Owned(
             crate::server::http::decompress_http_request_body(
-                &req.body,
+                raw_body,
                 ce,
                 crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
             )
             .ok()?,
         ),
-        None => std::borrow::Cow::Borrowed(&req.body),
+        None => std::borrow::Cow::Borrowed(raw_body),
     };
-    let mut sql = parse_query_param(&req.query, "query").unwrap_or_default();
+    let mut sql = parse_query_param(query, "query").unwrap_or_default();
     if parse_clickhouse_http_insert(&sql, &body).is_some() {
         return None;
     }
@@ -13297,8 +13408,93 @@ pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, 
     }
     let (stripped, _) = strip_trailing_clickhouse_format(&sql);
     let prepared =
-        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(&req.query)).ok();
+        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(query)).ok();
     Some((sql, prepared))
+}
+
+/// Decode custom-table rows from a ClickHouse HTTP `POST /` `INSERT ... FORMAT JSONEachRow|Native`
+/// request (decompressing `Content-Encoding` when present) for Multi-Raft leader pre-checks.
+pub(crate) fn decode_clickhouse_http_custom_insert_rows_parts(
+    db: &TrajectDb,
+    query: &str,
+    headers: &std::collections::HashMap<String, String>,
+    raw_body: &[u8],
+) -> Option<(String, Vec<BTreeMap<String, JsonValue>>)> {
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str());
+    let body: std::borrow::Cow<'_, [u8]> = match content_encoding {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                raw_body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(raw_body),
+    };
+    let q_param = parse_query_param(query, "query").unwrap_or_default();
+    let parsed_insert = parse_clickhouse_http_insert(&q_param, &body)?;
+    let (resolved_target, target) =
+        resolve_clickhouse_http_insert_target(db, &parsed_insert.target, &parsed_insert.table_name);
+    if !matches!(resolved_target, Some(ClickHouseHttpInsertTarget::CustomTable)) {
+        return None;
+    }
+    let active_db = parse_query_param(query, "database")
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-clickhouse-database"))
+                .map(|(_, v)| v.clone())
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let (database, _) = crate::query::namespace::split_name(&parsed_insert.raw_target, &active_db);
+    if db.custom_tables().check_table_database(&target, database).is_err() {
+        return None;
+    }
+    match parsed_insert.format {
+        ClickHouseHttpInsertFormat::Native => {
+            let (decoded_cols, mut decoded_rows) =
+                crate::server::clickhouse_tcp::decode_http_native_blocks(
+                    parsed_insert.payload_bytes,
+                )
+                .ok()?;
+            remap_native_rows_to_explicit_cols(
+                &decoded_cols,
+                &parsed_insert.explicit_cols,
+                &mut decoded_rows,
+            );
+            Some((target, decoded_rows))
+        }
+        ClickHouseHttpInsertFormat::JsonEachRow => {
+            let body_ndjson = std::str::from_utf8(parsed_insert.payload_bytes).ok()?.trim();
+            let combined_ndjson: std::borrow::Cow<'_, str> =
+                match parsed_insert.inline_ndjson.as_deref() {
+                    None => std::borrow::Cow::Borrowed(body_ndjson),
+                    Some(trailing) if body_ndjson.is_empty() => {
+                        std::borrow::Cow::Owned(trailing.to_string())
+                    }
+                    Some(trailing) => {
+                        std::borrow::Cow::Owned(format!("{trailing}\n{body_ndjson}"))
+                    }
+                };
+            let mut rows = Vec::new();
+            for line in combined_ndjson.lines() {
+                let l = line.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if let Ok(JsonValue::Object(map)) = json::parse(l) {
+                    rows.push(map);
+                }
+            }
+            Some((target, rows))
+        }
+    }
 }
 
 fn handle_clickhouse_http(
@@ -18369,6 +18565,14 @@ fn handle_admin_record_migration(
         if !replicated {
             for (idx, parsed_stmt) in parsed_stmts.iter().enumerate() {
                 if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(parsed_stmt)
+                    .and_then(|()| {
+                        crate::query::executor::pre_check_rollup_view_create_with_db(
+                            db,
+                            parsed_stmt,
+                            role,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                    })
                 {
                     // The intent above is already recorded, so record the outcome too, as the
                     // statement-failure path below does.
@@ -18402,6 +18606,14 @@ fn handle_admin_record_migration(
                     };
                     if let Err(e) =
                         crate::query::executor::pre_check_incremental_mv_create(&parsed_down)
+                            .and_then(|()| {
+                                crate::query::executor::pre_check_rollup_view_create_with_db(
+                                    db,
+                                    &parsed_down,
+                                    role,
+                                    crate::query::lexer::SqlDialect::Standard,
+                                )
+                            })
                     {
                         let err_msg = format!(
                             "migration '{version}' 'down' entry {}/{} failed: {e}",
@@ -30230,6 +30442,45 @@ fn exec_list_rollup_views_json(
     m.insert("count".into(), JsonValue::Int(views.len() as i64));
     m.insert("views".into(), JsonValue::Array(views));
     Ok(JsonValue::Object(m))
+}
+
+/// Leader-side JSON pre-check for `POST /api/v1/streaming/rollups` and MCP rollup `create`:
+/// rejects empty or duplicate `group_by` / `group_by_fields` dimensions before committing to the
+/// Multi-Raft log while level-1/2 apply stays identical to `v1.13.2`.
+pub(crate) fn pre_check_rollup_view_json(
+    db: Option<&TrajectDb>,
+    principal: Option<&AuthenticatedPrincipal>,
+    val: &JsonValue,
+) -> crate::error::Result<()> {
+    if json_opt_bool(val, "if_not_exists", false).unwrap_or(false)
+        && let Some(db) = db
+        && let Ok(name) = json_req_str(val, &["name", "view_name"], "name")
+    {
+        let name = name.trim();
+        let eff_tenant = if let Some(principal) = principal {
+            json_opt_tenant(val)
+                .ok()
+                .and_then(|req| resolve_v190_tenant_filter(db, principal, req.as_deref()).ok())
+                .map(Option::unwrap_or_default)
+        } else {
+            json_opt_tenant(val).ok().map(Option::unwrap_or_default)
+        };
+        if let Some(eff_tenant) = eff_tenant
+            && db
+                .list_rollup_views(Some(&eff_tenant))
+                .is_ok_and(|existing| {
+                    existing
+                        .iter()
+                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                })
+        {
+            return Ok(());
+        }
+    }
+    let group_by_fields =
+        parse_string_array_opt(val, &["group_by", "group_by_fields"], 64, "group_by")?
+            .unwrap_or_default();
+    crate::streaming::incremental_mv::validate_rollup_group_by_fields(&group_by_fields)
 }
 
 fn exec_create_rollup_view_json(

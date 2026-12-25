@@ -4398,7 +4398,40 @@ impl BranchCatalog {
             .unwrap_or(true) // Fail-safe: never allow GC if lock is poisoned!
     }
 
-    /// Returns `true` if any branch (or main overlay) holds overlay spans or overlay evals.
+    /// Return the catalog's current `catalog_seq` if the branch catalog has ever been used
+    /// (`catalog_seq > 0` or any branch / main-overlay entry exists). Returns `None` for stores
+    /// that have never used branches so they emit no branch-overlay purge markers and remain
+    /// openable by `v1.13.2`.
+    pub fn catalog_seq_if_used(&self) -> Result<Option<u64>> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let used = g.catalog_seq > 0 || !g.branches.is_empty() || !g.main_overlays.is_empty();
+        Ok(used.then_some(g.catalog_seq))
+    }
+
+    /// Ensure `catalog_seq >= min_seq` and persist when `persist` is `true` so subsequent branch
+    /// writes receive `write_seq > min_seq` after replaying a branch-overlay purge marker.
+    pub fn raise_catalog_seq_at_least(&self, min_seq: u64, persist: bool) -> Result<()> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if min_seq > g.catalog_seq {
+            g.catalog_seq = min_seq;
+            if persist {
+                let do_fsync = matches!(g.persist_mode, BranchPersistMode::AtomicFsync);
+                self.persist_locked(&mut g, do_fsync)?;
+            } else {
+                g.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if any branch (or main overlay) holds overlay spans, overlay evals, or
+    /// span tombstones.
     pub fn has_any_overlays(&self) -> bool {
         self.inner
             .read()
@@ -4406,9 +4439,54 @@ impl BranchCatalog {
                 g.branches
                     .values()
                     .chain(g.main_overlays.values())
-                    .any(|m| !m.overlay_spans.is_empty() || !m.overlay_evals.is_empty())
+                    .any(|m| {
+                        !m.overlay_spans.is_empty()
+                            || !m.overlay_evals.is_empty()
+                            || !m.tombstone_span_ids.is_empty()
+                    })
             })
             .unwrap_or(true) // Fail-closed: let erasure enter the write lock and surface LockPoisoned.
+    }
+
+    /// Returns `true` if any branch or main overlay within `allowed_tenants` (`None` = all
+    /// tenants) holds overlay spans, overlay evals, or trace-matching tombstones for `trace_id`.
+    pub fn has_trace_overlay_in_tenants(
+        &self,
+        trace_id: &TraceId,
+        allowed_tenants: Option<&[&str]>,
+    ) -> Result<bool> {
+        if trace_id.is_zero() {
+            return Ok(false);
+        }
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok(false);
+        }
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
+        for meta in g.branches.values().chain(g.main_overlays.values()) {
+            if !tenant_matches(&meta.tenant_id) {
+                continue;
+            }
+            if meta.overlay_spans.values().any(|sp| sp.trace_id == *trace_id)
+                || meta.overlay_evals.values().any(|ev| ev.trace_id == *trace_id)
+                || meta.tombstone_span_ids.iter().any(|k| {
+                    decode_span_overlay_key(k).is_some_and(|(tid_str, _)| {
+                        let (tid, _) = TraceId::parse_lossless(&tid_str);
+                        tid == *trace_id
+                    })
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns `true` if any branch (or main overlay) holds overlay evals.
@@ -4430,13 +4508,42 @@ impl BranchCatalog {
     where
         F: Fn(&SpanRecord) -> bool,
     {
+        self.matching_overlay_span_traces_with_options(matches_span, None, None)
+    }
+
+    /// Collect all non-zero trace IDs of overlay spans matching `matches_span`, optionally
+    /// restricted to `allowed_tenants` and rows with `write_seq <= max_write_seq`.
+    pub fn matching_overlay_span_traces_with_options<F>(
+        &self,
+        matches_span: F,
+        allowed_tenants: Option<&[&str]>,
+        max_write_seq: Option<u64>,
+    ) -> Result<HashSet<TraceId>>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok(HashSet::new());
+        }
         let g = self
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
         let mut traces = HashSet::new();
         for meta in g.branches.values().chain(g.main_overlays.values()) {
-            for sp in meta.overlay_spans.values() {
+            if !tenant_matches(&meta.tenant_id) {
+                continue;
+            }
+            for (k, sp) in &meta.overlay_spans {
+                let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                if max_write_seq.is_some_and(|cap| wseq > cap) {
+                    continue;
+                }
                 if !sp.trace_id.is_zero() && matches_span(sp) {
                     traces.insert(sp.trace_id);
                 }
@@ -4449,7 +4556,7 @@ impl BranchCatalog {
     /// and durably persist the catalog before returning.
     ///
     /// When `max_updated_at_ns` is `Some(ts)`, only branches whose `updated_at_ns <= ts` are
-    /// inspected (used during crash recovery replay so post-erasure branch writes are preserved).
+    /// inspected.
     pub fn purge_user_overlays<F>(
         &self,
         matches_span: F,
@@ -4460,6 +4567,39 @@ impl BranchCatalog {
     where
         F: Fn(&SpanRecord) -> bool,
     {
+        self.purge_user_overlays_with_options(
+            matches_span,
+            exclusive_traces,
+            erased_spans,
+            None,
+            max_updated_at_ns,
+            None,
+            true,
+        )
+    }
+
+    /// Erase matching overlay spans and linked overlay evals, optionally restricted to
+    /// `allowed_tenants` and rows whose `write_seq <= max_write_seq`, persisting atomically when
+    /// `persist` is true and rolling back in-memory state on I/O error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn purge_user_overlays_with_options<F>(
+        &self,
+        matches_span: F,
+        exclusive_traces: &HashSet<TraceId>,
+        erased_spans: &HashSet<(TraceId, SpanId)>,
+        allowed_tenants: Option<&[&str]>,
+        max_updated_at_ns: Option<i64>,
+        max_write_seq: Option<u64>,
+        persist: bool,
+    ) -> Result<(usize, usize)>
+    where
+        F: Fn(&SpanRecord) -> bool,
+    {
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok((0, 0));
+        }
         let mut g = self
             .inner
             .write()
@@ -4481,9 +4621,12 @@ impl BranchCatalog {
             let mut local_other_user_traces: HashSet<TraceId> = HashSet::new();
             for (k, sp) in &meta.overlay_spans {
                 if matches_span(sp) {
-                    local_erased_span_keys.push(k.clone());
-                    if !sp.trace_id.is_zero() && !sp.span_id.is_zero() {
-                        local_erased_spans.insert((sp.trace_id, sp.span_id));
+                    let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                    if max_write_seq.is_none_or(|cap| wseq <= cap) {
+                        local_erased_span_keys.push(k.clone());
+                        if !sp.trace_id.is_zero() && !sp.span_id.is_zero() {
+                            local_erased_spans.insert((sp.trace_id, sp.span_id));
+                        }
                     }
                 } else if !sp.trace_id.is_zero() && !sp.is_lww_deleted() {
                     local_other_user_traces.insert(sp.trace_id);
@@ -4491,6 +4634,10 @@ impl BranchCatalog {
             }
             let mut local_erased_eval_keys: Vec<String> = Vec::new();
             for (ek, ev) in &meta.overlay_evals {
+                let wseq = meta.eval_write_seqs.get(ek).copied().unwrap_or(0);
+                if max_write_seq.is_some_and(|cap| wseq > cap) {
+                    continue;
+                }
                 let matched = if let Some(sid) = ev.span_id {
                     erased_spans.contains(&(ev.trace_id, sid))
                         || local_erased_spans.contains(&(ev.trace_id, sid))
@@ -4520,7 +4667,13 @@ impl BranchCatalog {
             (s_cnt, e_cnt)
         };
 
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
         for (k, meta) in &mut g.branches {
+            if !tenant_matches(&k.0) {
+                continue;
+            }
             let snap = meta.clone();
             let (s_cnt, e_cnt) = scrub_meta(meta);
             if s_cnt > 0 || e_cnt > 0 {
@@ -4530,6 +4683,9 @@ impl BranchCatalog {
             }
         }
         for (k, meta) in &mut g.main_overlays {
+            if !tenant_matches(k) {
+                continue;
+            }
             let snap = meta.clone();
             let (s_cnt, e_cnt) = scrub_meta(meta);
             if s_cnt > 0 || e_cnt > 0 {
@@ -4539,7 +4695,7 @@ impl BranchCatalog {
             }
         }
 
-        if spans_removed > 0 || evals_removed > 0 {
+        if (spans_removed > 0 || evals_removed > 0) && persist {
             g.dirty = true;
             if let Err(err) = self.persist_locked(&mut g, true) {
                 for (k, snap) in prev_branches {
@@ -4561,7 +4717,26 @@ impl BranchCatalog {
         trace_id: &TraceId,
         max_updated_at_ns: Option<i64>,
     ) -> Result<(usize, usize)> {
+        self.purge_trace_overlays_with_options(trace_id, None, max_updated_at_ns, None, true)
+    }
+
+    /// Erase overlay spans, overlay evals, and trace-matching tombstones for `trace_id`,
+    /// optionally restricted to `allowed_tenants` and rows whose `write_seq <= max_write_seq`,
+    /// persisting atomically when `persist` is true and rolling back in-memory state on I/O error.
+    pub fn purge_trace_overlays_with_options(
+        &self,
+        trace_id: &TraceId,
+        allowed_tenants: Option<&[&str]>,
+        max_updated_at_ns: Option<i64>,
+        max_write_seq: Option<u64>,
+        persist: bool,
+    ) -> Result<(usize, usize)> {
         if trace_id.is_zero() {
+            return Ok((0, 0));
+        }
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
             return Ok((0, 0));
         }
         let mut g = self
@@ -4584,24 +4759,35 @@ impl BranchCatalog {
             let span_keys: Vec<String> = meta
                 .overlay_spans
                 .iter()
-                .filter(|(_, sp)| sp.trace_id == *trace_id)
+                .filter(|(k, sp)| {
+                    sp.trace_id == *trace_id
+                        && max_write_seq
+                            .is_none_or(|cap| meta.span_write_seqs.get(*k).copied().unwrap_or(0) <= cap)
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             let tomb_keys: Vec<String> = meta
                 .tombstone_span_ids
                 .iter()
                 .filter_map(|k| {
-                    decode_span_overlay_key(k)
-                        .and_then(|(tid_str, _)| {
-                            let (tid, _) = TraceId::parse_lossless(&tid_str);
-                            (tid == *trace_id).then(|| k.clone())
-                        })
+                    let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                    if max_write_seq.is_some_and(|cap| wseq > cap) {
+                        return None;
+                    }
+                    decode_span_overlay_key(k).and_then(|(tid_str, _)| {
+                        let (tid, _) = TraceId::parse_lossless(&tid_str);
+                        (tid == *trace_id).then(|| k.clone())
+                    })
                 })
                 .collect();
             let eval_keys: Vec<String> = meta
                 .overlay_evals
                 .iter()
-                .filter(|(_, ev)| ev.trace_id == *trace_id)
+                .filter(|(k, ev)| {
+                    ev.trace_id == *trace_id
+                        && max_write_seq
+                            .is_none_or(|cap| meta.eval_write_seqs.get(*k).copied().unwrap_or(0) <= cap)
+                })
                 .map(|(k, _)| k.clone())
                 .collect();
             let s_cnt = span_keys.len();
@@ -4626,7 +4812,13 @@ impl BranchCatalog {
             (s_cnt, e_cnt, t_cnt)
         };
 
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
         for (k, meta) in &mut g.branches {
+            if !tenant_matches(&k.0) {
+                continue;
+            }
             let snap = meta.clone();
             let (s_cnt, e_cnt, t_cnt) = scrub_meta(meta);
             if s_cnt > 0 || e_cnt > 0 || t_cnt > 0 {
@@ -4637,6 +4829,9 @@ impl BranchCatalog {
             }
         }
         for (k, meta) in &mut g.main_overlays {
+            if !tenant_matches(k) {
+                continue;
+            }
             let snap = meta.clone();
             let (s_cnt, e_cnt, t_cnt) = scrub_meta(meta);
             if s_cnt > 0 || e_cnt > 0 || t_cnt > 0 {
@@ -4647,7 +4842,7 @@ impl BranchCatalog {
             }
         }
 
-        if spans_removed > 0 || evals_removed > 0 || tombstones_removed > 0 {
+        if (spans_removed > 0 || evals_removed > 0 || tombstones_removed > 0) && persist {
             g.dirty = true;
             if let Err(err) = self.persist_locked(&mut g, true) {
                 for (k, snap) in prev_branches {

@@ -564,6 +564,13 @@ impl ColumnarStore {
         self.tape_purges.as_mut().is_some_and(|log| log.traces.note(hash(&trace.0), lsn))
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_tape_trace_purge(&self, trace: TraceId) -> bool {
+        self.tape_purges
+            .as_ref()
+            .is_some_and(|log| log.traces.cutoffs.contains_key(&hash(&trace.0)))
+    }
+
     fn write_tape_record(
         &self,
         key_ring: Option<&KeyRing>,

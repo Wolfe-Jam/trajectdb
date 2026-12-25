@@ -4493,16 +4493,12 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             {
                 // Validate literal DATE_TRUNC units up front so 0-row tables fail closed (`TRA-10`).
                 trunc_ns_by_unit_checked(0, &unit.to_ascii_lowercase())?;
-                if !crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
-                ) {
+                if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() {
                     validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
                 }
             } else if matches!(name.as_str(), "TOSTARTOFWEEK" | "TOLASTDAYOFWEEK") {
                 parse_week_mode_and_tz_args(name, args)?;
-            } else if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
-            ) && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
+            } else if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() && temporal_fn_tz_arg_index(&name.to_ascii_uppercase(), args).is_some()
             {
                 validate_temporal_fn_tz_arg_static(name.as_str(), args)?;
             } else if matches!(name.as_str(), "DATEDIFF" | "DATE_DIFF")
@@ -5110,13 +5106,323 @@ fn enforce_statement_privileges(
     Ok(())
 }
 
-/// Pre-validate RBAC privileges and CREATE ownership conflicts before a Multi-Raft
+/// Outcome of [`pre_check_ddl_authorization_at_level`] on a Multi-Raft leader before proposing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DdlPreCheckOutcome {
+    /// Normal DDL or non-level-sensitive statement (no apply-level pinning needed).
+    Proceed,
+    /// Level-sensitive `CreateCustomTable` / `ExecutePrepared` / `ExplainAnalyze` check was
+    /// evaluated; caller pins `pre_check_apply_level` against concurrent adoption.
+    ProceedPinned,
+    /// `CREATE TABLE IF NOT EXISTS <table_name>` collided with an existing relational table or
+    /// materialized view in `default` below [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]. The leader
+    /// answers OK directly without writing a Raft log entry so replicas at apply level 1 or 2
+    /// never create a shadowing custom table.
+    ExistingRelationNoOp { table_name: String },
+}
+
+/// Render the standard REST `/api/v1/query` JSON status body for a `CREATE TABLE IF NOT EXISTS`
+/// no-op answer returned directly by a leader below [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`].
+pub(crate) fn ok_create_table_noop_json(table_name: &str) -> String {
+    ok_status_res(&format!("CREATE TABLE {table_name}"), 0, Instant::now())
+        .to_json()
+        .to_canonical_string()
+}
+
+/// Return `true` if creating a custom table named `name` in `default` collides with an existing
+/// stored view or incremental materialized view's own name (`by_name`, never a `TO <target>`
+/// table). Skipped when a custom table of that exact name already exists in `default` so retries
+/// on pre-existing custom tables follow normal custom-table ownership and idempotency rules.
+fn has_default_view_collision(
+    db: &TrajectDb,
+    name: &str,
+    has_stored_view: bool,
+) -> Result<bool> {
+    if db
+        .custom_tables()
+        .table_exists_in_database_exact(name, "default")?
+    {
+        return Ok(false);
+    }
+    if has_stored_view {
+        return Ok(true);
+    }
+    db.mv_catalog().has_mv_by_name(name)
+}
+
+/// Leader-side pre-check for `POST /api/v1/admin/migrations/record` below
+/// [`crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD`].
+///
+/// Refuses a migration whose forward statements contain a custom-table `CREATE TABLE [IF NOT EXISTS]`
+/// in `default` colliding with an existing relational table or view (or one created earlier in the
+/// same migration), unless an earlier statement in the same migration dropped or renamed that name
+/// away from `default`.
+pub(crate) fn pre_check_migration_custom_table_collisions(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    active_role: Option<&str>,
+    apply_level: u32,
+) -> Result<()> {
+    if apply_level >= crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD {
+        return Ok(());
+    }
+    let caller = resolve_caller_identity(db, active_role)?;
+    let mut cleared_rel_tables: HashSet<String> = HashSet::new();
+    let mut created_rel_tables: HashSet<String> = HashSet::new();
+    let mut cleared_views: HashSet<String> = HashSet::new();
+    let mut created_views: HashSet<String> = HashSet::new();
+    let mut cleared_custom_tables: HashSet<String> = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_stmt(
+        db: &TrajectDb,
+        stmt: &Statement,
+        active_role: Option<&str>,
+        is_superuser: bool,
+        apply_level: u32,
+        depth: usize,
+        cleared_rel_tables: &mut HashSet<String>,
+        created_rel_tables: &mut HashSet<String>,
+        cleared_views: &mut HashSet<String>,
+        created_views: &mut HashSet<String>,
+        cleared_custom_tables: &mut HashSet<String>,
+    ) -> Result<()> {
+        if depth >= 8 {
+            return Err(DbError::InvalidArgument(
+                "EXPLAIN / EXECUTE statement nesting depth limit exceeded".into(),
+            ));
+        }
+        match stmt {
+            Statement::ExplainAnalyze(inner) => visit_stmt(
+                db,
+                inner,
+                active_role,
+                is_superuser,
+                apply_level,
+                depth + 1,
+                cleared_rel_tables,
+                created_rel_tables,
+                cleared_views,
+                created_views,
+                cleared_custom_tables,
+            ),
+            Statement::ExecutePrepared { name, params } => {
+                let prepared = match db.get_prepared_statement_with_dialect(active_role, name)? {
+                    Some(entry) => Some(entry),
+                    None if is_superuser && active_role.is_some() => {
+                        db.get_prepared_statement_with_dialect(None, name)?
+                    }
+                    None => None,
+                };
+                let Some((template, stored_dialect)) = prepared else {
+                    return Ok(());
+                };
+                let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+                let dialect = if apply_level
+                    < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+                {
+                    crate::query::lexer::SqlDialect::Standard
+                } else {
+                    stored_dialect
+                };
+                if let Ok(inner_stmt) =
+                    crate::query::parser::parse_query_in_database(&bound_sql, dialect, None)
+                {
+                    visit_stmt(
+                        db,
+                        &inner_stmt,
+                        active_role,
+                        is_superuser,
+                        apply_level,
+                        depth + 1,
+                        cleared_rel_tables,
+                        created_rel_tables,
+                        cleared_views,
+                        created_views,
+                        cleared_custom_tables,
+                    )?;
+                }
+                Ok(())
+            }
+            Statement::DropTable { database, name, .. } => {
+                if database.as_deref().unwrap_or("default").eq_ignore_ascii_case("default") {
+                    let low = name.to_ascii_lowercase();
+                    if db
+                        .custom_tables()
+                        .table_exists_in_database_exact(name, "default")?
+                    {
+                        cleared_custom_tables.insert(low.clone());
+                    }
+                    cleared_rel_tables.insert(low.clone());
+                    created_rel_tables.remove(&low);
+                }
+                Ok(())
+            }
+            Statement::RenameTable {
+                old_database,
+                old_name,
+                new_database,
+                new_name,
+            } => {
+                let old_is_default = old_database
+                    .as_deref()
+                    .unwrap_or("default")
+                    .eq_ignore_ascii_case("default");
+                let new_is_default = new_database
+                    .as_deref()
+                    .unwrap_or("default")
+                    .eq_ignore_ascii_case("default");
+                let old_low = old_name.to_ascii_lowercase();
+                let new_low = new_name.to_ascii_lowercase();
+                if old_is_default && (!new_is_default || old_low != new_low) {
+                    let old_had_rel = created_rel_tables.contains(&old_low)
+                        || (!cleared_rel_tables.contains(&old_low) && {
+                            let guard = db
+                                .inner
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            guard.eval_lsm.user_table_exists(&old_low)?
+                        });
+                    if db
+                        .custom_tables()
+                        .table_exists_in_database_exact(old_name, "default")?
+                    {
+                        cleared_custom_tables.insert(old_low.clone());
+                    }
+                    cleared_rel_tables.insert(old_low.clone());
+                    created_rel_tables.remove(&old_low);
+                    if new_is_default && old_had_rel {
+                        cleared_rel_tables.remove(&new_low);
+                        created_rel_tables.insert(new_low);
+                    }
+                }
+                Ok(())
+            }
+            Statement::CreateTable { name, .. } => {
+                let low = name.to_ascii_lowercase();
+                cleared_rel_tables.remove(&low);
+                created_rel_tables.insert(low);
+                Ok(())
+            }
+            Statement::CreateView { name, .. }
+            | Statement::CreateMaterializedView { name, .. }
+            | Statement::CreateClickHouseMv { name, .. } => {
+                let low = name.to_ascii_lowercase();
+                cleared_views.remove(&low);
+                created_views.insert(low);
+                Ok(())
+            }
+            Statement::DropMaterializedView { name, .. } => {
+                let low = name.to_ascii_lowercase();
+                cleared_views.insert(low.clone());
+                created_views.remove(&low);
+                Ok(())
+            }
+            Statement::CreateCustomTable { database, name, .. } => {
+                if !database
+                    .as_deref()
+                    .unwrap_or("default")
+                    .eq_ignore_ascii_case("default")
+                {
+                    return Ok(());
+                }
+                let low = name.to_ascii_lowercase();
+                let (db_has_rel, db_has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        guard.eval_lsm.user_table_exists(&low)?,
+                        guard.eval_lsm.get_materialized_view(&low)?.is_some(),
+                    )
+                };
+                let has_rel = created_rel_tables.contains(&low)
+                    || (!cleared_rel_tables.contains(&low) && db_has_rel);
+                if has_rel {
+                    return Err(DbError::InvalidArgument(format!(
+                        "migration cannot run CREATE TABLE '{name}' below apply level {}: relational table '{name}' already exists in default database",
+                        crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                    )));
+                }
+                let has_existing_custom = !cleared_custom_tables.contains(&low)
+                    && db
+                        .custom_tables()
+                        .table_exists_in_database_exact(name, "default")?;
+                let has_view = !has_existing_custom
+                    && (created_views.contains(&low)
+                        || (!cleared_views.contains(&low)
+                            && (db_has_stored_view || db.mv_catalog().has_mv_by_name(name)?)));
+                if has_view {
+                    return Err(DbError::InvalidArgument(format!(
+                        "migration cannot run CREATE TABLE '{name}' below apply level {}: view '{name}' already exists in default database",
+                        crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    for stmt in stmts {
+        visit_stmt(
+            db,
+            stmt,
+            active_role,
+            caller.is_superuser,
+            apply_level,
+            0,
+            &mut cleared_rel_tables,
+            &mut created_rel_tables,
+            &mut cleared_views,
+            &mut created_views,
+            &mut cleared_custom_tables,
+        )?;
+    }
+    Ok(())
+}
+
+/// Pre-validate RBAC privileges and CREATE ownership/collision rules before a Multi-Raft
 /// leader proposes `ExecuteDdl` or a SQL `ApplyLocalHttpWrite` to the Raft log.
-pub(crate) fn pre_check_ddl_authorization(
+///
+/// Enforces the default-database `CreateCustomTable` collision check at every apply level (1, 2,
+/// and 3), unwrapping `EXPLAIN ANALYZE` and `EXECUTE` (never read-only `EXPLAIN` / `EXPLAIN
+/// ESTIMATE`). Below level 3, an authorized `CREATE TABLE IF NOT EXISTS` collision returns
+/// [`DdlPreCheckOutcome::ExistingRelationNoOp`] so the leader answers OK without writing a log
+/// entry.
+pub(crate) fn pre_check_ddl_authorization_at_level(
     db: &TrajectDb,
     stmt: &Statement,
     active_role: Option<&str>,
-) -> Result<()> {
+    apply_level: u32,
+    default_database: Option<&str>,
+) -> Result<DdlPreCheckOutcome> {
+    pre_check_ddl_authorization_at_level_inner(
+        db,
+        stmt,
+        active_role,
+        apply_level,
+        default_database,
+        0,
+        false,
+    )
+}
+
+fn pre_check_ddl_authorization_at_level_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    apply_level: u32,
+    default_database: Option<&str>,
+    depth: usize,
+    in_explain_analyze: bool,
+) -> Result<DdlPreCheckOutcome> {
+    if depth >= 8 {
+        return Err(DbError::InvalidArgument(
+            "EXPLAIN / EXECUTE statement nesting depth limit exceeded".into(),
+        ));
+    }
     enforce_statement_privileges(db, stmt, active_role)?;
     let caller = resolve_caller_identity(db, active_role)?;
     let requested_role = if caller.is_admin {
@@ -5130,13 +5436,68 @@ pub(crate) fn pre_check_ddl_authorization(
         caller.tenant_scope.as_deref()
     };
     match stmt {
+        Statement::ExplainAnalyze(inner) => {
+            return pre_check_ddl_authorization_at_level_inner(
+                db,
+                inner,
+                active_role,
+                apply_level,
+                default_database,
+                depth + 1,
+                true,
+            );
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let prepared = match db.get_prepared_statement_with_dialect(active_role, name)? {
+                Some(entry) => Some(entry),
+                None if caller.is_superuser && active_role.is_some() => {
+                    db.get_prepared_statement_with_dialect(None, name)?
+                }
+                None => None,
+            };
+            let Some((template, stored_dialect)) = prepared else {
+                return Ok(DdlPreCheckOutcome::ProceedPinned);
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let dialect = if apply_level
+                < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+            {
+                crate::query::lexer::SqlDialect::Standard
+            } else {
+                stored_dialect
+            };
+            if let Ok(inner_stmt) =
+                crate::query::parser::parse_query_in_database(&bound_sql, dialect, default_database)
+            {
+                let outcome = pre_check_ddl_authorization_at_level_inner(
+                    db,
+                    &inner_stmt,
+                    active_role,
+                    apply_level,
+                    default_database,
+                    depth + 1,
+                    in_explain_analyze,
+                )?;
+                if matches!(outcome, DdlPreCheckOutcome::ExistingRelationNoOp { .. }) {
+                    return Ok(outcome);
+                }
+            }
+            return Ok(DdlPreCheckOutcome::ProceedPinned);
+        }
         Statement::CreateCustomTable {
             database,
             name,
             if_not_exists,
             ..
         } => {
+            let effective_db = database.as_deref().or(default_database);
+            let db_name = effective_db.unwrap_or("default");
+            let table_lower = name.to_ascii_lowercase();
+            let below_collision_level =
+                apply_level < crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
             let mut allow_shared_retry = false;
+            let mut role_allows_target = caller.is_admin;
+            let mut non_admin_role_name: Option<String> = None;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -5146,24 +5507,84 @@ pub(crate) fn pre_check_ddl_authorization(
                     && !role.is_superuser
                     && !role.can_admin
                 {
-                    let table_lower = name.to_ascii_lowercase();
                     if guard.eval_lsm.get_materialized_view(&table_lower)?.is_some() {
                         return Err(DbError::PermissionDenied(format!(
                             "permission denied: role '{}' cannot shadow materialized view '{}'",
                             role.role_name, name
                         )));
                     }
-                    allow_shared_retry = *if_not_exists && role.allows_table(&table_lower);
+                    role_allows_target = role.allows_table(&table_lower);
+                    allow_shared_retry = *if_not_exists && role_allows_target;
+                    non_admin_role_name = Some(role.role_name.clone());
+                }
+            }
+            if db_name.eq_ignore_ascii_case("default") {
+                let (has_rel_table, has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        guard.eval_lsm.user_table_exists(&table_lower)?,
+                        guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                    )
+                };
+                if has_rel_table {
+                    if !role_allows_target {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: table '{name}' already exists"
+                        )));
+                    }
+                    if *if_not_exists {
+                        if below_collision_level {
+                            if in_explain_analyze {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "table '{name}' already exists"
+                                )));
+                            }
+                            return Ok(DdlPreCheckOutcome::ExistingRelationNoOp {
+                                table_name: name.clone(),
+                            });
+                        }
+                        return Ok(DdlPreCheckOutcome::ProceedPinned);
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "table '{name}' already exists"
+                    )));
+                }
+                if has_default_view_collision(db, name, has_stored_view)? {
+                    if let Some(ref rname) = non_admin_role_name {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: role '{rname}' cannot shadow materialized view '{name}'"
+                        )));
+                    }
+                    if *if_not_exists {
+                        if below_collision_level {
+                            if in_explain_analyze {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "cannot create table '{name}': name conflicts with an existing materialized view"
+                                )));
+                            }
+                            return Ok(DdlPreCheckOutcome::ExistingRelationNoOp {
+                                table_name: name.clone(),
+                            });
+                        }
+                        return Ok(DdlPreCheckOutcome::ProceedPinned);
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot create table '{name}': name conflicts with an existing materialized view"
+                    )));
                 }
             }
             db.custom_tables().check_create_owner_precheck(
                 name,
-                database.as_deref(),
+                effective_db,
                 *if_not_exists,
                 requested_role,
                 requested_tenant,
                 allow_shared_retry,
             )?;
+            return Ok(DdlPreCheckOutcome::ProceedPinned);
         }
         Statement::CreateTable { name, .. } => {
             db.custom_tables().check_create_owner_precheck(
@@ -5282,7 +5703,7 @@ pub(crate) fn pre_check_ddl_authorization(
         }
         _ => {}
     }
-    Ok(())
+    Ok(DdlPreCheckOutcome::Proceed)
 }
 
 /// TRA-308 / TRA-238: leader-side check run before a Multi-Raft entry carrying `stmt` is
@@ -5297,7 +5718,133 @@ pub(crate) fn pre_check_ddl_authorization(
 /// the leader stamped the entry, which it does only while every peer advertises that check
 /// (`STRICT_WRITE_VALUES_CAPABILITY`); a stamped entry with such a value is refused on every
 /// replica with nothing written.
+fn pre_check_enum_literal(expr: &Expr) -> Option<JsonValue> {
+    match expr {
+        Expr::Literal(Literal::Null) => Some(JsonValue::Null),
+        Expr::Literal(Literal::Bool(b)) => Some(JsonValue::Bool(*b)),
+        Expr::Literal(Literal::Int(i)) => Some(JsonValue::Int(*i)),
+        Expr::Literal(Literal::UInt(u)) => Some(JsonValue::from_u64(*u)),
+        Expr::Literal(Literal::Float(f)) => Some(JsonValue::Float(*f)),
+        Expr::Literal(Literal::Str(s)) => Some(JsonValue::String(s.clone())),
+        Expr::UnaryNeg(inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Int(i)) => i.checked_neg().map(JsonValue::Int),
+            Expr::Literal(Literal::Float(f)) => Some(JsonValue::Float(-*f)),
+            _ => None,
+        },
+        Expr::Function { name, args }
+            if name.eq_ignore_ascii_case("ARRAY") || name.eq_ignore_ascii_case("TUPLE") =>
+        {
+            args.iter()
+                .map(pre_check_enum_literal)
+                .collect::<Option<Vec<_>>>()
+                .map(JsonValue::Array)
+        }
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("MAP") => {
+            let mut map = BTreeMap::new();
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let k = format_cell(&pre_check_enum_literal(&args[i])?);
+                let v = pre_check_enum_literal(&args[i + 1])?;
+                map.insert(k, v);
+                i += 2;
+            }
+            Some(JsonValue::Object(map))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn unwrap_explain_analyze(mut stmt: &Statement) -> &Statement {
+    while let Statement::ExplainAnalyze(inner) = stmt {
+        stmt = inner;
+    }
+    stmt
+}
+
+/// Resolve `EXPLAIN ANALYZE` wrappers and `EXECUTE` prepared statements (up to a small depth bound)
+/// so leader pre-checks inspect the underlying DML statement.
+pub(crate) fn resolve_pre_check_statement(
+    db: &TrajectDb,
+    stmt: &Statement,
+    resolved_role: Option<&str>,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Option<Statement> {
+    let mut cur = unwrap_explain_analyze(stmt).clone();
+    for _ in 0..4 {
+        let Statement::ExecutePrepared { name, params } = cur else {
+            return Some(cur);
+        };
+        let key = name.to_ascii_lowercase();
+        let (template, dialect) = match pending_prepared.and_then(|m| m.get(&key)) {
+            Some(Some(t)) => (t.clone(), crate::query::lexer::SqlDialect::Standard),
+            Some(None) => return None,
+            None => {
+                let entry = db
+                    .get_prepared_statement_entry(resolved_role, &name)
+                    .ok()
+                    .flatten()?;
+                (entry.sql_template, entry.sql_dialect)
+            }
+        };
+        let bound_sql = crate::security::bind_prepared_params(&template, &params).unwrap_or(template);
+        let parsed = crate::query::parser::parse_query_with_dialect(bound_sql.trim(), dialect)
+            .or_else(|_| crate::query::parser::parse_query(bound_sql.trim()))
+            .ok()?;
+        cur = unwrap_explain_analyze(&parsed).clone();
+    }
+    (!matches!(cur, Statement::ExecutePrepared { .. })).then_some(cur)
+}
+
+pub(crate) fn stmt_touches_enum_column_for_role(
+    db: &TrajectDb,
+    stmt: &Statement,
+    resolved_role: Option<&str>,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> bool {
+    let Some(resolved) = resolve_pre_check_statement(db, stmt, resolved_role, pending_prepared)
+    else {
+        return false;
+    };
+    let table = match &resolved {
+        Statement::InsertInto { table, .. }
+        | Statement::UpdateTable { table, .. }
+        | Statement::AlterTable { table, .. } => table.as_str(),
+        _ => return false,
+    };
+    let Some(actual_name) = resolve_custom_table_name(db, table) else {
+        return false;
+    };
+    db.custom_tables()
+        .table_has_enum_column(&actual_name)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
 pub(crate) fn pre_check_container_text(db: &TrajectDb, stmt: &Statement) -> Result<()> {
+    pre_check_container_text_at_level(db, stmt, crate::cluster::apply_level::current_apply_level())
+}
+
+#[cfg(test)]
+pub(crate) fn pre_check_container_text_at_level(
+    db: &TrajectDb,
+    stmt: &Statement,
+    apply_level: u32,
+) -> Result<()> {
+    pre_check_container_text_at_level_for_role(db, stmt, apply_level, None, None)
+}
+
+pub(crate) fn pre_check_container_text_at_level_for_role(
+    db: &TrajectDb,
+    stmt: &Statement,
+    apply_level: u32,
+    resolved_role: Option<&str>,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Result<()> {
+    let Some(resolved) = resolve_pre_check_statement(db, stmt, resolved_role, pending_prepared)
+    else {
+        return Ok(());
+    };
+    let stmt = &resolved;
     fn literal_string(expr: &Expr) -> Option<JsonValue> {
         match expr {
             Expr::Literal(Literal::Str(s)) => Some(JsonValue::String(s.clone())),
@@ -5344,70 +5891,113 @@ pub(crate) fn pre_check_container_text(db: &TrajectDb, stmt: &Statement) -> Resu
             .filter_map(|(col, expr)| vector_literal(expr).map(|v| (col.clone(), v)))
             .collect()
     }
-    let (table, rows, vector_rows): (&str, Vec<CustomRow>, Vec<CustomRow>) = match stmt {
-        Statement::InsertInto {
-            table,
-            columns,
-            values,
-            ..
-        } => {
-            let Some(actual_name) = resolve_custom_table_name(db, table) else {
-                return Ok(());
-            };
-            let target_cols: Vec<String> = if columns.is_empty() {
-                db.custom_tables()
-                    .describe_table(&actual_name)?
-                    .columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect()
-            } else {
-                columns.clone()
-            };
-            let rows = values
-                .iter()
-                .map(|tuple| {
-                    target_cols
+    fn enum_row(assignments: &[(String, Expr)]) -> CustomRow {
+        assignments
+            .iter()
+            .filter_map(|(col, expr)| pre_check_enum_literal(expr).map(|v| (col.clone(), v)))
+            .collect()
+    }
+    let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
+    let (table, rows, vector_rows, enum_rows): (&str, Vec<CustomRow>, Vec<CustomRow>, Vec<CustomRow>) =
+        match stmt {
+            Statement::InsertInto {
+                table,
+                columns,
+                values,
+                ..
+            } => {
+                let Some(actual_name) = resolve_custom_table_name(db, table) else {
+                    return Ok(());
+                };
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    db.custom_tables()
+                        .describe_table(&actual_name)?
+                        .columns
                         .iter()
-                        .zip(tuple.iter())
-                        .filter_map(|(col, expr)| literal_string(expr).map(|v| (col.clone(), v)))
-                        .collect::<CustomRow>()
-                })
-                .collect();
-            // `INSERT` already applies the `Vector(N)` check on every replica.
-            (table.as_str(), rows, Vec::new())
-        }
-        Statement::UpdateTable {
-            table, assignments, ..
-        } => (
-            table.as_str(),
-            vec![assignment_row(assignments)],
-            vec![vector_row(assignments)],
-        ),
-        Statement::AlterTable { table, actions, .. } => {
-            let updates: Vec<&[(String, Expr)]> = actions
-                .iter()
-                .filter_map(|action| match action {
-                    AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            (
+                        .map(|c| c.name.clone())
+                        .collect()
+                } else {
+                    columns.clone()
+                };
+                let rows = values
+                    .iter()
+                    .map(|tuple| {
+                        target_cols
+                            .iter()
+                            .zip(tuple.iter())
+                            .filter_map(|(col, expr)| literal_string(expr).map(|v| (col.clone(), v)))
+                            .collect::<CustomRow>()
+                    })
+                    .collect();
+                let enum_rows = if check_enum {
+                    values
+                        .iter()
+                        .map(|tuple| {
+                            target_cols
+                                .iter()
+                                .zip(tuple.iter())
+                                .filter_map(|(col, expr)| {
+                                    pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                                })
+                                .collect::<CustomRow>()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // `INSERT` already applies the `Vector(N)` check on every replica.
+                (table.as_str(), rows, Vec::new(), enum_rows)
+            }
+            Statement::UpdateTable {
+                table, assignments, ..
+            } => (
                 table.as_str(),
-                updates.iter().copied().map(assignment_row).collect(),
-                updates.iter().copied().map(vector_row).collect(),
-            )
-        }
-        _ => return Ok(()),
-    };
-    if rows.iter().chain(&vector_rows).all(|row| row.is_empty()) {
+                vec![assignment_row(assignments)],
+                vec![vector_row(assignments)],
+                if check_enum {
+                    vec![enum_row(assignments)]
+                } else {
+                    Vec::new()
+                },
+            ),
+            Statement::AlterTable { table, actions, .. } => {
+                let updates: Vec<&[(String, Expr)]> = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    table.as_str(),
+                    updates.iter().copied().map(assignment_row).collect(),
+                    updates.iter().copied().map(vector_row).collect(),
+                    if check_enum {
+                        updates.iter().copied().map(enum_row).collect()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }
+            _ => return Ok(()),
+        };
+    if rows
+        .iter()
+        .chain(&vector_rows)
+        .chain(&enum_rows)
+        .all(|row| row.is_empty())
+    {
         return Ok(());
     }
     let Some(actual_name) = resolve_custom_table_name(db, table) else {
         return Ok(());
     };
     db.custom_tables()
-        .reject_undecodable_container_rows(&actual_name, &rows)?;
+        .reject_undecodable_container_rows_at_level(&actual_name, &rows, apply_level)?;
+    if check_enum {
+        db.custom_tables()
+            .reject_invalid_enum_rows(&actual_name, &enum_rows)?;
+    }
     db.custom_tables()
         .reject_invalid_vector_rows(&actual_name, &vector_rows)
 }
@@ -5804,9 +6394,19 @@ pub(crate) fn classify_vector_assignment(
 /// to the replicas. `columns_for(table)` returns the declared columns of custom table `table` in
 /// declaration order, or `None` when `table` is not a custom table or its columns are unknown;
 /// such a statement is left to the replicas. Column names match exactly, as in the catalog check.
+#[cfg(test)]
 pub(crate) fn pre_check_container_text_for_columns(
     stmt: &Statement,
     columns_for: &mut dyn FnMut(&str) -> Option<Vec<CustomColDef>>,
+) -> Result<()> {
+    let mut level = || crate::cluster::apply_level::current_apply_level();
+    pre_check_container_text_for_columns_with_level(stmt, columns_for, &mut level)
+}
+
+pub(crate) fn pre_check_container_text_for_columns_with_level(
+    stmt: &Statement,
+    columns_for: &mut dyn FnMut(&str) -> Option<Vec<CustomColDef>>,
+    apply_level_for_enum: &mut dyn FnMut() -> u32,
 ) -> Result<()> {
     fn string_literal(expr: &Expr) -> Option<JsonValue> {
         match expr {
@@ -5848,61 +6448,95 @@ pub(crate) fn pre_check_container_text_for_columns(
             .filter_map(|(col, expr)| value_of(expr).map(|v| (col.clone(), v)))
             .collect()
     }
+    let stmt = unwrap_explain_analyze(stmt);
     let mut cols: Option<Vec<CustomColDef>> = None;
-    let (table, rows, vector_rows): (&str, Vec<CustomRow>, Vec<CustomRow>) = match stmt {
-        Statement::InsertInto {
-            table,
-            columns,
-            values,
-            ..
-        } => {
-            let target_cols: Vec<String> = if columns.is_empty() {
-                let Some(declared) = columns_for(table.as_str()) else {
+    let (table, rows, vector_rows, enum_rows): (&str, Vec<CustomRow>, Vec<CustomRow>, Vec<CustomRow>) =
+        match stmt {
+            Statement::InsertInto {
+                table,
+                columns,
+                values,
+                ..
+            } => {
+                if values.is_empty()
+                    || values.iter().all(|tuple| {
+                        tuple.iter().all(|expr| {
+                            string_literal(expr).is_none()
+                                && pre_check_enum_literal(expr).is_none()
+                        })
+                    })
+                {
                     return Ok(());
+                }
+                let target_cols: Vec<String> = if columns.is_empty() {
+                    let Some(declared) = columns_for(table.as_str()) else {
+                        return Ok(());
+                    };
+                    let names: Vec<String> = declared.iter().map(|c| c.name.clone()).collect();
+                    cols = Some(declared);
+                    names
+                } else {
+                    columns.clone()
                 };
-                let names: Vec<String> = declared.iter().map(|c| c.name.clone()).collect();
-                cols = Some(declared);
-                names
-            } else {
-                columns.clone()
-            };
-            let rows = values
-                .iter()
-                .map(|tuple| {
-                    target_cols
-                        .iter()
-                        .zip(tuple.iter())
-                        .filter_map(|(col, expr)| string_literal(expr).map(|v| (col.clone(), v)))
-                        .collect::<CustomRow>()
-                })
-                .collect();
-            // `INSERT` applies the `Vector(N)` check on every replica.
-            (table.as_str(), rows, Vec::new())
-        }
-        Statement::UpdateTable {
-            table, assignments, ..
-        } => (
-            table.as_str(),
-            vec![row_of(assignments, string_literal)],
-            vec![row_of(assignments, vector_literal)],
-        ),
-        Statement::AlterTable { table, actions, .. } => {
-            let updates: Vec<&[(String, Expr)]> = actions
-                .iter()
-                .filter_map(|action| match action {
-                    AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            (
+                let rows = values
+                    .iter()
+                    .map(|tuple| {
+                        target_cols
+                            .iter()
+                            .zip(tuple.iter())
+                            .filter_map(|(col, expr)| string_literal(expr).map(|v| (col.clone(), v)))
+                            .collect::<CustomRow>()
+                    })
+                    .collect();
+                let enum_rows = values
+                    .iter()
+                    .map(|tuple| {
+                        target_cols
+                            .iter()
+                            .zip(tuple.iter())
+                            .filter_map(|(col, expr)| {
+                                pre_check_enum_literal(expr).map(|v| (col.clone(), v))
+                            })
+                            .collect::<CustomRow>()
+                    })
+                    .collect();
+                // `INSERT` applies the `Vector(N)` check on every replica.
+                (table.as_str(), rows, Vec::new(), enum_rows)
+            }
+            Statement::UpdateTable {
+                table, assignments, ..
+            } => (
                 table.as_str(),
-                updates.iter().map(|a| row_of(a, string_literal)).collect(),
-                updates.iter().map(|a| row_of(a, vector_literal)).collect(),
-            )
-        }
-        _ => return Ok(()),
-    };
-    if rows.iter().chain(&vector_rows).all(|row| row.is_empty()) {
+                vec![row_of(assignments, string_literal)],
+                vec![row_of(assignments, vector_literal)],
+                vec![row_of(assignments, pre_check_enum_literal)],
+            ),
+            Statement::AlterTable { table, actions, .. } => {
+                let updates: Vec<&[(String, Expr)]> = actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        AlterTableAction::Update { assignments, .. } => Some(assignments.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    table.as_str(),
+                    updates.iter().map(|a| row_of(a, string_literal)).collect(),
+                    updates.iter().map(|a| row_of(a, vector_literal)).collect(),
+                    updates
+                        .iter()
+                        .map(|a| row_of(a, pre_check_enum_literal))
+                        .collect(),
+                )
+            }
+            _ => return Ok(()),
+        };
+    if rows
+        .iter()
+        .chain(&vector_rows)
+        .chain(&enum_rows)
+        .all(|row| row.is_empty())
+    {
         return Ok(());
     }
     let Some(cols) = cols.or_else(|| columns_for(table)) else {
@@ -5916,6 +6550,27 @@ pub(crate) fn pre_check_container_text_for_columns(
                     crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                 ) {
                     col.reject_invalid_temporal_value(value)?;
+                }
+            }
+        }
+    }
+    let has_enum_candidate = enum_rows.iter().any(|row| {
+        cols.iter().any(|col| {
+            crate::storage::custom_tables::col_type_contains_enum(&col.col_type)
+                && row.contains_key(&col.name)
+        })
+    });
+    if has_enum_candidate
+        && apply_level_for_enum() >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES
+    {
+        for row in &enum_rows {
+            for col in &cols {
+                if let Some(value) = row.get(&col.name) {
+                    crate::storage::custom_tables::validate_enum_value_for_type(
+                        &col.name,
+                        &col.col_type,
+                        value,
+                    )?;
                 }
             }
         }
@@ -10719,6 +11374,8 @@ fn execute_statement_inner_body(
             }
             let caller = resolve_caller_identity(db, active_role)?;
             let mut allow_shared_retry = false;
+            let mut role_allows_target = caller.is_admin;
+            let mut non_admin_role_name: Option<String> = None;
             if let Some(role_name) = active_role {
                 let guard = db
                     .inner
@@ -10736,7 +11393,52 @@ fn execute_statement_inner_body(
                         )));
                     }
                     // WRITE alone permits creation, but not reuse of a shared table.
-                    allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
+                    role_allows_target = role.allows_table(&table_lower);
+                    allow_shared_retry = if_not_exists && role_allows_target;
+                    non_admin_role_name = Some(role.role_name.clone());
+                }
+            }
+            if db_name.eq_ignore_ascii_case("default")
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                )
+            {
+                let table_lower = name.to_ascii_lowercase();
+                let (has_rel_table, has_stored_view) = {
+                    let guard = db
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (
+                        effective_table_exists_in(&guard, session_id, &table_lower)?,
+                        guard.eval_lsm.get_materialized_view(&table_lower)?.is_some(),
+                    )
+                };
+                if has_rel_table {
+                    if !role_allows_target {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: table '{name}' already exists"
+                        )));
+                    }
+                    if if_not_exists {
+                        return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "table '{name}' already exists"
+                    )));
+                }
+                if has_default_view_collision(db, &name, has_stored_view)? {
+                    if let Some(ref rname) = non_admin_role_name {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied: role '{rname}' cannot shadow materialized view '{name}'"
+                        )));
+                    }
+                    if if_not_exists {
+                        return Ok(ok_status_res(&format!("CREATE TABLE {name}"), 0, start));
+                    }
+                    return Err(DbError::InvalidArgument(format!(
+                        "cannot create table '{name}': name conflicts with an existing materialized view"
+                    )));
                 }
             }
             let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
@@ -16044,7 +16746,22 @@ fn execute_statement_inner_body(
             })
         }
         Statement::DeleteUser { user_id } => {
-            let res = db.delete_user_data_with_ctx(&user_id, Some(qctx))?;
+            let overlay_scope = if !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+            ) && !crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active()
+                && let Some(rn) = active_role
+                && !db.is_role_superuser(Some(rn))
+                && db.role_is_rls_bound(rn)?
+            {
+                resolve_rls_branch_overlay_erase_scope(db, rn)?
+            } else {
+                crate::engine::BranchOverlayEraseScope::All
+            };
+            let res = db.delete_user_data_with_ctx_and_branch_scope(
+                &user_id,
+                Some(qctx),
+                &overlay_scope,
+            )?;
             Ok(QueryResult {
                 columns: vec![
                     "user_id".into(),
@@ -16067,7 +16784,33 @@ fn execute_statement_inner_body(
         }
         Statement::PurgeTrace { trace_id } => {
             let tid = TraceId::parse_flexible(&trace_id)?;
-            if !crate::cluster::apply_level::replicated_apply_below(
+            let noop_result = || {
+                let mut noop = BTreeMap::new();
+                noop.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
+                noop.insert("spans_purged".into(), JsonValue::Int(0));
+                noop.insert("segments_rewritten".into(), JsonValue::Int(0));
+                noop.insert("lsm_records_purged".into(), JsonValue::Int(0));
+                QueryResult {
+                    columns: vec![
+                        "trace_id".into(),
+                        "spans_purged".into(),
+                        "segments_rewritten".into(),
+                        "lsm_records_purged".into(),
+                    ],
+                    rows: vec![vec![
+                        JsonValue::String(tid.to_hex()),
+                        JsonValue::Int(0),
+                        JsonValue::Int(0),
+                        JsonValue::Int(0),
+                    ]],
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    segments_scanned: 0,
+                    segments_pruned: 0,
+                    text_output: None,
+                    extra_json: Some(JsonValue::Object(noop)),
+                }
+            };
+            let res = if !crate::cluster::apply_level::replicated_apply_below(
                 crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
             ) && let Some(rn) = active_role
                 && !db.is_role_superuser(Some(rn))
@@ -16102,38 +16845,48 @@ fn execute_statement_inner_body(
                     });
                 }
                 let spans = db.get_trace_spans(&tid)?;
-                if spans.is_empty()
-                    || !spans
+                let main_all_caller = !spans.is_empty()
+                    && spans
                         .iter()
-                        .all(|sp| span_satisfies_rls_row(sp, &span_policies))
-                {
-                    let mut noop = BTreeMap::new();
-                    noop.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
-                    noop.insert("spans_purged".into(), JsonValue::Int(0));
-                    noop.insert("segments_rewritten".into(), JsonValue::Int(0));
-                    noop.insert("lsm_records_purged".into(), JsonValue::Int(0));
-                    return Ok(QueryResult {
-                        columns: vec![
-                            "trace_id".into(),
-                            "spans_purged".into(),
-                            "segments_rewritten".into(),
-                            "lsm_records_purged".into(),
-                        ],
-                        rows: vec![vec![
-                            JsonValue::String(tid.to_hex()),
-                            JsonValue::Int(0),
-                            JsonValue::Int(0),
-                            JsonValue::Int(0),
-                        ]],
-                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                        segments_scanned: 0,
-                        segments_pruned: 0,
-                        text_output: None,
-                        extra_json: Some(JsonValue::Object(noop)),
+                        .all(|sp| span_satisfies_rls_row(sp, &span_policies));
+                if crate::cluster::apply_level::legacy_gdpr_branch_overlay_erasure_active() {
+                    if !main_all_caller {
+                        return Ok(noop_result());
+                    }
+                    db.purge_trace_with_ctx_and_branch_scope(
+                        &tid,
+                        Some(qctx),
+                        &crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()),
+                    )?
+                } else {
+                    let trace_id_denied = span_policies.iter().any(|p| {
+                        p.filter_column.trim().eq_ignore_ascii_case("trace_id")
+                            && crate::model::ids::TraceId::parse_flexible(p.filter_value.trim())
+                                .map(|allowed_tid| allowed_tid != tid)
+                                .unwrap_or(true)
                     });
+                    if trace_id_denied {
+                        return Ok(noop_result());
+                    }
+                    let branch_scope = resolve_rls_branch_overlay_erase_scope(db, rn)?;
+                    if main_all_caller {
+                        db.purge_trace_with_ctx_and_branch_scope(&tid, Some(qctx), &branch_scope)?
+                    } else if spans.is_empty() {
+                        db.purge_trace_branch_overlays_only(&tid, Some(qctx), &branch_scope)?
+                    } else {
+                        // Main has foreign rows: keep main untouched, still erase caller-namespace
+                        // branch rows, and return the v1.13.2 0-row SQL response.
+                        let _ = db.erase_foreign_main_branch_overlays_scoped(&tid, &branch_scope)?;
+                        return Ok(noop_result());
+                    }
                 }
-            }
-            let res = db.purge_trace_with_ctx(&tid, Some(qctx))?;
+            } else {
+                db.purge_trace_with_ctx_and_branch_scope(
+                    &tid,
+                    Some(qctx),
+                    &crate::engine::BranchOverlayEraseScope::All,
+                )?
+            };
             Ok(QueryResult {
                 columns: vec![
                     "trace_id".into(),
@@ -22795,6 +23548,69 @@ fn resolve_branch_tenant_scope_required_with_inner(
     )
 }
 
+/// Fail-closed branch-overlay erasure scope resolver for a non-superuser RLS-bound role.
+///
+/// Derives authorized branch tenant namespaces from the role's effective `"*"` / `"spans"` /
+/// `"observations"` / `"traces"` policies whenever the role holds `spans` access, and ALWAYS
+/// returns `BranchOverlayEraseScope::Tenants(Vec::new())` (never `All`) when the role lacks
+/// `spans` access or has no authorized span/observation/trace policy scope.
+pub(crate) fn resolve_rls_branch_overlay_erase_scope(
+    db: &TrajectDb,
+    role_name: &str,
+) -> Result<crate::engine::BranchOverlayEraseScope> {
+    match resolve_branch_tenant_scope_full(db, None, Some(role_name)) {
+        Ok(Some(scope)) => {
+            return Ok(
+                crate::engine::BranchOverlayEraseScope::from_branch_tenant_scope(Some(&scope)),
+            );
+        }
+        Ok(None) | Err(DbError::PermissionDenied(_)) => {}
+        Err(e) => return Err(e),
+    }
+
+    let guard = db
+        .inner
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let Some(role) = guard.get_role_effective(role_name)? else {
+        return Ok(crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()));
+    };
+    if !role.allows_table("spans") {
+        return Ok(crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()));
+    }
+    let role_policies = guard.policies_for_role_effective(role_name)?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for p in &role_policies {
+        if matches!(p.table_name.as_str(), "*" | "spans" | "observations" | "traces") {
+            let col_low = p.filter_column.trim().to_ascii_lowercase();
+            let val = p.filter_value.trim().to_string();
+            if !col_low.is_empty() && !val.is_empty() {
+                pairs.push((col_low, val));
+            }
+        }
+    }
+    pairs.sort();
+    pairs.dedup();
+    if pairs.is_empty() {
+        return Ok(crate::engine::BranchOverlayEraseScope::Tenants(Vec::new()));
+    }
+    let raw_canonical = crate::engine::encode_branch_scope_pairs(&pairs);
+    let canonical = crate::engine::canonical_branch_tenant_key(&raw_canonical);
+    let durable_policies = guard.eval_lsm.all_policies()?;
+    let legacy_bare = legacy_bare_branch_tenant_if_unambiguous(
+        &durable_policies,
+        &raw_canonical,
+        &pairs,
+        None,
+    );
+    let scope = crate::engine::BranchTenantScope {
+        canonical,
+        filter_spec: raw_canonical,
+        legacy_bare,
+    };
+    Ok(crate::engine::BranchOverlayEraseScope::from_branch_tenant_scope(Some(&scope)))
+}
+
 /// Fail-closed RBAC + RLS + explicit `allowed_tables` resolver for Zero-ETL external lakehouse
 /// operations (SQL `SHOW EXTERNAL TABLES`, SQL `SELECT`/`EXPLAIN` on registered external tables,
 /// HTTP `GET /api/v1/lake/external-tables`, HTTP `POST /api/v1/lake/query`, and MCP
@@ -26326,6 +27142,112 @@ pub(crate) fn pre_check_incremental_mv_create(stmt: &Statement) -> Result<()> {
         build_mv_def_from_select(name, target_table.clone(), order_by, select)?;
     }
     Ok(())
+}
+
+/// Leader-side check run before a Multi-Raft entry or migration statement carrying a
+/// `CREATE ROLLUP VIEW` (directly, inside `EXPLAIN [ANALYZE|ESTIMATE]`, or inside `PREPARE`)
+/// is proposed. Validates that `GROUP BY` dimension names are non-empty and distinct so new
+/// leaders refuse invalid definitions before the Raft log while level-1/2 apply stays identical to
+/// `v1.13.2`.
+pub(crate) fn pre_check_rollup_view_create(stmt: &Statement) -> Result<()> {
+    pre_check_rollup_view_create_inner(None, stmt, None, crate::query::lexer::SqlDialect::Standard, 0)
+}
+
+/// Same as [`pre_check_rollup_view_create`], also resolving `EXECUTE <prepared>` wrappers against
+/// `db`'s prepared-statement catalog on the shard leader before proposing.
+pub(crate) fn pre_check_rollup_view_create_with_db(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    pre_check_rollup_view_create_inner(Some(db), stmt, active_role, dialect, 0)
+}
+
+fn pre_check_rollup_view_create_inner(
+    db: Option<&TrajectDb>,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+    depth: usize,
+) -> Result<()> {
+    if depth >= 8 {
+        return Ok(());
+    }
+    match stmt {
+        Statement::CreateRollupView {
+            name,
+            if_not_exists,
+            tenant,
+            group_by_fields,
+            ..
+        } => {
+            if *if_not_exists
+                && let Some(db) = db
+                && let Ok(eff_tenant) =
+                    resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+            {
+                let eff_tenant = eff_tenant.unwrap_or_default();
+                if db
+                    .list_rollup_views(Some(&eff_tenant))
+                    .is_ok_and(|existing| {
+                        existing
+                            .iter()
+                            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            crate::streaming::incremental_mv::validate_rollup_group_by_fields(group_by_fields)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            pre_check_rollup_view_create_inner(db, inner, active_role, dialect, depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            let max_idx = max_prepared_placeholder_index(sql_template);
+            let parsed = if max_idx == 0 {
+                crate::query::parser::parse_query_with_dialect(sql_template, dialect).ok()
+            } else {
+                let num_params: Vec<String> = (1..=max_idx).map(|i| i.to_string()).collect();
+                crate::security::bind_prepared_params(sql_template, &num_params)
+                    .ok()
+                    .and_then(|s| crate::query::parser::parse_query_with_dialect(&s, dialect).ok())
+                    .or_else(|| {
+                        let str_params: Vec<String> = (1..=max_idx)
+                            .map(|i| format!("{PREPARED_PARAM_STR_SENTINEL}_{i}"))
+                            .collect();
+                        crate::security::bind_prepared_params(sql_template, &str_params)
+                            .ok()
+                            .and_then(|s| {
+                                crate::query::parser::parse_query_with_dialect(&s, dialect).ok()
+                            })
+                    })
+            };
+            if let Some(inner) = parsed {
+                pre_check_rollup_view_create_inner(db, &inner, active_role, dialect, depth + 1)?;
+            }
+            Ok(())
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let Some(db) = db else {
+                return Ok(());
+            };
+            let Ok(Some(template)) = db.get_prepared_statement(active_role, name) else {
+                return Ok(());
+            };
+            let Ok(bound) = crate::security::bind_prepared_params(&template, params) else {
+                return Ok(());
+            };
+            let Ok(inner) = crate::query::parser::parse_query_with_dialect(&bound, dialect) else {
+                return Ok(());
+            };
+            pre_check_rollup_view_create_inner(Some(db), &inner, active_role, dialect, depth + 1)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn build_mv_def_from_select(
@@ -42464,6 +43386,10 @@ fn execute_select_leaf_inner(
     } else {
         Vec::new()
     };
+    let span_order_keys = span_top_keys(&stmt, &span_extensions);
+    let has_span_path_top_key = span_order_keys
+        .iter()
+        .any(|k| matches!(k, SpanTopKey::Path(_)));
     // Extension columns that core-column prefilters (`VecPred`, `.tidx` FST plan) must not
     // answer for; their predicates stay in the per-row check on `span_to_row_with_exts`.
     let no_prefilter_ext_cols = prefilter_unsafe_span_ext_cols(&span_extensions);
@@ -43099,6 +44025,7 @@ fn execute_select_leaf_inner(
             return Ok(vec_res);
         }
         let raw_id_scan_eligible = is_raw_id_now
+            && !has_span_path_top_key
             && !stmt_has_non_projection_raw_id(&stmt)
             && stmt.having.is_none()
             && !stmt.distinct
@@ -43130,6 +44057,7 @@ fn execute_select_leaf_inner(
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
+            || has_span_path_top_key
             || stmt
                 .where_clause
                 .as_ref()
@@ -44305,35 +45233,52 @@ fn execute_select_leaf_inner(
             });
             let output_needs_payload = proj_needs_payload || order_by_needs_payload;
             let mut seen: HashSet<SpanLwwKey> = HashSet::new();
-            let mut collected: Vec<(RowMap, Span, usize)> = Vec::with_capacity(target.min(4096));
+            let mut collected: Vec<CollectedSpanEntry> = Vec::with_capacity(target.min(4096));
             let mut collected_spans: Vec<Span> = Vec::with_capacity(target.min(4096));
             let is_ordered = !stmt.order_by.is_empty();
-            let primary_order: Option<(PrimaryOrderCol, bool)> = stmt.order_by.first().and_then(|ob| {
-                if let Some(ref e) = ob.expr
-                    && !matches!(e, Expr::Column(_))
-                {
-                    return None;
-                }
-                let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
-                let bare_low = bare.to_ascii_lowercase();
-                // A lossy, renamed or cleared extension column orders by its extension value, not
-                // the core field the columnar keys and segment bounds below read.
-                if no_prefilter_ext_cols.contains(&bare_low) {
-                    return None;
-                }
-                let col = match bare_low.as_str() {
-                    "start_ns" | "start_time" => PrimaryOrderCol::StartNs,
-                    "duration_ns" | "duration_ms" | "latency_ms" => PrimaryOrderCol::DurationNs,
-                    "cost_usd" | "cost" => PrimaryOrderCol::CostUsd,
-                    "input_tokens" | "prompt_tokens" => PrimaryOrderCol::InputTokens,
-                    "output_tokens" | "completion_tokens" => PrimaryOrderCol::OutputTokens,
-                    "cache_read_tokens" => PrimaryOrderCol::CacheReadTokens,
-                    "total_tokens" => PrimaryOrderCol::TotalTokens,
-                    "step_index" => PrimaryOrderCol::StepIndex,
-                    _ => return None,
-                };
-                Some((col, ob.desc))
-            });
+            let span_ob_temporal = if has_span_path_top_key {
+                compute_order_by_temporal_flags(&stmt.order_by, &stmt.projections, &ctx)
+            } else {
+                Vec::new()
+            };
+            let span_wide_int_flags = if has_span_path_top_key {
+                vec![None; stmt.order_by.len()]
+            } else {
+                Vec::new()
+            };
+            let primary_order: Option<(PrimaryOrderCol, bool)> = if matches!(
+                span_order_keys.first(),
+                Some(SpanTopKey::Path(_))
+            ) {
+                None
+            } else {
+                stmt.order_by.first().and_then(|ob| {
+                    if let Some(ref e) = ob.expr
+                        && !matches!(e, Expr::Column(_))
+                    {
+                        return None;
+                    }
+                    let bare = ob.column.rsplit('.').next().unwrap_or(&ob.column);
+                    let bare_low = bare.to_ascii_lowercase();
+                    // A lossy, renamed or cleared extension column orders by its extension value, not
+                    // the core field the columnar keys and segment bounds below read.
+                    if no_prefilter_ext_cols.contains(&bare_low) {
+                        return None;
+                    }
+                    let col = match bare_low.as_str() {
+                        "start_ns" | "start_time" => PrimaryOrderCol::StartNs,
+                        "duration_ns" | "duration_ms" | "latency_ms" => PrimaryOrderCol::DurationNs,
+                        "cost_usd" | "cost" => PrimaryOrderCol::CostUsd,
+                        "input_tokens" | "prompt_tokens" => PrimaryOrderCol::InputTokens,
+                        "output_tokens" | "completion_tokens" => PrimaryOrderCol::OutputTokens,
+                        "cache_read_tokens" => PrimaryOrderCol::CacheReadTokens,
+                        "total_tokens" => PrimaryOrderCol::TotalTokens,
+                        "step_index" => PrimaryOrderCol::StepIndex,
+                        _ => return None,
+                    };
+                    Some((col, ob.desc))
+                })
+            };
             let kth_sort_bound: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
             // Zero-hydration streaming text check for `SEARCH_TEXT(...)` (AND/OR, including digits!),
             // `ANY_ATTR_CONTAINS(...)`, and `positionCaseInsensitive(input|output|name, ...) > 0` `OR`
@@ -44371,9 +45316,28 @@ fn execute_select_leaf_inner(
                         return Ok(true);
                     }
                     if (!need_hydrate_for_where || skip_payload_check) && !order_by_needs_payload {
-                        qctx.reserve_memory(1024)?;
                         if is_ordered {
-                            collected.push((pre_row, sp, 0));
+                            let (top_keys, key_bytes) = if has_span_path_top_key {
+                                eval_span_top_keys_for_entry(
+                                    &pre_row,
+                                    &sp,
+                                    &stmt.order_by,
+                                    &span_order_keys,
+                                    false,
+                                    merkle_handle,
+                                    qctx,
+                                )?
+                            } else {
+                                (Vec::new(), 0)
+                            };
+                            qctx.reserve_memory(1024usize.saturating_add(key_bytes))?;
+                            collected.push(CollectedSpanEntry {
+                                row: pre_row,
+                                span: sp,
+                                hbytes: 0,
+                                top_keys,
+                                key_bytes,
+                            });
                             if collected.len() > target.saturating_mul(2)
                                 || (primary_order.is_some()
                                     && target <= 1024
@@ -44383,20 +45347,24 @@ fn execute_select_leaf_inner(
                                     &mut collected,
                                     &stmt.order_by,
                                     target,
+                                    has_span_path_top_key,
+                                    &span_ob_temporal,
+                                    &span_wide_int_flags,
                                 );
                                 qctx.release_memory(evicted_bytes);
                                 if let Some((pcol, is_desc)) = primary_order
                                     && collected.len() >= target
                                 {
                                     let bound = if is_desc {
-                                        collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                        collected.iter().map(|e| pcol.span_key(&e.span)).min()
                                     } else {
-                                        collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                        collected.iter().map(|e| pcol.span_key(&e.span)).max()
                                     };
                                     kth_sort_bound.set(bound);
                                 }
                             }
                         } else {
+                            qctx.reserve_memory(1024)?;
                             collected_spans.push(sp);
                             if collected_spans.len() >= target {
                                 return Ok(false); // Early-stop LIMIT!
@@ -44405,10 +45373,29 @@ fn execute_select_leaf_inner(
                         return Ok(true);
                     }
                 } else if skip_payload_check && !order_by_needs_payload {
-                    qctx.reserve_memory(1024)?;
                     if is_ordered {
                         let row = span_to_row_with_exts(&sp, &span_extensions);
-                        collected.push((row, sp, 0));
+                        let (top_keys, key_bytes) = if has_span_path_top_key {
+                            eval_span_top_keys_for_entry(
+                                &row,
+                                &sp,
+                                &stmt.order_by,
+                                &span_order_keys,
+                                false,
+                                merkle_handle,
+                                qctx,
+                            )?
+                        } else {
+                            (Vec::new(), 0)
+                        };
+                        qctx.reserve_memory(1024usize.saturating_add(key_bytes))?;
+                        collected.push(CollectedSpanEntry {
+                            row,
+                            span: sp,
+                            hbytes: 0,
+                            top_keys,
+                            key_bytes,
+                        });
                         if collected.len() > target.saturating_mul(2)
                             || (primary_order.is_some()
                                 && target <= 1024
@@ -44418,20 +45405,24 @@ fn execute_select_leaf_inner(
                                 &mut collected,
                                 &stmt.order_by,
                                 target,
+                                has_span_path_top_key,
+                                &span_ob_temporal,
+                                &span_wide_int_flags,
                             );
                             qctx.release_memory(evicted_bytes);
                             if let Some((pcol, is_desc)) = primary_order
                                 && collected.len() >= target
                             {
                                 let bound = if is_desc {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).min()
                                 } else {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).max()
                                 };
                                 kth_sort_bound.set(bound);
                             }
                         }
                     } else {
+                        qctx.reserve_memory(1024)?;
                         collected_spans.push(sp);
                         if collected_spans.len() >= target {
                             return Ok(false); // Early-stop LIMIT!
@@ -44452,10 +45443,29 @@ fn execute_select_leaf_inner(
                     if !matched {
                         return Ok(true);
                     }
-                    qctx.reserve_memory(1024)?;
                     if is_ordered {
                         let row = span_to_row_with_exts(&sp, &span_extensions);
-                        collected.push((row, sp, 0));
+                        let (top_keys, key_bytes) = if has_span_path_top_key {
+                            eval_span_top_keys_for_entry(
+                                &row,
+                                &sp,
+                                &stmt.order_by,
+                                &span_order_keys,
+                                false,
+                                merkle_handle,
+                                qctx,
+                            )?
+                        } else {
+                            (Vec::new(), 0)
+                        };
+                        qctx.reserve_memory(1024usize.saturating_add(key_bytes))?;
+                        collected.push(CollectedSpanEntry {
+                            row,
+                            span: sp,
+                            hbytes: 0,
+                            top_keys,
+                            key_bytes,
+                        });
                         if collected.len() > target.saturating_mul(2)
                             || (primary_order.is_some()
                                 && target <= 1024
@@ -44465,20 +45475,24 @@ fn execute_select_leaf_inner(
                                 &mut collected,
                                 &stmt.order_by,
                                 target,
+                                has_span_path_top_key,
+                                &span_ob_temporal,
+                                &span_wide_int_flags,
                             );
                             qctx.release_memory(evicted_bytes);
                             if let Some((pcol, is_desc)) = primary_order
                                 && collected.len() >= target
                             {
                                 let bound = if is_desc {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).min()
                                 } else {
-                                    collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                    collected.iter().map(|e| pcol.span_key(&e.span)).max()
                                 };
                                 kth_sort_bound.set(bound);
                             }
                         }
                     } else {
+                        qctx.reserve_memory(1024)?;
                         collected_spans.push(sp);
                         if collected_spans.len() >= target {
                             return Ok(false); // Early-stop LIMIT!
@@ -44491,7 +45505,8 @@ fn execute_select_leaf_inner(
                 // and IMMEDIATELY release `hbytes` when dropped OR when output projections
                 // don't need hydrated payloads (e.g. `SELECT id, trace_id, name ... SEARCH_TEXT(...) LIMIT 50`)!
                 let mut hbytes = 0usize;
-                if need_hydrate_for_where || order_by_needs_payload {
+                let span_hydrated = need_hydrate_for_where || order_by_needs_payload;
+                if span_hydrated {
                     hbytes = crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
                     if hbytes > 0 {
                         qctx.reserve_memory(hbytes)?;
@@ -44506,6 +45521,27 @@ fn execute_select_leaf_inner(
                     }
                     return Ok(true);
                 }
+                let (top_keys, key_bytes) = if is_ordered && has_span_path_top_key {
+                    match eval_span_top_keys_for_entry(
+                        &row,
+                        &sp,
+                        &stmt.order_by,
+                        &span_order_keys,
+                        span_hydrated,
+                        merkle_handle,
+                        qctx,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            if hbytes > 0 {
+                                qctx.release_memory(hbytes);
+                            }
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    (Vec::new(), 0)
+                };
                 if need_hydrate_for_where && !output_needs_payload && hbytes > 0 {
                     sp.input_messages.clear();
                     sp.output_text.clear();
@@ -44520,9 +45556,20 @@ fn execute_select_leaf_inner(
                     qctx.release_memory(hbytes);
                     hbytes = 0;
                 }
-                qctx.reserve_memory(1024)?;
+                if let Err(e) = qctx.reserve_memory(1024usize.saturating_add(key_bytes)) {
+                    if hbytes > 0 {
+                        qctx.release_memory(hbytes);
+                    }
+                    return Err(e);
+                }
                 if is_ordered {
-                    collected.push((row, sp, hbytes));
+                    collected.push(CollectedSpanEntry {
+                        row,
+                        span: sp,
+                        hbytes,
+                        top_keys,
+                        key_bytes,
+                    });
                     if collected.len() > target.saturating_mul(2)
                         || (primary_order.is_some()
                             && target <= 1024
@@ -44532,15 +45579,18 @@ fn execute_select_leaf_inner(
                             &mut collected,
                             &stmt.order_by,
                             target,
+                            has_span_path_top_key,
+                            &span_ob_temporal,
+                            &span_wide_int_flags,
                         );
                         qctx.release_memory(evicted_bytes);
                         if let Some((pcol, is_desc)) = primary_order
                             && collected.len() >= target
                         {
                             let bound = if is_desc {
-                                collected.iter().map(|(_, s, _)| pcol.span_key(s)).min()
+                                collected.iter().map(|e| pcol.span_key(&e.span)).min()
                             } else {
-                                collected.iter().map(|(_, s, _)| pcol.span_key(s)).max()
+                                collected.iter().map(|e| pcol.span_key(&e.span)).max()
                             };
                             kth_sort_bound.set(bound);
                         }
@@ -45336,19 +46386,33 @@ fn execute_select_leaf_inner(
                         &mut collected,
                         &stmt.order_by,
                         target,
+                        has_span_path_top_key,
+                        &span_ob_temporal,
+                        &span_wide_int_flags,
                     );
                     qctx.release_memory(evicted_bytes);
                 }
                 let mut final_rows = Vec::with_capacity(collected.len());
-                for (mut rm, mut sp, _) in collected {
+                for entry in collected {
                     qctx.check()?;
+                    let CollectedSpanEntry {
+                        mut row,
+                        mut span,
+                        hbytes: _,
+                        top_keys,
+                        key_bytes,
+                    } = entry;
+                    drop(top_keys);
+                    if key_bytes > 0 {
+                        qctx.release_memory(key_bytes);
+                    }
                     if need_post_hydrate {
                         let hbytes =
-                            crate::engine::hydrate_span_with_handle(&mut sp, merkle_handle)?;
+                            crate::engine::hydrate_span_with_handle(&mut span, merkle_handle)?;
                         qctx.reserve_memory(hbytes)?;
-                        rm = span_to_row_with_exts(&sp, &span_extensions);
+                        row = span_to_row_with_exts(&span, &span_extensions);
                     }
-                    final_rows.push(rm);
+                    final_rows.push(row);
                 }
                 streamed_span_rows = Some(final_rows);
             } else {
@@ -46873,12 +47937,10 @@ fn execute_select_leaf_inner(
                         crate::multimodal::voice::legacy_voice_telemetry_defaults_active();
                     r.insert(
                         "language".into(),
-                        if s.language.is_empty() {
-                            if legacy_voice {
-                                JsonValue::String("en-US".into())
-                            } else {
-                                JsonValue::Null
-                            }
+                        if legacy_voice {
+                            JsonValue::String(s.language)
+                        } else if s.language.is_empty() {
+                            JsonValue::Null
                         } else {
                             JsonValue::String(s.language)
                         },
@@ -46943,12 +48005,10 @@ fn execute_select_leaf_inner(
                     );
                     r.insert(
                         "hangup_reason".into(),
-                        if s.hangup_reason.is_empty() {
-                            if legacy_voice {
-                                JsonValue::String("completed".into())
-                            } else {
-                                JsonValue::Null
-                            }
+                        if legacy_voice {
+                            JsonValue::String(s.hangup_reason)
+                        } else if s.hangup_reason.is_empty() {
+                            JsonValue::Null
                         } else {
                             JsonValue::String(s.hangup_reason)
                         },
@@ -47013,14 +48073,12 @@ fn execute_select_leaf_inner(
                     let tts_ttfb = t.known_tts_ttfb_ms();
                     let v2v_lat = t.known_v2v_latency_ms();
                     let asr_conf = t.known_asr_confidence();
-                    let stage_val = |v: Option<f64>| {
-                        v.map(JsonValue::Float).unwrap_or_else(|| {
-                            if legacy_voice {
-                                JsonValue::Float(0.0)
-                            } else {
-                                JsonValue::Null
-                            }
-                        })
+                    let stage_val = |raw: f64, v: Option<f64>| {
+                        if legacy_voice {
+                            JsonValue::Float(if raw.is_finite() { raw } else { 0.0 })
+                        } else {
+                            v.map(JsonValue::Float).unwrap_or(JsonValue::Null)
+                        }
                     };
                     let mut r = BTreeMap::new();
                     r.insert("turn_id".into(), JsonValue::String(t.turn_id));
@@ -47054,11 +48112,11 @@ fn execute_select_leaf_inner(
                         "speech_end_ns".into(),
                         JsonValue::Int(t.speech_end_ns as i64),
                     );
-                    r.insert("vad_eou_ms".into(), stage_val(vad_eou));
-                    r.insert("stt_latency_ms".into(), stage_val(stt_lat));
-                    r.insert("llm_ttft_ms".into(), stage_val(llm_ttft));
-                    r.insert("tts_ttfb_ms".into(), stage_val(tts_ttfb));
-                    r.insert("v2v_latency_ms".into(), stage_val(v2v_lat));
+                    r.insert("vad_eou_ms".into(), stage_val(t.vad_eou_ms, vad_eou));
+                    r.insert("stt_latency_ms".into(), stage_val(t.stt_latency_ms, stt_lat));
+                    r.insert("llm_ttft_ms".into(), stage_val(t.llm_ttft_ms, llm_ttft));
+                    r.insert("tts_ttfb_ms".into(), stage_val(t.tts_ttfb_ms, tts_ttfb));
+                    r.insert("v2v_latency_ms".into(), stage_val(t.v2v_latency_ms, v2v_lat));
                     r.insert("duration_ms".into(), JsonValue::Float(t.duration_ms));
                     r.insert("interrupted".into(), JsonValue::Bool(t.interrupted));
                     r.insert(
@@ -47085,12 +48143,10 @@ fn execute_select_leaf_inner(
                     );
                     r.insert(
                         "emotion".into(),
-                        if t.emotion.is_empty() {
-                            if legacy_voice {
-                                JsonValue::String("neutral".into())
-                            } else {
-                                JsonValue::Null
-                            }
+                        if legacy_voice {
+                            JsonValue::String(t.emotion)
+                        } else if t.emotion.is_empty() {
+                            JsonValue::Null
                         } else {
                             JsonValue::String(t.emotion)
                         },
@@ -49605,7 +50661,7 @@ fn execute_select_leaf_inner(
                 let mut best: Option<&JsonValue> = None;
                 for row in &v_res.rows {
                     let v = &row[ci];
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(v) {
                         continue;
                     }
                     best = match best {
@@ -55281,9 +56337,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
         Expr::CountDistinct(_) | Expr::Lambda { .. } => JsonValue::Null,
         Expr::Function { name, args } => {
             let fn_upper = name.to_ascii_uppercase();
-            if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
-            ) && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
+            if !crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() && let Some(tz_idx) = temporal_fn_tz_arg_index(&fn_upper, args)
                 && let Some(tz_arg) = args.get(tz_idx)
             {
                 let tz_val = eval_expr(tz_arg, row, ctx);
@@ -62422,6 +63476,34 @@ pub(crate) fn eval_temporal_literal_for_test(lit_fn: &str, raw: &str) -> Result<
     Ok(val)
 }
 
+#[cfg(test)]
+pub(crate) fn eval_format_datetime_tz_for_test(
+    ts_ns: i64,
+    fmt: &str,
+    tz: &str,
+) -> Result<JsonValue> {
+    let expr = Expr::Function {
+        name: "FORMATDATETIME".to_string(),
+        args: vec![
+            Expr::Literal(Literal::Int(ts_ns)),
+            Expr::Literal(Literal::Str(fmt.to_string())),
+            Expr::Literal(Literal::Str(tz.to_string())),
+        ],
+    };
+    let row = RowMap::new();
+    let ctx = EvalContext::default();
+    let val = eval_expr(&expr, &row, &ctx);
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+pub(crate) fn json_truthy_for_test(v: &JsonValue) -> bool {
+    json_truthy(v)
+}
+
 fn eval_pg_catalog_cast_value(
     v: JsonValue,
     target_type: &str,
@@ -64080,9 +65162,7 @@ fn json_truthy(v: &JsonValue) -> bool {
         JsonValue::Bool(b) => *b,
         JsonValue::Int(i) => *i != 0,
         JsonValue::UInt(u)
-            if !crate::cluster::apply_level::replicated_apply_below(
-                crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
-            ) =>
+            if !crate::cluster::apply_level::legacy_uint64_truthiness_active() =>
         {
             *u != 0
         }
@@ -64129,9 +65209,7 @@ fn numeric_int_str_is_nonzero(s: &str) -> bool {
 #[inline]
 fn expr_val_truthy(expr: &Expr, v: &JsonValue, ctx: &EvalContext) -> bool {
     if let JsonValue::String(s) = v
-        && !crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_UINT64_LITERALS_AND_JSON,
-        )
+        && !crate::cluster::apply_level::legacy_uint64_truthiness_active()
         && expr_is_wide_int_or_uint64(expr, ctx)
     {
         return numeric_int_str_is_nonzero(s);
@@ -65485,6 +66563,13 @@ fn eval_regexp_replace_checked(
     }
 }
 
+#[inline]
+fn agg_minmax_skip_val(v: &JsonValue) -> bool {
+    matches!(v, JsonValue::Null)
+        || (matches!(v, JsonValue::Float(f) if f.is_nan())
+            && !crate::cluster::apply_level::legacy_minmax_skip_nan_active())
+}
+
 pub(crate) fn compare_json_total(a: &JsonValue, b: &JsonValue) -> Ordering {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
@@ -65574,13 +66659,20 @@ fn parse_week_mode_and_tz_args(fn_name: &str, args: &[Expr]) -> Result<bool> {
         }
     };
     if let Some(tz_arg) = args.get(2) {
-        match tz_arg {
-            Expr::Literal(Literal::Str(tz)) if is_utc_timezone_name(tz) => {}
-            _ => {
-                return Err(DbError::InvalidArgument(format!(
-                    "{fn_name} non-UTC timezone argument is not supported"
-                )));
+        let accepted = match tz_arg {
+            Expr::Literal(Literal::Str(tz)) => {
+                if crate::cluster::apply_level::legacy_strict_temporal_timezone_arg_active() {
+                    tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("Etc/UTC")
+                } else {
+                    is_utc_timezone_name(tz)
+                }
             }
+            _ => false,
+        };
+        if !accepted {
+            return Err(DbError::InvalidArgument(format!(
+                "{fn_name} non-UTC timezone argument is not supported"
+            )));
         }
     }
     Ok(mode % 2 != 0)
@@ -69049,7 +70141,33 @@ fn sort_projected_rows(
         keyed.push((keys, row));
     }
     charge(&mut pending, &mut charged)?;
-    let ob_temporal: Vec<(bool, Option<&CustomColType>)> = order_by
+    let ob_temporal = compute_order_by_temporal_flags(order_by, projections, ctx);
+    let wide_int_flags: Vec<Option<bool>> = ob_sort_types
+        .iter()
+        .enumerate()
+        .map(|(k_idx, ty)| {
+            resolve_wide_flag_from_sort_type(
+                ty.as_ref(),
+                keyed.iter().map(|(keys, _)| &keys[k_idx]),
+            )
+        })
+        .collect();
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        compare_order_by_key_slices(ka, kb, order_by, &ob_temporal, &wide_int_flags)
+    });
+    let sorted: Vec<ProjectedRow> = keyed.into_iter().map(|(_, row)| row).collect();
+    if let Some(qc) = qctx {
+        qc.release_memory(charged);
+    }
+    Ok(sorted)
+}
+
+fn compute_order_by_temporal_flags<'a>(
+    order_by: &[OrderByItem],
+    projections: &[SelectItem],
+    ctx: &'a EvalContext,
+) -> Vec<(bool, Option<&'a CustomColType>)> {
+    order_by
         .iter()
         .map(|ob| {
             if let Some(ref e) = ob.expr {
@@ -69082,66 +70200,58 @@ fn sort_projected_rows(
                 (is_timestamp_col_name(&ob.column), None)
             }
         })
-        .collect();
-    let wide_int_flags: Vec<Option<bool>> = ob_sort_types
+        .collect()
+}
+
+fn compare_order_by_key_slices(
+    ka: &[JsonValue],
+    kb: &[JsonValue],
+    order_by: &[OrderByItem],
+    ob_temporal: &[(bool, Option<&CustomColType>)],
+    wide_int_flags: &[Option<bool>],
+) -> Ordering {
+    for ((((va, vb), ob), &(is_ts, temporal_ty)), &wide_unsigned) in ka
         .iter()
-        .enumerate()
-        .map(|(k_idx, ty)| {
-            resolve_wide_flag_from_sort_type(
-                ty.as_ref(),
-                keyed.iter().map(|(keys, _)| &keys[k_idx]),
+        .zip(kb)
+        .zip(order_by)
+        .zip(ob_temporal)
+        .zip(wide_int_flags)
+    {
+        let ord = if is_ts || temporal_ty.is_some() {
+            compare_json_ordered_temporal(
+                va,
+                vb,
+                ob.desc,
+                ob.nulls_first,
+                is_ts,
+                temporal_ty,
             )
-        })
-        .collect();
-    keyed.sort_by(|(ka, _), (kb, _)| {
-        for ((((va, vb), ob), &(is_ts, temporal_ty)), &wide_unsigned) in ka
-            .iter()
-            .zip(kb)
-            .zip(order_by)
-            .zip(&ob_temporal)
-            .zip(&wide_int_flags)
-        {
-            let ord = if is_ts || temporal_ty.is_some() {
-                compare_json_ordered_temporal(
-                    va,
-                    vb,
-                    ob.desc,
-                    ob.nulls_first,
-                    is_ts,
-                    temporal_ty,
-                )
-            } else {
-                compare_json_ordered_maybe_wide(
-                    va,
-                    vb,
-                    ob.desc,
-                    ob.nulls_first,
-                    wide_unsigned,
-                )
-            };
-            if ord != Ordering::Equal {
-                return ord;
-            }
+        } else {
+            compare_json_ordered_maybe_wide(
+                va,
+                vb,
+                ob.desc,
+                ob.nulls_first,
+                wide_unsigned,
+            )
+        };
+        if ord != Ordering::Equal {
+            return ord;
         }
-        if !legacy_dml_temporal_apply() {
-            for (((va, vb), ob), &(is_ts, temporal_ty)) in
-                ka.iter().zip(kb).zip(order_by).zip(&ob_temporal)
-            {
-                if is_ts || temporal_ty.is_some() {
-                    let ord = compare_json_temporal_tiebreak(va, vb, ob.desc);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
+    }
+    if !legacy_dml_temporal_apply() {
+        for (((va, vb), ob), &(is_ts, temporal_ty)) in
+            ka.iter().zip(kb).zip(order_by).zip(ob_temporal)
+        {
+            if is_ts || temporal_ty.is_some() {
+                let ord = compare_json_temporal_tiebreak(va, vb, ob.desc);
+                if ord != Ordering::Equal {
+                    return ord;
                 }
             }
         }
-        Ordering::Equal
-    });
-    let sorted: Vec<ProjectedRow> = keyed.into_iter().map(|(_, row)| row).collect();
-    if let Some(qc) = qctx {
-        qc.release_memory(charged);
     }
-    Ok(sorted)
+    Ordering::Equal
 }
 
 /// Typed exact group key preventing float `.4` rounding collisions and `NULL == "NULL"` aliasing.
@@ -70432,7 +71542,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Min(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if matches!(v, JsonValue::Null) {
+                    let opt = if agg_minmax_skip_val(&v) {
                         None
                     } else {
                         Some(v)
@@ -70447,7 +71557,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Max(e) => {
                     let v = eval_expr(e, r, ctx);
-                    let opt = if matches!(v, JsonValue::Null) {
+                    let opt = if agg_minmax_skip_val(&v) {
                         None
                     } else {
                         Some(v)
@@ -71671,7 +72781,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -71697,7 +72807,7 @@ fn eval_agg_expr(
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -71728,7 +72838,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -71758,7 +72868,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let v = eval_expr_temp(&args[0], r, ctx);
-                    if matches!(v, JsonValue::Null) {
+                    if agg_minmax_skip_val(&v) {
                         continue;
                     }
                     let ord = |x: &JsonValue, y: &JsonValue| match wide_unsigned {
@@ -72306,7 +73416,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if matches!(k, JsonValue::Null) {
+                    if agg_minmax_skip_val(&k) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -72588,7 +73698,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -72608,7 +73718,7 @@ fn eval_agg_expr(
                             agg_row_check(i, ctx, qctx)?;
                             if let JsonValue::Array(arr) = eval_expr_temp(arg, r, ctx) {
                                 for item in arr {
-                                    if matches!(item, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&item) {
                                         continue;
                                     }
                                     if best.as_ref().is_none_or(|b| {
@@ -72672,14 +73782,14 @@ fn eval_agg_expr(
                         "MINFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
                         "MAXFOREACH" => rows_arr
                             .iter()
                             .filter_map(|a| a.get(pos))
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(|a, b| compare_json_total(a, b))
                             .cloned()
                             .unwrap_or(JsonValue::Null),
@@ -73029,7 +74139,7 @@ fn eval_agg_expr(
                         continue;
                     }
                     let k = eval_expr_temp(&args[1], r, ctx);
-                    if matches!(k, JsonValue::Null) {
+                    if agg_minmax_skip_val(&k) {
                         continue;
                     }
                     let cand_val = eval_expr_temp(&args[0], r, ctx);
@@ -73172,7 +74282,7 @@ fn eval_agg_expr(
                             continue;
                         }
                         let v = eval_expr_temp(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
+                        if agg_minmax_skip_val(&v) {
                             continue;
                         }
                         let take = best.as_ref().is_none_or(|b| {
@@ -73294,7 +74404,7 @@ fn eval_agg_expr(
                             for v in cell_vals {
                                 if let JsonValue::Object(m) = v {
                                     let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                    if matches!(k, JsonValue::Null) {
+                                    if agg_minmax_skip_val(&k) {
                                         continue;
                                     }
                                     let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -73436,7 +74546,7 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .min_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -73451,7 +74561,7 @@ fn eval_agg_expr(
                     | "ARGMAXIFMERGE" => {
                         let best = cell_vals
                             .into_iter()
-                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .filter(|v| !agg_minmax_skip_val(v))
                             .max_by(compare_json_total)
                             .unwrap_or(JsonValue::Null);
                         let mut m = BTreeMap::new();
@@ -73627,7 +74737,7 @@ fn eval_agg_expr(
                                 for v in cell_vals {
                                     if let JsonValue::Object(m) = v {
                                         let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
-                                        if matches!(k, JsonValue::Null) {
+                                        if agg_minmax_skip_val(&k) {
                                             continue;
                                         }
                                         let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
@@ -73809,14 +74919,14 @@ fn eval_agg_expr(
                     | "ARGMINIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .filter(|v| !agg_minmax_skip_val(v))
                         .min_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
                     | "ARGMAXIFMERGE" => Ok(group
                         .iter()
                         .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .filter(|v| !agg_minmax_skip_val(v))
                         .max_by(|x, y| compare_json_for_expr(x, y, a, ctx))
                         .unwrap_or(JsonValue::Null)),
                     _ => Ok(group
@@ -97649,25 +98759,29 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(cur), LjAggSpec::MinCol(col, _)) => {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false))
+                        && !(skip_nan && v.is_nan())
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, false, skip_nan))
                     {
                         *cur = Some(v);
                     }
                 }
                 (Self::MaxFloat(cur), LjAggSpec::MaxCol(col, _)) => {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                     let v_opt = if col.rel == 0 {
                         tile.cols[col.col].f64_at(lr)
                     } else {
                         rr.and_then(|dr| rtbl.cols[col.col].f64_at(dr))
                     };
                     if let Some(v) = v_opt
-                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true))
+                        && !(skip_nan && v.is_nan())
+                        && cur.is_none_or(|c| f64_replaces_extremum(v, c, true, skip_nan))
                     {
                         *cur = Some(v);
                     }
@@ -97808,12 +98922,18 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     }
                 }
                 (Self::MinFloat(a), Self::MinFloat(Some(b))) => {
-                    if a.is_none_or(|c| f64_replaces_extremum(b, c, false)) {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                    if !(skip_nan && b.is_nan())
+                        && a.is_none_or(|c| f64_replaces_extremum(b, c, false, skip_nan))
+                    {
                         *a = Some(b);
                     }
                 }
                 (Self::MaxFloat(a), Self::MaxFloat(Some(b))) => {
-                    if a.is_none_or(|c| f64_replaces_extremum(b, c, true)) {
+                    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+                    if !(skip_nan && b.is_nan())
+                        && a.is_none_or(|c| f64_replaces_extremum(b, c, true, skip_nan))
+                    {
                         *a = Some(b);
                     }
                 }
@@ -104321,7 +105441,7 @@ fn update_json_extremum(
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if matches!(cand, JsonValue::Null) {
+    if agg_minmax_skip_val(&cand) {
         return Ok(());
     }
     if matches!(
@@ -104331,7 +105451,7 @@ fn update_json_extremum(
                 || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
     ) {
         let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
-        if matches!(cand, JsonValue::Null) {
+        if agg_minmax_skip_val(&cand) {
             return Ok(());
         }
     }
@@ -104388,7 +105508,15 @@ fn update_i64_extremum(
 }
 
 #[inline(always)]
-fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool) -> bool {
+fn f64_replaces_extremum(cand: f64, cur_val: f64, is_max: bool, skip_nan: bool) -> bool {
+    if skip_nan {
+        if cand.is_nan() {
+            return false;
+        }
+        if cur_val.is_nan() {
+            return true;
+        }
+    }
     let ord = match (cand.is_nan(), cur_val.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
@@ -104409,9 +105537,13 @@ fn update_f64_extremum(
     is_max: bool,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
+    let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
+    if skip_nan && cand.is_nan() {
+        return Ok(());
+    }
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Float(cur_f) = cur {
-            if f64_replaces_extremum(cand, *cur_f, is_max) {
+            if f64_replaces_extremum(cand, *cur_f, is_max, skip_nan) {
                 *cur_f = cand;
             }
         } else {
@@ -104435,7 +105567,7 @@ fn update_f64_extremum(
 
 #[inline]
 fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
-    if matches!(*src, JsonValue::Null) {
+    if agg_minmax_skip_val(&src) {
         return;
     }
     if let Some(cur) = dst.as_deref() {
@@ -108914,11 +110046,15 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match (&col.repr, &mask_opt) {
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, None) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         if row_ids.last().is_none_or(|&r| (r as usize) < n) {
                                             for &v in vals {
+                                                if skip_nan && v.is_nan() {
+                                                    continue;
+                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -108928,8 +110064,11 @@ fn try_vectorized_span_aggregation(
                                                 if (rid as usize) >= n {
                                                     break;
                                                 }
+                                                if skip_nan && v.is_nan() {
+                                                    continue;
+                                                }
                                                 if best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 }) {
                                                     best = Some(v);
                                                 }
@@ -108940,6 +110079,7 @@ fn try_vectorized_span_aggregation(
                                         }
                                     }
                                     (DecodedAttrColRepr::Floats { row_ids, vals }, Some(mask)) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut best: Option<f64> = None;
                                         for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
                                             let i = rid as usize;
@@ -108947,8 +110087,9 @@ fn try_vectorized_span_aggregation(
                                                 break;
                                             }
                                             if (mask[i >> 6] & (1u64 << (i & 63))) != 0
+                                                && !(skip_nan && v.is_nan())
                                                 && best.is_none_or(|cur| {
-                                                    f64_replaces_extremum(v, cur, is_max)
+                                                    f64_replaces_extremum(v, cur, is_max, skip_nan)
                                                 })
                                             {
                                                 best = Some(v);
@@ -109692,6 +110833,7 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         match &mask_opt {
@@ -109701,12 +110843,16 @@ fn try_vectorized_span_aggregation(
                                                     if i >= n {
                                                         break;
                                                     }
+                                                    if skip_nan && v.is_nan() {
+                                                        continue;
+                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
+                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -109723,12 +110869,16 @@ fn try_vectorized_span_aggregation(
                                                     if (mask[i >> 6] & (1u64 << (i & 63))) == 0 {
                                                         continue;
                                                     }
+                                                    if skip_nan && v.is_nan() {
+                                                        continue;
+                                                    }
                                                     let gid = ids[i] as usize;
                                                     if seen[gid] == 0
                                                         || f64_replaces_extremum(
                                                             v,
                                                             vals[gid],
                                                             is_max,
+                                                            skip_nan,
                                                         )
                                                     {
                                                         vals[gid] = v;
@@ -110293,6 +111443,7 @@ fn try_vectorized_span_aggregation(
                                 use crate::storage::attr_store::DecodedAttrColRepr;
                                 match shredded.get(k).map(|c| &c.repr) {
                                     Some(DecodedAttrColRepr::Floats { row_ids, vals: col_vals }) => {
+                                        let skip_nan = !crate::cluster::apply_level::legacy_minmax_skip_nan_active();
                                         let mut vals = vec![0.0f64; dlen];
                                         let mut seen = vec![0u8; dlen];
                                         let mut run_idx = 0usize;
@@ -110307,6 +111458,9 @@ fn try_vectorized_span_aggregation(
                                             {
                                                 continue;
                                             }
+                                            if skip_nan && v.is_nan() {
+                                                continue;
+                                            }
                                             while run_idx < num_runs
                                                 && (run_ends[run_idx] as usize) <= i
                                             {
@@ -110317,7 +111471,7 @@ fn try_vectorized_span_aggregation(
                                             }
                                             let gid = run_ids[run_idx] as usize;
                                             if seen[gid] == 0
-                                                || f64_replaces_extremum(v, vals[gid], is_max)
+                                                || f64_replaces_extremum(v, vals[gid], is_max, skip_nan)
                                             {
                                                 vals[gid] = v;
                                                 seen[gid] = 1;
@@ -118844,29 +119998,380 @@ fn truncate_rowmaps_topk(rows: &mut Vec<RowMap>, order_by: &[OrderByItem], k: us
     rows.truncate(k);
 }
 
+/// Classification of each `ORDER BY` key for bounded span top-N scans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpanTopKey {
+    Core,
+    Path(String),
+}
+
+struct CollectedSpanEntry {
+    row: RowMap,
+    span: Span,
+    hbytes: usize,
+    top_keys: Vec<JsonValue>,
+    key_bytes: usize,
+}
+
+/// Classify each `ORDER BY` item on a plain `spans` `LIMIT` scan as either a raw `Core` column
+/// or a dotted `Path` into a span row key (e.g. `attributes.priority`, `status_message.cost`).
+fn span_top_keys(stmt: &SelectStmt, exts: &[BuiltinColumnExtension]) -> Vec<SpanTopKey> {
+    let n = stmt.order_by.len();
+    if n == 0
+        || crate::cluster::apply_level::legacy_span_path_top_n_active()
+        || !matches!(stmt.from, TableRef::Spans)
+        || stmt.limit.is_none()
+        || !stmt.group_by.is_empty()
+        || !stmt.group_by_exprs.is_empty()
+        || stmt.having.is_some()
+        || stmt.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        })
+    {
+        return vec![SpanTopKey::Core; n];
+    }
+
+    let default_row = span_to_row_with_exts(&Span::default(), exts);
+    let default_cols = builtin_wildcard_columns("spans", exts);
+
+    // Match `project_rows` precedence: wildcard columns and unaliased names fill only an empty
+    // slot, while explicit aliases overwrite.
+    let mut proj_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for p in &stmt.projections {
+        match p {
+            SelectItem::Wildcard => {
+                for c in &default_cols {
+                    proj_map
+                        .entry(c.clone())
+                        .or_insert_with(|| Some(c.clone()));
+                }
+            }
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                alias: None,
+            } if c.ends_with(".*") => {
+                for col in &default_cols {
+                    proj_map
+                        .entry(col.clone())
+                        .or_insert_with(|| Some(col.clone()));
+                }
+            }
+            SelectItem::Expr {
+                expr: Expr::Function { name, args },
+                alias: None,
+            } if name == "__WILDCARD_EXCEPT__" => {
+                let excluded: Vec<&str> = args[1..]
+                    .iter()
+                    .filter_map(|a| match a {
+                        Expr::Literal(Literal::Str(s)) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for col in &default_cols {
+                    if !excluded.iter().any(|e| e.eq_ignore_ascii_case(col)) {
+                        proj_map
+                            .entry(col.clone())
+                            .or_insert_with(|| Some(col.clone()));
+                    }
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                let col_src = match expr {
+                    Expr::Column(c) => Some(c.clone()),
+                    _ => None,
+                };
+                if alias.is_some() {
+                    proj_map.insert(name, col_src);
+                } else {
+                    proj_map.entry(name).or_insert(col_src);
+                }
+            }
+        }
+    }
+
+    let from_alias = stmt
+        .from_alias
+        .as_deref()
+        .or(stmt.from_raw_name.as_deref())
+        .unwrap_or("spans");
+    let alias_prefix_low = format!("{}.", from_alias.to_ascii_lowercase());
+    let table_tail_prefix_low: Option<String> = if stmt.from_alias.is_none() {
+        stmt.from_raw_name
+            .as_deref()
+            .and_then(|r| r.rsplit_once('.').map(|(_, tail)| format!("{}.", tail.to_ascii_lowercase())))
+    } else {
+        None
+    };
+    let strip_from_qualifier = |col: &str| -> String {
+        let low = col.to_ascii_lowercase();
+        if low.starts_with(&alias_prefix_low) {
+            col[alias_prefix_low.len()..].to_string()
+        } else if let Some(ref tail_pfx) = table_tail_prefix_low
+            && low.starts_with(tail_pfx)
+        {
+            col[tail_pfx.len()..].to_string()
+        } else {
+            col.to_string()
+        }
+    };
+
+    stmt.order_by
+        .iter()
+        .map(|ob| {
+            if ob
+                .expr
+                .as_ref()
+                .is_some_and(|e| !matches!(e, Expr::Column(_)))
+            {
+                return SpanTopKey::Core;
+            }
+            // Resolve in `eval_order_key` order: exact projected name, exact span row key,
+            // case-insensitive projected name, then `ob.column`.
+            let resolved_col: Option<&str> = if let Some(slot) = proj_map.get(&ob.column) {
+                slot.as_deref()
+            } else if default_row.contains_key(&ob.column) {
+                Some(ob.column.as_str())
+            } else if let Some((_, slot)) = proj_map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&ob.column))
+            {
+                slot.as_deref()
+            } else {
+                Some(ob.column.as_str())
+            };
+
+            let Some(raw_col) = resolved_col else {
+                return SpanTopKey::Core;
+            };
+            let stripped = strip_from_qualifier(raw_col);
+            if !stripped.contains('.') || default_row.contains_key(&stripped) {
+                return SpanTopKey::Core;
+            }
+            let has_row_key_prefix = stripped
+                .char_indices()
+                .filter(|&(_, ch)| ch == '.')
+                .any(|(idx, _)| default_row.contains_key(&stripped[..idx]));
+            if has_row_key_prefix {
+                SpanTopKey::Path(stripped)
+            } else {
+                SpanTopKey::Core
+            }
+        })
+        .collect()
+}
+
+/// Evaluate a single dotted span path key on an entry, selectively hydrating only a temporary
+/// copy of the specific attribute or payload column read when the span has not yet been hydrated.
+fn eval_span_top_key_path(
+    row: &RowMap,
+    sp: &Span,
+    path: &str,
+    span_hydrated: bool,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<JsonValue> {
+    if span_hydrated {
+        return Ok(resolve_dot_path_in_row(row, path).unwrap_or(JsonValue::Null));
+    }
+    for (idx, ch) in path.char_indices() {
+        if ch != '.' {
+            continue;
+        }
+        let head = &path[..idx];
+        let tail = &path[idx + 1..];
+        let Some(base) = row.get(head) else {
+            continue;
+        };
+        if head == "attributes" {
+            if let JsonValue::Object(attr_map) = base {
+                let trimmed = tail.trim().strip_prefix('$').unwrap_or(tail.trim());
+                let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+                if trimmed.is_empty() {
+                    return Ok(JsonValue::Null);
+                }
+                if let Some(raw_v) = attr_map.get(trimmed) {
+                    let mut v = raw_v.clone();
+                    let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+                    if added > 0 {
+                        qctx.reserve_memory(added)?;
+                        qctx.release_memory(added);
+                    }
+                    return Ok(v);
+                }
+                let segments: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+                if segments.is_empty() {
+                    return Ok(JsonValue::Null);
+                }
+                if segments.len() > 1 {
+                    let joined = segments.join(".");
+                    if joined != trimmed
+                        && let Some(raw_v) = attr_map.get(&joined)
+                    {
+                        let mut v = raw_v.clone();
+                        let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+                        if added > 0 {
+                            qctx.reserve_memory(added)?;
+                            qctx.release_memory(added);
+                        }
+                        return Ok(v);
+                    }
+                }
+                let first_seg = segments[0];
+                let first_key = first_seg.split('[').next().unwrap_or(first_seg);
+                if let Some(raw_v) = attr_map.get(first_key) {
+                    let mut v = raw_v.clone();
+                    let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+                    if added > 0 {
+                        qctx.reserve_memory(added)?;
+                    }
+                    let mut single_obj = BTreeMap::new();
+                    single_obj.insert(first_key.to_string(), v);
+                    let found = resolve_json_nested_path(&JsonValue::Object(single_obj), trimmed);
+                    if added > 0 {
+                        qctx.release_memory(added);
+                    }
+                    if let Some(val) = found {
+                        return Ok(val);
+                    }
+                }
+            }
+            continue;
+        }
+        let needs_blob_hydrate = match head {
+            "input_text" => {
+                (sp.input_messages.is_empty() && sp.context_dag_head.is_some())
+                    || sp.attributes.get("input").is_some_and(|v| {
+                        matches!(
+                            v,
+                            JsonValue::String(s)
+                                if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                    || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                        )
+                    })
+            }
+            "output_text" => sp.output_text.is_empty() && sp.output_blob_ref.is_some(),
+            "tool_args" => sp.tool_args.is_empty() && sp.tool_args_ref.is_some(),
+            "tool_result" => sp.tool_result.is_empty() && sp.tool_result_ref.is_some(),
+            _ => false,
+        };
+        if needs_blob_hydrate {
+            let mut tmp_sp = sp.clone();
+            let added = crate::engine::hydrate_span_with_handle(&mut tmp_sp, merkle_handle)?;
+            if added > 0 {
+                qctx.reserve_memory(added)?;
+            }
+            let hydrated_str = match head {
+                "input_text" => tmp_sp.input_text(),
+                "output_text" => tmp_sp.output_text.clone(),
+                "tool_args" => tmp_sp.tool_args.clone(),
+                "tool_result" => tmp_sp.tool_result.clone(),
+                _ => String::new(),
+            };
+            let found = resolve_json_nested_path(&JsonValue::String(hydrated_str), tail);
+            drop(tmp_sp);
+            if added > 0 {
+                qctx.release_memory(added);
+            }
+            if let Some(val) = found {
+                return Ok(val);
+            }
+            continue;
+        }
+        if matches!(
+            base,
+            JsonValue::String(s)
+                if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                    || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+        ) {
+            let mut v = base.clone();
+            let added = crate::engine::hydrate_attr_value(&mut v, merkle_handle)?;
+            if added > 0 {
+                qctx.reserve_memory(added)?;
+            }
+            let found = resolve_json_nested_path(&v, tail);
+            drop(v);
+            if added > 0 {
+                qctx.release_memory(added);
+            }
+            if let Some(val) = found {
+                return Ok(val);
+            }
+            continue;
+        }
+        if let Some(val) = resolve_json_nested_path(base, tail) {
+            return Ok(val);
+        }
+    }
+    Ok(JsonValue::Null)
+}
+
+fn eval_span_top_keys_for_entry(
+    row: &RowMap,
+    sp: &Span,
+    order_by: &[OrderByItem],
+    span_keys: &[SpanTopKey],
+    span_hydrated: bool,
+    merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<(Vec<JsonValue>, usize)> {
+    let mut vals = Vec::with_capacity(order_by.len());
+    let mut key_bytes = 0usize;
+    for (ob, sk) in order_by.iter().zip(span_keys) {
+        let v = match sk {
+            SpanTopKey::Core => rowmap_get_order_key(row, &ob.column).clone(),
+            SpanTopKey::Path(path) => {
+                eval_span_top_key_path(row, sp, path, span_hydrated, merkle_handle, qctx)?
+            }
+        };
+        key_bytes = key_bytes.saturating_add(crate::query::spill::estimate_json_bytes(&v));
+        vals.push(v);
+    }
+    Ok((vals, key_bytes))
+}
+
 /// Retain only the top-`k` `(RowMap, Span)` entries according to `order_by`.
 fn truncate_rowmap_spans_topk_with_bytes(
-    rows: &mut Vec<(RowMap, Span, usize)>,
+    rows: &mut Vec<CollectedSpanEntry>,
     order_by: &[OrderByItem],
     k: usize,
+    use_stored_keys: bool,
+    ob_temporal: &[(bool, Option<&CustomColType>)],
+    wide_int_flags: &[Option<bool>],
 ) -> usize {
     if rows.len() <= k {
         return 0;
     }
-    rows.sort_by(|(a, _, _), (b, _, _)| {
-        for ob in order_by {
-            let va = rowmap_get_order_key(a, &ob.column);
-            let vb = rowmap_get_order_key(b, &ob.column);
-            let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
-            if ord != Ordering::Equal {
-                return ord;
+    if use_stored_keys {
+        rows.sort_by(|a, b| {
+            compare_order_by_key_slices(
+                &a.top_keys,
+                &b.top_keys,
+                order_by,
+                ob_temporal,
+                wide_int_flags,
+            )
+        });
+    } else {
+        rows.sort_by(|a, b| {
+            for ob in order_by {
+                let va = rowmap_get_order_key(&a.row, &ob.column);
+                let vb = rowmap_get_order_key(&b.row, &ob.column);
+                let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
             }
-        }
-        Ordering::Equal
-    });
+            Ordering::Equal
+        });
+    }
     let mut released = 0usize;
-    for (_, _, hbytes) in rows.drain(k..) {
-        released = released.saturating_add(1024).saturating_add(hbytes);
+    for entry in rows.drain(k..) {
+        released = released
+            .saturating_add(1024)
+            .saturating_add(entry.hbytes)
+            .saturating_add(entry.key_bytes);
     }
     released
 }
@@ -125544,7 +127049,7 @@ fn compute_window_columns(
                 if need_float_sum {
                     pref_float_sum[i + 1] = pref_float_sum[i] + v.as_f64().unwrap_or(0.0);
                 }
-                if is_nn {
+                if !agg_minmax_skip_val(v) {
                     cur_min = Some(match cur_min {
                         Some(m) if compare_json_total(&m, v) != Ordering::Greater => m,
                         _ => v.clone(),
@@ -125558,7 +127063,7 @@ fn compute_window_columns(
                 pref_max.push(cur_max.clone());
                 if need_argmin {
                     if let Some(k) = part_keys.get(i)
-                        && !matches!(k, JsonValue::Null)
+                        && !agg_minmax_skip_val(k)
                         && cur_argmin_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
                     {
@@ -125569,7 +127074,7 @@ fn compute_window_columns(
                 }
                 if need_argmax {
                     if let Some(k) = part_keys.get(i)
-                        && !matches!(k, JsonValue::Null)
+                        && !agg_minmax_skip_val(k)
                         && cur_argmax_k
                             .is_none_or(|cur| compare_json_total(k, cur) == Ordering::Greater)
                     {
@@ -126023,7 +127528,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Less
                                     })
@@ -126044,7 +127549,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if !matches!(v, JsonValue::Null)
+                                if !agg_minmax_skip_val(v)
                                     && m.is_none_or(|cur| {
                                         compare_json_total(v, cur) == Ordering::Greater
                                     })
@@ -126066,7 +127571,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if matches!(k, JsonValue::Null) {
+                                if agg_minmax_skip_val(k) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| compare_json_total(k, cur) == Ordering::Less)
@@ -126089,7 +127594,7 @@ fn compute_window_columns(
                                 if (inner_steps & 1023) == 0 {
                                     check_ctx()?;
                                 }
-                                if matches!(k, JsonValue::Null) {
+                                if agg_minmax_skip_val(k) {
                                     continue;
                                 }
                                 if bk.is_none_or(|cur| {
@@ -133226,53 +134731,57 @@ fn try_execute_cbo_hybrid_search(
             }
             // Reject wrong-width ranking queries when visible rows have stored embeddings but
             // none match the query width, computing available dimensions strictly from visible rows.
-            let mut visible_matched_w = 0usize;
-            let mut visible_mismatched_rows = 0usize;
-            let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
-            for (sp, _) in allowed_map.values() {
-                if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
-                    if emb.len() == qvec.len() {
-                        visible_matched_w += 1;
-                    } else {
-                        visible_mismatched_rows += 1;
-                        visible_mismatched_dims.insert(emb.len());
+            // Gated on LEVEL_VECTOR_WIDTH_MISMATCH_ERROR during Multi-Raft apply so level-1/2
+            // replicated DML (e.g., INSERT ... SELECT) preserves v1.13.2 semantics.
+            if !crate::cluster::apply_level::legacy_vector_width_mismatch_active() {
+                let mut visible_matched_w = 0usize;
+                let mut visible_mismatched_rows = 0usize;
+                let mut visible_mismatched_dims = std::collections::BTreeSet::<usize>::new();
+                for (sp, _) in allowed_map.values() {
+                    if let Some(emb) = sp.embedding.as_deref().filter(|e| !e.is_empty()) {
+                        if emb.len() == qvec.len() {
+                            visible_matched_w += 1;
+                        } else {
+                            visible_mismatched_rows += 1;
+                            visible_mismatched_dims.insert(emb.len());
+                        }
                     }
                 }
-            }
-            if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
-                let dims_list: Vec<String> = visible_mismatched_dims
-                    .iter()
-                    .map(usize::to_string)
-                    .collect();
-                qctx.release_memory(allowed_ids_bytes);
-                return Err(DbError::InvalidArgument(format!(
-                    "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
-                    qvec.len(),
-                    dims_list.join(", ")
-                )));
-            }
-            if visible_matched_w > 0 && visible_mismatched_rows > 0 {
-                let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
-                let mut meta = std::collections::BTreeMap::new();
-                meta.insert(
-                    "vector_leg_matched_rows".into(),
-                    JsonValue::Int(visible_matched_w as i64),
-                );
-                meta.insert(
-                    "vector_leg_total_rows".into(),
-                    JsonValue::Int(total_with_vec as i64),
-                );
-                meta.insert(
-                    "vector_leg_mismatched_rows".into(),
-                    JsonValue::Int(visible_mismatched_rows as i64),
-                );
-                meta.insert(
-                    "vector_leg_coverage".into(),
-                    JsonValue::String(format!(
-                        "vector leg covered {visible_matched_w} of {total_with_vec} rows"
-                    )),
-                );
-                prefilter_extra_json = Some(JsonValue::Object(meta));
+                if visible_matched_w == 0 && !visible_mismatched_dims.is_empty() {
+                    let dims_list: Vec<String> = visible_mismatched_dims
+                        .iter()
+                        .map(usize::to_string)
+                        .collect();
+                    qctx.release_memory(allowed_ids_bytes);
+                    return Err(DbError::InvalidArgument(format!(
+                        "vector query dimension {} does not match any visible stored embedding (available dimensions: [{}])",
+                        qvec.len(),
+                        dims_list.join(", ")
+                    )));
+                }
+                if visible_matched_w > 0 && visible_mismatched_rows > 0 {
+                    let total_with_vec = visible_matched_w.saturating_add(visible_mismatched_rows);
+                    let mut meta = std::collections::BTreeMap::new();
+                    meta.insert(
+                        "vector_leg_matched_rows".into(),
+                        JsonValue::Int(visible_matched_w as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_total_rows".into(),
+                        JsonValue::Int(total_with_vec as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_mismatched_rows".into(),
+                        JsonValue::Int(visible_mismatched_rows as i64),
+                    );
+                    meta.insert(
+                        "vector_leg_coverage".into(),
+                        JsonValue::String(format!(
+                            "vector leg covered {visible_matched_w} of {total_with_vec} rows"
+                        )),
+                    );
+                    prefilter_extra_json = Some(JsonValue::Object(meta));
+                }
             }
         }
 
@@ -133375,12 +134884,14 @@ fn try_execute_cbo_hybrid_search(
         Ok((rows_out, prefilter_extra_json))
     };
 
-    let has_other_vector_widths = spec.query_vector.as_deref().is_some_and(|qv| {
-        indexes_arc.read().ok().is_some_and(|idx| {
-            idx.vector_partitions.keys().any(|&d| d != qv.len())
-                || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
-        })
-    });
+    let has_other_vector_widths =
+        !crate::cluster::apply_level::legacy_vector_width_mismatch_active()
+            && spec.query_vector.as_deref().is_some_and(|qv| {
+                indexes_arc.read().ok().is_some_and(|idx| {
+                    idx.vector_partitions.keys().any(|&d| d != qv.len())
+                        || (!idx.vector.is_empty() && idx.vector.dim() != qv.len())
+                })
+            });
 
     // Disable IndexFirst (fall back to prefilter scan) when:
     // - `needed_k > DEFAULT_HYBRID_MAX_OVERFETCH` (fixes `OFFSET >= 8192`)
@@ -138715,6 +140226,179 @@ mod tests {
             let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
             assert_eq!(run_parallel_count(), 0);
         });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_path_top_n_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_PATH_TOP_N};
+
+        let make_db = |tag: &str, enable_cache: bool| -> (std::path::PathBuf, TrajectDb) {
+            let dir = test_temp_dir(&format!("span_path_top_n_lvl_{tag}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = enable_cache;
+            let db = TrajectDb::open(cfg).unwrap();
+            for chunk in (1..=1000u64).collect::<Vec<_>>().chunks(100) {
+                let batch: Vec<_> = chunk
+                    .iter()
+                    .map(|&i| {
+                        let mut sp = Span {
+                            trace_id: TraceId([1; 16]),
+                            span_id: SpanId(i.to_be_bytes()),
+                            name: format!("s_{i}"),
+                            start_ns: 1_790_000_000_000_000_000 + i,
+                            end_ns: 1_790_000_000_000_003_000 + i,
+                            cost_usd: i as f64,
+                            ..Default::default()
+                        };
+                        sp.attributes
+                            .insert("cost".into(), JsonValue::Int((1000 - i) as i64));
+                        sp
+                    })
+                    .collect();
+                db.ingest_spans(batch).unwrap();
+                db.flush().unwrap();
+            }
+            (dir, db)
+        };
+
+        let delete_sql = "DELETE FROM spans WHERE span_id IN \
+                          (SELECT span_id FROM spans ORDER BY attributes.cost DESC LIMIT 2)";
+        let check_remaining = |db: &TrajectDb, expected_deleted: [u64; 2], label: &str| {
+            let cnt = db
+                .query("SELECT count(*) FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(cnt, 998, "{label}: expected 998 remaining spans");
+            for id in [1u64, 2, 999, 1000] {
+                let hex = format!("{id:016x}");
+                let present = !db
+                    .query(&format!("SELECT span_id FROM spans WHERE span_id = '{hex}'"))
+                    .unwrap()
+                    .rows
+                    .is_empty();
+                let should_be_deleted = expected_deleted.contains(&id);
+                assert_eq!(
+                    present, !should_be_deleted,
+                    "{label}: span {id} ({hex}) presence mismatch"
+                );
+            }
+        };
+
+        // 1. Unstamped Multi-Raft entry, level 1, and level 2 keep pre-level-3 keying -> delete 999 & 1000.
+        {
+            let (dir, db) = make_db("unstamped", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 901, || {
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [999, 1000], "unstamped");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("lvl1", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 902, || {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [999, 1000], "level_1");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("lvl2", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 903, || {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N - 1);
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [999, 1000], "level_2");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Level 3, direct, and standalone single-node migrations resolve dotted paths -> delete 1 & 2.
+        {
+            let (dir, db) = make_db("lvl3", false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 904, || {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N);
+                db.query(delete_sql).unwrap();
+            });
+            check_remaining(&db, [1, 2], "level_3");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("direct", false);
+            db.query(delete_sql).unwrap();
+            check_remaining(&db, [1, 2], "direct");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let (dir, db) = make_db("standalone_mig", false);
+            {
+                let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                db.query(delete_sql).unwrap();
+            }
+            check_remaining(&db, [1, 2], "standalone_migration");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Repeat SELECT on ScopedWorkerPool workers (with query cache enabled!) so both
+        //    worker-thread apply-level forwarding and query-cache isolation are verified.
+        let (dir, db) = make_db("pool_workers", true);
+        let select_sql = "SELECT span_id FROM spans ORDER BY attributes.cost DESC LIMIT 2";
+        let caller_tid = std::thread::current().id();
+        let assert_pool_select = |expected: [u64; 2], label: &str| {
+            let want: Vec<String> = expected.iter().map(|id| format!("{id:016x}")).collect();
+            let barrier = std::sync::Barrier::new(2);
+            let results = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                let ids: Vec<String> = db
+                    .query(select_sql)
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap_or("").to_string())
+                    .collect();
+                (std::thread::current().id(), ids)
+            });
+            assert!(
+                results.iter().any(|(tid, _)| *tid != caller_tid),
+                "{label}: expected at least one task on a distinct pool worker thread"
+            );
+            for (tid, got) in results {
+                assert_eq!(got, want, "{label}: worker {tid:?} mismatch");
+            }
+        };
+
+        // Prime query cache with direct query first, then verify legacy modes never hit it.
+        assert_pool_select([1, 2], "direct_pool_cached");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 905, || {
+            assert_pool_select([999, 1000], "unstamped_pool");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_pool_select([999, 1000], "level_1_pool");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N - 1);
+                assert_pool_select([999, 1000], "level_2_pool");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_SPAN_PATH_TOP_N);
+                assert_pool_select([1, 2], "level_3_pool");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_pool_select([1, 2], "standalone_migration_pool");
+        }
+        assert_pool_select([1, 2], "direct_pool_after_legacy");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -150259,6 +151943,560 @@ mod tests {
                 );
             });
         }
+
+    }
+
+    #[test]
+    fn decimal_string_join_fallback_level1_2_vs_level3_parity() {
+        use crate::cluster::apply_level::{
+            ApplyLevelScope, LEVEL_DECIMAL_STRING_ROW_FALLBACK,
+        };
+
+        let dir = test_temp_dir("decimal_string_join_fallback_l1_2_vs_l3");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_ms = None;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE f_dec (id Int64, amt Decimal(38, 10)) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE d_dec (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE out_dec (tag String, s String) ENGINE = MergeTree ORDER BY tag")
+            .unwrap();
+
+        // Insert a >15-digit Decimal value so standalone coercion preserves it as string text,
+        // producing a string-encoded `.ctseg` column block after flush.
+        db.query("INSERT INTO f_dec VALUES (1, '123456789012345678.5')").unwrap();
+        db.query("INSERT INTO d_dec VALUES (1)").unwrap();
+        db.query("INSERT INTO out_dec VALUES ('l1', ''), ('l2', ''), ('l3', '')")
+            .unwrap();
+        db.custom_tables().flush_all().unwrap();
+
+        let join_sql = "SELECT sum(f_dec.amt) FROM f_dec JOIN d_dec ON f_dec.id = d_dec.id";
+        let f_cols = vec!["id".to_string(), "amt".to_string()];
+
+        // Levels 1 and 2 replicated apply must preserve v1.13.2 columnar block views (returning
+        // NULL on the join fast path), including on morsel pool helper threads.
+        for (lvl, tag) in [(1u32, "l1"), (2u32, "l2")] {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 80 + u64::from(lvl), || {
+                let _scope = ApplyLevelScope::enter(lvl);
+                let pool_loaded = crate::query::morsel::run_scoped_map(2, 4, |_| {
+                    db.custom_tables()
+                        .load_typed_columns_filtered("f_dec", false, &[], &f_cols)
+                        .unwrap()
+                        .is_some()
+                });
+                assert!(
+                    pool_loaded.iter().all(|&ok| ok),
+                    "level-{lvl} pool workers must keep columnar Decimal view"
+                );
+                assert_eq!(
+                    db.query(join_sql).unwrap().rows[0][0],
+                    JsonValue::Null,
+                    "level-{lvl} join over string-encoded Decimal segment must keep legacy fast path"
+                );
+                db.query(&format!(
+                    "UPDATE out_dec SET s = coalesce(toString(({join_sql})), 'null_fast_path') WHERE tag = '{tag}'"
+                ))
+                .unwrap();
+            });
+        }
+
+        // Level 3 replicated apply (and direct queries) decline string-encoded Decimal blocks and
+        // fall back to the exact row path.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _scope = ApplyLevelScope::enter(LEVEL_DECIMAL_STRING_ROW_FALLBACK);
+            let pool_declined = crate::query::morsel::run_scoped_map(2, 4, |_| {
+                db.custom_tables()
+                    .load_typed_columns_filtered("f_dec", false, &[], &f_cols)
+                    .unwrap()
+                    .is_none()
+            });
+            assert!(
+                pool_declined.iter().all(|&ok| ok),
+                "level-3 pool workers must decline string-encoded Decimal blocks"
+            );
+            let l3_val = db.query(join_sql).unwrap().rows[0][0].clone();
+            assert!(
+                !matches!(l3_val, JsonValue::Null),
+                "level-3 join over string-encoded Decimal segment must compute non-null sum, got {l3_val:?}"
+            );
+            db.query(&format!(
+                "UPDATE out_dec SET s = coalesce(toString(({join_sql})), 'null_fast_path') WHERE tag = 'l3'"
+            ))
+            .unwrap();
+        });
+
+        let out_rows = db
+            .query("SELECT tag, s FROM out_dec ORDER BY tag")
+            .unwrap()
+            .rows;
+        assert_eq!(out_rows[0][1], JsonValue::String("null_fast_path".into()));
+        assert_eq!(out_rows[1][1], JsonValue::String("null_fast_path".into()));
+        assert_ne!(
+            out_rows[2][1],
+            JsonValue::String("null_fast_path".into()),
+            "level-3 UPDATE must store computed Decimal sum: {:?}",
+            out_rows[2]
+        );
+        assert!(
+            !matches!(db.query(join_sql).unwrap().rows[0][0], JsonValue::Null),
+            "direct query must match level-3 Decimal row-path fallback"
+        );
+        {
+            let _standalone_mig = crate::engine::ReplicatedApplyGuard::enter(1);
+            assert!(
+                !matches!(db.query(join_sql).unwrap().rows[0][0], JsonValue::Null),
+                "standalone ReplicatedApplyGuard must use level-3 Decimal row-path fallback"
+            );
+        }
+
+    }
+
+    #[test]
+    fn test_create_table_if_not_exists_does_not_shadow_existing_relational_table_or_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_create_if_not_exists_rel_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders VALUES (1, 'a')").unwrap();
+
+        // Positive control: original relational row is readable.
+        let before = db.query("SELECT id, v FROM orders").unwrap();
+        assert_eq!(
+            before.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+
+        // IF NOT EXISTS on an existing relational table must be a no-op, not create a shadowing custom table.
+        db.query("CREATE TABLE IF NOT EXISTS orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        assert!(
+            db.custom_tables().resolve_table_name("orders").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not create a custom table shadowing relational table 'orders'"
+        );
+        let after = db.query("SELECT id, v FROM orders").unwrap();
+        assert_eq!(
+            after.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]],
+            "existing relational rows must remain visible after CREATE TABLE IF NOT EXISTS"
+        );
+
+        // Without IF NOT EXISTS, creating a custom table with the same name must error and preserve rows.
+        let conflict =
+            db.query("CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id");
+        assert!(
+            conflict.is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing relational table must fail"
+        );
+        assert!(db.custom_tables().resolve_table_name("orders").is_none());
+        assert_eq!(
+            db.query("SELECT id, v FROM orders").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+
+        // Stored view collision: IF NOT EXISTS must be a no-op and plain CREATE must error.
+        db.query("CREATE VIEW orders_view AS SELECT id, v FROM orders")
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS orders_view (id INT, v TEXT)")
+            .unwrap();
+        assert!(
+            db.custom_tables()
+                .resolve_table_name("orders_view")
+                .is_none(),
+            "CREATE TABLE IF NOT EXISTS must not create a custom table shadowing view 'orders_view'"
+        );
+        assert_eq!(
+            db.query("SELECT id, v FROM orders_view").unwrap().rows,
+            vec![vec![JsonValue::Int(1), JsonValue::String("a".into())]]
+        );
+        let view_conflict =
+            db.query("CREATE TABLE orders_view (id Int64, v String) ENGINE = MergeTree ORDER BY id");
+        assert!(
+            view_conflict.is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing view must fail"
+        );
+
+        // ClickHouse incremental MV collision (matching read lookup: exact name, then lowercase):
+        // IF NOT EXISTS is a no-op and plain CREATE errors.
+        db.query(
+            "CREATE MATERIALIZED VIEW spans_inc_mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW Mixed_Inc_Mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS SPANS_INC_MV (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS Mixed_Inc_Mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+            .unwrap();
+        assert!(
+            db.custom_tables().resolve_table_name("spans_inc_mv").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not shadow incremental MV 'spans_inc_mv' (exact or uppercase)"
+        );
+        assert!(
+            db.custom_tables().resolve_table_name("Mixed_Inc_Mv").is_none(),
+            "CREATE TABLE IF NOT EXISTS must not shadow exact-case incremental MV 'Mixed_Inc_Mv'"
+        );
+        assert!(
+            db.query("CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (exact lowercase) must fail"
+        );
+        assert!(
+            db.query("CREATE TABLE SPANS_INC_MV (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (uppercase -> lowercase) must fail"
+        );
+        assert!(
+            db.query("CREATE TABLE Mixed_Inc_Mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model")
+                .is_err(),
+            "CREATE TABLE without IF NOT EXISTS on existing incremental MV (exact mixed case) must fail"
+        );
+
+        // `TO <target>` custom table already exists in `default`: a non-admin with table grant
+        // running `CREATE TABLE IF NOT EXISTS agg_tgt` must succeed (by_target-only match on an
+        // existing custom table is NOT an MV shadow conflict), while shadowing the MV's own name
+        // (even with different casing) must still be denied.
+        db.query(
+            "CREATE TABLE agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_to_agg_tgt TO agg_tgt AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "agg_writer".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: ["agg_tgt".to_string()].into_iter().collect(),
+            api_key: None,
+            created_ns: 0,
+        })
+        .unwrap();
+        let l3 = crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD;
+        let agg_if_not_exists = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS AGG_TGT (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert_eq!(
+            pre_check_ddl_authorization_at_level(&db, &agg_if_not_exists, Some("agg_writer"), l3, None)
+                .expect("non-admin leader pre-check for CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed"),
+            DdlPreCheckOutcome::ProceedPinned,
+            "CreateCustomTable pre-check must return ProceedPinned to pin pre_check_apply_level"
+        );
+        db.query_as_role(
+            "CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed");
+        db.query_as_role(
+            "CREATE TABLE IF NOT EXISTS AGG_TGT (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin case-variant CREATE TABLE IF NOT EXISTS on existing TO target custom table must succeed");
+        let agg_explain_analyze = crate::query::parser::parse_query(
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert_eq!(
+            pre_check_ddl_authorization_at_level(&db, &agg_explain_analyze, Some("agg_writer"), l3, None)
+                .expect("non-admin EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS on granted TO target must succeed"),
+            DdlPreCheckOutcome::ProceedPinned,
+        );
+        db.query_as_role(
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+            Some("agg_writer"),
+        )
+        .expect("non-admin EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS on existing TO target custom table must execute cleanly");
+
+        // Point 1: A view's `TO <target>` table is NEVER a collision — dropping and recreating
+        // `agg_tgt` while `mv_to_agg_tgt TO agg_tgt` exists must succeed with and without
+        // `IF NOT EXISTS`, as both admin and a granted non-admin role, and accept `INSERT`s.
+        for (actor, create_sql, label) in [
+            (
+                None,
+                "CREATE TABLE agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+                "admin plain CREATE",
+            ),
+            (
+                None,
+                "CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+                "admin CREATE IF NOT EXISTS",
+            ),
+            (
+                Some("agg_writer"),
+                "CREATE TABLE agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+                "granted role plain CREATE",
+            ),
+            (
+                Some("agg_writer"),
+                "CREATE TABLE IF NOT EXISTS agg_tgt (model String, cnt UInt64) ENGINE = SummingMergeTree ORDER BY model",
+                "granted role CREATE IF NOT EXISTS",
+            ),
+        ] {
+            db.query("DROP TABLE agg_tgt").unwrap();
+            let parsed = crate::query::parser::parse_query(create_sql).unwrap();
+            assert_eq!(
+                pre_check_ddl_authorization_at_level(&db, &parsed, actor, l3, None)
+                    .unwrap_or_else(|e| panic!("{label}: pre-check failed after DROP target: {e}")),
+                DdlPreCheckOutcome::ProceedPinned,
+                "{label}: pre-check must allow recreating dropped TO target table"
+            );
+            db.query_as_role(create_sql, actor)
+                .unwrap_or_else(|e| panic!("{label}: recreating dropped TO target failed: {e}"));
+            db.query_as_role("INSERT INTO agg_tgt VALUES ('m_recreated', 11)", actor)
+                .unwrap_or_else(|e| panic!("{label}: INSERT into recreated TO target failed: {e}"));
+            assert!(
+                db.custom_tables().resolve_table_name("agg_tgt").is_some(),
+                "{label}: recreated TO target custom table must exist"
+            );
+            let stored = db.custom_tables().scan_rows("agg_tgt", false).unwrap();
+            assert_eq!(
+                stored.len(),
+                1,
+                "{label}: recreated TO target table must store the inserted row"
+            );
+            assert_eq!(
+                stored[0].get("model"),
+                Some(&JsonValue::String("m_recreated".into())),
+                "{label}: recreated TO target row model mismatch"
+            );
+            assert_eq!(
+                stored[0].get("cnt"),
+                Some(&JsonValue::Int(11)),
+                "{label}: recreated TO target row cnt mismatch"
+            );
+        }
+
+        // Skip the view check when a custom table of that exact name already exists in `default`
+        // (e.g. a pre-upgrade dual catalog with both a view and a custom table named `dual_view_t`).
+        db.query("CREATE VIEW dual_view_t AS SELECT 1 AS id").unwrap();
+        db.custom_tables()
+            .create_table(
+                crate::storage::custom_tables::CustomTableSchema::new(
+                    "dual_view_t",
+                    vec![crate::storage::custom_tables::CustomColDef::new(
+                        "id",
+                        crate::storage::custom_tables::CustomColType::Int64,
+                    )],
+                    crate::storage::custom_tables::CustomTableEngine::MergeTree,
+                    vec!["id".to_string()],
+                ),
+                false,
+            )
+            .unwrap();
+        db.query("CREATE TABLE IF NOT EXISTS dual_view_t (id Int64) ENGINE = MergeTree ORDER BY id")
+            .expect("CREATE TABLE IF NOT EXISTS on exact-name existing custom table must skip view check");
+
+        let shadow_mv_by_role = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS MV_TO_AGG_TGT (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                pre_check_ddl_authorization_at_level(&db, &shadow_mv_by_role, Some("agg_writer"), l3, None),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "non-admin pre-check must reject shadowing an incremental MV name"
+        );
+        assert!(
+            matches!(
+                db.query_as_role(
+                    "CREATE TABLE IF NOT EXISTS MV_TO_AGG_TGT (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+                    Some("agg_writer"),
+                ),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "non-admin apply must reject shadowing an incremental MV name"
+        );
+
+        // Point 2: Leader pre-proposal check enforces collisions at EVERY apply level (1, 2, 3),
+        // returns ExistingRelationNoOp for authorized IF NOT EXISTS below level 3, and honors
+        // explicit non-default database context.
+        let plain_custom_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        for lvl in [1, l3 - 1, l3] {
+            assert!(
+                pre_check_ddl_authorization_at_level(&db, &plain_custom_stmt, None, lvl, None)
+                    .is_err(),
+                "leader pre-check at level {lvl} must reject plain CREATE TABLE collision with relational table"
+            );
+        }
+        let ine_custom_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        for lvl in [1, l3 - 1] {
+            assert_eq!(
+                pre_check_ddl_authorization_at_level(&db, &ine_custom_stmt, None, lvl, None)
+                    .unwrap(),
+                DdlPreCheckOutcome::ExistingRelationNoOp {
+                    table_name: "orders".into(),
+                },
+                "leader pre-check at level {lvl} must return ExistingRelationNoOp for IF NOT EXISTS collision"
+            );
+        }
+        assert_eq!(
+            pre_check_ddl_authorization_at_level(&db, &ine_custom_stmt, None, l3, None).unwrap(),
+            DdlPreCheckOutcome::ProceedPinned,
+            "leader pre-check at level 3 must return ProceedPinned for IF NOT EXISTS collision"
+        );
+        let inc_mv_stmt = crate::query::parser::parse_query(
+            "CREATE TABLE spans_inc_mv (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
+        )
+        .unwrap();
+        for lvl in [1, l3 - 1, l3] {
+            assert!(
+                pre_check_ddl_authorization_at_level(&db, &inc_mv_stmt, None, lvl, None).is_err(),
+                "leader pre-check at level {lvl} must reject custom table collision with incremental MV"
+            );
+        }
+        assert_eq!(
+            pre_check_ddl_authorization_at_level(&db, &inc_mv_stmt, None, l3, Some("analytics"))
+                .expect("leader pre-check with explicit non-default database must not collide with default-database incremental MV"),
+            DdlPreCheckOutcome::ProceedPinned,
+        );
+
+        // Level-1 and level-2 replicated apply preserve pre-level-3 rolling-upgrade semantics while
+        // level-3 replicated apply enforces the collision guard.
+        db.query("CREATE TABLE orders_l1 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("CREATE TABLE orders_l2 (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query("INSERT INTO orders_l2 VALUES (7, 'keep')")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 501, || {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(l3);
+            db.query("CREATE TABLE IF NOT EXISTS orders_l2 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l2").is_none(),
+                "level-3 replicated apply must not create shadowing custom table"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 502, || {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(l3 - 1);
+            db.query("CREATE TABLE IF NOT EXISTS orders_l2 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l2").is_some(),
+                "level-2 replicated apply must preserve pre-level-3 behavior during rolling upgrades"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 503, || {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            db.query("CREATE TABLE IF NOT EXISTS orders_l1 (id INT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            assert!(
+                db.custom_tables().resolve_table_name("orders_l1").is_some(),
+                "level-1 replicated apply must preserve pre-level-3 behavior during rolling upgrades"
+            );
+        });
+
+        // Executing forms (`CREATE TABLE`, `EXECUTE`, `EXPLAIN ANALYZE`, nested `EXPLAIN ANALYZE`,
+        // `EXPLAIN ANALYZE EXECUTE`, and prepared `EXPLAIN ANALYZE`) must run the leader DDL
+        // collision check at EVERY apply level (1, 2, 3), while read-only plan forms (`EXPLAIN`,
+        // `EXPLAIN PLAN/PIPELINE/SYNTAX/AST`, `EXPLAIN ESTIMATE`) are NOT refused by the leader.
+        db.query_as_role(
+            "PREPARE p_shadow_orders AS CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            Some("agg_writer"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "PREPARE p_explain_shadow_orders AS EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            Some("agg_writer"),
+        )
+        .unwrap();
+        let executing_sqls = [
+            "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXECUTE p_shadow_orders",
+            "EXECUTE p_explain_shadow_orders",
+            "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ANALYZE EXECUTE p_shadow_orders",
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE EXECUTE p_shadow_orders",
+            "EXPLAIN ANALYZE EXECUTE p_explain_shadow_orders",
+        ];
+        for sql in executing_sqls {
+            let parsed = crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            for lvl in [1, l3 - 1, l3] {
+                let err = pre_check_ddl_authorization_at_level(
+                    &db,
+                    &parsed,
+                    Some("agg_writer"),
+                    lvl,
+                    None,
+                )
+                .expect_err(&format!("leader pre-check at level {lvl} must reject `{sql}`"));
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "expected PermissionDenied at level {lvl} for `{sql}`, got {err:?}"
+                );
+                if lvl == l3 {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 504, || {
+                        let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(l3);
+                        assert!(
+                            crate::cluster::multi_raft::is_recordable_apply_error_for_test(
+                                &err, false
+                            ),
+                            "level-3 existing-table PermissionDenied refusal for `{sql}` must be recordable on followers"
+                        );
+                    });
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 505, || {
+                        let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(l3 - 1);
+                        assert!(
+                            !crate::cluster::multi_raft::is_recordable_apply_error_for_test(
+                                &err, false
+                            ),
+                            "existing-table PermissionDenied refusal must NOT be allowlisted below level 3"
+                        );
+                    });
+                }
+            }
+        }
+        let readonly_explain_sqls = [
+            "EXPLAIN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN PLAN CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN PIPELINE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN SYNTAX CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN AST CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN ESTIMATE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)",
+            "EXPLAIN EXECUTE p_shadow_orders",
+            "EXPLAIN ESTIMATE EXECUTE p_shadow_orders",
+        ];
+        for sql in readonly_explain_sqls {
+            let parsed = crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+            assert_eq!(
+                pre_check_ddl_authorization_at_level(&db, &parsed, Some("agg_writer"), l3, None)
+                    .unwrap_or_else(|e| panic!("read-only `{sql}` must not be refused: {e}")),
+                DdlPreCheckOutcome::Proceed,
+                "read-only `{sql}` must not run DDL collision refusal"
+            );
+        }
+
+        // EXPLAIN SELECT does not evaluate CreateCustomTable and returns Proceed.
+        let explain_select = crate::query::parser::parse_query("EXPLAIN SELECT 1").unwrap();
+        assert_eq!(
+            pre_check_ddl_authorization_at_level(&db, &explain_select, None, l3, None).unwrap(),
+            DdlPreCheckOutcome::Proceed,
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

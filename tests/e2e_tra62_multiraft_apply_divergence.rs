@@ -1439,7 +1439,6 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
     use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
     use trajectdb::ingest::mcap::{McapCompression, McapHeader, McapMessage, McapWriteOptions, McapWriter};
     use trajectdb::model::ids::{now_unix_nanos, TraceId};
-    use trajectdb::security::{RlsPolicy, RoleDef};
 
     let dir = make_temp_dir("media_robotics_refusals");
     let mut nodes = Vec::new();
@@ -1456,6 +1455,7 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
         let peers = peer_map_for(&nodes, node.node_id());
         let db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))
             .with_region_id("us-east-1");
+        use trajectdb::security::{RlsPolicy, RoleDef};
         let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
         db.create_role(RoleDef {
             role_name: "admin_super".into(),
@@ -1830,6 +1830,349 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
         assert!(
             halted_idx.is_none() && !dbs[i].is_multi_raft_apply_halted(),
             "replica {i} halted after refused media/robotics requests: halted_idx={halted_idx:?}"
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// Replica restored from a Multi-Raft snapshot (which does not carry `branches/catalog.json`)
+/// before a scoped `PURGE TRACE` / `DELETE /api/v1/traces/{id}` must make the EXACT same `main`
+/// decision and return the exact same reply as the leader (which holds another tenant's branch
+/// overlay for the same trace ID), with zero divergence and zero halted followers.
+#[test]
+fn test_scoped_trace_purge_matches_leader_on_snapshot_restored_replica() {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::Span;
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("scoped_trace_purge_snapshot_replica");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = followers[0];
+    let f2_idx = followers[1];
+
+    // Wait for shard 0 to adopt APPLY_LEVEL_MAX (level 3) across all 3 voters.
+    let level_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if nodes
+            .iter()
+            .all(|n| n.shard_status(0).is_ok_and(|s| s.apply_level >= 3))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < level_deadline,
+            "shard 0 did not adopt apply level 3 across all replicas"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Provision scoped tenant roles (with API key on `admin_b`) & RLS policies on every replica
+    // BEFORE snapshot compaction so the snapshot installed onto f2 carries the exact RBAC/RLS state.
+    let key_b = "k-mr-snap-admin-b-01234567";
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    for db in &dbs {
+        for (role, key, proj) in [
+            ("admin_a", None, "tenant_a"),
+            ("admin_b", Some(key_b.to_string()), "tenant_b"),
+        ] {
+            db.create_role(RoleDef {
+                role_name: role.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: key,
+                created_ns: now_ns,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_{role}"),
+                table_name: "spans".into(),
+                role_name: role.into(),
+                filter_column: "project_id".into(),
+                filter_value: proj.into(),
+                created_ns: now_ns,
+            })
+            .unwrap();
+        }
+    }
+    let wait_all = |target: u64| {
+        let dl = Instant::now() + Duration::from_secs(8);
+        for (i, n) in nodes.iter().enumerate() {
+            while n.shard_status(0).unwrap().last_applied < target {
+                assert!(Instant::now() < dl, "replica {i} lagged behind index {target}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+
+    // Partition follower f2, write B's own main traces + A's foreign main trace, compact snapshot
+    // on leader, then unpartition f2 so f2 restores from the snapshot (NO branches on f2!).
+    nodes[f2_idx].set_partitioned(true);
+
+    let tid_b_http = TraceId::new_random();
+    let tid_b_sql = TraceId::new_random();
+    let tid_a_foreign = TraceId::new_random();
+    let mk_span = |tid: TraceId, proj: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("project_id".into(), JsonValue::String(proj.into()));
+        Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            user_id: "u_snap".into(),
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+    let seed = router
+        .propose_span_batch_quorum(
+            0,
+            vec![
+                mk_span(tid_b_http, "tenant_b", "b_main_http"),
+                mk_span(tid_b_sql, "tenant_b", "b_main_sql"),
+                mk_span(tid_a_foreign, "tenant_a", "a_main_foreign"),
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("seed main spans");
+    let seed_dl = Instant::now() + Duration::from_secs(5);
+    while nodes[leader_idx].shard_status(0).unwrap().last_applied < seed.index
+        || nodes[f1_idx].shard_status(0).unwrap().last_applied < seed.index
+    {
+        assert!(Instant::now() < seed_dl, "leader/f1 did not apply seed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Create Tenant A's branch overlay on leader (and f1) for ALL THREE trace IDs, plus Tenant B's
+    // own branch overlay for `tid_a_foreign` on leader. Snapshot-restored f2 will NOT have them!
+    for &idx in &[leader_idx, f1_idx] {
+        dbs[idx]
+            .query_as_role("CREATE BRANCH alt", Some("admin_a"))
+            .unwrap();
+        for tid in [tid_b_http, tid_b_sql, tid_a_foreign] {
+            dbs[idx]
+                .query_as_role(
+                    &format!(
+                        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'a_br_snap', 'tenant_a')",
+                        tid.to_hex(),
+                        SpanId::new_random().to_hex(),
+                    ),
+                    Some("admin_a"),
+                )
+                .unwrap();
+        }
+        dbs[idx]
+            .query_as_role("CREATE BRANCH alt", Some("admin_b"))
+            .unwrap();
+        dbs[idx]
+            .query_as_role(
+                &format!(
+                    "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, project_id) VALUES ('{}', '{}', 'b_br_foreign', 'tenant_b')",
+                    tid_a_foreign.to_hex(),
+                    SpanId::new_random().to_hex(),
+                ),
+                Some("admin_b"),
+            )
+            .unwrap();
+    }
+
+    let snap_idx = nodes[leader_idx]
+        .force_compact_snapshot(0)
+        .expect("compact leader snapshot");
+    assert!(snap_idx >= seed.index);
+
+    // Unpartition f2 so f2 restores from the snapshot (snapshot does NOT carry branches).
+    nodes[f2_idx].set_partitioned(false);
+    let snap_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = nodes[f2_idx].shard_status(0).unwrap();
+        if st.last_applied >= seed.index && st.snapshot_index >= snap_idx {
+            break;
+        }
+        assert!(Instant::now() < snap_dl, "f2 did not restore snapshot: {st:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !dbs[f2_idx].branches.has_any_overlays(),
+        "snapshot-restored replica f2 has no branch overlays before purge"
+    );
+
+    // 1. Tenant B runs HTTP DELETE /api/v1/traces/{tid_b_http} (main all B's, A has branch on leader).
+    let auth_headers = || BTreeMap::from([("authorization".into(), format!("Bearer {key_b}"))]);
+    let http_del = router
+        .propose_local_http_write_quorum(
+            0,
+            "DELETE".into(),
+            format!("/api/v1/traces/{}", tid_b_http.to_hex()),
+            String::new(),
+            b"",
+            auth_headers(),
+            Some(key_b.into()),
+            Duration::from_secs(5),
+        )
+        .expect("propose Tenant B HTTP DELETE on own main trace");
+
+    // 2. Tenant B runs SQL PURGE TRACE `{tid_b_sql}` (main all B's, A has branch on leader).
+    let sql_body = format!(
+        r#"{{"query":"PURGE TRACE '{}'"}}"#,
+        tid_b_sql.to_hex()
+    );
+    let mut sql_headers = auth_headers();
+    sql_headers.insert("content-type".into(), "application/json".into());
+    let sql_del = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/query".into(),
+            String::new(),
+            sql_body.as_bytes(),
+            sql_headers,
+            Some(key_b.into()),
+            Duration::from_secs(5),
+        )
+        .expect("propose Tenant B SQL PURGE TRACE on own main trace");
+
+    // 3. Tenant B runs HTTP DELETE on `tid_a_foreign` (main has A's foreign row, B has branch row
+    //    on leader -> leader proposes; BOTH leader and snapshot-restored f2 keep main intact and
+    //    return deterministic 403 without halting; leader erases B's branch row while keeping A's).
+    let foreign_del = router
+        .propose_local_http_write_quorum(
+            0,
+            "DELETE".into(),
+            format!("/api/v1/traces/{}", tid_a_foreign.to_hex()),
+            String::new(),
+            b"",
+            auth_headers(),
+            Some(key_b.into()),
+            Duration::from_secs(5),
+        )
+        .expect("propose Tenant B HTTP DELETE when B has branch row on foreign main trace");
+
+    assert_eq!(
+        http_del.http_status,
+        Some(200),
+        "leader HTTP DELETE on own main trace must return 200"
+    );
+    assert_eq!(
+        sql_del.http_status,
+        Some(200),
+        "leader SQL PURGE TRACE on own main trace must return 200"
+    );
+    assert_eq!(
+        foreign_del.http_status,
+        Some(403),
+        "leader HTTP DELETE on foreign main trace must return 403"
+    );
+
+    let final_idx = http_del.index.max(sql_del.index).max(foreign_del.index);
+    wait_all(final_idx);
+
+    // Compare recorded HTTP replies across leader, f1, and snapshot-restored f2 for all 3 entries
+    // (stripping only the non-deterministic wall-clock `elapsed_ms` field from SQL JSON bodies).
+    let normalize_reply = |rep: (u16, Vec<u8>)| -> (u16, String) {
+        let mut val = trajectdb::codec::json::parse(std::str::from_utf8(&rep.1).unwrap()).unwrap();
+        if let JsonValue::Object(ref mut obj) = val {
+            obj.remove("elapsed_ms");
+        }
+        (rep.0, val.to_canonical_string())
+    };
+    for (label, idx, expected_status) in [
+        ("http_del", http_del.index, 200u16),
+        ("sql_del", sql_del.index, 200u16),
+        ("foreign_del", foreign_del.index, 403u16),
+    ] {
+        let leader_reply = normalize_reply(
+            nodes[leader_idx]
+                .shard_group(0)
+                .unwrap()
+                .applied_http_response(idx)
+                .unwrap_or_else(|| panic!("leader missing applied_http_response for {label} idx={idx}")),
+        );
+        assert_eq!(
+            leader_reply.0, expected_status,
+            "leader {label} status mismatch"
+        );
+        for (i, n) in nodes.iter().enumerate() {
+            let g = n.shard_group(0).unwrap();
+            assert!(
+                g.apply_results_mismatch_peers().is_empty(),
+                "replica {i} reported apply_results mismatch: {:?}",
+                g.apply_results_mismatch_peers()
+            );
+            let rep = normalize_reply(
+                g.applied_http_response(idx)
+                    .unwrap_or_else(|| panic!("replica {i} missing applied_http_response for {label} idx={idx}")),
+            );
+            assert_eq!(
+                rep, leader_reply,
+                "replica {i} reply diverged from leader for {label} (idx={idx})",
+            );
+        }
+    }
+
+    // Every replica (including snapshot-restored f2!) must have IDENTICAL `main` state and ZERO halts.
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            nodes[i]
+                .shard_group(0)
+                .and_then(|g| g.apply_halted_index())
+                .is_none(),
+            "replica {i} halted unexpectedly"
+        );
+        assert!(
+            db.get_trace_spans(&tid_b_http).unwrap().is_empty(),
+            "replica {i}: tid_b_http main span must be erased"
+        );
+        assert!(
+            db.get_trace_spans(&tid_b_sql).unwrap().is_empty(),
+            "replica {i}: tid_b_sql main span must be erased"
+        );
+        assert_eq!(
+            db.get_trace_spans(&tid_a_foreign).unwrap().len(),
+            1,
+            "replica {i}: foreign main span must remain intact"
+        );
+    }
+    // Leader & f1: Tenant A's branch overlay rows for ALL 3 traces must remain intact; B's branch
+    // overlay row for `tid_a_foreign` must be erased!
+    for &idx in &[leader_idx, f1_idx] {
+        let a_meta = dbs[idx]
+            .branches
+            .get_branch("alt", "project_id=tenant_a")
+            .unwrap();
+        assert_eq!(
+            a_meta.overlay_spans.len(),
+            3,
+            "replica {idx}: all 3 of Tenant A's branch overlay rows must remain intact"
+        );
+        let a_rows = dbs[idx]
+            .query_as_role("SELECT name FROM spans BRANCH 'alt'", Some("admin_a"))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            a_rows.len(),
+            4,
+            "replica {idx}: Tenant A CoW branch view must see 1 main + 3 overlay spans"
+        );
+        let b_meta = dbs[idx]
+            .branches
+            .get_branch("alt", "project_id=tenant_b")
+            .unwrap();
+        assert!(
+            b_meta.overlay_spans.is_empty(),
+            "replica {idx}: Tenant B's branch overlay row on foreign main trace must be erased"
         );
     }
 
