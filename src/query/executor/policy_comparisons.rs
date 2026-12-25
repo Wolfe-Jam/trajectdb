@@ -215,3 +215,146 @@ fn tra226_null_policy_values_fail_closed_for_missing_and_explicit_null() {
     assert!(!rls_value_matches(&JsonValue::String("tenant".into()), "NULL"));
     assert!(rls_value_matches(&JsonValue::String("tenant".into()), "tenant"));
 }
+
+
+#[test]
+fn span_prefilter_keeps_covers_every_policy_and_lww_rule() {
+    let pred_model = selector("SELECT 1 FROM spans WHERE model > 5")
+        .where_clause
+        .unwrap();
+
+    let mk_span = |model: &str, attrs: &[(&str, &str)]| -> (Span, RowMap) {
+        let mut sp = Span {
+            trace_id: TraceId([1; 16]),
+            span_id: SpanId([1; 8]),
+            model: model.into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Span::default()
+        };
+        for &(k, v) in attrs {
+            sp.attributes.insert(k.into(), JsonValue::String(v.into()));
+        }
+        let row = span_to_row_with_exts(&sp, &[]);
+        (sp, row)
+    };
+
+    // Rule 1: empty policy list evaluates pred directly on ctx (records errors on ctx).
+    {
+        let (sp, row) = mk_span("gpt-4o", &[("project_id", "beta")]);
+        let ctx = EvalContext::default();
+        let mut probe = None;
+        assert!(!span_prefilter_keeps(&sp, &row, &pred_model, &[], &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().unwrap().to_string().contains("22P02"));
+        assert!(probe.is_none());
+    }
+
+    // Rule 2: pre-existing ctx eval error returns false immediately without running pred.
+    {
+        let (sp, row) = mk_span("9", &[("project_id", "alpha")]);
+        let ctx = EvalContext::default();
+        ctx.record_eval_error(DbError::InvalidArgument("prior error".into()));
+        let policies = [policy("project_id", "alpha")];
+        let mut probe = None;
+        assert!(!span_prefilter_keeps(&sp, &row, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(probe.is_none());
+        assert_eq!(ctx.take_eval_error().unwrap().to_string(), "Invalid argument: prior error");
+    }
+
+    // Rule 4: readable policy false returns false without evaluating pred or allocating probe.
+    {
+        let (sp, row) = mk_span("gpt-4o", &[("project_id", "beta")]);
+        let ctx = EvalContext::default();
+        let policies = [policy("project_id", "alpha")];
+        let mut probe = None;
+        assert!(!span_prefilter_keeps(&sp, &row, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_none());
+    }
+
+    // Rule 6: readable policy true and !lww_active evaluates on real ctx (no probe needed).
+    {
+        let (sp_ok, row_ok) = mk_span("7", &[("project_id", "alpha")]);
+        let (sp_bad, row_bad) = mk_span("gpt-4o", &[("project_id", "alpha")]);
+        let ctx = EvalContext::default();
+        let policies = [policy("project_id", "alpha")];
+        let mut probe = None;
+        assert!(span_prefilter_keeps(&sp_ok, &row_ok, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_none());
+        assert!(!span_prefilter_keeps(&sp_bad, &row_bad, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().unwrap().to_string().contains("22P02"));
+        assert!(probe.is_none());
+    }
+
+    // Rule 3 + Rule 5a: unread via deferred_policy_value (exact key and extension attr_key).
+    {
+        let cdc_ref = format!("{}deadbeef", crate::engine::ATTR_CDC_STR_PREFIX);
+        let (sp_bad, row_bad) = mk_span("gpt-4o", &[("cohort", &cdc_ref)]);
+        let (sp_false, row_false) = mk_span("3", &[("cohort", &cdc_ref)]);
+        let ctx = EvalContext::default();
+        let policies = [policy("cohort", "alpha")];
+        let mut probe = None;
+        // Probe error is discarded and span is kept for post-hydration RLS check.
+        assert!(span_prefilter_keeps(&sp_bad, &row_bad, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_some());
+        assert!(!probe.as_ref().unwrap().has_prefilter_probe_error());
+        // Non-error false returns false on the reused probe.
+        assert!(!span_prefilter_keeps(&sp_false, &row_false, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+
+        // Extension alias pointing to deferred attr_key.
+        let mut ext = BuiltinColumnExtension::new("release_cohort", CustomColType::String);
+        ext.attr_key = "cohort".into();
+        let ext_pol = [policy("release_cohort", "alpha")];
+        let row_ext = span_to_row_with_exts(&sp_bad, std::slice::from_ref(&ext));
+        assert!(span_prefilter_keeps(&sp_bad, &row_ext, &pred_model, &ext_pol, &[ext], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+    }
+
+    // Rule 3 + Rule 5b: unread via core payload column (`output_text`).
+    {
+        let (sp, row) = mk_span("gpt-4o", &[("project_id", "alpha")]);
+        let ctx = EvalContext::default();
+        let policies = [policy("output_text", "expected-output")];
+        let mut probe = None;
+        assert!(span_prefilter_keeps(&sp, &row, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_some());
+    }
+
+    // Rule 3 + Rule 5c: unread via case-different CDC attribute key (`COHORT` vs `cohort`).
+    {
+        let cdc_ref = format!("{}cafebabe", crate::engine::ATTR_CDC_JSON_PREFIX);
+        let (sp, row) = mk_span("gpt-4o", &[("cohort", &cdc_ref)]);
+        let ctx = EvalContext::default();
+        let policies = [policy("COHORT", "alpha")];
+        let mut probe = None;
+        assert!(span_prefilter_keeps(&sp, &row, &pred_model, &policies, &[], false, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_some());
+    }
+
+    // Rule 4 + Rule 5d: lww_active isolates readable-visible rows in probe while skipping readable-hidden rows.
+    {
+        let (sp_vis_bad, row_vis_bad) = mk_span("gpt-4o", &[("tenant_id", "a")]);
+        let (sp_vis_low, row_vis_low) = mk_span("3", &[("tenant_id", "a")]);
+        let (sp_hid_bad, row_hid_bad) = mk_span("gpt-4o", &[("tenant_id", "b")]);
+        let ctx = EvalContext::default();
+        let policies = [policy("tenant_id", "a")];
+        let mut probe = None;
+        // Hidden row with readable policy returns false without creating probe.
+        assert!(!span_prefilter_keeps(&sp_hid_bad, &row_hid_bad, &pred_model, &policies, &[], true, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_none());
+        // Visible v1 with non-numeric model keeps via probe without tainting ctx.
+        assert!(span_prefilter_keeps(&sp_vis_bad, &row_vis_bad, &pred_model, &policies, &[], true, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+        assert!(probe.is_some());
+        assert!(!probe.as_ref().unwrap().has_prefilter_probe_error());
+        // Visible row failing predicate cleanly returns false.
+        assert!(!span_prefilter_keeps(&sp_vis_low, &row_vis_low, &pred_model, &policies, &[], true, &ctx, &mut probe));
+        assert!(ctx.take_eval_error().is_none());
+    }
+}
