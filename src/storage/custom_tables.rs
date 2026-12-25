@@ -13770,6 +13770,10 @@ struct CtsegColEntry {
     col_id: u32,
     col_name: String,
     col_type: CustomColType,
+    /// BLAKE3 digest carried by a `Dynamic('long-type:<64-hex>')` directory marker (or computed
+    /// when writing an entry whose ClickHouse type text exceeds `u16::MAX`), kept in memory so
+    /// `MODIFY COLUMN` and remote schema refreshes can re-match the marker against a new schema.
+    long_type_hash: Option<[u8; 32]>,
     zone_map: Option<ZoneMapRange>,
     temporal_zm_mode: TemporalZmMode,
     non_null_count: u32,
@@ -17148,6 +17152,7 @@ impl CustomTableStore {
                         )));
                     }
                     let mut reused = prev.clone();
+                    refresh_seg_long_type_entries(&mut reused, &entry.schema);
                     apply_seg_temporal_zm_modes(&mut reused, &rseg.temporal_zm_modes);
                     segs.push(reused);
                 } else {
@@ -19898,6 +19903,7 @@ impl CustomTableStore {
             col_id: WRITE_SEQ_COL_ID,
             col_name: "__write_seq".into(),
             col_type: CustomColType::UInt64,
+            long_type_hash: None,
             zone_map: Some(ZoneMapRange::UInt {
                 min: min_write_seq,
                 max: max_write_seq,
@@ -20470,6 +20476,7 @@ impl CustomTableStore {
                 col_id: col.col_id,
                 col_name: col.name.clone(),
                 col_type: col.col_type.clone(),
+                long_type_hash: None,
                 zone_map,
                 temporal_zm_mode,
                 non_null_count,
@@ -20853,6 +20860,7 @@ impl CustomTableStore {
                 col_id: WRITE_SEQ_COL_ID,
                 col_name: "__write_seq".into(),
                 col_type: CustomColType::UInt64,
+                long_type_hash: None,
                 zone_map: Some(ZoneMapRange::UInt {
                     min: min_write_seq,
                     max: max_write_seq,
@@ -35256,7 +35264,14 @@ impl CustomTableStore {
             col.default_expr = new_default_expr;
         }
         if type_changed {
+            let new_col_type = &state.schema.columns[idx].col_type;
             for seg in &mut state.segments {
+                if let Some(entry) = seg.cols_by_id.get_mut(&col_id)
+                    && let Some(expected_hash) = entry.long_type_hash
+                {
+                    entry.col_type = resolve_ctseg_long_type(expected_hash, new_col_type)
+                        .unwrap_or(CustomColType::Dynamic);
+                }
                 seg.text_indexes.remove(&col_id);
                 for tidx in seg.text_indexes.values_mut() {
                     if tidx.minute_ts_col_id == Some(col_id) {
@@ -37860,6 +37875,7 @@ impl CustomTableStore {
             col_id: WRITE_SEQ_COL_ID,
             col_name: "__write_seq".into(),
             col_type: CustomColType::UInt64,
+            long_type_hash: None,
             zone_map: Some(ZoneMapRange::UInt {
                 min: min_write_seq,
                 max: max_write_seq,
@@ -38526,6 +38542,7 @@ impl CustomTableStore {
                 col_id: col.col_id,
                 col_name: col.name.clone(),
                 col_type: col.col_type.clone(),
+                long_type_hash: None,
                 zone_map,
                 temporal_zm_mode,
                 non_null_count,
@@ -51705,37 +51722,93 @@ fn is_json_shred_col_id(col_id: u32) -> bool {
     (ct_json_shred::JSON_SHRED_COL_ID_START..ct_json_shred::JSON_SHRED_COL_ID_END).contains(&col_id)
 }
 
-fn ctseg_long_type_hash_hex(type_str: &str) -> String {
-    let digest = crate::crypto::blake3::hash(type_str.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+fn ctseg_long_type_hash(type_str: &str) -> [u8; 32] {
+    crate::crypto::blake3::hash(type_str.as_bytes())
 }
 
-fn parse_ctseg_long_type_marker(type_str: &str) -> Option<&str> {
+fn format_ctseg_long_type_marker(hash: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(
+        CTSEG_LONG_TYPE_MARKER_PREFIX.len() + 64 + CTSEG_LONG_TYPE_MARKER_SUFFIX.len(),
+    );
+    out.push_str(CTSEG_LONG_TYPE_MARKER_PREFIX);
+    for b in hash {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out.push_str(CTSEG_LONG_TYPE_MARKER_SUFFIX);
+    out
+}
+
+#[inline]
+fn parse_hex_nibble_lower(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn parse_ctseg_long_type_marker(type_str: &str) -> Option<[u8; 32]> {
     let hash = type_str
         .strip_prefix(CTSEG_LONG_TYPE_MARKER_PREFIX)?
         .strip_suffix(CTSEG_LONG_TYPE_MARKER_SUFFIX)?;
-    if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        Some(hash)
-    } else {
-        None
+    let (pairs, rem) = hash.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() || pairs.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = parse_hex_nibble_lower(hi_b)?;
+        let lo = parse_hex_nibble_lower(lo_b)?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn resolve_ctseg_long_type(
+    expected_hash: [u8; 32],
+    col_type: &CustomColType,
+) -> Option<CustomColType> {
+    let full = col_type.to_ch_type_str();
+    (full.len() > u16::MAX as usize && ctseg_long_type_hash(&full) == expected_hash)
+        .then(|| col_type.clone())
+}
+
+fn refresh_seg_long_type_entries(meta: &mut CtsegMeta, schema: &CustomTableSchema) {
+    for (&col_id, entry) in &mut meta.cols_by_id {
+        if let Some(expected_hash) = entry.long_type_hash {
+            entry.col_type = schema
+                .columns
+                .iter()
+                .find(|c| c.col_id == col_id)
+                .and_then(|col| resolve_ctseg_long_type(expected_hash, &col.col_type))
+                .unwrap_or(CustomColType::Dynamic);
+        }
     }
 }
 
-/// Directory type string for a `.ctseg` entry. Types whose ClickHouse text fits in `u16` are
+/// Directory type string for a schema column type. Types whose ClickHouse text fits in `u16` are
 /// written verbatim; longer types are encoded as `Dynamic('long-type:<64-hex-blake3>')` so
 /// both older readers (`CustomColType::Dynamic`) and schema-aware readers can open the segment.
-fn ctseg_dir_type_str(col_type: &CustomColType) -> String {
+fn ctseg_dir_type_str_for_col_type(col_type: &CustomColType) -> String {
     let type_s = col_type.to_ch_type_str();
     if type_s.len() > u16::MAX as usize {
-        format!(
-            "{CTSEG_LONG_TYPE_MARKER_PREFIX}{}{CTSEG_LONG_TYPE_MARKER_SUFFIX}",
-            ctseg_long_type_hash_hex(&type_s)
-        )
+        format_ctseg_long_type_marker(&ctseg_long_type_hash(&type_s))
+    } else {
+        type_s
+    }
+}
+
+/// Directory type string for a `.ctseg` entry, preserving a decoded long-type marker hash if the
+/// entry is currently represented in memory as `CustomColType::Dynamic`.
+fn ctseg_dir_type_str(entry: &CtsegColEntry) -> String {
+    let type_s = entry.col_type.to_ch_type_str();
+    if type_s.len() > u16::MAX as usize {
+        format_ctseg_long_type_marker(&ctseg_long_type_hash(&type_s))
+    } else if entry.col_type == CustomColType::Dynamic
+        && let Some(hash) = entry.long_type_hash
+    {
+        format_ctseg_long_type_marker(&hash)
     } else {
         type_s
     }
@@ -51766,7 +51839,7 @@ fn ctseg_directory_len(entries: &[CtsegColEntry]) -> usize {
     for e in entries {
         let entry_len = FIXED_ENTRY_BYTES
             + ctseg_dir_col_name(e.col_id, &e.col_name).len()
-            + ctseg_dir_type_str(&e.col_type).len()
+            + ctseg_dir_type_str(e).len()
             + ctseg_zone_map_payload_len(e.zone_map.as_ref());
         len = len.saturating_add(entry_len);
     }
@@ -51823,7 +51896,7 @@ fn encode_ctseg_directory(entries: &[CtsegColEntry]) -> Result<Vec<u8>> {
         })?;
         buf.extend_from_slice(&name_len.to_le_bytes());
         buf.extend_from_slice(name_b);
-        let type_s = ctseg_dir_type_str(&e.col_type);
+        let type_s = ctseg_dir_type_str(e);
         let type_b = type_s.as_bytes();
         let type_len = u16::try_from(type_b.len()).map_err(|_| {
             DbError::InvalidArgument(format!(
@@ -51925,15 +51998,11 @@ fn decode_ctseg_directory_entries_with_schema(
         }
         let type_str = std::str::from_utf8(&raw[pos..pos + type_len])
             .map_err(|e| DbError::Corruption(e.to_string()))?;
-        let col_type = if let Some(expected_hash) = parse_ctseg_long_type_marker(type_str) {
+        let long_type_hash = parse_ctseg_long_type_marker(type_str);
+        let col_type = if let Some(expected_hash) = long_type_hash {
             schema
                 .and_then(|s| s.columns.iter().find(|c| c.col_id == col_id))
-                .and_then(|col| {
-                    let full = col.col_type.to_ch_type_str();
-                    (full.len() > u16::MAX as usize
-                        && ctseg_long_type_hash_hex(&full) == expected_hash)
-                        .then(|| col.col_type.clone())
-                })
+                .and_then(|col| resolve_ctseg_long_type(expected_hash, &col.col_type))
                 .unwrap_or(CustomColType::Dynamic)
         } else {
             CustomColType::parse_ch_type(type_str)?
@@ -52016,6 +52085,7 @@ fn decode_ctseg_directory_entries_with_schema(
             col_id,
             col_name,
             col_type,
+            long_type_hash,
             zone_map,
             temporal_zm_mode: TemporalZmMode::Legacy,
             non_null_count,
@@ -54474,6 +54544,7 @@ mod ctseg_tile_index_tests {
             col_id,
             col_name: format!("c{col_id}"),
             col_type,
+            long_type_hash: None,
             zone_map,
             temporal_zm_mode,
             non_null_count,
@@ -55693,6 +55764,7 @@ mod ctseg_tile_index_tests {
                 col_id,
                 col_name,
                 col_type,
+                long_type_hash: None,
                 zone_map,
                 temporal_zm_mode: TemporalZmMode::Legacy,
                 non_null_count,
@@ -56077,6 +56149,7 @@ fn write_ctseg_file_with_profile_and_retired_keys(
         col_id: WRITE_SEQ_COL_ID,
         col_name: "__write_seq".into(),
         col_type: CustomColType::UInt64,
+        long_type_hash: None,
         zone_map: if rows.is_empty() {
             None
         } else {
@@ -56179,6 +56252,7 @@ fn write_ctseg_file_with_profile_and_retired_keys(
                 col_id: col.col_id,
                 col_name: col.name.clone(),
                 col_type: col.col_type.clone(),
+                long_type_hash: None,
                 zone_map,
                 temporal_zm_mode,
                 non_null_count,
@@ -56239,6 +56313,7 @@ fn write_ctseg_file_with_profile_and_retired_keys(
             }
         }
     }
+    let mut shred_dir_budget = ctseg_shred_dir_budget_for_schema(schema);
     for col in schema.columns.iter().filter(|c| is_shreddable_json(c)) {
         let mut vals: Vec<&JsonValue> = Vec::with_capacity(rows.len());
         for r in rows {
@@ -56253,6 +56328,7 @@ fn write_ctseg_file_with_profile_and_retired_keys(
             key_ring,
             profile,
             &mut used_shred_col_ids,
+            &mut shred_dir_budget,
         )? {
             for (ent, blk) in shred_blocks {
                 entries.push(ent);
@@ -56308,6 +56384,7 @@ fn write_ctseg_file_with_profile_and_retired_keys(
                 col_id: EXTRA_COL_ID,
                 col_name: "__extra".into(),
                 col_type: CustomColType::Json,
+                long_type_hash: None,
                 zone_map: None,
                 temporal_zm_mode: TemporalZmMode::Legacy,
                 non_null_count: non_empty,
@@ -56521,9 +56598,13 @@ fn write_ctseg_from_encoded_blocks_full(
                 u16::MAX
             )));
         }
-        if entry.col_type.to_ch_type_str().len() > u16::MAX as usize {
+        let type_s = entry.col_type.to_ch_type_str();
+        if type_s.len() > u16::MAX as usize {
             entry.zone_map = None;
             entry.temporal_zm_mode = TemporalZmMode::Legacy;
+            entry.long_type_hash = Some(ctseg_long_type_hash(&type_s));
+        } else if entry.col_type != CustomColType::Dynamic {
+            entry.long_type_hash = None;
         }
     }
     // Keep the directory under the reader's cap (large string zone maps are dropped). Under
@@ -58184,6 +58265,7 @@ fn encode_parsed_chunks_to_ctseg_blocks(
             col_id: col.col_id,
             col_name: col.name.clone(),
             col_type: col.col_type.clone(),
+            long_type_hash: None,
             zone_map,
             temporal_zm_mode,
             non_null_count,
@@ -135170,6 +135252,7 @@ mod tests {
             col_id,
             col_name: col_name.into(),
             col_type,
+            long_type_hash: None,
             zone_map,
             temporal_zm_mode: TemporalZmMode::Legacy,
             non_null_count: 7,
@@ -135825,6 +135908,422 @@ mod tests {
                 assert_eq!(seg_rows[0].get("id"), Some(&JsonValue::Int(1)));
                 assert_eq!(seg_rows[0].get("j"), Some(&expected_j));
             }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn long_type_modify_restart_and_restore_keeps_exact_decimal() {
+        let dir = temp_test_dir("long_type_modify_restart_restore");
+        let table = "t_long_type_restore";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let tuple_ty = CustomColType::Tuple(vec![
+            CustomColType::Enum16(enum_entries),
+            CustomColType::Decimal {
+                precision: 38,
+                scale: 10,
+            },
+        ]);
+        assert!(tuple_ty.to_ch_type_str().len() > u16::MAX as usize);
+        let exact_dec = "12345678901234567890.1234567891";
+        let expected_v = JsonValue::Array(vec![
+            JsonValue::String("lbl_0000001234".into()),
+            JsonValue::String(exact_dec.into()),
+        ]);
+
+        // 1. Write segment with long type, verify no-restart modify->restore round-trip, then
+        // leave the column modified to String before restarting.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("v", tuple_ty.clone()),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store
+                .insert_rows(
+                    table,
+                    vec![CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("v".into(), expected_v.clone()),
+                    ])],
+                )
+                .unwrap();
+            store.flush_table(table).unwrap();
+
+            store
+                .modify_column(
+                    table,
+                    "v",
+                    CustomColType::String,
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            {
+                let guard = store.tables.read().unwrap();
+                let st = guard.get(table).unwrap();
+                let col_id = st.schema.columns[1].col_id;
+                let ent = &st.segments[0].cols_by_id[&col_id];
+                assert_eq!(ent.col_type, CustomColType::Dynamic);
+                assert!(ent.long_type_hash.is_some());
+            }
+
+            // Restore without restart: marker hash re-matches and preserves exact Decimal digits.
+            store
+                .modify_column(
+                    table,
+                    "v",
+                    tuple_ty.clone(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("v"), Some(&expected_v));
+
+            // Change to String again and drop to simulate a server restart while modified.
+            store
+                .modify_column(
+                    table,
+                    "v",
+                    CustomColType::String,
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 2. Reopen while column is String -> segment entry decodes as Dynamic while keeping the
+        // marker hash; modifying back to the original long type without another restart must
+        // restore `entry.col_type` and preserve exact Decimal precision.
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            {
+                let guard = store.tables.read().unwrap();
+                let st = guard.get(table).unwrap();
+                let col_id = st.schema.columns[1].col_id;
+                let ent = &st.segments[0].cols_by_id[&col_id];
+                assert_eq!(ent.col_type, CustomColType::Dynamic);
+                assert!(ent.long_type_hash.is_some());
+            }
+
+            store
+                .modify_column(
+                    table,
+                    "v",
+                    tuple_ty.clone(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            {
+                let guard = store.tables.read().unwrap();
+                let st = guard.get(table).unwrap();
+                let col_id = st.schema.columns[1].col_id;
+                assert_eq!(st.segments[0].cols_by_id[&col_id].col_type, tuple_ty);
+            }
+            let rows = store.scan_rows(table, false).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("v"), Some(&expected_v));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_type_remote_refresh_restores_exact_decimal() {
+        let dir = temp_test_dir("long_type_remote_refresh_restore");
+        let table = "t_long_type_remote";
+        let enum_entries: Vec<(String, i16)> = (0..5_000i16)
+            .map(|i| (format!("lbl_{i:010}"), i))
+            .collect();
+        let tuple_ty = CustomColType::Tuple(vec![
+            CustomColType::Enum16(enum_entries),
+            CustomColType::Decimal {
+                precision: 38,
+                scale: 10,
+            },
+        ]);
+        assert!(tuple_ty.to_ch_type_str().len() > u16::MAX as usize);
+        let exact_dec = "12345678901234567890.1234567891";
+        let expected_v = JsonValue::Array(vec![
+            JsonValue::String("lbl_0000001234".into()),
+            JsonValue::String(exact_dec.into()),
+        ]);
+
+        let obj: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let writer = CustomTableStore::open(dir.join("writer")).unwrap();
+        let schema = CustomTableSchema::new(
+            table,
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("v", tuple_ty.clone()),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        writer.create_table(schema, false).unwrap();
+        writer
+            .insert_rows(
+                table,
+                vec![CustomRow::from([
+                    ("id".into(), JsonValue::Int(1)),
+                    ("v".into(), expected_v.clone()),
+                ])],
+            )
+            .unwrap();
+        writer.flush_table(table).unwrap();
+
+        // Publish epoch 1 with the column modified to String.
+        writer
+            .modify_column(
+                table,
+                "v",
+                CustomColType::String,
+                None,
+                None,
+                false,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 1)
+            .unwrap();
+
+        // Reader mounts at epoch 1: segment entry decodes as Dynamic while retaining its hash.
+        let reader =
+            CustomTableStore::mount_from_object_store(Arc::clone(&obj), "tenant", None).unwrap();
+        {
+            let guard = reader.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            let col_id = st.schema.columns[1].col_id;
+            let ent = &st.segments[0].cols_by_id[&col_id];
+            assert_eq!(ent.col_type, CustomColType::Dynamic);
+            assert!(ent.long_type_hash.is_some());
+        }
+
+        // Writer restores the original long type and publishes epoch 2 reusing the same segment.
+        writer
+            .modify_column(
+                table,
+                "v",
+                tuple_ty.clone(),
+                None,
+                None,
+                false,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 2)
+            .unwrap();
+
+        // Reader takes over the new schema while reusing the cached CtsegMeta handle: the stored
+        // marker hash must re-match and preserve exact Decimal digits.
+        reader
+            .refresh_from_object_store(Arc::clone(&obj), "tenant", None)
+            .unwrap();
+        {
+            let guard = reader.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            let col_id = st.schema.columns[1].col_id;
+            assert_eq!(st.segments[0].cols_by_id[&col_id].col_type, tuple_ty);
+        }
+        let rows = reader.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("v"), Some(&expected_v));
+
+        // Modifying back to String and refreshing epoch 3 drops entry.col_type back to Dynamic.
+        writer
+            .modify_column(
+                table,
+                "v",
+                CustomColType::String,
+                None,
+                None,
+                false,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        writer
+            .publish_to_object_store(obj.as_ref(), "tenant", 3)
+            .unwrap();
+        reader
+            .refresh_from_object_store(Arc::clone(&obj), "tenant", None)
+            .unwrap();
+        {
+            let guard = reader.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            let col_id = st.schema.columns[1].col_id;
+            assert_eq!(
+                st.segments[0].cols_by_id[&col_id].col_type,
+                CustomColType::Dynamic
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_near_limit_json_keys_stay_within_dir_cap() {
+        // 6 JSON columns x 64 keys x 65,000 bytes = ~25 MiB (> 16 MiB directory cap if uncapped).
+        const NUM_JSON_COLS: usize = 6;
+        const KEYS_PER_COL: usize = 64;
+        let pad = "k".repeat(64_980);
+
+        let build_row = |id: i64| -> (CustomRow, Vec<Vec<String>>) {
+            let mut row = CustomRow::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            let mut all_keys = Vec::with_capacity(NUM_JSON_COLS);
+            for c in 0..NUM_JSON_COLS {
+                let mut obj = BTreeMap::new();
+                let mut col_keys = Vec::with_capacity(KEYS_PER_COL);
+                for k in 0..KEYS_PER_COL {
+                    let key = format!("c{c}_k{k:02}_{pad}");
+                    obj.insert(key.clone(), JsonValue::Int((c * 100 + k) as i64 + id));
+                    col_keys.push(key);
+                }
+                if c == NUM_JSON_COLS - 1 {
+                    obj.insert("short_ok".into(), JsonValue::Int(999 + id));
+                }
+                row.insert(format!("j{c}"), JsonValue::Object(obj));
+                all_keys.push(col_keys);
+            }
+            (row, all_keys)
+        };
+
+        let (row1, expected_keys) = build_row(1);
+        let (row2, _) = build_row(2);
+
+        for use_tde in [false, true] {
+            let dir = temp_test_dir(&format!("many_near_limit_json_tde_{use_tde}"));
+            let table = "t_many_near_limit_json";
+            let kr = use_tde.then(|| KeyRing::new(1, [42u8; 32]));
+
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, kr.clone()).unwrap();
+                let mut cols = vec![CustomColDef::new("id", CustomColType::Int64)];
+                for c in 0..NUM_JSON_COLS {
+                    cols.push(CustomColDef::new(format!("j{c}"), CustomColType::Json));
+                }
+                let schema = CustomTableSchema::new(
+                    table,
+                    cols,
+                    CustomTableEngine::MergeTree,
+                    vec!["id".into()],
+                );
+                store.create_table(schema, false).unwrap();
+                store.insert_rows(table, vec![row1.clone()]).unwrap();
+                store
+                    .flush_table(table)
+                    .expect("flush must succeed when promoted JSON names are budgeted per file");
+
+                // Verify the written segment stayed within the directory cap and still promoted
+                // the short key in the last JSON column.
+                {
+                    let guard = store.tables.read().unwrap();
+                    let st = guard.get(table).unwrap();
+                    assert_eq!(st.segments.len(), 1);
+                    let seg = &st.segments[0];
+                    let entries: Vec<CtsegColEntry> = seg.cols_by_id.values().cloned().collect();
+                    let dir_len = ctseg_directory_len(&entries);
+                    assert!(
+                        dir_len <= MAX_CTSEG_DIR_WRITE_BYTES,
+                        "directory length {dir_len} exceeded {MAX_CTSEG_DIR_WRITE_BYTES}"
+                    );
+                    let shred_name_bytes: usize = seg
+                        .cols_by_id
+                        .values()
+                        .filter(|e| is_json_shred_col_id(e.col_id))
+                        .map(|e| e.col_name.len())
+                        .sum();
+                    assert!(
+                        shred_name_bytes <= ct_json_shred::JSON_SHRED_MAX_DIR_BYTES_PER_FILE,
+                        "promoted shredded names {shred_name_bytes} exceeded file budget"
+                    );
+                }
+                assert!(
+                    store.resolve_json_subcol(table, "j5", "short_ok").is_some(),
+                    "short hot key in later JSON column must still be promoted"
+                );
+
+                // Insert another row with near-limit keys and trigger an ALTER (add_column)
+                // which flushes buffered rows into a segment.
+                store.insert_rows(table, vec![row2.clone()]).unwrap();
+                store
+                    .add_column(
+                        table,
+                        CustomColDef::new("extra_col", CustomColType::Int64),
+                        AddColumnPosition::Last,
+                        false,
+                        None,
+                        true,
+                        None,
+                    )
+                    .expect("ALTER TABLE ADD COLUMN must succeed with near-limit JSON keys");
+                store.flush_table(table).unwrap();
+            }
+
+            // Reopen from disk and verify every key across all 6 JSON columns survived intact.
+            {
+                let store = CustomTableStore::open_with_keyring(&dir, kr).unwrap();
+                let mut rows = store.scan_rows(table, false).unwrap();
+                rows.sort_by_key(|r| r.get("id").and_then(|v| v.as_i64()).unwrap_or(0));
+                assert_eq!(rows.len(), 2);
+                for (row_idx, row) in rows.iter().enumerate() {
+                    let id = (row_idx as i64) + 1;
+                    assert_eq!(row.get("id"), Some(&JsonValue::Int(id)));
+                    for (c, col_keys) in expected_keys.iter().enumerate() {
+                        let obj = row
+                            .get(&format!("j{c}"))
+                            .and_then(|v| v.as_object())
+                            .expect("JSON column must reopen as object");
+                        for (k, key) in col_keys.iter().enumerate() {
+                            assert_eq!(
+                                obj.get(key),
+                                Some(&JsonValue::Int((c * 100 + k) as i64 + id)),
+                                "missing/mismatched key c={c} k={k} id={id}"
+                            );
+                        }
+                        if c == NUM_JSON_COLS - 1 {
+                            assert_eq!(obj.get("short_ok"), Some(&JsonValue::Int(999 + id)));
+                        }
+                    }
+                }
+            }
+
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -152071,6 +152570,7 @@ mod scan_perf_tests {
             col_id: 4_000_001,
             col_name: "s".into(),
             col_type: CustomColType::String,
+            long_type_hash: None,
             zone_map: None,
             temporal_zm_mode: TemporalZmMode::Legacy,
             non_null_count: 0,
