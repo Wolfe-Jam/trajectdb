@@ -7047,6 +7047,44 @@ impl EvalLsmStore {
         Ok(by_name.into_iter().collect())
     }
 
+    /// Return `(max_step, existing_tables)` for exactly `(shard_id, raft_index)` across all live
+    /// relational user tables: `max_step` is the highest saved step ordinal recorded for this
+    /// exact entry (or `0` when no table carries progress for it), and `existing_tables` holds the
+    /// lowercased names of all currently live relational user tables.
+    pub(crate) fn raft_entry_progress(
+        &self,
+        shard_id: u32,
+        raft_index: u64,
+    ) -> Result<(u32, HashSet<String>)> {
+        let mut max_step = 0u32;
+        let mut tables = HashSet::new();
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        for (k, b) in rows {
+            let low = k.to_ascii_lowercase();
+            if self.user_tables.contains_key(&low) {
+                continue;
+            }
+            let table = UserTable::decode_bin(&b)?;
+            if let Some(&(idx, step)) = table.raft_watermarks.get(&shard_id)
+                && idx == raft_index
+            {
+                max_step = max_step.max(step);
+            }
+            tables.insert(low);
+        }
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                if let Some(&(idx, step)) = live.table.raft_watermarks.get(&shard_id)
+                    && idx == raft_index
+                {
+                    max_step = max_step.max(step);
+                }
+                tables.insert(low.clone());
+            }
+        }
+        Ok((max_step, tables))
+    }
+
     pub fn put_secondary_index(&mut self, idx: &SecondaryIndexDef) -> Result<()> {
         self.put_raw(
             LsmNamespace::SecondaryIndex,

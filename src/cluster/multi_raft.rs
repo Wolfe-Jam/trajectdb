@@ -392,6 +392,13 @@ std::thread_local! {
     > = const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Cached `(max_saved_step, existing_relational_tables)` loaded at the start of applying a
+    /// migration Raft log entry so replaying a partially applied migration skips relational DML
+    /// statements that already completed before a crash. Reset and restored by
+    /// [`ScopedRaftApplyEntry`].
+    static CURRENT_RAFT_APPLY_ENTRY_PROGRESS: std::cell::RefCell<
+        Option<(u32, HashSet<String>)>,
+    > = const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_ICEBERG_TABLE_UUID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_TOUCHED_KEYED: std::cell::RefCell<Option<Vec<(String, bool)>>> =
@@ -975,6 +982,35 @@ pub(crate) fn peek_raft_apply_step() -> Option<(u32, u64, u32)> {
     })
 }
 
+/// Return `true` when the active migration Raft log entry already recorded relational progress
+/// covering the current SQL statement on `table_name`, so replay should skip it.
+///
+/// When `require_later_statement` is `true` (used for `ALTER TABLE`, whose multiple actions share
+/// one statement index with distinct sub-action ordinals), only a saved step from a strictly later
+/// statement skips the whole statement; otherwise any saved step at or above the current step
+/// skips it.
+pub(crate) fn raft_migration_statement_already_applied(
+    table_name: &str,
+    require_later_statement: bool,
+) -> bool {
+    let Some((_, _, current_step)) = peek_raft_apply_step() else {
+        return false;
+    };
+    CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|cell| {
+        let borrow = cell.borrow();
+        let Some((saved_step, tables)) = borrow.as_ref() else {
+            return false;
+        };
+        let covered = if require_later_statement {
+            (*saved_step / RAFT_APPLY_STATEMENT_STRIDE)
+                > (current_step / RAFT_APPLY_STATEMENT_STRIDE)
+        } else {
+            *saved_step >= current_step
+        };
+        covered && tables.contains(&table_name.to_ascii_lowercase())
+    })
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,
@@ -985,6 +1021,7 @@ struct ScopedRaftApplyEntry {
     prev_compaction_cutoff: Option<u64>,
     prev_strict_write_values: bool,
     prev_touched_keyed: Option<Vec<(String, bool)>>,
+    prev_entry_progress: Option<(u32, HashSet<String>)>,
 }
 
 impl ScopedRaftApplyEntry {
@@ -1006,6 +1043,8 @@ impl ScopedRaftApplyEntry {
             CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES.with(|d| d.replace(false));
         let prev_touched_keyed = CURRENT_RAFT_APPLY_TOUCHED_KEYED
             .with(|c| c.replace(track_keys.then(Vec::new)));
+        let prev_entry_progress =
+            CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|c| c.replace(None));
         Self {
             prev_entry,
             prev_step,
@@ -1016,6 +1055,7 @@ impl ScopedRaftApplyEntry {
             prev_compaction_cutoff,
             prev_strict_write_values,
             prev_touched_keyed,
+            prev_entry_progress,
         }
     }
 
@@ -1023,6 +1063,11 @@ impl ScopedRaftApplyEntry {
     /// `apply_local_http_write_at`) carrying the leader's `cutoff_ns`. Cleared on drop.
     fn set_compaction_cutoff(&self, cutoff_ns: Option<u64>) {
         CURRENT_RAFT_APPLY_COMPACTION_CUTOFF.with(|c| c.set(cutoff_ns));
+    }
+
+    /// Store pre-loaded relational replay progress for a migration entry. Restored on drop.
+    fn set_entry_progress(&self, progress: Option<(u32, HashSet<String>)>) {
+        CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|c| c.replace(progress));
     }
 
     fn take_touched_keyed(&self) -> (Vec<String>, Vec<String>) {
@@ -1055,6 +1100,7 @@ impl Drop for ScopedRaftApplyEntry {
         CURRENT_RAFT_APPLY_COMPACTION_CUTOFF.with(|c| c.set(self.prev_compaction_cutoff));
         CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES.with(|d| d.set(self.prev_strict_write_values));
         CURRENT_RAFT_APPLY_TOUCHED_KEYED.with(|c| c.replace(self.prev_touched_keyed.take()));
+        CURRENT_RAFT_APPLY_ENTRY_PROGRESS.with(|c| c.replace(self.prev_entry_progress.take()));
     }
 }
 
@@ -7253,6 +7299,15 @@ fn is_recorded_migration_statement_error(
         )
 }
 
+/// `true` when `path` is a migration record or rollback HTTP route
+/// (`/api/v1/admin/migrations/record` or `/api/v1/admin/migrations/rollback`).
+fn is_migration_path(path: &str) -> bool {
+    matches!(
+        path.trim_end_matches('/'),
+        "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+    )
+}
+
 /// `true` when `command` is a committed migration record or rollback HTTP write
 /// (`/api/v1/admin/migrations/record` or `/api/v1/admin/migrations/rollback`).
 ///
@@ -7268,11 +7323,7 @@ fn is_migration_entry(command: &[u8]) -> bool {
     }
     matches!(
         MultiRaftCmd::decode_log_entry(command),
-        Ok((MultiRaftCmd::ApplyLocalHttpWrite { path, .. }, _))
-            if matches!(
-                path.trim_end_matches('/'),
-                "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
-            )
+        Ok((MultiRaftCmd::ApplyLocalHttpWrite { path, .. }, _)) if is_migration_path(&path)
     )
 }
 
@@ -8666,6 +8717,22 @@ impl ShardRaftGroup {
         // Entries already in the log may have been applied by an earlier process before its
         // applied watermark was persisted, so applying them again is not hashed.
         let raft_snapshot_index = raft_node.snapshot_index;
+        // Seed `last_migration_index` from any migration entry still above `persisted_applied` so
+        // if the previous process stopped mid-migration, a snapshot for an earlier index taken
+        // before that migration finishes replaying is dropped instead of capturing partial state.
+        let initial_last_migration_index = {
+            let _supported_levels =
+                crate::cluster::apply_level::SupportedApplyLevelScope::enter(
+                    cfg.apply_level_max_override,
+                );
+            raft_node
+                .log
+                .iter()
+                .filter(|e| e.index > persisted_applied && is_migration_entry(&e.command))
+                .map(|e| e.index)
+                .max()
+                .unwrap_or(0)
+        };
         let apply_results_floor = raft_node
             .last_log_index()
             .max(raft_snapshot_index)
@@ -8771,7 +8838,7 @@ impl ShardRaftGroup {
             snapshot_io_lock: Arc::new(Mutex::new(())),
             bg_snapshot_running: Arc::new(AtomicBool::new(false)),
             bg_snapshot_backoff_until: Arc::new(Mutex::new(None)),
-            last_migration_index: Arc::new(AtomicU64::new(0)),
+            last_migration_index: Arc::new(AtomicU64::new(initial_last_migration_index)),
             dropped_migration_snapshots: Arc::new(AtomicU64::new(0)),
             runtime: Arc::new(Mutex::new(rt)),
             pending_snapshot: Mutex::new(None),
@@ -12750,7 +12817,22 @@ impl ShardRaftGroup {
         // Level >= 2 geo-residency trace-tenant resolution reads only the leader-stamped map.
         let _resolved_trace_tenants =
             ScopedRaftApplyResolvedTraceTenants::enter(envelope.resolved_trace_tenants.clone());
-        match self.apply_single_entry_inner(cmd, envelope, entry, is_locally_proposed) {
+        // Load any relational progress already recorded for this exact migration entry before
+        // running its statements. Propagated directly here so any storage or decode error halts
+        // apply rather than being recorded as a deterministic apply error.
+        let migration_entry_progress = match &cmd {
+            MultiRaftCmd::ApplyLocalHttpWrite { path, .. } if is_migration_path(path) => {
+                Some(self.db.raft_entry_progress(self.shard_id, entry.index)?)
+            }
+            _ => None,
+        };
+        match self.apply_single_entry_inner(
+            cmd,
+            envelope,
+            entry,
+            is_locally_proposed,
+            migration_entry_progress,
+        ) {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 if let Some(app_err) =
@@ -12779,10 +12861,14 @@ impl ShardRaftGroup {
         envelope: LogEnvelope,
         entry: &RaftLogEntry,
         is_locally_proposed: bool,
+        migration_entry_progress: Option<(u32, HashSet<String>)>,
     ) -> Result<ApplyEntryOutcome> {
         let track_keys = self.db.is_shared_raft_store().unwrap_or(false);
         let _raft_apply_scope =
             ScopedRaftApplyEntry::enter_with_key_tracking(self.shard_id, entry.index, track_keys);
+        if let Some(progress) = migration_entry_progress {
+            _raft_apply_scope.set_entry_progress(Some(progress));
+        }
         // Read from the committed entry, so every replica applies it with the same checks.
         set_current_raft_apply_strict_write_values(envelope.strict_write_values);
         let _apply = envelope.floor.map(ReplicatedApplyGuard::enter);
@@ -55705,6 +55791,642 @@ mod tests {
                 db.migrations().get_applied("snap_guard_1").unwrap().is_some(),
                 "level={level}: migration record must be applied"
             );
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn migration_json_body(version: &str, key: &str, stmts: &[&str]) -> String {
+        let mut obj = BTreeMap::new();
+        obj.insert("version".to_string(), JsonValue::String(version.to_string()));
+        obj.insert(
+            key.to_string(),
+            JsonValue::Array(
+                stmts
+                    .iter()
+                    .map(|s| JsonValue::String((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(obj).to_canonical_string()
+    }
+
+    fn replay_migration_after_stop(
+        tag: &str,
+        level: u32,
+        setup: impl FnOnce(&TrajectDb),
+        path: &str,
+        body: &str,
+        partial_stmts: &[&str],
+        stop_after: usize,
+    ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>, PathBuf) {
+        let dir = temp_dir(&format!("{tag}_l{level}_stop{stop_after}"));
+        {
+            let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+            setup(&db);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+            let _scope = ScopedRaftApplyEntry::enter(0, 1);
+            for sql in &partial_stmts[..stop_after] {
+                db.query_in_session_replicated_apply(sql, None, "mig-partial-sim")
+                    .unwrap_or_else(|e| {
+                        panic!("{tag} level={level} stop={stop_after} partial '{sql}': {e}")
+                    });
+            }
+        }
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19967".to_string());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("raft"),
+            db.clone(),
+        );
+        cfg.snapshot_threshold = 0;
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        group.runtime.lock().unwrap().active_apply_level = level;
+
+        let cmd = det_migration_admin_write(path, body.as_bytes());
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
+            }],
+            leader_commit: 1,
+        };
+        let (resp, _) = group.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success, "{tag} level={level} stop={stop_after}: append_entries failed");
+        group.apply_committed().unwrap();
+        assert_eq!(
+            group.last_applied_index(),
+            1,
+            "{tag} level={level} stop={stop_after}: migration entry 1 must apply"
+        );
+        {
+            let rt = group.runtime.lock().unwrap();
+            assert!(
+                !rt.apply_halted,
+                "{tag} level={level} stop={stop_after}: apply must not halt: {:?}",
+                rt.last_apply_error
+            );
+            assert!(
+                rt.applied_errors.is_empty(),
+                "{tag} level={level} stop={stop_after}: unexpected apply error: {:?}",
+                rt.applied_errors
+            );
+        }
+        (db, group, dir)
+    }
+
+    #[test]
+    fn migration_replay_skips_completed_tx_and_writes() {
+        let create_stmts = [
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
+            "BEGIN",
+            "INSERT INTO t VALUES (1,1)",
+            "COMMIT",
+            "INSERT INTO t VALUES (2,2)",
+        ];
+        let trunc_stmts = [
+            "TRUNCATE TABLE t",
+            "BEGIN",
+            "INSERT INTO t VALUES (1,1)",
+            "COMMIT",
+            "INSERT INTO t VALUES (2,2)",
+        ];
+        let expected = vec![
+            vec![JsonValue::Int(1), JsonValue::Int(1)],
+            vec![JsonValue::Int(2), JsonValue::Int(2)],
+        ];
+
+        for level in [1u32, 2, 3] {
+            for stop_after in [3usize, 4, 5] {
+                // 1. CREATE TABLE variant
+                let body = migration_json_body("v_replay_create", "statements", &create_stmts);
+                let (db, group, dir) = replay_migration_after_stop(
+                    "mig_replay_create",
+                    level,
+                    |_| {},
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    &create_stmts,
+                    stop_after,
+                );
+                assert_eq!(
+                    db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                    expected,
+                    "create level={level} stop={stop_after}"
+                );
+                assert!(
+                    db.migrations().get_applied("v_replay_create").unwrap().is_some(),
+                    "create level={level} stop={stop_after}: migration record missing"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+
+                // 2. TRUNCATE TABLE variant
+                let body = migration_json_body("v_replay_trunc", "statements", &trunc_stmts);
+                let (db, group, dir) = replay_migration_after_stop(
+                    "mig_replay_trunc",
+                    level,
+                    |db| {
+                        db.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
+                        db.query("INSERT INTO t VALUES (99, 99)").unwrap();
+                    },
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    &trunc_stmts,
+                    stop_after,
+                );
+                assert_eq!(
+                    db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                    expected,
+                    "trunc level={level} stop={stop_after}"
+                );
+                assert!(
+                    db.migrations().get_applied("v_replay_trunc").unwrap().is_some(),
+                    "trunc level={level} stop={stop_after}: migration record missing"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+
+                // 3. Rollback (`inverse_sqls`) variant — record must be gone after replay
+                let body = migration_json_body("v_replay_rb", "inverse_sqls", &create_stmts);
+                let (db, group, dir) = replay_migration_after_stop(
+                    "mig_replay_rb",
+                    level,
+                    |db| {
+                        let rec = crate::storage::migrations::MigrationRecord {
+                            version: "v_replay_rb".to_string(),
+                            name: "seed".to_string(),
+                            checksum: "seed".to_string(),
+                            applied_at_ns: 1,
+                            execution_ms: 0,
+                            statements_count: 0,
+                            status: "applied".to_string(),
+                        };
+                        db.migrations().record_applied(rec).unwrap();
+                    },
+                    "/api/v1/admin/migrations/rollback",
+                    &body,
+                    &create_stmts,
+                    stop_after,
+                );
+                assert_eq!(
+                    db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                    expected,
+                    "rollback level={level} stop={stop_after}"
+                );
+                assert!(
+                    db.migrations().get_applied("v_replay_rb").unwrap().is_none(),
+                    "rollback level={level} stop={stop_after}: migration record must be removed"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn migration_replay_skips_subquery_delete_after_later_insert() {
+        let variants = [
+            (
+                "v_subq_eq",
+                "DELETE FROM t WHERE id = (SELECT id FROM s)",
+            ),
+            (
+                "v_subq_nested_in",
+                "DELETE FROM t WHERE id IN (SELECT id FROM s WHERE id = (SELECT id FROM s))",
+            ),
+        ];
+
+        for level in [1u32, 2, 3] {
+            for (ver, del_sql) in variants {
+                let stmts = [
+                    "CREATE TABLE s (id INT)",
+                    "INSERT INTO s VALUES (1)",
+                    "BEGIN",
+                    "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
+                    "INSERT INTO t VALUES (1,1),(2,2)",
+                    del_sql,
+                    "COMMIT",
+                    "INSERT INTO s VALUES (2)",
+                ];
+                let body = migration_json_body(ver, "statements", &stmts);
+                let (db, group, dir) = replay_migration_after_stop(
+                    ver,
+                    level,
+                    |_| {},
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    &stmts,
+                    8,
+                );
+                assert_eq!(
+                    db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                    vec![vec![JsonValue::Int(2), JsonValue::Int(2)]],
+                    "{ver} level={level}: t must keep (2,2)"
+                );
+                assert!(
+                    db.migrations().get_applied(ver).unwrap().is_some(),
+                    "{ver} level={level}: migration record missing"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn migration_replay_skips_empty_match_delete_after_later_insert() {
+        let tx_stmts = [
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
+            "CREATE TABLE s (id INT)",
+            "INSERT INTO t VALUES (1,1)",
+            "BEGIN",
+            "DELETE FROM t WHERE id IN (SELECT id FROM s)",
+            "COMMIT",
+            "INSERT INTO s VALUES (1)",
+        ];
+        let plain_stmts = [
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
+            "CREATE TABLE s (id INT)",
+            "INSERT INTO t VALUES (1,1)",
+            "DELETE FROM t WHERE id IN (SELECT id FROM s)",
+            "INSERT INTO s VALUES (1)",
+        ];
+
+        for level in [1u32, 2, 3] {
+            for (ver, stmts, stop_after) in [
+                ("v_empty_del_tx", &tx_stmts[..], 7usize),
+                ("v_empty_del_plain", &plain_stmts[..], 5usize),
+            ] {
+                let body = migration_json_body(ver, "statements", stmts);
+                let (db, group, dir) = replay_migration_after_stop(
+                    ver,
+                    level,
+                    |_| {},
+                    "/api/v1/admin/migrations/record",
+                    &body,
+                    stmts,
+                    stop_after,
+                );
+                assert_eq!(
+                    db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                    vec![vec![JsonValue::Int(1), JsonValue::Int(1)]],
+                    "{ver} level={level}: (1,1) must stay"
+                );
+                assert!(
+                    db.migrations().get_applied(ver).unwrap().is_some(),
+                    "{ver} level={level}: migration record missing"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn migration_replay_preserves_tx_staged_visibility_guard() {
+        let stmts = [
+            "BEGIN",
+            "UPDATE t SET n = 0 WHERE id = 1",
+            "DELETE FROM u WHERE k = (SELECT n FROM t WHERE id = 1)",
+            "COMMIT",
+            "UPDATE t SET n = 7 WHERE id = 1",
+        ];
+
+        for level in [1u32, 2, 3] {
+            let body = migration_json_body("v_staged_vis", "statements", &stmts);
+            let (db, group, dir) = replay_migration_after_stop(
+                "v_staged_vis",
+                level,
+                |db| {
+                    db.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
+                    db.query("INSERT INTO t VALUES (1, 3)").unwrap();
+                    db.query("CREATE TABLE u (id INT PRIMARY KEY, k INT)").unwrap();
+                    db.query("INSERT INTO u VALUES (1, 7)").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                &stmts,
+                5,
+            );
+            assert_eq!(
+                db.query("SELECT id, k FROM u ORDER BY id").unwrap().rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(7)]],
+                "level={level}: u must keep its row"
+            );
+            assert_eq!(
+                db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(7)]],
+                "level={level}: t must hold (1,7)"
+            );
+            assert!(
+                db.migrations().get_applied("v_staged_vis").unwrap().is_some(),
+                "level={level}: migration record missing"
+            );
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn migration_replay_temp_table_and_single_increment_guard() {
+        let stmts = [
+            "CREATE TABLE tmp (id INT PRIMARY KEY)",
+            "INSERT INTO tmp VALUES (1)",
+            "DROP TABLE tmp",
+            "UPDATE t SET n = n + 1 WHERE id = 1",
+        ];
+
+        for level in [1u32, 2, 3] {
+            let body = migration_json_body("v_tmp_and_inc", "statements", &stmts);
+            let (db, group, dir) = replay_migration_after_stop(
+                "v_tmp_and_inc",
+                level,
+                |db| {
+                    db.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
+                    db.query("INSERT INTO t VALUES (1, 10)").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                &stmts,
+                4,
+            );
+            assert_eq!(
+                db.query("SELECT id, n FROM t ORDER BY id").unwrap().rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(11)]],
+                "level={level}: UPDATE t SET n = n + 1 must count once"
+            );
+            assert!(
+                db.query("SELECT * FROM tmp").is_err(),
+                "level={level}: tmp must remain dropped"
+            );
+            assert!(
+                db.migrations().get_applied("v_tmp_and_inc").unwrap().is_some(),
+                "level={level}: migration record missing"
+            );
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn migration_replay_alter_table_multi_action_and_later_step() {
+        let stmts = [
+            "ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b INT",
+            "INSERT INTO t VALUES (1, 10, 20)",
+        ];
+
+        for level in [1u32, 2, 3] {
+            // Case A: crash after first ALTER action only (same statement index -> ALTER runs and
+            // completes action 2 while skipping action 1 via its per-action step check).
+            let body = migration_json_body("v_alter_mid", "statements", &stmts);
+            let partial_first_action = ["ALTER TABLE t ADD COLUMN a INT"];
+            let (db, group, dir) = replay_migration_after_stop(
+                "v_alter_mid",
+                level,
+                |db| {
+                    db.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                &partial_first_action,
+                1,
+            );
+            assert_eq!(
+                db.query("SELECT id, a, b FROM t ORDER BY id").unwrap().rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(10),
+                    JsonValue::Int(20),
+                ]],
+                "mid-alter level={level}: second action and insert must complete"
+            );
+            assert!(db.migrations().get_applied("v_alter_mid").unwrap().is_some());
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // Case B: crash after INSERT (saved step belongs to statement 2 > statement 1 -> whole
+            // ALTER and INSERT are skipped cleanly).
+            let body = migration_json_body("v_alter_done", "statements", &stmts);
+            let (db, group, dir) = replay_migration_after_stop(
+                "v_alter_done",
+                level,
+                |db| {
+                    db.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                &stmts,
+                2,
+            );
+            assert_eq!(
+                db.query("SELECT id, a, b FROM t ORDER BY id").unwrap().rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(10),
+                    JsonValue::Int(20),
+                ]],
+                "post-alter level={level}: table must stay intact"
+            );
+            assert!(db.migrations().get_applied("v_alter_done").unwrap().is_some());
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn open_seeds_last_migration_index_from_unapplied_log_and_drops_earlier_snapshot() {
+        let mig_stmts = [
+            "CREATE TABLE m (id INT PRIMARY KEY, n INT)",
+            "BEGIN",
+            "INSERT INTO m VALUES (1,1)",
+            "COMMIT",
+            "INSERT INTO m VALUES (2,2)",
+        ];
+        let mig_body = migration_json_body("v_open_scan", "statements", &mig_stmts);
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("open_seeds_last_mig_l{level}"));
+            let make_ae = |prev_idx: u64, entries: Vec<(u64, MultiRaftCmd)>, leader_commit: u64| {
+                AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: prev_idx,
+                    prev_log_term: if prev_idx == 0 { 0 } else { 1 },
+                    entries: entries
+                        .into_iter()
+                        .map(|(index, cmd)| RaftLogEntry {
+                            index,
+                            term: 1,
+                            command: cmd.to_log_bytes_issued(
+                                level,
+                                None,
+                                LogEnvelopeFlags::default(),
+                            ),
+                        })
+                        .collect(),
+                    leader_commit,
+                }
+            };
+
+            // 1. Initial process: apply baseline entries 1..=2, compact baseline snapshot at 2,
+            // append entries 3 (normal write) and 4 (migration) to the Raft log while
+            // `persisted_applied` remains 2, and write partial progress of migration 4 to disk.
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19968".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("raft"),
+                    db.clone(),
+                );
+                cfg.snapshot_threshold = 0;
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                group.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae_base = make_ae(
+                    0,
+                    vec![
+                        (
+                            1,
+                            det_migration_admin_write(
+                                "/api/v1/query",
+                                br#"{"query":"CREATE TABLE base_t (id INT PRIMARY KEY, v INT)"}"#,
+                            ),
+                        ),
+                        (
+                            2,
+                            det_migration_admin_write(
+                                "/api/v1/query",
+                                br#"{"query":"INSERT INTO base_t VALUES (1, 10)"}"#,
+                            ),
+                        ),
+                    ],
+                    2,
+                );
+                assert!(group.handle_append_entries_deferred(&ae_base).unwrap().0.success);
+                group.apply_committed().unwrap();
+                assert_eq!(group.force_compact_snapshot().unwrap(), 2);
+
+                let ae_unapplied = make_ae(
+                    2,
+                    vec![
+                        (
+                            3,
+                            det_migration_admin_write(
+                                "/api/v1/query",
+                                br#"{"query":"INSERT INTO base_t VALUES (2, 20)"}"#,
+                            ),
+                        ),
+                        (
+                            4,
+                            det_migration_admin_write(
+                                "/api/v1/admin/migrations/record",
+                                mig_body.as_bytes(),
+                            ),
+                        ),
+                    ],
+                    2,
+                );
+                assert!(
+                    group
+                        .handle_append_entries_deferred(&ae_unapplied)
+                        .unwrap()
+                        .0
+                        .success
+                );
+
+                // Simulate partial execution of migration entry 4 before crash.
+                {
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    let _scope = ScopedRaftApplyEntry::enter(0, 4);
+                    for sql in &mig_stmts[..4] {
+                        db.query_in_session_replicated_apply(sql, None, "mig-open-sim")
+                            .unwrap();
+                    }
+                }
+            }
+
+            // 2. Restart: `open` must seed `last_migration_index = 4` from the unapplied log.
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19968".to_string());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers,
+                dir.join("raft"),
+                db.clone(),
+            );
+            cfg.snapshot_threshold = 0;
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            group.runtime.lock().unwrap().active_apply_level = level;
+            assert_eq!(
+                group.last_migration_index.load(Ordering::Acquire),
+                4,
+                "level={level}: open must seed last_migration_index from log entry 4"
+            );
+
+            // First hear only commit=3: entry 3 applies, but snapshot at 3 must be dropped so it
+            // never captures partial writes from migration 4.
+            let ae_c3 = make_ae(4, Vec::new(), 3);
+            assert!(group.handle_append_entries_deferred(&ae_c3).unwrap().0.success);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 3);
+            assert_eq!(
+                group.force_compact_snapshot().unwrap(),
+                2,
+                "level={level}: snapshot at index 3 must be dropped while migration 4 is unapplied"
+            );
+            assert_eq!(group.dropped_migration_snapshots(), 1);
+            assert_eq!(group.runtime.lock().unwrap().node.snapshot_index, 2);
+
+            // Now commit=4 arrives: migration 4 replays cleanly and snapshot at 4 succeeds.
+            let ae_c4 = make_ae(4, Vec::new(), 4);
+            assert!(group.handle_append_entries_deferred(&ae_c4).unwrap().0.success);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 4);
+            assert_eq!(
+                db.query("SELECT id, n FROM m ORDER BY id").unwrap().rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Int(1)],
+                    vec![JsonValue::Int(2), JsonValue::Int(2)],
+                ],
+                "level={level}: migration 4 must finish cleanly on replay"
+            );
+            assert!(db.migrations().get_applied("v_open_scan").unwrap().is_some());
+            assert_eq!(
+                group.force_compact_snapshot().unwrap(),
+                4,
+                "level={level}: snapshot at index 4 must succeed once migration 4 applied"
+            );
+            assert_eq!(group.dropped_migration_snapshots(), 1);
 
             drop(group);
             drop(db);

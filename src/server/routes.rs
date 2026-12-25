@@ -18894,6 +18894,10 @@ fn save_migration_progress(
 /// applying the migration from a log entry (see
 /// `crate::cluster::multi_raft::MULTI_RAFT_SEMANTICS_LEVEL`). Below it, a replica ignores `down`
 /// as builds without the field do, so every replica runs the same statements.
+///
+/// Before `down` runs in clusters, its steps must not count as forward migration progress for
+/// entry-replay step skipping. Today the leader refuses migrations carrying `down` before
+/// proposing them.
 const MIGRATION_DOWN_SEMANTICS_LEVEL: u32 = 1;
 
 /// Multi-Raft apply semantics level at which a replica derives the automatic inverse of a
