@@ -49,11 +49,11 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
 
 Scores or annotations whose `trace_id` and `session_id` are both `NULL`, empty, or all zeros cannot be written to `POST /api/v1/scores`:
 
-- Deleted rows that are not live in TrajectDB are skipped and counted in `left_out_deleted` (exit `0`).
-- Live non-human scores without a trace or session, and deleted rows whose `score_id` is still live in TrajectDB, are left out and counted in `left_out_live`; the run finishes with `"status": "incomplete"` and exit code `2` (including on subsequent `--resume` runs).
-- Live human ratings without a trace or session are sent via `POST /api/v1/annotations` with an all-zero `trace_id` (`00000000000000000000000000000000`). Those ratings lose their `project_id`, require a migration API key without row-level security policies on `spans`, `traces`, or `scores`, and can only be removed by reloading into an empty target (they cannot be deleted via `/api/v1/scores`).
+- Deleted rows that are not live in TrajectDB are skipped and counted in `left_out_deleted` (exit `0`). This check matches by source `score_id` and cannot see legacy human ratings that an earlier migrator stored under generated `ann_` IDs.
+- Live non-human scores without a trace or session, zero-trace human ratings with no value, deleted rows whose `score_id` is still live in TrajectDB, and rows whose `score_id` is already live under the all-zero trace are left out and counted in `left_out_live`; the run finishes with `"status": "incomplete"` and exit code `2` (including on subsequent `--resume` runs).
+- Live human ratings without a trace or session are sent via `POST /api/v1/annotations` with an all-zero `trace_id` (`00000000000000000000000000000000`), logged, and counted in `zero_trace_annotations`. Boolean-only ratings are sent as `"true"`/`"false"` labels. Those ratings lose their `project_id`, require a migration API key without row-level security policies on `spans`, `traces`, or `scores`, and can only be removed by reloading into an empty target (they cannot be deleted via `/api/v1/scores`).
 
-Find rows without a trace or session in your ClickHouse staging copy (repeat for `annotations FINAL`, and adapt `session_id` / `_peerdb_is_deleted` if your schema uses `trace_session_id` or lacks those columns):
+Run this query on your ClickHouse staging copy and repair affected rows **before the first load** (repeat for `annotations FINAL`, and adapt `session_id` / `_peerdb_is_deleted` if your schema uses `trace_session_id` or lacks those columns):
 
 <!-- illustrative -->
 ```sql
@@ -63,7 +63,7 @@ WHERE match(replaceAll(trimBoth(coalesce(toString(trace_id), '')), '-', ''), '^0
   AND match(replaceAll(trimBoth(coalesce(toString(session_id), '')), '-', ''), '^0*$');
 ```
 
-Repair those rows in the staging copy (backfill `trace_id` or `session_id`), then re-run that table with a **new `--checkpoint-db`** (`--resume` skips finished batches, and omitting `--resume` against the shared checkpoint DB clears progress for other tables). If an earlier migrator stopped on such a row and left an unfinished legacy (`chmig:`) batch where `--resume` is refused, clean up any previously written `ann_` human ratings first (or reload into an empty target), repair the rows in the staging copy, and re-run the `scores` and `annotations` tables with a new `--checkpoint-db`.
+After a load has already run, only left-out machine scores may be repaired in the staging copy (backfilling `trace_id` or `session_id`) and re-run with a **new `--checkpoint-db`** (`--resume` skips finished batches, and omitting `--resume` against the shared checkpoint DB clears progress for other tables). If a human rating was already loaded under the all-zero trace (even if later given a trace or deleted in ClickHouse), reload into an empty target; re-running after repairing a human rating leaves it out in `left_out_live` (exit `2`) rather than writing a duplicate copy under the real trace. If an earlier migrator stopped on a row without a trace or session and left an unfinished legacy (`chmig:`) batch where `--resume` is refused, clean up any previously written `ann_` human ratings first (or reload into an empty target), repair the rows in the staging copy, and re-run the `scores` and `annotations` tables with a new `--checkpoint-db`.
 
 ## Aggregate parity spot-check
 
