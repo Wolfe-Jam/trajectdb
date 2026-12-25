@@ -4454,6 +4454,7 @@ fn is_process_wide_engine_metric(name: &str) -> bool {
             | "trajectdb_multi_raft_apply_results_mismatch_total"
             | "trajectdb_multi_raft_span_parts_legacy_batches_total"
             | "trajectdb_raft_snapshot_install_refused_total"
+            | "trajectdb_raft_snapshot_span_export_conflicts_total"
     )
 }
 

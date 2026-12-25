@@ -11,8 +11,13 @@
 //!   replicas refuse direct writes, so a node-local write still goes through each group's log.
 //! * [`RouteClass::Reference`]: data that every shard holds in full. Writes go to every shard and
 //!   reads go to one shard.
-//! * [`RouteClass::Refused`]: a read whose per-shard results cannot be combined into the
-//!   single-node answer. A coordinator with more than one shard answers `501` with the reason.
+//! * [`RouteClass::PerShardCatalog`]: catalog entries stored independently on each shard (such as
+//!   stream sources). Reads gather every shard's entries tagged with `shard_id`, and deletes visit
+//!   every shard so leftover entries on any shard are removed.
+//! * [`RouteClass::Refused`]: a read or write whose per-shard results or effects cannot be combined
+//!   into the single-node answer. A coordinator with more than one shard answers `501` with the
+//!   reason; when `single_shard_ok` is true and the ring has one shard, a read is forwarded to it
+//!   and a write is forwarded to it unless a shard is being added.
 //!
 //! [`classify`] is a pure function of the method, path and body, so the table is checked by unit
 //! tests and against the documented route index. A path that it does not know returns `None` and
@@ -69,8 +74,9 @@ pub enum RouteClass {
     ScatterMerge(Merger),
     NodeLocalAdmin,
     Reference,
-    /// `single_shard_ok`: a coordinator with exactly one shard forwards the request to it, since
-    /// that shard's answer is the cluster answer.
+    PerShardCatalog,
+    /// `single_shard_ok`: a coordinator with exactly one shard forwards the request to it (for a
+    /// write, only when no shard is being added), since that shard's answer is the cluster answer.
     Refused {
         reason: &'static str,
         single_shard_ok: bool,
@@ -85,6 +91,7 @@ impl RouteClass {
             RouteClass::ScatterMerge(_) => "scatter_merge",
             RouteClass::NodeLocalAdmin => "node_local_admin",
             RouteClass::Reference => "reference",
+            RouteClass::PerShardCatalog => "per_shard_catalog",
             RouteClass::Refused { .. } => "refused",
         }
     }
@@ -162,6 +169,9 @@ const BRANCH_DIFF_REASON: &str = "each shard keeps a branch over the rows it hol
 const ROLLUP_QUERY_REASON: &str = "a streaming rollup view aggregates the rows each shard \
      ingested, so one shard's view is not the cluster answer; query the base table with SQL \
      through /api/v1/query";
+const STREAM_SOURCE_REASON: &str = "each shard would run its own consumer; send the messages to \
+     this coordinator's ingest API, for example `/v1/traces`";
+const MAX_STREAM_SOURCE_CLASSIFY_BODY_BYTES: usize = 1024 * 1024;
 
 const fn rule(class: RouteClass, access: Access) -> Option<RouteRule> {
     Some(RouteRule { class, access })
@@ -178,11 +188,12 @@ const fn refused(reason: &'static str) -> Option<RouteRule> {
 }
 
 /// The routing rule of `method path`, or `None` when the coordinator serves it elsewhere or does
-/// not know it. `HEAD` is classified like `GET`. The body decides only between the two modes of
-/// `POST /api/v1/edge/sync`.
+/// not know it. `HEAD` is classified like `GET`. The body decides between the two modes of
+/// `POST /api/v1/edge/sync` and whether `POST /api/v1/streaming/sources` pauses a source
+/// (`"enabled": false`, kept as `Reference`) or registers an active consumer (`Refused`).
 pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
     use Access::{Read, Write};
-    use RouteClass::{Keyed, NodeLocalAdmin, Reference, ScatterMerge, SplitByKey};
+    use RouteClass::{Keyed, NodeLocalAdmin, PerShardCatalog, Reference, ScatterMerge, SplitByKey};
 
     let method = if method.eq_ignore_ascii_case("HEAD") {
         "GET"
@@ -223,9 +234,24 @@ pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
     let tail_ref: Vec<&str> = segs.iter().skip(3).copied().collect();
     match family {
         "streaming" => match (method, tail_ref.as_slice()) {
-            ("GET", ["rollups" | "sources" | "cdc-sinks"]) => rule(Reference, Read),
-            ("POST", ["rollups" | "sources" | "cdc-sinks"]) => rule(Reference, Write),
-            ("DELETE", ["rollups" | "sources" | "cdc-sinks", _]) => rule(Reference, Write),
+            ("GET", ["rollups" | "cdc-sinks"]) => rule(Reference, Read),
+            ("POST", ["rollups" | "cdc-sinks"]) => rule(Reference, Write),
+            ("DELETE", ["rollups" | "cdc-sinks", _]) => rule(Reference, Write),
+            ("GET", ["sources"]) => rule(PerShardCatalog, Read),
+            ("POST", ["sources"]) => {
+                if stream_source_post_disables(body) {
+                    rule(Reference, Write)
+                } else {
+                    rule(
+                        RouteClass::Refused {
+                            reason: STREAM_SOURCE_REASON,
+                            single_shard_ok: true,
+                        },
+                        Write,
+                    )
+                }
+            }
+            ("DELETE", ["sources", _]) => rule(PerShardCatalog, Write),
             ("GET", ["cdc-sinks", "stats"]) => rule(NodeLocalAdmin, Read),
             ("POST", ["cdc-sinks", _, "replay-dlq"]) => rule(NodeLocalAdmin, Write),
             ("GET", ["rollups", _, "query"]) => refused(ROLLUP_QUERY_REASON),
@@ -356,6 +382,24 @@ pub fn classify(method: &str, path: &str, body: &[u8]) -> Option<RouteRule> {
         },
         _ => None,
     }
+}
+
+/// Whether a `POST /api/v1/streaming/sources` body is a JSON object up to 1 MiB whose top-level
+/// `enabled` field is boolean `false`.
+fn stream_source_post_disables(body: &[u8]) -> bool {
+    if body.len() > MAX_STREAM_SOURCE_CLASSIFY_BODY_BYTES {
+        return false;
+    }
+    if !body.windows(5).any(|w| w == b"false") {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Ok(val) = json::parse(text) else {
+        return false;
+    };
+    val.get("enabled").and_then(JsonValue::as_bool) == Some(false)
 }
 
 /// The `mode` string of an `edge/sync` body, if the body is a JSON object that has one.
@@ -608,9 +652,9 @@ mod tests {
             ("POST", "/api/v1/streaming/rollups", "reference", Write),
             ("DELETE", "/api/v1/streaming/rollups/r1", "reference", Write),
             ("GET", "/api/v1/streaming/rollups/r1/query", "refused", Read),
-            ("GET", "/api/v1/streaming/sources", "reference", Read),
-            ("POST", "/api/v1/streaming/sources", "reference", Write),
-            ("DELETE", "/api/v1/streaming/sources/s1", "reference", Write),
+            ("GET", "/api/v1/streaming/sources", "per_shard_catalog", Read),
+            ("POST", "/api/v1/streaming/sources", "refused", Write),
+            ("DELETE", "/api/v1/streaming/sources/s1", "per_shard_catalog", Write),
             ("GET", "/api/v1/streaming/cdc-sinks", "reference", Read),
             ("POST", "/api/v1/streaming/cdc-sinks", "reference", Write),
             ("GET", "/api/v1/streaming/cdc-sinks/stats", "node_local_admin", Read),
@@ -1017,5 +1061,62 @@ mod tests {
         assert!(msg.starts_with("POST /api/v1/merkle/bm25 is not served by a coordinator"));
         assert!(msg.contains("corpus-wide term statistics"));
         assert_eq!(v.get("route_class").and_then(|x| x.as_str()), Some("refused"));
+    }
+
+    #[test]
+    fn stream_source_post_classification_depends_on_json_enabled_false() {
+        let oversized_false = format!(
+            r#"{{"enabled":false,"padding":"{}"}}"#,
+            "a".repeat(1024 * 1024 + 64)
+        );
+        for body in [
+            b"{}".as_slice(),
+            br#"{"source_id":"s1"}"#.as_slice(),
+            br#"{"source_id":"s1","enabled":true}"#.as_slice(),
+            br#"{"source_id":"s1","enabled":null}"#.as_slice(),
+            br#"{"source_id":"s1","enabled":"false"}"#.as_slice(),
+            b"{enabled: false}".as_slice(),
+            b"false".as_slice(),
+            oversized_false.as_bytes(),
+        ] {
+            let r = classify("POST", "/api/v1/streaming/sources", body).unwrap();
+            assert_eq!(r.access, Access::Write, "POST sources must be a write");
+            match r.class {
+                RouteClass::Refused {
+                    reason,
+                    single_shard_ok,
+                } => {
+                    assert!(single_shard_ok, "single-shard coordinators still accept POST sources");
+                    assert!(
+                        reason.contains("each shard would run its own consumer")
+                            && reason.contains("/v1/traces"),
+                        "unexpected refusal reason: {reason}"
+                    );
+                }
+                other => panic!(
+                    "expected Refused for body {}, got {other:?}",
+                    String::from_utf8_lossy(&body[..body.len().min(64)])
+                ),
+            }
+        }
+
+        let paused = classify(
+            "POST",
+            "/api/v1/streaming/sources",
+            br#"{"source_id":"s1","enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(paused.class, RouteClass::Reference);
+        assert_eq!(paused.access, Access::Write);
+
+        for (method, path, expected_access) in [
+            ("GET", "/api/v1/streaming/sources", Access::Read),
+            ("HEAD", "/api/v1/streaming/sources", Access::Read),
+            ("DELETE", "/api/v1/streaming/sources/s1", Access::Write),
+        ] {
+            let r = classify(method, path, b"").unwrap();
+            assert_eq!(r.class.name(), "per_shard_catalog", "{method} {path}");
+            assert_eq!(r.access, expected_access, "{method} {path}");
+        }
     }
 }
