@@ -14990,6 +14990,7 @@ fn handle_clickhouse_http(
         &req.query,
         &trailing_settings,
     );
+    let native_wire = crate::server::ch_http_format::HttpNativeWire::from_query(&req.query);
     let stream_large = crate::server::ch_http_format::should_stream_rows(&res.rows);
     let resp = if matches!(canon_fmt, "JSONEachRow" | "JSONStringsEachRow")
         || (stream_large
@@ -15003,6 +15004,7 @@ fn handle_clickhouse_http(
             ch_col_types,
             quote_64bit_ints,
             &csv_null_repr,
+            native_wire,
         )
         .unwrap_or_else(|| HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new()))
     } else if stream_large && matches!(canon_fmt, "JSON" | "JSONCompact") {
@@ -15103,14 +15105,11 @@ fn handle_clickhouse_http(
                     }
                 }
             }
-            let native_rev = parse_query_param(&req.query, "client_protocol_version")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
             let mut native_bytes = match crate::server::clickhouse_tcp::try_encode_http_native_block_rows_with_hints_and_rev(
                 &cols,
                 &row_vecs,
                 &ch_col_types,
-                native_rev,
+                native_wire.rev,
             ) {
                 Ok(b) => b,
                 Err(e) => {
@@ -15120,16 +15119,11 @@ fn handle_clickhouse_http(
                     );
                 }
             };
-            let ch_compress = parse_query_param(&req.query, "compress")
-                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
-            if ch_compress {
-                let method = parse_query_param(&req.query, "network_compression_method")
-                    .or_else(|| parse_query_param(&req.query, "compression"))
-                    .unwrap_or_else(|| "lz4".into());
+            if let Some(method) = native_wire.compression.as_deref() {
                 native_bytes =
                     crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
                         &native_bytes,
-                        &method,
+                        method,
                     );
             }
             HttpResponse::bytes(200, "application/octet-stream", native_bytes)

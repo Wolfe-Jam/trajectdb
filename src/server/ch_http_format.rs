@@ -762,10 +762,42 @@ fn header_prefix_for_format(canon: &str, columns: &[String], types: &[String]) -
     out
 }
 
+/// Negotiated ClickHouse HTTP `FORMAT Native` wire revision and optional frame compression.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HttpNativeWire {
+    pub(crate) rev: u64,
+    pub(crate) compression: Option<String>,
+}
+
+impl HttpNativeWire {
+    /// Parse `client_protocol_version`, `compress`, `network_compression_method`, and
+    /// `compression` from a raw query string using exact-case first-value-wins lookup.
+    pub(crate) fn from_query(query: &str) -> Self {
+        let rev = crate::server::routes::parse_query_param(query, "client_protocol_version")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let compress = crate::server::routes::parse_query_param(query, "compress")
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+        let compression = if compress {
+            Some(
+                crate::server::routes::parse_query_param(query, "network_compression_method")
+                    .or_else(|| crate::server::routes::parse_query_param(query, "compression"))
+                    .unwrap_or_else(|| "lz4".into()),
+            )
+        } else {
+            None
+        };
+        Self { rev, compression }
+    }
+}
+
 /// Stream positional rows in bounded HTTP chunks (`Transfer-Encoding: chunked`) for all
 /// row-oriented ClickHouse HTTP formats and multi-block `Native`. Never builds a monolithic
 /// response buffer. Returns `None` for formats handled specially by the caller (`JSON`,
 /// `JSONCompact`, `Pretty`, or unknown).
+///
+/// Uses default `Native` wire settings (`rev = 0`, uncompressed); callers must not use this
+/// helper for negotiated `FORMAT Native` requests.
 #[allow(dead_code)]
 pub(crate) fn stream_positional_rows(
     canon: &'static str,
@@ -773,11 +805,19 @@ pub(crate) fn stream_positional_rows(
     rows: Vec<Vec<JsonValue>>,
     types: Vec<String>,
 ) -> Option<HttpResponse> {
-    stream_positional_rows_with_options(canon, columns, rows, types, true, "\\N")
+    stream_positional_rows_with_options(
+        canon,
+        columns,
+        rows,
+        types,
+        true,
+        "\\N",
+        HttpNativeWire::default(),
+    )
 }
 
 /// Stream positional rows in bounded HTTP chunks (`Transfer-Encoding: chunked`) with explicit
-/// ClickHouse JSON/CSV formatting options.
+/// ClickHouse JSON/CSV formatting options and `Native` wire settings.
 pub(crate) fn stream_positional_rows_with_options(
     canon: &'static str,
     columns: Vec<String>,
@@ -785,6 +825,7 @@ pub(crate) fn stream_positional_rows_with_options(
     types: Vec<String>,
     quote_64bit_ints: bool,
     csv_null_repr: &str,
+    native_wire: HttpNativeWire,
 ) -> Option<HttpResponse> {
     if canon == "Native" {
         // Resolve wire column types once so every emitted Native block carries the exact same
@@ -808,6 +849,23 @@ pub(crate) fn stream_positional_rows_with_options(
         );
         let mut iter = rows.into_iter();
         let mut emitted_any = false;
+        let encode_chunk = move |chunk_rows: &[Vec<JsonValue>]| -> crate::error::Result<Vec<u8>> {
+            let raw = crate::server::clickhouse_tcp::try_encode_http_native_chunk(
+                &col_specs,
+                chunk_rows,
+                native_wire.rev,
+            )
+            .map_err(|e| crate::error::DbError::InvalidArgument(e.to_string()))?;
+            if let Some(method) = native_wire.compression.as_deref() {
+                Ok(
+                    crate::server::clickhouse_tcp::encode_http_native_compressed_frames(
+                        &raw, method,
+                    ),
+                )
+            } else {
+                Ok(raw)
+            }
+        };
         let stream = std::iter::from_fn(move || {
             let mut batch: Vec<Vec<JsonValue>> = Vec::with_capacity(CH_HTTP_NATIVE_CHUNK_ROWS);
             for r in iter.by_ref() {
@@ -819,18 +877,12 @@ pub(crate) fn stream_positional_rows_with_options(
             if batch.is_empty() {
                 if !emitted_any {
                     emitted_any = true;
-                    return Some(
-                        crate::server::clickhouse_tcp::try_encode_http_native_chunk(&col_specs, &[])
-                            .map_err(|e| crate::error::DbError::InvalidArgument(e.to_string())),
-                    );
+                    return Some(encode_chunk(&[]));
                 }
                 return None;
             }
             emitted_any = true;
-            Some(
-                crate::server::clickhouse_tcp::try_encode_http_native_chunk(&col_specs, &batch)
-                    .map_err(|e| crate::error::DbError::InvalidArgument(e.to_string())),
-            )
+            Some(encode_chunk(&batch))
         });
         return Some(HttpResponse::chunked(
             200,
@@ -1963,5 +2015,78 @@ mod tests {
         let row = crate::codec::json::parse(data_line).unwrap();
         assert_eq!(row.get("d").and_then(|v| v.as_str()), Some("2024-11-17"));
         assert_eq!(row.get("h").and_then(|v| v.as_i64()), Some(1_731_805_200_000_000_000));
+    }
+
+    #[test]
+    fn http_native_wire_from_query_uses_exact_case_first_value() {
+        assert_eq!(HttpNativeWire::from_query(""), HttpNativeWire::default());
+
+        // First value wins for revision, compress flag, and compression method.
+        assert_eq!(
+            HttpNativeWire::from_query(
+                "client_protocol_version=54460&client_protocol_version=54405&compress=1&compress=0&network_compression_method=zstd&network_compression_method=lz4"
+            ),
+            HttpNativeWire {
+                rev: 54460,
+                compression: Some("zstd".into()),
+            }
+        );
+        assert_eq!(
+            HttpNativeWire::from_query("compress=0&compress=1"),
+            HttpNativeWire {
+                rev: 0,
+                compression: None,
+            }
+        );
+
+        // Parameter names are case-sensitive (`Compress=1` is ignored).
+        assert_eq!(
+            HttpNativeWire::from_query("Compress=1&Client_Protocol_Version=54460"),
+            HttpNativeWire {
+                rev: 0,
+                compression: None,
+            }
+        );
+
+        // `compress=TRUE` enables compression with default lz4; `compression` is fallback.
+        assert_eq!(
+            HttpNativeWire::from_query("compress=TRUE"),
+            HttpNativeWire {
+                rev: 0,
+                compression: Some("lz4".into()),
+            }
+        );
+        assert_eq!(
+            HttpNativeWire::from_query("compress=TRUE&compression=zstd"),
+            HttpNativeWire {
+                rev: 0,
+                compression: Some("zstd".into()),
+            }
+        );
+        assert_eq!(
+            HttpNativeWire::from_query(
+                "compress=1&compression=lz4&network_compression_method=zstd"
+            ),
+            HttpNativeWire {
+                rev: 0,
+                compression: Some("zstd".into()),
+            }
+        );
+
+        // Bad or negative revision parses as 0.
+        assert_eq!(
+            HttpNativeWire::from_query("client_protocol_version=notanumber&compress=1"),
+            HttpNativeWire {
+                rev: 0,
+                compression: Some("lz4".into()),
+            }
+        );
+        assert_eq!(
+            HttpNativeWire::from_query("client_protocol_version=-5"),
+            HttpNativeWire {
+                rev: 0,
+                compression: None,
+            }
+        );
     }
 }

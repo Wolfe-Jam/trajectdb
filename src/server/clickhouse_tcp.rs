@@ -5966,11 +5966,12 @@ pub(crate) fn resolve_http_native_col_specs(
         .collect()
 }
 
-/// Encode a single positional-row slice as a ClickHouse HTTP `FORMAT Native` (`rev = 0`) block
-/// using pre-resolved `col_specs`.
+/// Encode a single positional-row slice as a ClickHouse HTTP `FORMAT Native` block for wire
+/// revision `rev` using pre-resolved `col_specs`.
 pub(crate) fn try_encode_http_native_chunk(
     col_specs: &[(String, ChType)],
     rows: &[Vec<JsonValue>],
+    rev: u64,
 ) -> io::Result<Vec<u8>> {
     let cap = rows
         .len()
@@ -5979,7 +5980,7 @@ pub(crate) fn try_encode_http_native_chunk(
         .min(4 * 1024 * 1024)
         .saturating_add(64);
     let mut out = Vec::with_capacity(cap);
-    write_block_uncompressed(&mut out, 0, col_specs, rows)?;
+    write_block_uncompressed(&mut out, rev, col_specs, rows)?;
     Ok(out)
 }
 
@@ -5991,7 +5992,7 @@ pub(crate) fn try_encode_http_native_block_rows_with_hints_and_rev(
 ) -> io::Result<Vec<u8>> {
     let col_specs = resolve_http_native_col_specs(cols, rows, type_hints);
     if rev == 0 {
-        return try_encode_http_native_chunk(&col_specs, rows);
+        return try_encode_http_native_chunk(&col_specs, rows, 0);
     }
     let mut out = Vec::with_capacity(rows.len().saturating_mul(cols.len()).saturating_mul(16) + 64);
     write_block_uncompressed(&mut out, rev, &col_specs, rows)?;
