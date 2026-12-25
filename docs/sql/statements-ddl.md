@@ -89,6 +89,8 @@ CREATE TABLE [ IF NOT EXISTS ] [ <db>. ]<table_name> [ ON CLUSTER <cluster> ] (
 
 For ordinary user names in the default context, plain SQL types and no ClickHouse features select a **legacy relational table**. Inline `PRIMARY KEY` and `NOT NULL` alone do not change that choice. A qualified database, an active non-default database, `IF NOT EXISTS`, a ClickHouse-specific type such as `String` or `Int64`, or a column feature such as `DEFAULT` or `CODEC` selects a **custom columnar table**. So do inline indexes or projections and table clauses such as `ENGINE`, `ORDER BY`, `PRIMARY KEY` after the column list, `PARTITION BY`, `SAMPLE BY`, `TTL`, `SETTINGS` or `COMMENT`.
 
+When a legacy relational table or materialized view already exists with that name in the default database, custom-table `CREATE TABLE` keeps the existing table or view instead of shadowing it: `CREATE TABLE IF NOT EXISTS` succeeds as a no-op for an authorized caller, and plain `CREATE TABLE` fails with a conflict error. If an earlier version created an empty shadowing custom table over an existing relational table, recover the hidden rows in this order: run `RENAME TABLE <name> TO <name>_empty`, verify that the relational table's rows are visible again, and then run `DROP TABLE <name>_empty`.
+
 | Capability | Legacy relational | Custom `.ctseg` |
 | --- | --- | --- |
 | Example form | Plain `INT` and `TEXT` | Add `ENGINE = MergeTree()` to make the choice explicit |
