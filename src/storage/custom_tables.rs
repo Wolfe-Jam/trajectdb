@@ -136263,15 +136263,14 @@ mod tests {
                         dir_len <= MAX_CTSEG_DIR_WRITE_BYTES,
                         "directory length {dir_len} exceeded {MAX_CTSEG_DIR_WRITE_BYTES}"
                     );
-                    let shred_name_bytes: usize = seg
+                    let shred_entries = seg
                         .cols_by_id
                         .values()
                         .filter(|e| is_json_shred_col_id(e.col_id))
-                        .map(|e| e.col_name.len())
-                        .sum();
+                        .count();
                     assert!(
-                        shred_name_bytes <= ct_json_shred::JSON_SHRED_MAX_DIR_BYTES_PER_FILE,
-                        "promoted shredded names {shred_name_bytes} exceeded file budget"
+                        shred_entries > 0,
+                        "segment must still promote sub-columns that fit in the file budget"
                     );
                 }
                 assert!(
@@ -136326,6 +136325,77 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn two_json_cols_64_near_limit_keys_promote_all_128() {
+        // Two JSON columns with 64 keys of 65,000 bytes each (~8.3 MiB total, between 4 and 16 MiB):
+        // all 128 names must be promoted identically to the prior format behavior.
+        const NUM_JSON_COLS: usize = 2;
+        const KEYS_PER_COL: usize = 64;
+        let dir = temp_test_dir("two_json_cols_128_promoted");
+        let table = "t_two_json_128";
+        let pad = "p".repeat(64_993);
+
+        let mut row = CustomRow::new();
+        row.insert("id".into(), JsonValue::Int(1));
+        let mut expected_keys: Vec<Vec<String>> = Vec::with_capacity(NUM_JSON_COLS);
+        for c in 0..NUM_JSON_COLS {
+            let mut obj = BTreeMap::new();
+            let mut col_keys = Vec::with_capacity(KEYS_PER_COL);
+            for k in 0..KEYS_PER_COL {
+                let key = format!("c{c}_k{k:02}_{pad}");
+                assert_eq!(key.len(), 65_000);
+                obj.insert(key.clone(), JsonValue::Int((c * 100 + k) as i64));
+                col_keys.push(key);
+            }
+            row.insert(format!("j{c}"), JsonValue::Object(obj));
+            expected_keys.push(col_keys);
+        }
+
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            let schema = CustomTableSchema::new(
+                table,
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("j0", CustomColType::Json),
+                    CustomColDef::new("j1", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            store.create_table(schema, false).unwrap();
+            store.insert_rows(table, vec![row]).unwrap();
+            store.flush_table(table).unwrap();
+        }
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        let mut promoted_count = 0usize;
+        for (c, col_keys) in expected_keys.iter().enumerate() {
+            let col_name = format!("j{c}");
+            for key in col_keys {
+                assert!(
+                    store.resolve_json_subcol(table, &col_name, key).is_some(),
+                    "key in {col_name} must be promoted"
+                );
+                promoted_count += 1;
+            }
+        }
+        assert_eq!(promoted_count, NUM_JSON_COLS * KEYS_PER_COL);
+
+        let rows = store.scan_rows(table, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        for (c, col_keys) in expected_keys.iter().enumerate() {
+            let obj = rows[0]
+                .get(&format!("j{c}"))
+                .and_then(|v| v.as_object())
+                .unwrap();
+            for (k, key) in col_keys.iter().enumerate() {
+                assert_eq!(obj.get(key), Some(&JsonValue::Int((c * 100 + k) as i64)));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A later release may add keys to a custom table's catalog entry, for example a per-table

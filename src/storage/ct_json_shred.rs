@@ -28,11 +28,6 @@ const JSON_SHRED_FLAG_OVERFLOW: u8 = 0x01;
 const JSON_SHRED_MAX_DEPTH: usize = 8;
 const MAX_NDJSON_NESTING_DEPTH: usize = 128;
 const JSON_SHRED_MAX_SUBCOLS: usize = 64;
-/// Maximum total directory bytes (name + per-entry metadata) promoted JSON sub-columns may
-/// consume across all JSON columns in a single `.ctseg` file. Keeping promoted names well below
-/// `MAX_CTSEG_DIR_WRITE_BYTES` prevents many keys just below `u16::MAX` from pushing a segment
-/// directory past the 16 MiB cap and failing flush, `BACKUP`, or `ALTER`.
-pub(super) const JSON_SHRED_MAX_DIR_BYTES_PER_FILE: usize = 4 * 1024 * 1024;
 const JSON_SHRED_KEY_DOT_ESC: char = '\x1e';
 
 /// Empty keys (`""`) and keys containing the internal dot-escape control byte (`\x1e`) are NEVER
@@ -746,8 +741,7 @@ fn promoted_subcol_dir_entry_bytes(dir_name_len: usize, kind: ShredScalarKind) -
 }
 
 /// Compute the remaining per-file directory byte budget available for promoted JSON
-/// sub-columns in a `.ctseg` file for `schema`. Bounded by both
-/// [`JSON_SHRED_MAX_DIR_BYTES_PER_FILE`] and the space remaining below
+/// sub-columns in a `.ctseg` file for `schema`: the space left below
 /// `MAX_CTSEG_DIR_WRITE_BYTES` after reserving `__write_seq`, all declared columns (and
 /// potential `__jshred_meta` entries), and optional `__extra`.
 pub(super) fn ctseg_shred_dir_budget_for_schema(schema: &CustomTableSchema) -> usize {
@@ -777,9 +771,7 @@ pub(super) fn ctseg_shred_dir_budget_for_schema(schema: &CustomTableSchema) -> u
             base_bytes = base_bytes.saturating_add(MAX_JSHRED_META_ENTRY_BYTES);
         }
     }
-    MAX_CTSEG_DIR_WRITE_BYTES
-        .saturating_sub(base_bytes)
-        .min(JSON_SHRED_MAX_DIR_BYTES_PER_FILE)
+    MAX_CTSEG_DIR_WRITE_BYTES.saturating_sub(base_bytes)
 }
 
 fn select_promoted_specs(
