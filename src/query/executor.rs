@@ -96341,8 +96341,19 @@ fn try_execute_vectorized_ctseg_left_join_agg(
         }
     }
 
+    fn is_plain_iso_date(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() == 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit)
+    }
+
     fn compile_lj_bool(
         e: &Expr,
+        schemas: [&CustomTableSchema; 2],
         resolve_col: LjResolveColFn<'_>,
         add_col: &mut dyn FnMut(usize, &str, u8) -> VjColRef,
     ) -> Option<LjBoolExpr> {
@@ -96351,6 +96362,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
             Expr::Literal(Literal::Null) => Some(LjBoolExpr::Const(None)),
             Expr::Not(inner) => Some(LjBoolExpr::Not(Box::new(compile_lj_bool(
                 inner,
+                schemas,
                 resolve_col,
                 add_col,
             )?))),
@@ -96368,7 +96380,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 BinOp::And => {
                     let mut v = Vec::new();
                     for sub in [left.as_ref(), right.as_ref()] {
-                        match compile_lj_bool(sub, resolve_col, add_col)? {
+                        match compile_lj_bool(sub, schemas, resolve_col, add_col)? {
                             LjBoolExpr::And(xs) => v.extend(xs),
                             other => v.push(other),
                         }
@@ -96378,7 +96390,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 BinOp::Or => {
                     let mut v = Vec::new();
                     for sub in [left.as_ref(), right.as_ref()] {
-                        match compile_lj_bool(sub, resolve_col, add_col)? {
+                        match compile_lj_bool(sub, schemas, resolve_col, add_col)? {
                             LjBoolExpr::Or(xs) => v.extend(xs),
                             other => v.push(other),
                         }
@@ -96395,20 +96407,39 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         BinOp::Ge => VjCmpOp::Ge,
                         _ => unreachable!(),
                     };
-                    let lit_fits_kind = |vlit: &VjLit, kind: u8| {
-                        matches!(
+                    let lit_fits_col = |vlit: &VjLit, ri: usize, cn: &str, kind: u8| {
+                        let fits_kind = matches!(
                             (vlit, kind),
                             (VjLit::Null, _)
                                 | (VjLit::Int(_) | VjLit::Float(_), 1 | 2)
                                 | (VjLit::Bool(_), 3)
                                 | (VjLit::Str(_), 4)
-                        )
+                        );
+                        if !fits_kind {
+                            return false;
+                        }
+                        if let VjLit::Str(s) = vlit {
+                            let is_date_col = schemas[ri]
+                                .columns
+                                .iter()
+                                .find(|c| c.name == cn)
+                                .is_some_and(|c| {
+                                    matches!(
+                                        unwrap_custom_col_type(&c.col_type),
+                                        CustomColType::Date | CustomColType::Date32
+                                    )
+                                });
+                            if is_date_col && !is_plain_iso_date(s) {
+                                return false;
+                            }
+                        }
+                        true
                     };
                     match (left.as_ref(), right.as_ref()) {
                         (Expr::Column(c), Expr::Literal(lit)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
-                            if !lit_fits_kind(&vlit, kind) {
+                            if !lit_fits_col(&vlit, ri, &cn, kind) {
                                 return None;
                             }
                             Some(LjBoolExpr::CmpColLit {
@@ -96420,7 +96451,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         (Expr::Literal(lit), Expr::Column(c)) => {
                             let (ri, cn, kind) = resolve_col(c)?;
                             let vlit = VjLit::for_column(lit, kind, is_timestamp_col_name(&cn))?;
-                            if !lit_fits_kind(&vlit, kind) {
+                            if !lit_fits_col(&vlit, ri, &cn, kind) {
                                 return None;
                             }
                             let rev = match cmp {
@@ -96629,19 +96660,35 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                         }
                     }
                     VjLit::Float(rhs) => {
-                        let lhs = if col.rel == 0 {
-                            tile.cols[col.col].f64_at(lr)?
+                        let int_lhs = if col.rel == 0 {
+                            tile.cols[col.col].i64_at(lr)
                         } else {
-                            rtbl.cols[col.col].f64_at(rr?)?
+                            rr.and_then(|dr| rtbl.cols[col.col].int_at(dr))
                         };
-                        Some(match op {
-                            VjCmpOp::Eq => lhs == *rhs,
-                            VjCmpOp::Neq => lhs != *rhs,
-                            VjCmpOp::Lt => lhs < *rhs,
-                            VjCmpOp::Le => lhs <= *rhs,
-                            VjCmpOp::Gt => lhs > *rhs,
-                            VjCmpOp::Ge => lhs >= *rhs,
-                        })
+                        if let Some(lhs) = int_lhs {
+                            if rhs.is_nan() {
+                                Some(*op == VjCmpOp::Neq)
+                            } else {
+                                Some(op.matches_ord(crate::query::spill::cmp_json_total(
+                                    &JsonValue::Int(lhs),
+                                    &JsonValue::Float(*rhs),
+                                )))
+                            }
+                        } else {
+                            let lhs = if col.rel == 0 {
+                                tile.cols[col.col].f64_at(lr)?
+                            } else {
+                                rtbl.cols[col.col].f64_at(rr?)?
+                            };
+                            Some(match op {
+                                VjCmpOp::Eq => lhs == *rhs,
+                                VjCmpOp::Neq => lhs != *rhs,
+                                VjCmpOp::Lt => lhs < *rhs,
+                                VjCmpOp::Le => lhs <= *rhs,
+                                VjCmpOp::Gt => lhs > *rhs,
+                                VjCmpOp::Ge => lhs >= *rhs,
+                            })
+                        }
                     }
                     VjLit::Bool(rhs) => {
                         let lhs = if col.rel == 0 {
@@ -96739,12 +96786,12 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                 right_preds.extend(preds);
                 continue;
             }
-            let Some(b) = compile_lj_bool(conj, &resolve_col, &mut add_col) else {
+            let Some(b) = compile_lj_bool(conj, schemas, &resolve_col, &mut add_col) else {
                 return Ok(None);
             };
             on_right_residuals.push(b);
         } else {
-            let Some(b) = compile_lj_bool(conj, &resolve_col, &mut add_col) else {
+            let Some(b) = compile_lj_bool(conj, schemas, &resolve_col, &mut add_col) else {
                 return Ok(None);
             };
             on_match_residuals.push(b);
@@ -96770,7 +96817,7 @@ fn try_execute_vectorized_ctseg_left_join_agg(
                     continue;
                 }
             }
-            let Some(b) = compile_lj_bool(&conj, &resolve_col, &mut add_col) else {
+            let Some(b) = compile_lj_bool(&conj, schemas, &resolve_col, &mut add_col) else {
                 return Ok(None);
             };
             where_residuals.push(b);

@@ -1583,6 +1583,178 @@ fn left_join_float_where_int() {
 }
 
 #[test]
+fn left_join_date_timestamp_literal() {
+    let (_dir, db) = open_no_cache_db("lj_date_ts_lit");
+    db.query(
+        "CREATE TABLE l (id Int64, d Date, d32 Date32, nd Nullable(Date))          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, d Date, d32 Date32, nd Nullable(Date))          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO l VALUES          (1, '2026-01-05', '2026-01-05', '2026-01-05'),          (2, '2026-01-04', '2026-01-04', '2026-01-04')",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO r VALUES          (1, '2026-01-05', '2026-01-05', '2026-01-05'),          (2, '2026-01-04', '2026-01-04', '2026-01-04')",
+    )
+    .unwrap();
+
+    let where_cases: &[(&str, &str, bool)] = &[
+        ("where_r_d_ge_ts", "r.d >= '2026-01-05 00:00:00'", false),
+        ("where_r_d_eq_ts", "r.d = '2026-01-05 00:00:00'", false),
+        ("where_ts_le_r_d", "'2026-01-05 00:00:00' <= r.d", false),
+        ("where_r_d_ge_iso_tz", "r.d >= '2026-01-05T00:00:00Z'", false),
+        ("where_r_d32_ge_ts", "r.d32 >= '2026-01-05 00:00:00'", false),
+        ("where_r_nd_ge_ts", "r.nd >= '2026-01-05 00:00:00'", false),
+        ("where_l_d_ge_ts", "l.d >= '2026-01-05 00:00:00'", true),
+        ("where_l_d_eq_ts", "l.d = '2026-01-05 00:00:00'", true),
+        ("where_l_d_ge_ts_or", "l.d >= '2026-01-05 00:00:00' OR l.id = 99", true),
+        ("where_not_l_d_lt_ts", "NOT (l.d < '2026-01-05 00:00:00')", false),
+        ("where_r_d_ge_plain_date", "r.d >= '2026-01-05'", true),
+        ("where_r_d_eq_plain_date", "r.d = '2026-01-05'", true),
+        ("where_r_d32_ge_plain_date", "r.d32 >= '2026-01-05'", true),
+        ("where_l_d_ge_plain_date", "l.d >= '2026-01-05'", true),
+    ];
+
+    let on_cases: &[(&str, &str, bool)] = &[
+        ("on_r_d_ge_ts", "r.d >= '2026-01-05 00:00:00'", true),
+        ("on_r_d_eq_ts", "r.d = '2026-01-05 00:00:00'", true),
+        ("on_r_d_ge_ts_or", "(r.d >= '2026-01-05 00:00:00' OR r.id = 99)", true),
+        ("on_not_r_d_lt_ts", "NOT (r.d < '2026-01-05 00:00:00')", false),
+        ("on_l_d_ge_ts", "l.d >= '2026-01-05 00:00:00'", false),
+        ("on_l_d_eq_ts", "l.d = '2026-01-05 00:00:00'", false),
+        ("on_l_d32_ge_ts", "l.d32 >= '2026-01-05 00:00:00'", false),
+        ("on_l_d_ge_plain_date", "l.d >= '2026-01-05'", true),
+        ("on_r_d_ge_plain_date", "r.d >= '2026-01-05'", true),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        for &(name, pred, expect_fast) in where_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(*) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                expect_fast,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(1)]], "{phase}_{name}_expected");
+        }
+        for &(name, extra_on, expect_fast) in on_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(r.id) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id AND {extra_on}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(r.id) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND {extra_on}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                expect_fast,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(1)]], "{phase}_{name}_expected");
+        }
+    }
+}
+
+#[test]
+fn left_join_int64_above_2p53_float_literal() {
+    let (_dir, db) = open_no_cache_db("lj_int64_float_lit");
+    db.query(
+        "CREATE TABLE l (id Int64, n Int64, nn Nullable(Int64), f Float64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "CREATE TABLE r (id Int64, n Int64, nn Nullable(Int64), f Float64)          ENGINE = MergeTree() ORDER BY tuple()",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO l VALUES          (1, 9007199254740993, 9007199254740993, 100.0),          (2, 9007199254740992, NULL, 'NaN'),          (3, -9007199254740993, -9007199254740993, 10.0)",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO r VALUES          (1, 9007199254740993, 9007199254740993, 100.0),          (2, 9007199254740992, NULL, 'NaN'),          (3, -9007199254740993, -9007199254740993, 10.0)",
+    )
+    .unwrap();
+
+    let where_cases: &[(&str, &str, i64)] = &[
+        ("where_r_n_gt_2p53", "r.n > 9007199254740992.0", 1),
+        ("where_2p53_lt_r_n", "9007199254740992.0 < r.n", 1),
+        ("where_r_n_eq_2p53", "r.n = 9007199254740992.0", 1),
+        ("where_r_n_lt_neg_2p53", "r.n < -9007199254740992.0", 1),
+        ("where_l_n_gt_2p53", "l.n > 9007199254740992.0", 1),
+        ("where_l_n_gt_2p53_or", "l.n > 9007199254740992.0 OR l.id = 99", 1),
+        ("where_not_l_n_le_2p53", "NOT (l.n <= 9007199254740992.0)", 1),
+        ("where_r_n_gt_quoted_2p53", "r.n > '9007199254740992.0'", 1),
+        ("where_r_nn_gt_2p53", "r.nn > 9007199254740992.0", 1),
+        ("where_r_f_gt_50_nan_excluded", "r.f > 50.0", 1),
+        ("where_r_f_neq_50_nan_included", "r.f != 50.0", 3),
+    ];
+
+    let on_cases: &[(&str, &str, i64)] = &[
+        ("on_r_n_gt_2p53", "r.n > 9007199254740992.0", 1),
+        ("on_r_n_gt_2p53_or", "(r.n > 9007199254740992.0 OR r.id = 99)", 1),
+        ("on_not_r_n_le_2p53", "NOT (r.n <= 9007199254740992.0)", 1),
+        ("on_l_n_gt_2p53", "l.n > 9007199254740992.0", 1),
+        ("on_2p53_lt_l_n", "9007199254740992.0 < l.n", 1),
+        ("on_l_n_lt_neg_2p53", "l.n < -9007199254740992.0", 1),
+    ];
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.custom_tables().flush_table("l").unwrap();
+            db.custom_tables().flush_table("r").unwrap();
+        }
+        for &(name, pred, exp) in where_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(*) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id WHERE {pred}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(*) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id WHERE {pred}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(exp)]], "{phase}_{name}_expected");
+        }
+        for &(name, extra_on, exp) in on_cases {
+            let fast_sql = format!(
+                "SELECT COUNT(r.id) AS n                  FROM l AS l LEFT JOIN r AS r ON l.id = r.id AND {extra_on}"
+            );
+            let cte_sql = format!(
+                "WITH lx AS (SELECT * FROM l), lr AS (SELECT * FROM r)                  SELECT COUNT(r.id) AS n                  FROM lx AS l LEFT JOIN lr AS r ON l.id = r.id AND {extra_on}"
+            );
+            let rows = run_left_join_parity_case(
+                &db,
+                &format!("{phase}_{name}"),
+                &fast_sql,
+                &cte_sql,
+                true,
+            );
+            assert_eq!(rows, vec![vec![JsonValue::Int(exp)]], "{phase}_{name}_expected");
+        }
+    }
+}
+
+#[test]
 fn left_join_float_on_int() {
     let (_dir, db) = open_no_cache_db("lj_float_on_int");
     setup_left_join_numeric_tables(&db);
