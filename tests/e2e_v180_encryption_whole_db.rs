@@ -1346,3 +1346,383 @@ fn test_multi_raft_encrypted_streaming_snapshot_replication() {
     );
 }
 
+
+fn craft_over_load_limit_thn3() -> Vec<u8> {
+    // THN3 header + payload length 6 + LZ4 frame declaring 256 MiB + 1 uncompressed bytes
+    // ([mode=1, orig_len=0x1000_0001 LE, 0x00]) + trailer flags 0 + outer CRC32C.
+    let payload: [u8; 6] = [1, 0x01, 0x00, 0x00, 0x10, 0x00];
+    let mut out = Vec::with_capacity(4 + 4 + payload.len() + 1 + 4);
+    out.extend_from_slice(b"THN3");
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.push(0u8);
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn encrypted_open_rebuilds_vector_index_over_load_limit() {
+    let tmp = TempDirGuard::new("enc_vec_over_load_limit");
+    let key = derive_key_from_secret("enc-vec-over-load-limit-key");
+    let kr = KeyRing::new(1, key);
+    let base_dir = tmp.path().join("base");
+    let t_primary = TraceId::new_random();
+    let s_primary = SpanId::new_random();
+    let t_part = TraceId::new_random();
+    let s_part = SpanId::new_random();
+    let emb_primary = vec![0.25f32; 128];
+    let emb_part = vec![0.8f32, 0.6f32, 0.0f32];
+
+    {
+        let mut cfg = DbConfig::new(&base_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open base encrypted db");
+        let sp_primary = Span {
+            trace_id: t_primary,
+            span_id: s_primary,
+            name: "primary_vec_span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            embedding: Some(emb_primary.clone()),
+            ..Span::default()
+        };
+        let sp_part = Span {
+            trace_id: t_part,
+            span_id: s_part,
+            name: "part_vec_span".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_002_000_000,
+            end_ns: 1_700_000_000_003_000_000,
+            embedding: Some(emb_part.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![sp_primary, sp_part]).unwrap();
+        db.flush().unwrap();
+    }
+
+    let plain_over_limit = craft_over_load_limit_thn3();
+    let sealed_over_limit = kr
+        .encrypt(b"trajectdb:idx:hnsw", &plain_over_limit)
+        .expect("seal over-limit THN3");
+    let sealed_wrong_aad = kr
+        .encrypt(b"trajectdb:idx:fulltext", &plain_over_limit)
+        .expect("seal with fulltext AAD");
+    let mut sealed_tampered = sealed_over_limit.clone();
+    let mid = sealed_tampered.len() / 2;
+    sealed_tampered[mid] ^= 0x01;
+
+    // 1. Over-limit `vectors.thnsw` with key: rebuilds on open, search finds spans,
+    //    and after flush + reopen spans are still found.
+    {
+        let dir = tmp.path().join("primary_over_limit");
+        copy_dir_recursive(&base_dir, &dir);
+        fs::write(dir.join("indexes").join("vectors.thnsw"), &sealed_over_limit).unwrap();
+
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg)
+                .expect("writable encrypted open must rebuild over-limit vectors.thnsw");
+            let hits_p = db.search_vector_raw(&emb_primary, 5).unwrap();
+            assert!(
+                hits_p
+                    .iter()
+                    .any(|h| h.trace_id == t_primary && h.span_id == s_primary),
+                "primary span must be found after rebuild, got {hits_p:?}"
+            );
+            let hits_3 = db.search_vector_raw(&emb_part, 5).unwrap();
+            assert!(
+                hits_3
+                    .iter()
+                    .any(|h| h.trace_id == t_part && h.span_id == s_part),
+                "partition span must be found after rebuild, got {hits_3:?}"
+            );
+            db.flush().unwrap();
+        }
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).expect("reopen after flush must succeed");
+            let hits_p = db.search_vector_raw(&emb_primary, 5).unwrap();
+            assert!(
+                hits_p
+                    .iter()
+                    .any(|h| h.trace_id == t_primary && h.span_id == s_primary),
+                "primary span must remain found after flush + reopen, got {hits_p:?}"
+            );
+            let hits_3 = db.search_vector_raw(&emb_part, 5).unwrap();
+            assert!(
+                hits_3
+                    .iter()
+                    .any(|h| h.trace_id == t_part && h.span_id == s_part),
+                "partition span must remain found after flush + reopen, got {hits_3:?}"
+            );
+        }
+    }
+
+    // 2. Over-limit partition file only (`vectors_d3.thnsw`) with key: rebuilds on open,
+    //    search finds spans, and after flush + reopen spans are still found.
+    {
+        let dir = tmp.path().join("part_over_limit");
+        copy_dir_recursive(&base_dir, &dir);
+        fs::write(
+            dir.join("indexes").join("vectors_d3.thnsw"),
+            &sealed_over_limit,
+        )
+        .unwrap();
+
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg)
+                .expect("writable encrypted open must rebuild over-limit vectors_d3.thnsw");
+            let hits_3 = db.search_vector_raw(&emb_part, 5).unwrap();
+            assert!(
+                hits_3
+                    .iter()
+                    .any(|h| h.trace_id == t_part && h.span_id == s_part),
+                "partition span must be found after partition rebuild, got {hits_3:?}"
+            );
+            let hits_p = db.search_vector_raw(&emb_primary, 5).unwrap();
+            assert!(
+                hits_p
+                    .iter()
+                    .any(|h| h.trace_id == t_primary && h.span_id == s_primary),
+                "primary span must remain found after partition rebuild, got {hits_p:?}"
+            );
+            db.flush().unwrap();
+        }
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).expect("reopen after partition flush must succeed");
+            let hits_3 = db.search_vector_raw(&emb_part, 5).unwrap();
+            assert!(
+                hits_3
+                    .iter()
+                    .any(|h| h.trace_id == t_part && h.span_id == s_part),
+                "partition span must remain found after flush + reopen, got {hits_3:?}"
+            );
+        }
+    }
+
+    // 3. Mixed over-limit partition alongside a tampered partition, in BOTH alphabetical orders:
+    //    must refuse open both ways and name the tampered file.
+    for (label, over_name, tampered_name) in [
+        ("over_d3_tampered_d4", "vectors_d3.thnsw", "vectors_d4.thnsw"),
+        ("tampered_d3_over_d4", "vectors_d4.thnsw", "vectors_d3.thnsw"),
+    ] {
+        let dir = tmp.path().join(label);
+        copy_dir_recursive(&base_dir, &dir);
+        fs::write(dir.join("indexes").join(over_name), &sealed_over_limit).unwrap();
+        fs::write(dir.join("indexes").join(tampered_name), &sealed_tampered).unwrap();
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let err = TrajectDb::open(cfg)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: tampered partition must refuse open"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(tampered_name),
+            "{label}: error must name {tampered_name}, got: {msg}"
+        );
+    }
+
+    // 4. Outer errors (tampered envelope, plain file, wrong fulltext AAD) must refuse open
+    //    and name the file for both `vectors.thnsw` and `vectors_d3.thnsw`.
+    for target_file in ["vectors.thnsw", "vectors_d3.thnsw"] {
+        for (case, bytes) in [
+            ("tampered", &sealed_tampered),
+            ("plain", &plain_over_limit),
+            ("wrong_aad", &sealed_wrong_aad),
+        ] {
+            let dir = tmp.path().join(format!("outer_{case}_{target_file}"));
+            copy_dir_recursive(&base_dir, &dir);
+            fs::write(dir.join("indexes").join(target_file), bytes).unwrap();
+
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.async_secondary_indexing = false;
+            let err = TrajectDb::open(cfg).err().unwrap_or_else(|| {
+                panic!("outer/{case} on {target_file} must refuse encrypted open")
+            });
+            let msg = err.to_string();
+            assert!(
+                msg.contains(target_file),
+                "outer/{case} on {target_file}: error must name file, got: {msg}"
+            );
+        }
+    }
+
+    // 5. Read-only and object_store_primary nodes must refuse over-limit files and name the file.
+    for target_file in ["vectors.thnsw", "vectors_d3.thnsw"] {
+        let dir = tmp.path().join(format!("ro_osp_{target_file}"));
+        copy_dir_recursive(&base_dir, &dir);
+        fs::write(dir.join("indexes").join(target_file), &sealed_over_limit).unwrap();
+
+        // Read-only
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.read_only = true;
+            cfg.async_secondary_indexing = false;
+            let err = TrajectDb::open(cfg).err().unwrap_or_else(|| {
+                panic!("read_only must refuse over-limit {target_file}")
+            });
+            let msg = err.to_string();
+            assert!(
+                msg.contains(target_file),
+                "read_only error must name {target_file}, got: {msg}"
+            );
+        }
+
+        // object_store_primary
+        {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let mut cfg = DbConfig::new(&dir);
+            cfg.key_ring = Some(KeyRing::new(1, key));
+            cfg.object_store_primary = true;
+            cfg.cold_store = Some(store);
+            cfg.async_secondary_indexing = false;
+            let err = TrajectDb::open(cfg).err().unwrap_or_else(|| {
+                panic!("object_store_primary must refuse over-limit {target_file}")
+            });
+            let msg = err.to_string();
+            assert!(
+                msg.contains(target_file),
+                "object_store_primary error must name {target_file}, got: {msg}"
+            );
+        }
+    }
+
+    // 6. `verify_integrity` on a running store after a flush: clean with and without a key,
+    //    and still catches a flipped bit in the over-limit file.
+    {
+        // With key
+        let enc_dir = tmp.path().join("verify_enc");
+        let mut cfg = DbConfig::new(&enc_dir);
+        cfg.key_ring = Some(KeyRing::new(1, key));
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open encrypted store for verify_integrity");
+        db.ingest_spans(vec![
+            Span {
+                trace_id: t_primary,
+                span_id: s_primary,
+                name: "verify_enc_primary".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_001_000_000,
+                embedding: Some(emb_primary.clone()),
+                ..Span::default()
+            },
+            Span {
+                trace_id: t_part,
+                span_id: s_part,
+                name: "verify_enc_part".into(),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns: 1_700_000_000_002_000_000,
+                end_ns: 1_700_000_000_003_000_000,
+                embedding: Some(emb_part.clone()),
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        let thnsw_path = enc_dir.join("indexes").join("vectors.thnsw");
+        let part_path = enc_dir.join("indexes").join("vectors_d3.thnsw");
+        fs::write(&thnsw_path, &sealed_over_limit).unwrap();
+        fs::write(&part_path, &sealed_over_limit).unwrap();
+
+        let rep = db.verify_integrity().expect("verify_integrity with key");
+        assert!(
+            rep.corruptions_found.is_empty(),
+            "over-limit encrypted vector index must verify clean, got: {:?}",
+            rep.corruptions_found
+        );
+        assert_eq!(
+            fs::read(&thnsw_path).unwrap(),
+            sealed_over_limit,
+            "verify_integrity must have checked the planted over-limit vectors.thnsw"
+        );
+
+        // Flip 1 bit -> must be flagged as corruption!
+        fs::write(&thnsw_path, &sealed_tampered).unwrap();
+        let rep_bad = db
+            .verify_integrity()
+            .expect("verify_integrity on tampered sealed file");
+        assert!(
+            rep_bad
+                .corruptions_found
+                .iter()
+                .any(|m| m.contains("vectors.thnsw")),
+            "tampered over-limit encrypted vectors.thnsw must be flagged, got: {:?}",
+            rep_bad.corruptions_found
+        );
+    }
+
+    {
+        // Without key
+        let plain_dir = tmp.path().join("verify_plain");
+        let mut cfg = DbConfig::new(&plain_dir);
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open plaintext store for verify_integrity");
+        db.ingest_span(Span {
+            trace_id: t_primary,
+            span_id: s_primary,
+            name: "verify_plain_primary".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            embedding: Some(emb_primary.clone()),
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let thnsw_path = plain_dir.join("indexes").join("vectors.thnsw");
+        fs::write(&thnsw_path, &plain_over_limit).unwrap();
+
+        let rep = db.verify_integrity().expect("verify_integrity without key");
+        assert!(
+            rep.corruptions_found.is_empty(),
+            "over-limit plaintext vector index must verify clean, got: {:?}",
+            rep.corruptions_found
+        );
+        assert_eq!(
+            fs::read(&thnsw_path).unwrap(),
+            plain_over_limit,
+            "verify_integrity must have checked the planted over-limit plaintext vectors.thnsw"
+        );
+
+        // Flip 1 bit in plaintext file -> CRC fails -> must be flagged as corruption!
+        let mut bad_plain = plain_over_limit.clone();
+        bad_plain[9] ^= 0x01;
+        fs::write(&thnsw_path, &bad_plain).unwrap();
+        let rep_bad = db
+            .verify_integrity()
+            .expect("verify_integrity on tampered plaintext file");
+        assert!(
+            rep_bad
+                .corruptions_found
+                .iter()
+                .any(|m| m.contains("vectors.thnsw")),
+            "tampered over-limit plaintext vectors.thnsw must be flagged, got: {:?}",
+            rep_bad.corruptions_found
+        );
+    }
+}
