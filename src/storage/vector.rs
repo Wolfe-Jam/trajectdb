@@ -966,6 +966,49 @@ impl HnswIndex {
         Ok(out)
     }
 
+    /// Return `true` when `bytes` is a CRC32C-valid `THNS` or `THN3` vector graph whose
+    /// LZ4 frame declares an uncompressed length or carries a compressed payload above the
+    /// 256 MiB single-block `lz4::decompress` load limit.
+    pub fn graph_over_load_limit(bytes: &[u8]) -> bool {
+        const GRAPH_LOAD_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+        if bytes.len() < 8 {
+            return false;
+        }
+        let magic = &bytes[0..4];
+        let is_v3 = if magic == THNSW_V3_MAGIC {
+            true
+        } else if magic == THNSW_MAGIC {
+            false
+        } else {
+            return false;
+        };
+        let stored_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        if crc32c(&bytes[..bytes.len() - 4]) != stored_crc {
+            return false;
+        }
+        let body = &bytes[4..bytes.len() - 4];
+        let comp = if is_v3 {
+            if body.len() < 5 {
+                return false;
+            }
+            let comp_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+            let Some(comp_end) = 4usize.checked_add(comp_len) else {
+                return false;
+            };
+            if comp_end >= body.len() {
+                return false;
+            }
+            &body[4..comp_end]
+        } else {
+            body
+        };
+        if comp.len() < 5 || !matches!(comp[0], 0 | 1) {
+            return false;
+        }
+        let declared_len = u32::from_le_bytes(comp[1..5].try_into().unwrap()) as usize;
+        declared_len > GRAPH_LOAD_LIMIT_BYTES || comp.len() > GRAPH_LOAD_LIMIT_BYTES
+    }
+
     /// Deserialize HNSW graph from `.thnsw` bytes in RAM (supports v3 `THN3` and legacy `THNS`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 {
@@ -1410,5 +1453,58 @@ mod tests {
         assert!(legacy_idx.get_exact_vector(0).is_none());
         assert_eq!(legacy_idx.lossless_vector_stats(), (0, 0));
         let _ = fs::remove_file(&lp);
+    }
+
+    #[test]
+    fn test_graph_over_load_limit() {
+        let make_thn3 = |payload: &[u8]| {
+            let mut out = Vec::with_capacity(4 + 4 + payload.len() + 1 + 4);
+            out.extend_from_slice(THNSW_V3_MAGIC);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            out.push(0u8);
+            let crc = crc32c(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+        let make_thns = |payload: &[u8]| {
+            let mut out = Vec::with_capacity(4 + payload.len() + 4);
+            out.extend_from_slice(THNSW_MAGIC);
+            out.extend_from_slice(payload);
+            let crc = crc32c(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+
+        // 256 MiB + 1 declared uncompressed length -> true for both THN3 and THNS.
+        let over_payload = [1u8, 0x01, 0x00, 0x00, 0x10, 0x00];
+        let over_thn3 = make_thn3(&over_payload);
+        assert!(HnswIndex::graph_over_load_limit(&over_thn3));
+        assert!(HnswIndex::from_bytes(&over_thn3).is_err());
+
+        let over_thns = make_thns(&over_payload);
+        assert!(HnswIndex::graph_over_load_limit(&over_thns));
+        assert!(HnswIndex::from_bytes(&over_thns).is_err());
+
+        // Flipped bit breaks outer CRC -> false.
+        let mut bad_crc = over_thn3.clone();
+        bad_crc[9] ^= 0x01;
+        assert!(!HnswIndex::graph_over_load_limit(&bad_crc));
+
+        // Exact 256 MiB declared length is not over the load limit -> false.
+        let at_limit = make_thn3(&[1u8, 0x00, 0x00, 0x00, 0x10, 0x00]);
+        assert!(!HnswIndex::graph_over_load_limit(&at_limit));
+
+        // Unknown LZ4 mode byte -> false.
+        let bad_mode = make_thn3(&[0x7Fu8, 0x01, 0x00, 0x00, 0x10, 0x00]);
+        assert!(!HnswIndex::graph_over_load_limit(&bad_mode));
+
+        // Wrong magic -> false.
+        let mut wrong_magic = over_thn3;
+        wrong_magic[..4].copy_from_slice(b"NOPE");
+        let n = wrong_magic.len();
+        let crc = crc32c(&wrong_magic[..n - 4]);
+        wrong_magic[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(!HnswIndex::graph_over_load_limit(&wrong_magic));
     }
 }
