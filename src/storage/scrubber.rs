@@ -1025,7 +1025,11 @@ pub fn scrub_directory_with_keyring_cancellable(
             "vectors.thnsw",
             SECONDARY_HNSW_AAD,
             key_ring.as_ref(),
-            HnswIndex::from_bytes,
+            |bytes| match HnswIndex::from_bytes(bytes) {
+                Ok(_) => Ok(()),
+                Err(_) if HnswIndex::graph_over_load_limit(bytes) => Ok(()),
+                Err(err) => Err(err),
+            },
         ) {
             rep.corruptions_found.push(err);
         }

@@ -6230,19 +6230,39 @@ impl TrajectDb {
             FullTextIndex::new()
         };
 
+        let can_rebuild_vector = !read_only && !config.object_store_primary;
         let thnsw_path = idx_dir.join("vectors.thnsw");
         let mut vector = if thnsw_path.exists() {
-            match load_secondary_vector_index(&thnsw_path, active_master_kr) {
-                Ok(v) if v.dim() != config.vector_dim && !read_only && !config.object_store_primary => {
+            match load_secondary_vector_index_checked(&thnsw_path, active_master_kr) {
+                Ok(Ok(v)) if v.dim() != config.vector_dim && can_rebuild_vector => {
                     need_full_rebuild = true;
                     HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
                 }
-                Ok(v) => v,
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
+                    if active_master_kr.is_some() {
+                        if can_rebuild_vector {
+                            eprintln!(
+                                "[trajectdb] rebuilding secondary vector index {}: {err}",
+                                thnsw_path.display()
+                            );
+                            need_full_rebuild = true;
+                            HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                        } else {
+                            return Err(DbError::Corruption(format!(
+                                "{}: {err}",
+                                thnsw_path.display()
+                            )));
+                        }
+                    } else {
+                        need_full_rebuild = true;
+                        HnswIndex::new(config.vector_dim, DistanceMetric::Cosine)
+                    }
+                }
                 Err(err) => {
-                    let is_env = fs::read(&thnsw_path)
-                        .ok()
-                        .is_some_and(|b| crate::crypto::aead::is_aead_envelope(&b));
-                    if active_master_kr.is_some() || is_env {
+                    if active_master_kr.is_some()
+                        || matches!(&err, DbError::Corruption(m) if m.contains("AEAD-encrypted"))
+                    {
                         return Err(err);
                     }
                     need_full_rebuild = true;
@@ -6273,14 +6293,34 @@ impl TrajectDb {
                 config.compression_profile,
                 active_master_kr,
             ) {
-                Ok((parts, dims)) => {
+                Ok(Ok((parts, dims))) => {
                     vector_partitions = parts;
                     vector_partition_dims = dims;
                     skipped_explicit_dims =
                         load_skipped_explicit_dims(&idx_dir, active_master_kr);
                 }
-                Err(err) => {
+                Ok(Err((bad_path, err))) => {
                     if active_master_kr.is_some() {
+                        if can_rebuild_vector {
+                            eprintln!(
+                                "[trajectdb] rebuilding secondary vector index {}: {err}",
+                                bad_path.display()
+                            );
+                            need_full_rebuild = true;
+                        } else {
+                            return Err(DbError::Corruption(format!(
+                                "{}: {err}",
+                                bad_path.display()
+                            )));
+                        }
+                    } else {
+                        need_full_rebuild = true;
+                    }
+                }
+                Err(err) => {
+                    if active_master_kr.is_some()
+                        || matches!(&err, DbError::Corruption(m) if m.contains("AEAD-encrypted"))
+                    {
                         return Err(err);
                     }
                     need_full_rebuild = true;
@@ -36823,7 +36863,7 @@ impl TrajectDb {
             {
                 rep.corruptions_found
                     .retain(|m| !m.starts_with("vectors.thnsw: "));
-                if let Err(err) = load_secondary_vector_index(&thnsw, Some(kr)) {
+                if let Err(err) = verify_secondary_vector_index(&thnsw, Some(kr)) {
                     rep.corruptions_found.push(format!("vectors.thnsw: {err}"));
                 }
             }
@@ -36842,7 +36882,7 @@ impl TrajectDb {
                         {
                             rep.corruptions_found
                                 .retain(|m| !m.starts_with(&format!("{fname}: ")));
-                            if let Err(err) = load_secondary_vector_index(&p, Some(kr)) {
+                            if let Err(err) = verify_secondary_vector_index(&p, Some(kr)) {
                                 rep.corruptions_found.push(format!("{fname}: {err}"));
                             }
                         }
@@ -44412,27 +44452,83 @@ fn save_secondary_vector_index(
     Ok(())
 }
 
-fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
-    let raw = fs::read(path)?;
+/// Load a persisted `.thnsw` vector index, separating transport/authentication failures
+/// (outer `Err`: I/O error, missing key on an AEAD envelope, plaintext while a key is
+/// configured, or failed AEAD decryption/authentication) from graph decode failures
+/// (inner `Ok(Err(_))`).
+fn load_secondary_vector_index_checked(
+    path: &Path,
+    key_ring: Option<&KeyRing>,
+) -> Result<Result<HnswIndex>> {
+    let raw = fs::read(path).map_err(|e| {
+        DbError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", path.display()),
+        ))
+    })?;
     let is_env = crate::crypto::aead::is_aead_envelope(&raw);
     let active_kr = key_ring.filter(|kr| kr.has_master_key());
     if is_env {
         let kr = active_kr.ok_or_else(|| {
-            DbError::Corruption(
-                "indexes/vectors.thnsw is AEAD-encrypted but no KMS KeyRing is configured".into(),
-            )
+            DbError::Corruption(format!(
+                "{} is AEAD-encrypted but no KMS KeyRing is configured",
+                path.display()
+            ))
         })?;
-        let mut plain = kr.decrypt(SECONDARY_HNSW_AAD, &raw)?;
+        let mut plain = kr
+            .decrypt(SECONDARY_HNSW_AAD, &raw)
+            .map_err(|e| DbError::Corruption(format!("{}: {e}", path.display())))?;
         let res = HnswIndex::from_bytes(&plain);
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        Ok(res)
+    } else if active_kr.is_some() {
+        Err(DbError::Corruption(format!(
+            "plaintext or tampered {} rejected while KMS KeyRing is configured",
+            path.display()
+        )))
+    } else {
+        Ok(HnswIndex::from_bytes(&raw))
+    }
+}
+
+fn load_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<HnswIndex> {
+    load_secondary_vector_index_checked(path, key_ring)?
+}
+
+fn verify_secondary_vector_index(path: &Path, key_ring: Option<&KeyRing>) -> Result<()> {
+    let raw = fs::read(path).map_err(|e| {
+        DbError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", path.display()),
+        ))
+    })?;
+    let is_env = crate::crypto::aead::is_aead_envelope(&raw);
+    let active_kr = key_ring.filter(|kr| kr.has_master_key());
+    let verify_plain = |bytes: &[u8]| match HnswIndex::from_bytes(bytes) {
+        Ok(_) => Ok(()),
+        Err(_) if HnswIndex::graph_over_load_limit(bytes) => Ok(()),
+        Err(err) => Err(err),
+    };
+    if is_env {
+        let kr = active_kr.ok_or_else(|| {
+            DbError::Corruption(format!(
+                "{} is AEAD-encrypted but no KMS KeyRing is configured",
+                path.display()
+            ))
+        })?;
+        let mut plain = kr
+            .decrypt(SECONDARY_HNSW_AAD, &raw)
+            .map_err(|e| DbError::Corruption(format!("{}: {e}", path.display())))?;
+        let res = verify_plain(&plain);
         crate::crypto::aead::zeroize_bytes(&mut plain);
         res
     } else if active_kr.is_some() {
-        Err(DbError::Corruption(
-            "plaintext or tampered indexes/vectors.thnsw rejected while KMS KeyRing is configured"
-                .into(),
-        ))
+        Err(DbError::Corruption(format!(
+            "plaintext or tampered {} rejected while KMS KeyRing is configured",
+            path.display()
+        )))
     } else {
-        HnswIndex::from_bytes(&raw)
+        verify_plain(&raw)
     }
 }
 
@@ -44548,17 +44644,20 @@ fn prune_stale_vector_partition_files(
 }
 
 type LoadedVectorPartitions = (BTreeMap<usize, HnswIndex>, HashMap<(TraceId, SpanId), usize>);
+type LoadedVectorPartitionsInner =
+    std::result::Result<LoadedVectorPartitions, (std::path::PathBuf, DbError)>;
 
 fn load_secondary_vector_partitions(
     idx_dir: &Path,
     primary_dim: usize,
     compression_profile: crate::codec::compress::CompressionProfile,
     key_ring: Option<&KeyRing>,
-) -> Result<LoadedVectorPartitions> {
+) -> Result<LoadedVectorPartitionsInner> {
     let mut parts = BTreeMap::new();
     let mut dims = HashMap::new();
+    let mut first_inner_err: Option<(std::path::PathBuf, DbError)> = None;
     let Ok(entries) = fs::read_dir(idx_dir) else {
-        return Ok((parts, dims));
+        return Ok(Ok((parts, dims)));
     };
     for entry in entries.flatten() {
         let fname = entry.file_name().to_string_lossy().to_string();
@@ -44568,7 +44667,19 @@ fn load_secondary_vector_partitions(
         if dim == primary_dim {
             continue;
         }
-        let mut hnsw = load_secondary_vector_index(&entry.path(), key_ring)?;
+        let path = entry.path();
+        let mut hnsw = match load_secondary_vector_index_checked(&path, key_ring)? {
+            Ok(hnsw) => hnsw,
+            Err(err) => {
+                if first_inner_err.is_none() {
+                    first_inner_err = Some((path, err));
+                }
+                continue;
+            }
+        };
+        if first_inner_err.is_some() {
+            continue;
+        }
         hnsw.set_compression_profile(compression_profile);
         if hnsw.dim() != dim || hnsw.is_empty() {
             continue;
@@ -44578,7 +44689,10 @@ fn load_secondary_vector_partitions(
         }
         parts.insert(dim, hnsw);
     }
-    Ok((parts, dims))
+    if let Some(inner) = first_inner_err {
+        return Ok(Err(inner));
+    }
+    Ok(Ok((parts, dims)))
 }
 
 fn remove_span_from_hnsw_parts(
