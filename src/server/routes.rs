@@ -17453,7 +17453,7 @@ fn mcp_meta_protocol_version(val: &JsonValue) -> Option<&JsonValue> {
 /// A request is modern when its body carries `_meta` `io.modelcontextprotocol/protocolVersion`,
 /// or when its `MCP-Protocol-Version` header names a version that is not a legacy revision.
 /// Requests with neither (today's SDKs, docs and tests) stay on the legacy path.
-fn mcp_is_modern_request(req: &HttpRequest, val: &JsonValue) -> bool {
+pub(crate) fn mcp_is_modern_request(req: &HttpRequest, val: &JsonValue) -> bool {
     if mcp_meta_protocol_version(val).is_some() {
         return true;
     }
@@ -17548,7 +17548,7 @@ pub(crate) fn mcp_discover_result_json() -> JsonValue {
 
 /// Rewrites a legacy-dispatch response for the modern path: successful results gain the
 /// 2026-07-28 result fields. Errors and status codes pass through unchanged.
-fn mcp_modernize_response(resp: HttpResponse) -> HttpResponse {
+pub(crate) fn mcp_modernize_response(resp: HttpResponse) -> HttpResponse {
     if resp.stream.is_some() {
         return resp;
     }
@@ -17580,24 +17580,57 @@ fn handle_mcp_modern(
     id: JsonValue,
     method: &str,
 ) -> HttpResponse {
+    if let Err(resp) = mcp_modern_validate(req, val, &id, method) {
+        return resp;
+    }
+    match method {
+        "server/discover" => mcp_jsonrpc_ok(id, mcp_discover_result_json()),
+        "tools/list" => mcp_jsonrpc_ok(id, mcp_modern_tools_list_json()),
+        "tools/call" => mcp_modernize_response(mcp_dispatch(db, principal, val, id, method)),
+        other => mcp_modern_method_not_found(id, other),
+    }
+}
+
+/// `tools/list` result for the modern path: the static manifest plus `ttlMs` / `cacheScope`
+/// (SEP-2549) and the common 2026-07-28 result fields.
+pub(crate) fn mcp_modern_tools_list_json() -> JsonValue {
+    let mut result = mcp_tools_manifest_json();
+    mcp_cacheable(&mut result);
+    mcp_complete_result(&mut result);
+    result
+}
+
+/// 404 + `-32601` for a method the modern path does not implement, including the handshake
+/// methods 2026-07-28 removed (`initialize`, `ping`, `notifications/initialized`).
+pub(crate) fn mcp_modern_method_not_found(id: JsonValue, method: &str) -> HttpResponse {
+    mcp_modern_err(id, 404, -32601, &format!("method not found: '{method}'"), None)
+}
+
+/// Validates a modern request against the 2026-07-28 Streamable HTTP "Server Validation" rules:
+/// headers must be present and match the body (400 `HeaderMismatch`), and the version must be one
+/// this server implements (400 `UnsupportedProtocolVersion`). Shared by the node and coordinator
+/// dispatchers; call it after authentication.
+pub(crate) fn mcp_modern_validate(
+    req: &HttpRequest,
+    val: &JsonValue,
+    id: &JsonValue,
+    method: &str,
+) -> Result<(), HttpResponse> {
     let header = |name: &str| req.headers.get(name).map(|s| s.trim());
+    let mismatch = |message: &str| Err(mcp_header_mismatch(id.clone(), message));
 
     let Some(hdr_version) = header("mcp-protocol-version") else {
-        return mcp_header_mismatch(id, "Header mismatch: required MCP-Protocol-Version header is missing");
+        return mismatch("Header mismatch: required MCP-Protocol-Version header is missing");
     };
     let Some(meta_version) = mcp_meta_protocol_version(val).and_then(|v| v.as_str()) else {
-        return mcp_header_mismatch(
-            id,
+        return mismatch(
             "Header mismatch: request _meta is missing io.modelcontextprotocol/protocolVersion",
         );
     };
     if hdr_version != meta_version {
-        return mcp_header_mismatch(
-            id,
-            &format!(
-                "Header mismatch: MCP-Protocol-Version header value '{hdr_version}' does not match body value '{meta_version}'"
-            ),
-        );
+        return mismatch(&format!(
+            "Header mismatch: MCP-Protocol-Version header value '{hdr_version}' does not match body value '{meta_version}'"
+        ));
     }
     if !MCP_MODERN_VERSIONS.contains(&meta_version) {
         let mut data = BTreeMap::new();
@@ -17611,25 +17644,22 @@ fn handle_mcp_modern(
             ),
         );
         data.insert("requested".into(), JsonValue::String(meta_version.into()));
-        return mcp_modern_err(
-            id,
+        return Err(mcp_modern_err(
+            id.clone(),
             400,
             MCP_ERR_UNSUPPORTED_VERSION,
             "Unsupported protocol version",
             Some(JsonValue::Object(data)),
-        );
+        ));
     }
 
     let Some(hdr_method) = header("mcp-method") else {
-        return mcp_header_mismatch(id, "Header mismatch: required Mcp-Method header is missing");
+        return mismatch("Header mismatch: required Mcp-Method header is missing");
     };
     if hdr_method != method {
-        return mcp_header_mismatch(
-            id,
-            &format!(
-                "Header mismatch: Mcp-Method header value '{hdr_method}' does not match body value '{method}'"
-            ),
-        );
+        return mismatch(&format!(
+            "Header mismatch: Mcp-Method header value '{hdr_method}' does not match body value '{method}'"
+        ));
     }
     if method == "tools/call" {
         let body_name = val
@@ -17638,35 +17668,19 @@ fn handle_mcp_modern(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let Some(raw_name) = header("mcp-name") else {
-            return mcp_header_mismatch(id, "Header mismatch: required Mcp-Name header is missing");
+            return mismatch("Header mismatch: required Mcp-Name header is missing");
         };
         match mcp_decode_header_value(raw_name) {
             Some(name) if name == body_name => {}
             Some(name) => {
-                return mcp_header_mismatch(
-                    id,
-                    &format!(
-                        "Header mismatch: Mcp-Name header value '{name}' does not match body value '{body_name}'"
-                    ),
-                );
+                return mismatch(&format!(
+                    "Header mismatch: Mcp-Name header value '{name}' does not match body value '{body_name}'"
+                ));
             }
-            None => {
-                return mcp_header_mismatch(id, "Header mismatch: Mcp-Name header value is malformed");
-            }
+            None => return mismatch("Header mismatch: Mcp-Name header value is malformed"),
         }
     }
-
-    match method {
-        "server/discover" => mcp_jsonrpc_ok(id, mcp_discover_result_json()),
-        "tools/list" => {
-            let mut result = mcp_tools_manifest_json();
-            mcp_cacheable(&mut result);
-            mcp_complete_result(&mut result);
-            mcp_jsonrpc_ok(id, result)
-        }
-        "tools/call" => mcp_modernize_response(mcp_dispatch(db, principal, val, id, method)),
-        other => mcp_modern_err(id, 404, -32601, &format!("method not found: '{other}'"), None),
-    }
+    Ok(())
 }
 
 fn is_mcp_tool_call_mutating(tool: &str, args: &JsonValue) -> bool {

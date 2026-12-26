@@ -92,6 +92,8 @@ mod e2e_tra25_coord_cache_counter;
 mod e2e_tra27_automatic_span_split;
 #[path = "e2e_tra333_coord_consistent_row_shape.rs"]
 mod e2e_tra333_coord_consistent_row_shape;
+#[path = "e2e_mcp_2026_07_28_coordinator.rs"]
+mod e2e_mcp_2026_07_28_coordinator;
 #[path = "e2e_tra334_coord_route_parity.rs"]
 mod e2e_tra334_coord_route_parity;
 #[path = "e2e_tra352_coordinator_arrow_schema_merge.rs"]

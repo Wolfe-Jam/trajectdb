@@ -1,6 +1,6 @@
 # Model Context Protocol
 
-The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accepts JSON at `POST /mcp` and advertises protocol version `2024-11-05`. Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
+The standalone [JSON-RPC dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) and the [coordinator](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) accept JSON at `POST /mcp`. They serve MCP protocol revision `2026-07-28` statelessly and keep the `2024-11-05` handshake for clients that declare no version; see [protocol versions](#protocol-versions). Use an HTTP host that accepts ordinary JSON responses. A host that requires SSE or stdio needs an adapter.
 
 On a distributed cluster, the coordinator's `POST /mcp` endpoint advertises and executes the 5 cluster-routed tools (`trajectdb_query_sql`, `trajectdb_recall_memory`, `trajectdb_store_memory`, `trajectdb_mcp_tool_analytics`, and `trajectdb_mine_rl`), enforcing the same authentication, role, and tenant isolation checks as single-node shards.
 
@@ -17,7 +17,33 @@ curl -fsS http://127.0.0.1:4318/mcp \
   | python3 -c 'import json,sys; print([tool["name"] for tool in json.load(sys.stdin)["result"]["tools"]])'
 ```
 
-Call `initialize` to inspect capabilities. Send `notifications/initialized` to acknowledge initialization. Use `tools/list` for discovery and `tools/call` for invocation. See the [Python and curl host examples](../interfaces/http-rest-api.md#host-setup) or the [TypeScript client](../getting-started/sdks-and-ingestion.md#typescript-sdk).
+A client that declares no protocol version, like the example above, uses the `2024-11-05` handshake: call `initialize` to inspect capabilities and send `notifications/initialized` to acknowledge initialization. Use `tools/list` for discovery and `tools/call` for invocation. See the [Python and curl host examples](../interfaces/http-rest-api.md#host-setup) or the [TypeScript client](../getting-started/sdks-and-ingestion.md#typescript-sdk).
+
+## Protocol versions {#protocol-versions}
+
+The dispatcher chooses the revision per request, after authentication:
+
+| Request | Served as |
+|---|---|
+| `params._meta["io.modelcontextprotocol/protocolVersion"]` present, or an `MCP-Protocol-Version` header with a non-legacy value | `2026-07-28`, stateless |
+| No version, or an `MCP-Protocol-Version` header of `2024-11-05`, `2025-03-26`, `2025-06-18` or `2025-11-25` | `2024-11-05` handshake, unchanged |
+
+A `2026-07-28` request carries the version in `_meta` and sends three headers: `MCP-Protocol-Version` equal to the `_meta` version, `Mcp-Method` equal to the JSON-RPC `method`, and, for `tools/call`, `Mcp-Name` equal to `params.name`. `Mcp-Name` may use the `=?base64?…?=` form. On this path:
+
+- `server/discover` returns `supportedVersions`, `capabilities` and server identity.
+- `tools/list`, `tools/call` and `server/discover` results carry `resultType: "complete"` and `io.modelcontextprotocol/serverInfo` in result `_meta`. `tools/list` and `server/discover` also carry `ttlMs` and `cacheScope: "public"`; the tool manifest is the same for every role.
+- A missing header, or one that disagrees with the body, returns HTTP 400 with `HeaderMismatch` (`-32020`). A version other than `2026-07-28` returns HTTP 400 with `UnsupportedProtocolVersion` (`-32022`) and `data.supported` / `data.requested`.
+- `initialize`, `ping`, `notifications/initialized` and other unknown methods return HTTP 404 with `-32601`.
+
+<!-- illustrative -->
+```bash
+curl -fsS http://127.0.0.1:4318/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}'
+```
 
 ## Keys held by agents
 

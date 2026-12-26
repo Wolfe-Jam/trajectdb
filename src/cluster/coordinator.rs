@@ -41799,6 +41799,32 @@ fn handle_coordinator_mcp(
     };
     let id = val.get("id").cloned().unwrap_or(JsonValue::Null);
     let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    // MCP 2026-07-28 (stateless): same dual-era rule and validation as the node dispatcher.
+    // Requests that declare no version keep the legacy behaviour below.
+    if crate::server::routes::mcp_is_modern_request(req, &val) {
+        if let Err(resp) = crate::server::routes::mcp_modern_validate(req, &val, &id, method) {
+            return resp;
+        }
+        return match method {
+            "server/discover" => coord_mcp_ok(id, crate::server::routes::mcp_discover_result_json()),
+            "tools/list" => coord_mcp_ok(id, crate::server::routes::mcp_modern_tools_list_json()),
+            "tools/call" => crate::server::routes::mcp_modernize_response(coord_mcp_dispatch(
+                state, req, fwd_hdrs, &val, id, method,
+            )),
+            other => crate::server::routes::mcp_modern_method_not_found(id, other),
+        };
+    }
+    coord_mcp_dispatch(state, req, fwd_hdrs, &val, id, method)
+}
+
+fn coord_mcp_dispatch(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    val: &JsonValue,
+    id: JsonValue,
+    method: &str,
+) -> HttpResponse {
     match method {
         "initialize" => coord_mcp_ok(id, crate::server::routes::mcp_initialize_result_json()),
         "notifications/initialized" => HttpResponse::json(202, r#"{"ok":true}"#.into()),

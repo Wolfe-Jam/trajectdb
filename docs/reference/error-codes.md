@@ -77,13 +77,15 @@ The [gRPC mapper](https://github.com/future-agi/trajectdb/blob/main/src/server/g
 
 ## MCP
 
-The [JSON-RPC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) returns many errors inside HTTP 200. Check `error` first and then `result.isError`.
+The [JSON-RPC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) returns many errors inside HTTP 200. Check `error` first and then `result.isError`. On the [`2026-07-28` path](mcp.md#protocol-versions), `-32020` and `-32022` use HTTP 400 and an unknown method uses HTTP 404.
 
 | JSON-RPC result | Retry decision |
 | --- | --- |
 | `-32700` | Fix JSON or UTF-8 encoding. |
 | `-32601` | Check the method and refresh [tools/list](mcp.md#tool-catalogue). |
 | `-32003` | A write targets a read-only replica. Check the destination and intended operation. |
+| `-32020` | `HeaderMismatch`. Send `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`, `Mcp-Name` with values equal to the body. |
+| `-32022` | `UnsupportedProtocolVersion`. Retry with a version from `error.data.supported`. |
 | `result.isError` true | Read `result.content` and resolve the tool-specific cause. Retry only transient, safe operations. |
 
 ## Limits

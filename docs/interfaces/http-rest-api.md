@@ -898,9 +898,9 @@ The trace, spans, tree and cache routes return `404` when no spans exist for tha
 
 ## Native MCP JSON-RPC 2.0 Server (`POST /mcp`) {#mcp-over-http}
 
-TrajectDB exposes a built-in Model Context Protocol (`protocolVersion: "2024-11-05"`) server over HTTP JSON-RPC 2.0 at `POST /mcp`, enforcing per-tool RBAC, Row-Level Security, and `Idempotency-Key` deduplication.
+TrajectDB exposes a built-in Model Context Protocol server over HTTP JSON-RPC 2.0 at `POST /mcp`, enforcing per-tool RBAC, Row-Level Security, and `Idempotency-Key` deduplication. It serves protocol revision `2026-07-28` to requests that declare it and the `2024-11-05` handshake to requests that declare no version; see [protocol versions](../reference/mcp.md#protocol-versions).
 
-Use HTTP POST with `Content-Type: application/json` and an authorization header. The server advertises protocol version `2024-11-05`. It does not provide an SSE endpoint, stdio transport or a persistent event channel. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) authenticates the caller, then handles MCP before the REST allow-list. Grants depend on the tool, action and underlying SQL. A client that only supports legacy HTTP+SSE needs a compatible bridge.
+Use HTTP POST with `Content-Type: application/json` and an authorization header. The `initialize` handshake advertises protocol version `2024-11-05`; `server/discover` advertises `2026-07-28`. It does not provide an SSE endpoint, stdio transport or a persistent event channel. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) authenticates the caller, then handles MCP before the REST allow-list. Grants depend on the tool, action and underlying SQL. A client that only supports legacy HTTP+SSE needs a compatible bridge.
 
 ### Host setup
 
@@ -935,9 +935,10 @@ print([tool["name"] for tool in rpc("tools/list", {})["tools"]])
 
 | Method | Description |
 | :--- | :--- |
-| `initialize` | Returns `protocolVersion`, `serverInfo` (`name: "trajectdb"`), and `capabilities.tools`. |
-| `notifications/initialized` | Client initialization acknowledgement (`202 {"ok":true}`). |
-| `ping` | Health ping returning `{}`. |
+| `initialize` | Returns `protocolVersion`, `serverInfo` (`name: "trajectdb"`), and `capabilities.tools`. Requests that declare no version only. |
+| `notifications/initialized` | Client initialization acknowledgement (`202 {"ok":true}`). Requests that declare no version only. |
+| `ping` | Health ping returning `{}`. Requests that declare no version only. |
+| `server/discover` | `2026-07-28` requests only. Returns `supportedVersions`, `capabilities`, server identity, `ttlMs` and `cacheScope`. |
 | `tools/list` | Returns the full JSON Schema manifest (tool names and input schemas) for every built-in tool. Discovery does not grant execution rights. |
 | `tools/call` | Executes one of the built-in tools under the authenticated caller's RBAC/RLS context. Takes `params.name` and `params.arguments`. Check `result.isError` even after HTTP 200. |
 
@@ -1006,8 +1007,10 @@ Key arguments and purpose of the core tools (the generated table above governs a
 | `-32700` | Invalid UTF-8 or JSON | Correct the body. |
 | `-32601` | Unknown method or tool | Refresh the manifest and check spelling. |
 | `-32003` | Write on a read-only replica | Choose a writable node after checking the operation. |
+| `-32020` | `HeaderMismatch`: a `2026-07-28` request is missing `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name`, or one disagrees with the body | Send the headers with values equal to the body. |
+| `-32022` | `UnsupportedProtocolVersion`: the declared version is not `2026-07-28` | Retry with a version from `error.data.supported`. |
 
-JSON-RPC errors use `error.code` and `error.message` inside HTTP 200 responses. Tool failures may instead use `result.isError` and `result.content`. HTTP-level errors, including authentication failures, can precede JSON-RPC dispatch.
+JSON-RPC errors use `error.code` and `error.message` inside HTTP 200 responses, except on the `2026-07-28` path: `-32020` and `-32022` use HTTP 400, and an unknown method uses HTTP 404 with `-32601`. Tool failures may instead use `result.isError` and `result.content`. HTTP-level errors, including authentication failures, can precede JSON-RPC dispatch.
 
 ### MCP JSON-RPC Example
 
