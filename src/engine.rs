@@ -9118,7 +9118,7 @@ impl TrajectDb {
             ivf_delta_overflowed,
             ivf_delta_dirty,
             dirty: indexes_dirty,
-            has_unpersisted_erasure: false,
+            has_unpersisted_erasure: gdpr_replayed && !config.object_store_primary,
         }));
         if !read_only
             && ivf_delta_dirty
@@ -43892,8 +43892,8 @@ fn flush_local_data(
                 &idx_dir.join("fulltext.tidx"),
                 kr.as_ref(),
             )?;
-            save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
             save_secondary_vector_partitions(&idx.vector_partitions, &idx_dir, kr.as_ref())?;
+            save_secondary_vector_index(&idx.vector, &idx_dir.join("vectors.thnsw"), kr.as_ref())?;
             save_skipped_explicit_dims(&idx_dir, &idx.skipped_explicit_dims, kr.as_ref())?;
             if idx.sketches_current {
                 // Best effort: a missing or stale stamp only makes the next open rebuild the index.
