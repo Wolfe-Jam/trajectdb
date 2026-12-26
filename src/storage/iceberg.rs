@@ -4923,6 +4923,86 @@ impl IcebergRefreshScheduler {
     }
 }
 
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against a local directory:
+/// enters `ApplyLevelScope` at the proposed entry's apply level, runs the writer's own metadata
+/// picker (`resolve_local_latest_metadata_path`), and validates the existing metadata, schema, and
+/// manifest list before appending to the Raft log.
+pub(crate) fn pre_check_iceberg_v2_export_target_local(
+    table_dir: impl AsRef<Path>,
+    apply_level: u32,
+) -> Result<()> {
+    let dir = &std::path::absolute(table_dir)?;
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let root_md = fs::symlink_metadata(dir).map_err(DbError::Io)?;
+    if root_md.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing symlinked Iceberg table directory '{}'",
+            dir.display()
+        )));
+    }
+    let meta_dir = dir.join("metadata");
+    if !meta_dir.try_exists()? {
+        return Ok(());
+    }
+    let meta_md = fs::symlink_metadata(&meta_dir).map_err(DbError::Io)?;
+    if meta_md.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(format!(
+            "refusing symlinked Iceberg metadata directory '{}'",
+            meta_dir.display()
+        )));
+    }
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let Some(prev_meta_path) = resolve_local_latest_metadata_path(&meta_dir)? else {
+        return Ok(());
+    };
+    let prev_meta_str = prev_meta_path.to_string_lossy();
+    let prev_meta_bytes = read_local_iceberg_artifact_bounded(
+        &prev_meta_str,
+        dir,
+        MAX_ICEBERG_ARTIFACT_READ_BYTES,
+    )?;
+    let existing_meta = parse_existing_metadata(&prev_meta_str, &prev_meta_bytes)?;
+    let _ = current_schema(&existing_meta)?;
+    let (_, _, ml_uri) = current_manifest_list(&existing_meta)?;
+    let ml_bytes =
+        read_local_iceberg_artifact_bounded(ml_uri, dir, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let _ = decode_manifest_list_entries_from_avro(&ml_bytes)?;
+    Ok(())
+}
+
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export` against an object store:
+/// enters `ApplyLevelScope` at the proposed entry's apply level, runs the writer's own metadata
+/// picker (`resolve_object_store_latest_metadata_key`), and validates the existing metadata,
+/// schema, and manifest list before appending to the Raft log.
+pub(crate) fn pre_check_iceberg_v2_export_target_object_store(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    table_name: &str,
+    apply_level: u32,
+) -> Result<()> {
+    let clean_prefix = prefix.trim_matches('/');
+    let table_prefix = if clean_prefix.is_empty() {
+        format!("iceberg/{table_name}")
+    } else {
+        format!("{clean_prefix}/iceberg/{table_name}")
+    };
+    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let Some(prev_meta_key) = resolve_object_store_latest_metadata_key(store, &table_prefix)? else {
+        return Ok(());
+    };
+    let prev_meta_bytes = store.get_bounded(&prev_meta_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let existing_meta = parse_existing_metadata(&prev_meta_key, &prev_meta_bytes)?;
+    let location = existing_store_location(store, &table_prefix, &existing_meta)?;
+    let _ = current_schema(&existing_meta)?;
+    let (_, _, ml_uri) = current_manifest_list(&existing_meta)?;
+    let ml_key = resolve_store_artifact_key(ml_uri, &table_prefix, &location)?;
+    let ml_bytes = store.get_bounded(&ml_key, MAX_ICEBERG_ARTIFACT_READ_BYTES)?;
+    let _ = decode_manifest_list_entries_from_avro(&ml_bytes)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

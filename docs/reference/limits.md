@@ -19,7 +19,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Object nesting | 16 levels | A deeper object is stored as a canonical string. | [storage/attr_store.rs:28](https://github.com/future-agi/trajectdb/blob/main/src/storage/attr_store.rs#L28) |
 | HTTP body on wire | 96 MiB | Oversized request rejected. | [server/http.rs:69](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs#L69) |
 | HTTP decoded body | 64 MiB | Decompression stops at the limit. | [server/http.rs:71](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs#L71) |
-| JSON ingest request | 10,000 spans | Split the batch before retry. | [server/routes.rs:6887](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L6887) |
+| JSON ingest request | 10,000 spans | Split the batch before retry. | [server/routes.rs:6944](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L6944) |
 | OTLP decoder | 1,000,000 spans | The decoder rejects an oversized request. | [ingest/otlp.rs:34](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs#L34) |
 | HTTP blob upload | 32 MiB | Decoded upload rejected. | [server/routes.rs:2956](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2956) |
 | HTTP image | 16,777,216 pixels | Resize before upload. | [server/routes.rs:2959](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs#L2959) |

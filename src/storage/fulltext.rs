@@ -2281,24 +2281,28 @@ impl ParsedBm25Query {
     /// Lenient parse used by the search kernels. Operands that cannot be applied (a bare `-`,
     /// `*`, or `-*`, or ones with no letters, digits or `_`) are skipped here; user-facing entry
     /// points call [`Self::validate_operands`] first so such input is rejected with an error.
+    /// Lenient parse: parses every operand without enforcing byte-length or operand-count caps
+    /// so replicated log apply remains lossless and deterministic across rolling upgrades.
     pub fn parse(query: &str) -> Self {
-        Self::parse_collecting_errors(query).0
+        Self::parse_collecting_errors(query, false).0
     }
 
-    /// Strict parse: returns an error naming the first operand that cannot be applied (`TRA-368`).
+    /// Strict parse: enforces query length and operand caps and returns an error naming the first
+    /// operand that cannot be applied.
     pub fn try_parse(query: &str) -> std::result::Result<Self, String> {
-        match Self::parse_collecting_errors(query) {
+        match Self::parse_collecting_errors(query, true) {
             (parsed, None) => Ok(parsed),
             (_, Some(err)) => Err(err),
         }
     }
 
-    /// Check that every operand of a `MATCHES` / BM25 query can be applied (`TRA-368`).
+    /// Check query length, operand count, and that every operand of a `MATCHES` / BM25 query can
+    /// be applied.
     pub fn validate_operands(query: &str) -> std::result::Result<(), String> {
         Self::try_parse(query).map(|_| ())
     }
 
-    fn parse_collecting_errors(query: &str) -> (Self, Option<String>) {
+    fn parse_collecting_errors(query: &str, enforce_caps: bool) -> (Self, Option<String>) {
         let mut neg_groups: Vec<Vec<String>> = Vec::new();
         let mut neg_group_set: HashSet<Vec<String>> = HashSet::new();
         let mut neg_jps: Vec<(String, String)> = Vec::new();
@@ -2315,7 +2319,7 @@ impl ParsedBm25Query {
         let mut has_jp_prefixed_term = false;
         let mut first_error: Option<String> = None;
 
-        if query.len() > MAX_FULLTEXT_QUERY_BYTES {
+        if enforce_caps && query.len() > MAX_FULLTEXT_QUERY_BYTES {
             note_first_operand_error(&mut first_error, || {
                 format!(
                     "query length {} bytes exceeds maximum {} bytes",
@@ -2341,7 +2345,7 @@ impl ParsedBm25Query {
         let mut operand_count = 0usize;
         for raw_part in query.split_whitespace() {
             operand_count += 1;
-            if operand_count > MAX_FULLTEXT_QUERY_OPERANDS {
+            if enforce_caps && operand_count > MAX_FULLTEXT_QUERY_OPERANDS {
                 note_first_operand_error(&mut first_error, || {
                     format!(
                         "query exceeds maximum of {MAX_FULLTEXT_QUERY_OPERANDS} operands"

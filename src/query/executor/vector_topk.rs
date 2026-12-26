@@ -990,6 +990,7 @@ impl Snapshot {
                     ok
                 };
                 if visible {
+                    let old_prefixes = acc.prefix_dfs.len();
                     let retained = if let Some(col) = &column {
                         let text = span_bm25_column_text(&sp, col, extensions);
                         p.accumulate_document_stats(acc, &[text.as_ref()], &[])
@@ -1002,8 +1003,16 @@ impl Snapshot {
                             &mut Vec::new(),
                         )
                     };
-                    if retained > 0 {
-                        qctx.reserve_memory(retained)?;
+                    let charge = if crate::cluster::apply_level::skip_eval_budget_active() {
+                        acc.prefix_dfs
+                            .len()
+                            .saturating_sub(old_prefixes)
+                            .saturating_mul(96)
+                    } else {
+                        retained
+                    };
+                    if charge > 0 {
+                        qctx.reserve_memory(charge)?;
                     }
                 }
                 qctx.release_memory(bytes);
@@ -2126,6 +2135,96 @@ mod rrf_window_tests {
             "mixed-width RRF query must populate vector_leg_coverage, got {:?}",
             mixed_rrf.extra_json
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rrf_prefix_memory_budget_replicated_apply_uses_flat_96_bytes() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rrf_prefix_budget_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // 10 spans carrying 600 distinct 60-byte alphanumeric prefix tokens matching `prefx*`.
+        // Direct queries charge `64 + len` = 124 B/word (74,400 B), whereas replicated apply
+        // (`skip_eval_budget_active()`) charges the flat v1.13.2 96 B/word (57,600 B).
+        let pad = "a".repeat(51);
+        for i in 0..10usize {
+            let words: String = (0..60usize)
+                .map(|j| format!("prefx{pad}{:04}", i * 60 + j))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut sp = Span::default();
+            sp.trace_id = TraceId::new_random();
+            sp.span_id = SpanId::new_random();
+            sp.name = format!("sp_{i}");
+            sp.output_text = words;
+            sp.start_ns = 1_700_000_000_000_000_000 + (i as u64) * 1_000;
+            sp.end_ns = sp.start_ns + 500;
+            sp.embedding = Some(vec![1.0, (i as f32) * 0.01, 0.0, 0.0]);
+            db.ingest_span(sp).unwrap();
+        }
+
+        let sql = "SELECT name FROM spans ORDER BY RRF(BM25('prefx*'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 2";
+        let stmt = match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let spec = plan(&stmt).expect("RRF prefix query must plan on vector_topk");
+
+        let run_with_budget = |budget: usize| -> (Result<QueryResult>, usize) {
+            let qctx = QueryExecutionContext::new(None, budget, None);
+            let snap = {
+                let guard = db.inner.read().unwrap();
+                Snapshot::capture(&guard, &spec, &qctx).unwrap()
+            };
+            let mut eval_ctx = EvalContext::default();
+            let res = snap.query(&stmt, &spec, &mut eval_ctx, &[], &[], &qctx, Instant::now());
+            let used = qctx.used_bytes.load(AtomicOrdering::Relaxed);
+            (res, used)
+        };
+
+        // Measure exact retained memory charge for both paths with an ample budget (4 MiB):
+        // 600 distinct 60-byte prefix words charge 600 * (124 - 96) = 16,800 bytes less under
+        // replicated apply (`skip_eval_budget_active() == true`).
+        let (direct_ok, direct_used) = run_with_budget(4 * 1024 * 1024);
+        assert_eq!(direct_ok.unwrap().rows.len(), 2);
+        let (apply_ok, apply_used) =
+            crate::cluster::apply_level::with_worker_skip_eval_budget(true, || {
+                run_with_budget(4 * 1024 * 1024)
+            });
+        assert_eq!(apply_ok.unwrap().rows.len(), 2);
+        assert_eq!(
+            direct_used.saturating_sub(apply_used),
+            600 * (64 + 60 - 96),
+            "expected exact 16,800-byte difference between direct (64+len) and replicated-apply (flat 96B) prefix charges (direct={direct_used}, apply={apply_used})"
+        );
+
+        // With a tight budget halfway between `apply_used` and `direct_used`, direct hits
+        // ResourceExhausted while replicated apply succeeds cleanly.
+        let tight_budget = apply_used + 8 * 1024;
+        assert!(tight_budget < direct_used);
+        let (direct_res, _) = run_with_budget(tight_budget);
+        assert!(
+            matches!(direct_res, Err(DbError::ResourceExhausted(_))),
+            "direct RRF prefix query with tight budget ({tight_budget} B) must hit ResourceExhausted, got {direct_res:?}"
+        );
+        let (apply_res, _) =
+            crate::cluster::apply_level::with_worker_skip_eval_budget(true, || {
+                run_with_budget(tight_budget)
+            });
+        let qr = apply_res.expect(
+            "replicated apply must use flat 96-byte prefix charge and succeed under tight budget",
+        );
+        assert_eq!(qr.rows.len(), 2);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

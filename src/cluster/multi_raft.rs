@@ -553,6 +553,13 @@ impl Drop for ScopedRaftApplyIcebergTableUuid {
 /// cross-shard Iceberg REST `create_table` broadcast so every shard records the same `table-uuid`.
 pub(crate) const ICEBERG_TABLE_UUID_HEADER: &str = "x-trajectdb-iceberg-table-uuid";
 
+/// Internal coordinator-to-shard header stored inside `ApplyLocalHttpWrite` Raft log entries when
+/// broadcasting a level-3-sensitive Iceberg REST `commit_table` and all shard groups have reached
+/// [`crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT`] (or on a single-shard cluster,
+/// where the entry's own apply level decides). Inside a Raft log entry, level-3 commit rules apply
+/// only when the entry is at level 3+ AND carries this header parsed as an integer `>= 3`.
+pub(crate) const ICEBERG_COMMIT_RULES_HEADER: &str = "x-trajectdb-iceberg-commit-rules";
+
 /// Strict RFC 4122 lowercase UUID v4 validator (`8-4-4-4-12` hex with version `4` and variant 1).
 pub(crate) fn is_valid_iceberg_table_uuid(s: &str) -> bool {
     let b = s.as_bytes();
@@ -581,6 +588,59 @@ pub(crate) fn is_iceberg_create_table_http_write(method: &str, path: &str) -> bo
         segs.as_slice(),
         ["v1", "namespaces", _, "tables"] | ["v1", "trajectdb", "namespaces", _, "tables"]
     )
+}
+
+pub(crate) fn is_iceberg_commit_table_http_write(method: &str, path: &str) -> bool {
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    matches!(
+        segs.as_slice(),
+        ["v1", "namespaces", _, "tables", _]
+            | ["v1", "trajectdb", "namespaces", _, "tables", _]
+    )
+}
+
+/// Returns `true` when an Iceberg REST `commit_table` payload contains an update whose effect
+/// differs between apply level 2 (`v1.13.2`) and apply level 3 (`LEVEL_ICEBERG_STAGED_COMMIT`):
+/// either a `remove-snapshots` action (which trims `snapshot-log` at level 3) or an `add-snapshot`
+/// whose snapshot ID is not named by any `set-snapshot-ref` update in the same request.
+pub(crate) fn iceberg_commit_needs_level3_parity(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Ok(val) = json::parse(text) else {
+        return false;
+    };
+    let Some(updates) = val.get("updates").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let mut ref_targeted: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for u in updates {
+        if u.get("action").and_then(|v| v.as_str()) == Some("set-snapshot-ref")
+            && let Some(sid) = u.get("snapshot-id").and_then(|v| v.as_i64())
+        {
+            ref_targeted.insert(sid);
+        }
+    }
+    for u in updates {
+        match u.get("action").and_then(|v| v.as_str()) {
+            Some("remove-snapshots") => return true,
+            Some("add-snapshot") => {
+                let sid = u
+                    .get("snapshot")
+                    .and_then(|s| s.get("snapshot-id"))
+                    .and_then(|v| v.as_i64());
+                if sid.is_none_or(|id| !ref_targeted.contains(&id)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_iceberg_drop_table_http_write(method: &str, path: &str) -> bool {
@@ -16769,6 +16829,18 @@ impl ShardRaftGroup {
                 if pre_check_http_write_kms_ddl(&auth_req, effective_level)? {
                     pre_check_apply_level = Some(effective_level);
                 }
+                if auth_req.method.eq_ignore_ascii_case("POST")
+                    && auth_req.path.trim_end_matches('/') == "/api/v1/iceberg/export"
+                    && self.leader_ready_for_catalog_check()?
+                    && crate::server::routes::pre_check_local_http_write_iceberg_export_target(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                        effective_level,
+                    )?
+                {
+                    pre_check_apply_level = Some(effective_level);
+                }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -17137,15 +17209,18 @@ impl ShardRaftGroup {
                 }
                 *auth_token = None;
                 *query = clean_query;
+                let keep_iceberg_commit_rules =
+                    is_iceberg_commit_table_http_write(method, path);
                 headers.retain(|k, _| {
+                    let low = k.to_ascii_lowercase();
                     !matches!(
-                        k.to_ascii_lowercase().as_str(),
+                        low.as_str(),
                         "authorization"
                             | "x-api-key"
                             | "x-clickhouse-key"
                             | "x-clickhouse-user"
                             | "x-trajectdb-coord-verified-admin"
-                    )
+                    ) && (keep_iceberg_commit_rules || low != ICEBERG_COMMIT_RULES_HEADER)
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
                 if let Some(mat_body) = materialized_builtin_insert_body.as_ref() {
@@ -23245,6 +23320,9 @@ struct ShardLeaderEntry {
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// [`NON_FINITE_FLOAT_FEATURE`] active or `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
     non_finite_float_activated: bool,
+    /// Monotonic once observed: `true` if any replica of this shard has reported
+    /// `apply_level >= LEVEL_ICEBERG_STAGED_COMMIT` (level 3).
+    apply_level_3_activated: bool,
 }
 
 #[derive(Default)]
@@ -23282,6 +23360,7 @@ impl ShardLeaderTracker {
                 cached_term: 0,
                 replica_supported_ops: HashMap::new(),
                 non_finite_float_activated: false,
+                apply_level_3_activated: false,
             });
             entry.replicas = replicas;
             entry.replica_supported_ops.clear();
@@ -23358,6 +23437,26 @@ impl ShardLeaderTracker {
             .read()
             .ok()
             .and_then(|g| g.get(&shard_id).map(|e| e.non_finite_float_activated))
+            .unwrap_or(false)
+    }
+
+    /// Record that `shard_id` has been observed at apply level `>= LEVEL_ICEBERG_STAGED_COMMIT`
+    /// (level 3). Monotonic: a shard's apply level never decreases, so subsequent commits do not
+    /// need to re-probe this shard.
+    pub fn record_apply_level_3_activated(&self, shard_id: u32) {
+        if let Ok(mut g) = self.shards.write()
+            && let Some(entry) = g.get_mut(&shard_id)
+        {
+            entry.apply_level_3_activated = true;
+        }
+    }
+
+    /// Whether `shard_id` has already been observed at apply level `>= LEVEL_ICEBERG_STAGED_COMMIT`.
+    pub fn shard_apply_level_3_activated(&self, shard_id: u32) -> bool {
+        self.shards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&shard_id).map(|e| e.apply_level_3_activated))
             .unwrap_or(false)
     }
 
@@ -23582,6 +23681,7 @@ pub struct ShardLeaderRouter {
     tracker: Arc<ShardLeaderTracker>,
     transport: Arc<MultiRaftTransport>,
     retry_backoff: Duration,
+    iceberg_commit_rules_probe_timeout: Duration,
 }
 
 impl ShardLeaderRouter {
@@ -23590,7 +23690,14 @@ impl ShardLeaderRouter {
             tracker,
             transport,
             retry_backoff: Duration::from_millis(25),
+            iceberg_commit_rules_probe_timeout: Duration::from_secs(30),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_iceberg_commit_rules_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.iceberg_commit_rules_probe_timeout = timeout;
+        self
     }
 
     pub fn with_replicas(
@@ -23756,6 +23863,98 @@ impl ShardLeaderRouter {
             })
             .collect();
         check_uniform_spans_clear_apply_levels(&shard_reports)
+    }
+
+    /// Determine whether every shard in `shard_ids` has reached
+    /// [`crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT`] (level 3) so a multi-shard
+    /// Iceberg REST `commit_table` broadcast may attach `X-TrajectDB-Iceberg-Commit-Rules: 3`.
+    ///
+    /// - Shards already remembered at level 3+ in [`ShardLeaderTracker`] are not queried again.
+    /// - Remaining shards are probed across all replicas in parallel (any replica, including a
+    ///   follower, may answer because apply level is monotonic; the highest reported level per
+    ///   shard is used).
+    /// - If any shard answers below level 3, returns `Ok(false)` immediately (omit header).
+    /// - If no replica of an uncached shard answers, retries up to the write timeout (30s) and
+    ///   then returns `Err(...)` so the coordinator responds with HTTP 503 `Retry-After` before
+    ///   sending the commit to any shard.
+    pub fn resolve_iceberg_commit_rules_v3(
+        &self,
+        shard_ids: &[u32],
+    ) -> std::result::Result<bool, String> {
+        let min_level = crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT;
+        let mut pending: Vec<u32> = shard_ids
+            .iter()
+            .copied()
+            .filter(|&sid| !self.tracker.shard_apply_level_3_activated(sid))
+            .collect();
+        if pending.is_empty() {
+            return Ok(true);
+        }
+        let deadline = Instant::now() + self.iceberg_commit_rules_probe_timeout;
+        loop {
+            let probes: Vec<(u32, String)> = pending
+                .iter()
+                .flat_map(|&sid| {
+                    self.tracker
+                        .replicas(sid)
+                        .into_iter()
+                        .map(move |ep| (sid, ep.raft_addr))
+                })
+                .collect();
+            let answers: Vec<(u32, u32)> = std::thread::scope(|scope| {
+                let transport = &self.transport;
+                let handles: Vec<_> = probes
+                    .iter()
+                    .map(|(sid, addr)| {
+                        scope.spawn(move || {
+                            transport
+                                .send_status(addr, *sid)
+                                .ok()
+                                .map(|st| (*sid, st.apply_level))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            });
+            let mut saw_below = false;
+            let mut still_pending = Vec::new();
+            for &sid in &pending {
+                let highest = answers
+                    .iter()
+                    .filter(|(s, _)| *s == sid)
+                    .map(|(_, lvl)| *lvl)
+                    .max();
+                match highest {
+                    Some(lvl) if lvl >= min_level => {
+                        self.tracker.record_apply_level_3_activated(sid);
+                    }
+                    Some(_) => {
+                        saw_below = true;
+                    }
+                    None => {
+                        still_pending.push(sid);
+                    }
+                }
+            }
+            if saw_below {
+                return Ok(false);
+            }
+            if still_pending.is_empty() {
+                return Ok(true);
+            }
+            pending = still_pending;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "unable to determine apply level for shard(s) {pending:?} before Iceberg commit; retry after shards are reachable"
+                ));
+            }
+            let wait = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+            std::thread::sleep(wait);
+        }
     }
 
     /// Probe replicas of `shard_id` via `/status` to discover the active leader and refresh cache.
@@ -87403,6 +87602,1443 @@ mod routed_replication_tests {
         );
 
         drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_parquet_i64(path: &Path, col_name: &str, values: &[i64]) {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new(col_name, DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(values.to_vec()))],
+        )
+        .unwrap();
+        let file = fs::File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn write_test_parquet_with_map(path: &Path) {
+        use arrow_array::{
+            builder::{Int64Builder, MapBuilder, StringBuilder},
+            Array, Int64Array, RecordBatch,
+        };
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        map_builder.keys().append_value("k1");
+        map_builder.values().append_value(10);
+        map_builder.append(true).unwrap();
+        let map_arr = Arc::new(map_builder.finish());
+        let id_arr = Arc::new(Int64Array::from(vec![1i64]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tags", map_arr.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![id_arr, map_arr]).unwrap();
+        let file = fs::File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn open_single_leader_at_level(
+        dir: &Path,
+        label: &str,
+        level: u32,
+        mut db_cfg: DbConfig,
+    ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let raft_dir = dir.join(format!("raft_{label}"));
+        let shard_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::write(
+            shard_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(level),
+        )
+        .unwrap();
+        let lake_root = dir.join("lake_root");
+        fs::create_dir_all(&lake_root).unwrap();
+        db_cfg.copy_allowed_dir = Some(lake_root.clone());
+        db_cfg.external_access_policy = Some(
+            crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&lake_root),
+        );
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &raft_dir,
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+        (db, group)
+    }
+
+    fn admin_replicated_principal() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        }
+    }
+
+    #[test]
+    fn test_apply_level_3_lake_hive_percent_decoding_and_map_column() {
+        let dir = temp_dir("lake_hive_map_l3");
+        let (db, group) = open_single_leader_at_level(
+            &dir,
+            "n1",
+            3,
+            DbConfig::new(dir.join("db")),
+        );
+        let lake_root = dir.join("lake_root");
+
+        // 1. Hive partition `city=New%20York/`: level 2 keeps raw text (`New%20York`), level 3
+        //    percent-decodes (`New York`).
+        let hive_dir = lake_root.join("hive_cities");
+        write_test_parquet_i64(
+            &hive_dir.join("city=New%20York").join("part-0.parquet"),
+            "id",
+            &[1, 2],
+        );
+        db.query("CREATE TABLE cities (id Int64, city String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO cities (id, city) VALUES (1, 'New%20York'), (2, 'New York'), (3, 'Keep')",
+        )
+        .unwrap();
+        let hive_uri = crate::storage::iceberg::local_file_uri(&hive_dir);
+        let del_sql = format!(
+            "DELETE FROM cities WHERE city IN (SELECT p.city FROM parquet('{hive_uri}') p)"
+        );
+
+        let entry_l2 = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, del_sql.clone(), None).to_log_bytes(2),
+        };
+        let out_l2 = group.apply_single_entry(&entry_l2, true).unwrap();
+        assert!(out_l2.apply_error.is_none(), "level-2 delete error: {:?}", out_l2.apply_error);
+        let remaining_after_l2 = db.query("SELECT id FROM cities ORDER BY id").unwrap();
+        assert_eq!(
+            remaining_after_l2.rows,
+            vec![vec![JsonValue::Int(2)], vec![JsonValue::Int(3)]],
+            "level 2 must keep raw Hive partition text 'New%20York' and delete only id=1"
+        );
+
+        let entry_l3 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, del_sql, None).to_log_bytes(3),
+        };
+        let out_l3 = group.apply_single_entry(&entry_l3, true).unwrap();
+        assert!(out_l3.apply_error.is_none(), "level-3 delete error: {:?}", out_l3.apply_error);
+        let remaining_after_l3 = db.query("SELECT id FROM cities ORDER BY id").unwrap();
+        assert_eq!(
+            remaining_after_l3.rows,
+            vec![vec![JsonValue::Int(3)]],
+            "level 3 must percent-decode 'New%20York' to 'New York' and delete id=2"
+        );
+
+        // 2. Arrow Map column: level 2 keeps unsupported-type error; level 3 decodes cleanly.
+        let map_file = lake_root.join("map_data.parquet");
+        write_test_parquet_with_map(&map_file);
+        let map_uri = crate::storage::iceberg::local_file_uri(&map_file);
+        db.query("CREATE TABLE map_dst (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO map_dst (id) VALUES (1), (2)").unwrap();
+        let map_del_sql = format!(
+            "DELETE FROM map_dst WHERE id IN (SELECT p.id FROM parquet('{map_uri}') p WHERE p.tags IS NOT NULL)"
+        );
+        let map_l2 = RaftLogEntry {
+            index: 12,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, map_del_sql.clone(), None).to_log_bytes(2),
+        };
+        let out_map_l2 = group.apply_single_entry(&map_l2, true).unwrap();
+        let err_map_l2 = out_map_l2
+            .apply_error
+            .map(|e| e.into_db_error().to_string());
+        assert!(
+            err_map_l2
+                .as_deref()
+                .is_some_and(|e| e.contains("unsupported Arrow type") || e.contains("Map")),
+            "level 2 must reject Arrow Map column, got {err_map_l2:?}"
+        );
+        assert_eq!(
+            db.query("SELECT id FROM map_dst ORDER BY id").unwrap().rows.len(),
+            2
+        );
+
+        let map_l3 = RaftLogEntry {
+            index: 13,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, map_del_sql, None).to_log_bytes(3),
+        };
+        let out_map_l3 = group.apply_single_entry(&map_l3, true).unwrap();
+        assert!(
+            out_map_l3.apply_error.is_none(),
+            "level 3 must decode Arrow Map column cleanly, got {:?}",
+            out_map_l3.apply_error
+        );
+        assert_eq!(
+            db.query("SELECT id FROM map_dst ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_lake_iceberg_metadata_filename_selection() {
+        let dir = temp_dir("lake_iceberg_meta_l3");
+        let (db, group) = open_single_leader_at_level(
+            &dir,
+            "n1",
+            3,
+            DbConfig::new(dir.join("db")),
+        );
+        let table_dir = dir.join("lake_root").join("ice_meta");
+        let cols = vec!["id".to_string()];
+        crate::storage::iceberg::export_iceberg_v2_local(
+            &table_dir,
+            "ice_meta",
+            &cols,
+            &[vec![JsonValue::Int(30)]],
+        )
+        .unwrap();
+        crate::storage::iceberg::append_iceberg_v2_data_local(
+            &table_dir,
+            "ice_meta",
+            &cols,
+            &[vec![JsonValue::Int(40)]],
+        )
+        .unwrap();
+        let meta_dir = table_dir.join("metadata");
+        let _ = fs::remove_file(meta_dir.join("version-hint.text"));
+        fs::rename(
+            meta_dir.join("v1.metadata.json"),
+            meta_dir.join("v3.metadata.json"),
+        )
+        .unwrap();
+        fs::rename(
+            meta_dir.join("v2.metadata.json"),
+            meta_dir.join("00004-11111111-1111-4111-8111-111111111111.metadata.json"),
+        )
+        .unwrap();
+
+        db.query("CREATE TABLE meta_t (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO meta_t (id) VALUES (30), (40), (99)")
+            .unwrap();
+        let table_uri = crate::storage::iceberg::local_file_uri(&table_dir);
+        let sql = format!(
+            "DELETE FROM meta_t WHERE id IN (SELECT x.id FROM iceberg('{table_uri}') x)"
+        );
+
+        let e_l2 = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, sql.clone(), None).to_log_bytes(2),
+        };
+        let out_l2 = group.apply_single_entry(&e_l2, true).unwrap();
+        assert!(out_l2.apply_error.is_none(), "level 2 error: {:?}", out_l2.apply_error);
+        assert_eq!(
+            db.query("SELECT id FROM meta_t ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(40)], vec![JsonValue::Int(99)]],
+            "level 2 must select v3.metadata.json (id=30 only)"
+        );
+
+        let e_l3 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, sql, None).to_log_bytes(3),
+        };
+        let out_l3 = group.apply_single_entry(&e_l3, true).unwrap();
+        assert!(out_l3.apply_error.is_none(), "level 3 error: {:?}", out_l3.apply_error);
+        assert_eq!(
+            db.query("SELECT id FROM meta_t ORDER BY id").unwrap().rows,
+            vec![vec![JsonValue::Int(99)]],
+            "level 3 must select 00004-<uuid>.metadata.json (including id=40)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_create_external_table_percent_slash_leader_and_apply() {
+        let dir = temp_dir("ext_tbl_pct_l3");
+        let (db_l2, group_l2) = open_single_leader_at_level(
+            &dir,
+            "l2",
+            2,
+            DbConfig::new(dir.join("db_l2")),
+        );
+        let pct_dir = dir.join("lake_root").join("city%2Fsub");
+        write_test_parquet_i64(&pct_dir.join("part-0.parquet"), "id", &[7]);
+        let pct_uri = crate::storage::iceberg::local_file_uri(&pct_dir);
+        let pct_bs_dir = dir.join("lake_root").join("city%5Csub");
+        write_test_parquet_i64(&pct_bs_dir.join("part-0.parquet"), "id", &[8]);
+        let pct_bs_uri = crate::storage::iceberg::local_file_uri(&pct_bs_dir);
+
+        let sql_pct2f = format!(
+            "CREATE EXTERNAL TABLE ext_pct2f FORMAT PARQUET LOCATION '{pct_uri}'"
+        );
+
+        // 1. Direct level-2 apply parity refuses %2F and %5C identically to v1.13.2.
+        let e_l2_bs = RaftLogEntry {
+            index: 49,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(
+                1,
+                format!("CREATE EXTERNAL TABLE ext_pct5c FORMAT PARQUET LOCATION '{pct_bs_uri}'"),
+                None,
+            )
+            .to_log_bytes(2),
+        };
+        let out_l2_bs = group_l2.apply_single_entry(&e_l2_bs, true).unwrap();
+        let err_l2_bs = out_l2_bs.apply_error.map(|e| e.into_db_error().to_string());
+        assert!(
+            err_l2_bs.as_deref().is_some_and(|e| e.contains("%5c")),
+            "level-2 apply must refuse %5C location, got {err_l2_bs:?}"
+        );
+        let e_l2 = RaftLogEntry {
+            index: 50,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, sql_pct2f.clone(), None).to_log_bytes(2),
+        };
+        let out_l2 = group_l2.apply_single_entry(&e_l2, true).unwrap();
+        let err_l2 = out_l2.apply_error.map(|e| e.into_db_error().to_string());
+        assert!(
+            err_l2.as_deref().is_some_and(|e| e.contains("%2f")),
+            "level-2 apply must refuse %2F location, got {err_l2:?}"
+        );
+
+        // 3. Direct queries reading Iceberg/Parquet paths with %2F stay allowed even on a level-2 node.
+        let direct_rows = db_l2
+            .query(&format!("SELECT id FROM parquet('{pct_uri}')"))
+            .unwrap();
+        assert_eq!(direct_rows.rows, vec![vec![JsonValue::Int(7)]]);
+
+        // 4. Level-3 leader accepts %2F and %5C external tables via both SQL and HTTP.
+        let (db_l3, group_l3) = open_single_leader_at_level(
+            &dir,
+            "l3",
+            3,
+            DbConfig::new(dir.join("db_l3")),
+        );
+        let mgr_l3 = MultiRaftManager::new(1, dir.join("raft_l3"), "127.0.0.1:0");
+        mgr_l3.add_shard_group(group_l3.clone()).unwrap();
+        let res_sql = mgr_l3
+            .propose_cmd_quorum(
+                0,
+                MultiRaftCmd::execute_ddl(0, sql_pct2f, None),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(matches!(res_sql, ProposeOutcome::Committed(_)), "level-3 SQL propose failed: {res_sql:?}");
+
+        let http_body_bs = format!(
+            r#"{{"name":"ext_http_bs","format":"parquet","location":"{pct_bs_uri}"}}"#
+        );
+        let res_http = mgr_l3
+            .propose_cmd_quorum(
+                0,
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/lake/external-tables".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(http_body_bs.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_replicated_principal()),
+                },
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(matches!(res_http, ProposeOutcome::Committed(_)), "level-3 HTTP external-tables propose failed: {res_http:?}");
+        let ext_list = db_l3.query("SHOW EXTERNAL TABLES").unwrap();
+        assert!(ext_list.rows.len() >= 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_iceberg_rest_staged_commit_and_remove_snapshots_log() {
+        let dir = temp_dir("iceberg_rest_staged_l3");
+        let (db, group) = open_single_leader_at_level(
+            &dir,
+            "n1",
+            3,
+            DbConfig::new(dir.join("db")),
+        );
+        let admin_rp = admin_replicated_principal();
+        let apply_http_hdr = |index: u64,
+                              level: u32,
+                              method: &str,
+                              path: &str,
+                              body: &[u8],
+                              rules_hdr: Option<&str>|
+         -> (u16, JsonValue) {
+            let mut headers = BTreeMap::new();
+            if let Some(val) = rules_hdr {
+                headers.insert(ICEBERG_COMMIT_RULES_HEADER.to_string(), val.to_string());
+            }
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body),
+                headers,
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            };
+            let entry = RaftLogEntry {
+                index,
+                term: 1,
+                command: cmd.to_log_bytes(level),
+            };
+            let out = group.apply_single_entry(&entry, true).unwrap();
+            assert!(out.apply_error.is_none(), "unexpected apply_error: {:?}", out.apply_error);
+            let (st, b) = out.http_response.expect("http response");
+            let parsed = parse_json_bytes(&b).unwrap_or(JsonValue::Null);
+            (st, parsed)
+        };
+
+        assert_eq!(
+            apply_http_hdr(10, 2, "POST", "/v1/namespaces", br#"{"namespace":["ns"]}"#, None).0,
+            200
+        );
+
+        let setup_table = |base_idx: u64, tbl: &str, level: u32| -> String {
+            let create_body = format!(
+                r#"{{"name":"{tbl}","schema":{{"type":"struct","fields":[{{"id":1,"name":"id","type":"long"}}]}}}}"#
+            );
+            let (st, created) = apply_http_hdr(
+                base_idx,
+                level,
+                "POST",
+                "/v1/namespaces/ns/tables",
+                create_body.as_bytes(),
+                None,
+            );
+            assert_eq!(st, 200, "create {tbl} failed: {created:?}");
+            let uuid = created
+                .get("metadata")
+                .and_then(|m| m.get("table-uuid"))
+                .and_then(|u| u.as_str())
+                .unwrap()
+                .to_string();
+            let s1_body = format!(
+                r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{uuid}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":100,"timestamp-ms":1000,"summary":{{"operation":"append"}},"manifest-list":"s3://b/m1.avro","schema-id":0}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":100}}]}}"#
+            );
+            let (st_s1, _) = apply_http_hdr(
+                base_idx + 1,
+                level,
+                "POST",
+                &format!("/v1/namespaces/ns/tables/{tbl}"),
+                s1_body.as_bytes(),
+                None,
+            );
+            assert_eq!(st_s1, 200);
+            uuid
+        };
+
+        let staged_req = |uuid: &str| {
+            format!(
+                r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{uuid}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":200,"parent-snapshot-id":999,"timestamp-ms":2000,"summary":{{"operation":"append"}},"manifest-list":"s3://b/m2.avro","schema-id":0}}}}]}}"#
+            )
+        };
+        let parent_mismatch_req = |snap_id: i64| {
+            format!(
+                r#"{{"requirements":[],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":{snap_id},"parent-snapshot-id":777,"timestamp-ms":2500,"summary":{{"operation":"append"}},"manifest-list":"s3://b/m2b.avro","schema-id":0}}}}]}}"#
+            )
+        };
+        let rm_req = |uuid: &str| {
+            format!(
+                r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{uuid}"}}],"updates":[{{"action":"remove-snapshots","snapshot-ids":[100]}}]}}"#
+            )
+        };
+
+        // 1. Level 2 WITH header `3`: entry level < 3 still keeps v1.13.2 rules (200, 250, log kept).
+        let uuid_l2 = setup_table(20, "tbl_l2", 2);
+        let (st, b) = apply_http_hdr(22, 2, "POST", "/v1/namespaces/ns/tables/tbl_l2", staged_req(&uuid_l2).as_bytes(), Some("3"));
+        assert_eq!(st, 200);
+        assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(200));
+        let (st, b) = apply_http_hdr(23, 2, "POST", "/v1/namespaces/ns/tables/tbl_l2", parent_mismatch_req(250).as_bytes(), Some("3"));
+        assert_eq!(st, 200);
+        assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(250));
+        let (st, b) = apply_http_hdr(24, 2, "POST", "/v1/namespaces/ns/tables/tbl_l2", rm_req(&uuid_l2).as_bytes(), Some("3"));
+        assert_eq!(st, 200);
+        let log_ids_l2: Vec<i64> = b.get("metadata").and_then(|m| m.get("snapshot-log")).unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("snapshot-id").and_then(|v| v.as_i64()))
+            .collect();
+        assert!(log_ids_l2.contains(&100), "level 2 must keep snapshot-log: {log_ids_l2:?}");
+
+        // 2. Level 3 WITHOUT header: keeps v1.13.2 rules (200, 250, log kept).
+        let uuid_l3_no_hdr = setup_table(30, "tbl_l3_no_hdr", 3);
+        let (st, b) = apply_http_hdr(32, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3_no_hdr", staged_req(&uuid_l3_no_hdr).as_bytes(), None);
+        assert_eq!(st, 200);
+        assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(200));
+        let (st, b) = apply_http_hdr(33, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3_no_hdr", parent_mismatch_req(250).as_bytes(), None);
+        assert_eq!(st, 200);
+        assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(250));
+        let (st, b) = apply_http_hdr(34, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3_no_hdr", rm_req(&uuid_l3_no_hdr).as_bytes(), None);
+        assert_eq!(st, 200);
+        let log_ids_no_hdr: Vec<i64> = b.get("metadata").and_then(|m| m.get("snapshot-log")).unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("snapshot-id").and_then(|v| v.as_i64()))
+            .collect();
+        assert!(
+            log_ids_no_hdr.contains(&100),
+            "level 3 without X-TrajectDB-Iceberg-Commit-Rules must keep snapshot-log: {log_ids_no_hdr:?}"
+        );
+
+        // 3. Level 3 WITH header `3`: staged commit & parent mismatch stay at 100, remove-snapshots trims log.
+        let uuid_l3 = setup_table(40, "tbl_l3", 3);
+        let (st, b) = apply_http_hdr(42, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", staged_req(&uuid_l3).as_bytes(), Some("3"));
+        assert_eq!(st, 200);
+        assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(100));
+        let (st, b) = apply_http_hdr(43, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", parent_mismatch_req(250).as_bytes(), Some("3"));
+        assert_eq!(st, 200);
+        assert_eq!(b.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(100));
+        let s3_l3 = format!(
+            r#"{{"requirements":[{{"type":"assert-table-uuid","uuid":"{uuid_l3}"}}],"updates":[{{"action":"add-snapshot","snapshot":{{"snapshot-id":300,"parent-snapshot-id":100,"timestamp-ms":3000,"summary":{{"operation":"append"}},"manifest-list":"s3://b/m3.avro","schema-id":0}}}},{{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":300}}]}}"#
+        );
+        assert_eq!(
+            apply_http_hdr(44, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", s3_l3.as_bytes(), Some("3")).0,
+            200
+        );
+        let (st, b) = apply_http_hdr(45, 3, "POST", "/v1/namespaces/ns/tables/tbl_l3", rm_req(&uuid_l3).as_bytes(), Some("3"));
+        assert_eq!(st, 200);
+        let log_ids_l3: Vec<i64> = b.get("metadata").and_then(|m| m.get("snapshot-log")).unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("snapshot-id").and_then(|v| v.as_i64()))
+            .collect();
+        assert!(
+            !log_ids_l3.contains(&100),
+            "level 3 with X-TrajectDB-Iceberg-Commit-Rules: 3 must trim snapshot-log: {log_ids_l3:?}"
+        );
+
+        // 4. Outside a Raft log entry (single server): level-3 rules apply even without the header.
+        let req_single = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/namespaces/ns/tables/tbl_l3".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: staged_req(&uuid_l3).replace("200", "205").into_bytes(),
+        };
+        let resp_single = crate::server::routes::handle_request_with_principal(
+            &db,
+            &req_single,
+            admin_rp.into_principal(),
+        );
+        assert_eq!(resp_single.status, 200);
+        let parsed_single = parse_json_bytes(&resp_single.body).unwrap();
+        assert_eq!(
+            parsed_single.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()),
+            Some(300),
+            "outside a Raft log entry, staged commit must not advance main even without header"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_fulltext_long_matches_apply_and_leader_caps() {
+        let dir = temp_dir("long_matches_l3");
+        let (db, group_l3) = open_single_leader_at_level(
+            &dir,
+            "l3",
+            3,
+            DbConfig::new(dir.join("db_l3")),
+        );
+
+        let tid = TraceId::new_random();
+        let start_del = 1_700_000_000_000_000_000u64;
+        let sp_del = Span {
+            trace_id: tid,
+            span_id: SpanId::from_hex("1111111111111111").unwrap(),
+            name: "del_me".into(),
+            output_text: "w1 alpha".into(),
+            start_ns: start_del,
+            end_ns: start_del + 1_000,
+            ..Default::default()
+        };
+        let start_keep = 1_700_000_000_001_000_000u64;
+        let sp_keep = Span {
+            trace_id: tid,
+            span_id: SpanId::from_hex("2222222222222222").unwrap(),
+            name: "keep_me".into(),
+            output_text: "w1 keep alpha".into(),
+            start_ns: start_keep,
+            end_ns: start_keep + 1_000,
+            ..Default::default()
+        };
+        db.ingest_span(sp_del).unwrap();
+        db.ingest_span(sp_keep).unwrap();
+
+        let mut terms: Vec<String> = (1..=512).map(|i| format!("w{i}")).collect();
+        terms.push("-keep".to_string());
+        let query_513 = terms.join(" ");
+        let long_bytes_query = format!("w1 {}", "a".repeat(66_000));
+
+        // 1. Direct queries refuse >512 operands and >65,536 bytes.
+        let direct_513 = db.query(&format!(
+            "SELECT name FROM spans WHERE MATCHES '{query_513}'"
+        ));
+        assert!(
+            direct_513.is_err(),
+            "direct 513-operand MATCHES must fail, got {direct_513:?}"
+        );
+        let direct_bytes = db.query(&format!(
+            "SELECT name FROM spans WHERE MATCHES '{long_bytes_query}'"
+        ));
+        assert!(
+            direct_bytes.is_err(),
+            "direct >65536-byte MATCHES must fail, got {direct_bytes:?}"
+        );
+
+        // 2. Replicated apply at BOTH level 1 and level 2 honors the 513th operand `-keep`!
+        let del_sql_513 = format!(
+            "DELETE FROM ft_targets WHERE name IN (SELECT name FROM spans WHERE MATCHES '{query_513}')"
+        );
+        for (idx, level) in [(10u64, 1u32), (11u64, 2u32)] {
+            db.query("DROP TABLE IF EXISTS ft_targets").unwrap();
+            db.query("CREATE TABLE ft_targets (name String) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            db.query("INSERT INTO ft_targets (name) VALUES ('del_me'), ('keep_me')")
+                .unwrap();
+            let entry = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, del_sql_513.clone(), None)
+                    .to_log_bytes(level),
+            };
+            let out = group_l3.apply_single_entry(&entry, true).unwrap();
+            assert!(
+                out.apply_error.is_none(),
+                "level-{level} apply of 513-operand MATCHES must succeed: {:?}",
+                out.apply_error
+            );
+            let rows = db.query("SELECT name FROM ft_targets ORDER BY name").unwrap().rows;
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::String("keep_me".into())]],
+                "level-{level} apply must honor operand #513 (-keep) and delete only del_me"
+            );
+        }
+
+        // Also verify >65,536-byte query applies cleanly at level 2 without empty-query drop.
+        db.query("DROP TABLE IF EXISTS ft_targets").unwrap();
+        db.query("CREATE TABLE ft_targets (name String) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query("INSERT INTO ft_targets (name) VALUES ('del_me'), ('keep_me')")
+            .unwrap();
+        let del_sql_bytes = format!(
+            "DELETE FROM ft_targets WHERE name IN (SELECT name FROM spans WHERE MATCHES '{long_bytes_query} -keep')"
+        );
+        let entry_bytes = RaftLogEntry {
+            index: 12,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, del_sql_bytes.clone(), None).to_log_bytes(2),
+        };
+        let out_bytes = group_l3.apply_single_entry(&entry_bytes, true).unwrap();
+        assert!(out_bytes.apply_error.is_none(), "level-2 >65536B apply failed: {:?}", out_bytes.apply_error);
+        assert_eq!(
+            db.query("SELECT name FROM ft_targets ORDER BY name").unwrap().rows,
+            vec![vec![JsonValue::String("keep_me".into())]]
+        );
+
+        // 3. Level-3 replicated apply also parses leniently without truncating operand #513
+        //    so cluster apply remains deterministic across rolling upgrades.
+        db.query("DROP TABLE IF EXISTS ft_targets").unwrap();
+        db.query("CREATE TABLE ft_targets (name String) ENGINE = MergeTree ORDER BY name")
+            .unwrap();
+        db.query("INSERT INTO ft_targets (name) VALUES ('del_me'), ('keep_me')")
+            .unwrap();
+        let entry_l3 = RaftLogEntry {
+            index: 13,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, del_sql_513, None).to_log_bytes(3),
+        };
+        let out_l3 = group_l3.apply_single_entry(&entry_l3, true).unwrap();
+        assert!(out_l3.apply_error.is_none(), "level-3 513-operand apply failed: {:?}", out_l3.apply_error);
+        assert_eq!(
+            db.query("SELECT name FROM ft_targets ORDER BY name").unwrap().rows,
+            vec![vec![JsonValue::String("keep_me".into())]]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_bm25_ranked_apply_memory_budget_and_prefix_scan() {
+        let dir = temp_dir("bm25_apply_budget");
+        // Tight budget (64 KiB): replicated apply charges flat 64B/match (7.5 KiB) plus top-5
+        // materialized rows (~28 KiB) < 64 KiB, while direct-mode prefix-dictionary + exact match
+        // accounting (~230 KiB) exceeds 64 KiB and returns ResourceExhausted.
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.max_query_memory_bytes = 64 * 1024;
+        let (db, group) = open_single_leader_at_level(&dir, "n1", 2, cfg);
+
+        let tid = TraceId::new_random();
+        for i in 0..120u32 {
+            // Unique prefix-matching tokens per doc drive prefix_dfs memory above 64 KiB in direct mode.
+            let extra_tokens: Vec<String> = (0..24)
+                .map(|j| format!("prefx{:03}_{:02}_{}", i, j, "z".repeat(24)))
+                .collect();
+            let output_text = if i == 0 {
+                let mut top_tokens = extra_tokens;
+                for j in 24..32 {
+                    top_tokens.push(format!("prefx000_{:02}_{}", j, "z".repeat(24)));
+                }
+                top_tokens.join(" ")
+            } else {
+                extra_tokens.join(" ")
+            };
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+            let sp = Span {
+                trace_id: tid,
+                span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
+                name: format!("doc_{i}"),
+                output_text,
+                start_ns,
+                end_ns: start_ns + 500,
+                ..Default::default()
+            };
+            db.ingest_span(sp).unwrap();
+        }
+        db.flush().unwrap();
+
+        // Direct ranked BM25 query under the tight 32 KiB memory budget must hit ResourceExhausted.
+        let direct_sql =
+            "SELECT name FROM spans ORDER BY BM25_SCORE(output_text, 'prefx*') DESC LIMIT 5";
+        let direct_res = db.query(direct_sql);
+        assert!(
+            matches!(direct_res, Err(DbError::ResourceExhausted(_))),
+            "direct prefix BM25 query should exceed 32 KiB budget, got {direct_res:?}"
+        );
+
+        // Replicated apply at levels 1 and 2 must succeed under the same tight budget.
+        for (idx, level) in [(10u64, 1u32), (11u64, 2u32)] {
+            db.query("DROP TABLE IF EXISTS bm25_hits").unwrap();
+            db.query("CREATE TABLE bm25_hits (name String) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            db.query("INSERT INTO bm25_hits (name) VALUES ('doc_0'), ('untouched')")
+                .unwrap();
+            let del_sql = "DELETE FROM bm25_hits WHERE name IN (SELECT name FROM spans ORDER BY BM25_SCORE(output_text, 'prefx*') DESC LIMIT 5)";
+            let entry = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, del_sql.into(), None).to_log_bytes(level),
+            };
+            let out = group.apply_single_entry(&entry, true).unwrap();
+            assert!(
+                out.apply_error.is_none(),
+                "level-{level} replicated BM25 prefix apply must not fail with ResourceExhausted: {:?}",
+                out.apply_error
+            );
+            let mut rows = db.query("SELECT name FROM bm25_hits").unwrap().rows;
+            rows.sort_by(|a, b| a[0].to_canonical_string().cmp(&b[0].to_canonical_string()));
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::String("untouched".into())]]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_ivf_vector_budgeted_search_during_replicated_apply() {
+        use crate::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
+        use crate::storage::vector::DistanceMetric;
+
+        let dir = temp_dir("ivf_apply_budget_4mb");
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.max_query_memory_bytes = 4 * 1024 * 1024;
+        let (db, group) = open_single_leader_at_level(&dir, "n1", 2, cfg);
+
+        // Build 8,000 x 768-d vectors in a single cluster (`nlist = 1`) -> raw exact TV01 cluster
+        // is ~24.5 MiB, far exceeding the 4 MiB query memory budget.
+        const N: usize = 8_000;
+        const DIM: usize = 768;
+        let tid = TraceId::new_random();
+        let mut items: Vec<IvfVectorItem> = Vec::with_capacity(N);
+        let mut spans: Vec<Span> = Vec::with_capacity(N);
+        for i in 0..N {
+            let sid = SpanId::from_hex(&format!("{:016x}", (i + 1) as u64)).unwrap();
+            let mut vec = vec![0.0f32; DIM];
+            vec[0] = if i < 8 { 1.0 } else { 0.01 };
+            vec[(i % (DIM - 1)) + 1] = 1.0;
+            let start_ns = 1_700_000_000_000_000_000 + (i as u64) * 100;
+            let sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("vec_{i}"),
+                embedding: Some(vec.clone()),
+                start_ns,
+                end_ns: start_ns + 50,
+                ..Default::default()
+            };
+            spans.push(sp);
+            items.push(IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: String::new(),
+                vector: vec,
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        let ivf_cfg = IvfBuildConfig {
+            dim: DIM,
+            metric: DistanceMetric::Cosine,
+            nlist: 1,
+            kmeans_iters: 1,
+            store_exact_f32: true,
+            seed: 42,
+            rabitq_bits: IvfQuantBits::Bits1,
+            rot_seed: 0,
+            key_ring: None,
+        };
+        db.build_ivf_vector_index(&items, &ivf_cfg).unwrap();
+
+        let mut qvec = vec!["0.0"; DIM];
+        qvec[0] = "1.0";
+        let qvec_sql = format!("[{}]", qvec.join(","));
+        let select_sql = format!(
+            "SELECT name FROM spans ORDER BY cosineDistance(embedding, {qvec_sql}) ASC LIMIT 5"
+        );
+
+        // Direct query under 4 MiB budget must fail with ResourceExhausted on the single 24.5 MiB cluster.
+        let direct_res = db.query(&select_sql);
+        assert!(
+            matches!(direct_res, Err(DbError::ResourceExhausted(_))),
+            "direct IVF query over 8000x768 nlist=1 under 4 MiB budget must hit ResourceExhausted, got {direct_res:?}"
+        );
+
+        // Replicated CREATE MATERIALIZED VIEW and REFRESH MATERIALIZED VIEW at levels 1 and 2
+        // must succeed without halting apply under the exact same 4 MiB budget.
+        for (base_idx, level) in [(10u64, 1u32), (20u64, 2u32)] {
+            let mv_name = format!("mv_ivf_l{level}");
+            let create_mv = format!("CREATE MATERIALIZED VIEW {mv_name} AS {select_sql}");
+            let e_create = RaftLogEntry {
+                index: base_idx,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, create_mv, None).to_log_bytes(level),
+            };
+            let out_create = group.apply_single_entry(&e_create, true).unwrap();
+            assert!(
+                out_create.apply_error.is_none(),
+                "level-{level} CREATE MATERIALIZED VIEW over IVF failed: {:?}",
+                out_create.apply_error
+            );
+
+            let refresh_mv = format!("REFRESH MATERIALIZED VIEW {mv_name}");
+            let e_refresh = RaftLogEntry {
+                index: base_idx + 1,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, refresh_mv, None).to_log_bytes(level),
+            };
+            let out_refresh = group.apply_single_entry(&e_refresh, true).unwrap();
+            assert!(
+                out_refresh.apply_error.is_none(),
+                "level-{level} REFRESH MATERIALIZED VIEW over IVF failed: {:?}",
+                out_refresh.apply_error
+            );
+            let mv_rows = db.query(&format!("SELECT name FROM {mv_name}")).unwrap().rows;
+            assert_eq!(mv_rows.len(), 5, "level-{level} MV must hold top-5 IVF rows");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_iceberg_as_of_timestamp_expired_snapshot_aliased_delete() {
+        let dir = temp_dir("iceberg_as_of_ts_l3");
+        let (db, group) = open_single_leader_at_level(
+            &dir,
+            "n1",
+            3,
+            DbConfig::new(dir.join("db")),
+        );
+        let table_dir = dir.join("lake_root").join("ice_ts");
+        let cols = vec!["id".to_string()];
+        crate::storage::iceberg::export_iceberg_v2_local(
+            &table_dir,
+            "ice_ts",
+            &cols,
+            &[vec![JsonValue::Int(1)]],
+        )
+        .unwrap();
+        crate::storage::iceberg::append_iceberg_v2_data_local(
+            &table_dir,
+            "ice_ts",
+            &cols,
+            &[vec![JsonValue::Int(2)]],
+        )
+        .unwrap();
+        crate::storage::iceberg::append_iceberg_v2_data_local(
+            &table_dir,
+            "ice_ts",
+            &cols,
+            &[vec![JsonValue::Int(3)]],
+        )
+        .unwrap();
+
+        // Rewrite v3.metadata.json so snapshot-log has S1@1000, S2@2000 (expired/removed from
+        // `snapshots`), and S3@3000 (current `main`).
+        let meta_path = table_dir.join("metadata").join("v3.metadata.json");
+        let raw_meta = fs::read_to_string(&meta_path).unwrap();
+        let mut meta = json::parse(&raw_meta).unwrap();
+        let snaps_orig = meta
+            .get("snapshots")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .to_vec();
+        assert_eq!(snaps_orig.len(), 3);
+        let mut s1 = snaps_orig[0].clone();
+        let s2_id = snaps_orig[1]
+            .get("snapshot-id")
+            .and_then(|v| v.as_i64())
+            .unwrap();
+        let mut s3 = snaps_orig[2].clone();
+        let s1_id = s1.get("snapshot-id").and_then(|v| v.as_i64()).unwrap();
+        let s3_id = s3.get("snapshot-id").and_then(|v| v.as_i64()).unwrap();
+        if let JsonValue::Object(ref mut m) = s1 {
+            m.insert("timestamp-ms".into(), JsonValue::Int(1000));
+        }
+        if let JsonValue::Object(ref mut m) = s3 {
+            m.insert("timestamp-ms".into(), JsonValue::Int(3000));
+            m.insert("parent-snapshot-id".into(), JsonValue::Int(s2_id));
+        }
+        let mk_log = |ts: i64, sid: i64| {
+            let mut o = BTreeMap::new();
+            o.insert("timestamp-ms".into(), JsonValue::Int(ts));
+            o.insert("snapshot-id".into(), JsonValue::Int(sid));
+            JsonValue::Object(o)
+        };
+        if let JsonValue::Object(ref mut root_obj) = meta {
+            // S2 is expired: absent from `snapshots`, present in `snapshot-log` at ts=2000.
+            root_obj.insert("snapshots".into(), JsonValue::Array(vec![s1, s3]));
+            root_obj.insert(
+                "snapshot-log".into(),
+                JsonValue::Array(vec![
+                    mk_log(1000, s1_id),
+                    mk_log(2000, s2_id),
+                    mk_log(3000, s3_id),
+                ]),
+            );
+            root_obj.insert("current-snapshot-id".into(), JsonValue::Int(s3_id));
+        }
+        fs::write(&meta_path, meta.to_canonical_string()).unwrap();
+
+        db.query("CREATE TABLE ts_t (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ts_t (id) VALUES (1), (2), (3), (99)")
+            .unwrap();
+        let uri = crate::storage::iceberg::local_file_uri(&table_dir);
+        let sql = format!(
+            "DELETE FROM ts_t WHERE id IN (SELECT x.id FROM iceberg('{uri}') AS OF TIMESTAMP 2500 x)"
+        );
+
+        // Direct query outside replicated apply keeps NotFound for expired snapshot S2.
+        let direct_err = db
+            .query(&format!(
+                "SELECT x.id FROM iceberg('{uri}') AS OF TIMESTAMP 2500 x"
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(direct_err, DbError::NotFound(_)),
+            "direct AS OF TIMESTAMP query on expired snapshot must stay NotFound, got {direct_err:?}"
+        );
+
+        // Level 2 (follower path): skips expired S2 and falls back to S1 (id=1), matching v1.13.2.
+        let e_l2 = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, sql.clone(), None).to_log_bytes(2),
+        };
+        let out_l2 = group.apply_single_entry(&e_l2, false).unwrap();
+        assert!(out_l2.apply_error.is_none(), "level 2 error: {:?}", out_l2.apply_error);
+        assert_eq!(
+            db.query("SELECT id FROM ts_t ORDER BY id").unwrap().rows,
+            vec![
+                vec![JsonValue::Int(2)],
+                vec![JsonValue::Int(3)],
+                vec![JsonValue::Int(99)],
+            ],
+            "level 2 must resolve S1 when S2 is expired and delete id=1"
+        );
+
+        // Level 3 (follower path `is_locally_proposed = false`): refuses expired snapshot S2 with
+        // deterministic InvalidArgument so the error is recorded WITHOUT halting the follower,
+        // and the subsequent replicated entry still applies cleanly.
+        let e_l3 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, sql, None).to_log_bytes(3),
+        };
+        let out_l3 = group.apply_single_entry(&e_l3, false).unwrap();
+        assert!(
+            matches!(out_l3.apply_error, Some(AppliedEntryError::InvalidArgument(ref msg)) if msg.contains("no longer available")),
+            "level 3 follower must record deterministic InvalidArgument on expired snapshot S2, got {:?}",
+            out_l3.apply_error
+        );
+        let e_next = RaftLogEntry {
+            index: 12,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "INSERT INTO ts_t (id) VALUES (777)".into(), None)
+                .to_log_bytes(3),
+        };
+        let out_next = group.apply_single_entry(&e_next, false).unwrap();
+        assert!(
+            out_next.apply_error.is_none(),
+            "next entry after level-3 expired timestamp error must still apply on follower: {:?}",
+            out_next.apply_error
+        );
+        assert_eq!(
+            db.query("SELECT id FROM ts_t ORDER BY id").unwrap().rows,
+            vec![
+                vec![JsonValue::Int(2)],
+                vec![JsonValue::Int(3)],
+                vec![JsonValue::Int(99)],
+                vec![JsonValue::Int(777)],
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_iceberg_export_leader_refuses_damaged_gzip_and_corrupt_metadata() {
+        let dir = temp_dir("iceberg_export_damaged_gz_l3");
+        let (db_l3, group_l3) = open_single_leader_at_level(
+            &dir,
+            "l3",
+            3,
+            DbConfig::new(dir.join("db_l3")),
+        );
+        let (db_l2, group_l2) = open_single_leader_at_level(
+            &dir,
+            "l2",
+            2,
+            DbConfig::new(dir.join("db_l2")),
+        );
+        let export_root = dir.join("lake_root");
+
+        let mk_export_cmd = |path: &Path| {
+            let mut body = BTreeMap::new();
+            body.insert(
+                "path".into(),
+                JsonValue::String(path.to_string_lossy().replace('\\', "/")),
+            );
+            body.insert("table_name".into(), JsonValue::String("spans".into()));
+            body.insert("query".into(), JsonValue::String("SELECT 2 AS id".into()));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/iceberg/export".into(),
+                query: String::new(),
+                body_b64: base64_encode(JsonValue::Object(body).to_canonical_string().as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        // Helper: export a table once, gzip-compress its OWN v1.metadata.json into
+        // 00000-<uuid>.gz.metadata.json, and remove v1.metadata.json and version-hint.text.
+        let seed_own_gzip_table = |name: &str| -> PathBuf {
+            let tbl = export_root.join(name);
+            crate::storage::iceberg::export_iceberg_v2_local(
+                &tbl,
+                "spans",
+                &["id".to_string()],
+                &[vec![JsonValue::Int(1)]],
+            )
+            .unwrap();
+            let v1_bytes = fs::read(tbl.join("metadata").join("v1.metadata.json")).unwrap();
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &v1_bytes).unwrap();
+            let gz_bytes = enc.finish().unwrap();
+            fs::write(
+                tbl.join("metadata")
+                    .join("00000-11111111-1111-4111-8111-111111111111.gz.metadata.json"),
+                &gz_bytes,
+            )
+            .unwrap();
+            fs::remove_file(tbl.join("metadata").join("v1.metadata.json")).unwrap();
+            let _ = fs::remove_file(tbl.join("metadata").join("version-hint.text"));
+            tbl
+        };
+
+        // 1. Level 3 on valid own-table 00000-<uuid>.gz.metadata.json: 200 and v2.metadata.json
+        //    with two snapshots (appends onto the gzipped v1 snapshot).
+        let gz_l3_dir = seed_own_gzip_table("own_gz_l3");
+        let res_l3 = group_l3
+            .propose_cmd_local(mk_export_cmd(&gz_l3_dir), None)
+            .expect("level-3 leader must accept valid gzip metadata export");
+        assert!(res_l3.is_ok(), "level-3 gzip export apply failed: {res_l3:?}");
+        assert!(
+            !gz_l3_dir.join("metadata").join("v1.metadata.json").exists(),
+            "level-3 append onto gzipped metadata must write v2.metadata.json, not v1"
+        );
+        let meta_l3 = json::parse(
+            &fs::read_to_string(gz_l3_dir.join("metadata").join("v2.metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_l3.get("last-sequence-number").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(meta_l3.get("snapshots").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+
+        // 2. Level 2 on valid own-table 00000-<uuid>.gz.metadata.json: 200 and v1.metadata.json
+        //    with one snapshot, matching v1.13.2 (ignores folder listing below level 3).
+        let gz_l2_dir = seed_own_gzip_table("own_gz_l2");
+        let res_l2 = group_l2
+            .propose_cmd_local(mk_export_cmd(&gz_l2_dir), None)
+            .expect("level-2 leader must accept export when only gzip UUID metadata exists");
+        assert!(res_l2.is_ok(), "level-2 export apply failed: {res_l2:?}");
+        let meta_l2 = json::parse(
+            &fs::read_to_string(gz_l2_dir.join("metadata").join("v1.metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_l2.get("last-sequence-number").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(meta_l2.get("snapshots").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
+
+        // 3. Damaged gzip file at level 3: refused before the Raft log, nothing appended.
+        let damaged_gz_dir = seed_own_gzip_table("damaged_gz_l3");
+        fs::write(
+            damaged_gz_dir
+                .join("metadata")
+                .join("00000-11111111-1111-4111-8111-111111111111.gz.metadata.json"),
+            b"not-a-valid-gzip-stream",
+        )
+        .unwrap();
+        let l3_log_before = group_l3.status().unwrap().log_len;
+        let err_dmg = group_l3
+            .propose_cmd_local(mk_export_cmd(&damaged_gz_dir), None)
+            .unwrap_err();
+        assert!(
+            matches!(err_dmg, DbError::Corruption(_) | DbError::Io(_) | DbError::Json(_)),
+            "level-3 leader must refuse damaged gzip metadata before log, got {err_dmg:?}"
+        );
+        assert_eq!(
+            group_l3.status().unwrap().log_len,
+            l3_log_before,
+            "refused damaged gzip export must not append to the Raft log"
+        );
+
+        // 4. Corrupt plain v1.metadata.json: refused before log at both level 3 and level 2.
+        let corrupt_json_dir = export_root.join("corrupt_json_tbl");
+        fs::create_dir_all(corrupt_json_dir.join("metadata")).unwrap();
+        fs::write(
+            corrupt_json_dir.join("metadata").join("v1.metadata.json"),
+            b"{broken-json",
+        )
+        .unwrap();
+        for (label, grp) in [("level-3", &group_l3), ("level-2", &group_l2)] {
+            let log_before = grp.status().unwrap().log_len;
+            let err_json = grp
+                .propose_cmd_local(mk_export_cmd(&corrupt_json_dir), None)
+                .unwrap_err();
+            assert!(
+                matches!(err_json, DbError::Corruption(_) | DbError::Json(_)),
+                "{label} leader must refuse corrupt plain metadata before log, got {err_json:?}"
+            );
+            assert_eq!(grp.status().unwrap().log_len, log_before);
+        }
+
+        drop(db_l2);
+        drop(db_l3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_2_vs_3_iceberg_export_writer_uuid_metadata_listing() {
+        let dir = temp_dir("iceberg_export_uuid_listing_l2_l3");
+        let (db_l2, group_l2) = open_single_leader_at_level(
+            &dir,
+            "l2",
+            2,
+            DbConfig::new(dir.join("db_l2")),
+        );
+        let (db_l3, group_l3) = open_single_leader_at_level(
+            &dir,
+            "l3",
+            3,
+            DbConfig::new(dir.join("db_l3")),
+        );
+        let export_root = dir.join("lake_root");
+
+        let seed_uuid_only_table = |name: &str| -> PathBuf {
+            let tbl = export_root.join(name);
+            crate::storage::iceberg::export_iceberg_v2_local(
+                &tbl,
+                "spans",
+                &["id".to_string()],
+                &[vec![JsonValue::Int(10)]],
+            )
+            .unwrap();
+            let _ = fs::remove_file(tbl.join("metadata").join("version-hint.text"));
+            fs::rename(
+                tbl.join("metadata").join("v1.metadata.json"),
+                tbl.join("metadata")
+                    .join("00000-11111111-1111-4111-8111-111111111111.metadata.json"),
+            )
+            .unwrap();
+            tbl
+        };
+
+        let mk_export_cmd = |path: &Path| {
+            let mut body = BTreeMap::new();
+            body.insert("path".into(), JsonValue::String(path.to_string_lossy().replace('\\', "/")));
+            body.insert("table_name".into(), JsonValue::String("spans".into()));
+            body.insert("query".into(), JsonValue::String("SELECT 20 AS id".into()));
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/iceberg/export".into(),
+                query: String::new(),
+                body_b64: base64_encode(JsonValue::Object(body).to_canonical_string().as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        // Level 2: ignores UUID metadata file when no hint and no v0/v1 (matches v1.13.2) and
+        // starts a new v1.metadata.json table with sequence 1 and 1 snapshot.
+        let dir_l2 = seed_uuid_only_table("uuid_tbl_l2");
+        let res_l2 = group_l2
+            .propose_cmd_local(mk_export_cmd(&dir_l2), None)
+            .unwrap();
+        assert!(res_l2.is_ok(), "level-2 export failed: {res_l2:?}");
+        let meta_l2 = json::parse(
+            &fs::read_to_string(dir_l2.join("metadata").join("v1.metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_l2.get("last-sequence-number").and_then(|v| v.as_i64()),
+            Some(1),
+            "level-2 replicated export must start a new table like v1.13.2"
+        );
+        assert_eq!(
+            meta_l2.get("snapshots").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1),
+            "level-2 new table must contain only the newly exported snapshot"
+        );
+
+        // Level 3: lists and appends onto 00000-<uuid>.metadata.json (sequence 2, 2 snapshots).
+        let dir_l3 = seed_uuid_only_table("uuid_tbl_l3");
+        let res_l3 = group_l3
+            .propose_cmd_local(mk_export_cmd(&dir_l3), None)
+            .unwrap();
+        assert!(res_l3.is_ok(), "level-3 export failed: {res_l3:?}");
+        assert!(
+            !dir_l3.join("metadata").join("v1.metadata.json").exists(),
+            "level-3 append onto seq-1 UUID metadata must advance to v2.metadata.json, not v1"
+        );
+        let meta_l3 = json::parse(
+            &fs::read_to_string(dir_l3.join("metadata").join("v2.metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_l3.get("last-sequence-number").and_then(|v| v.as_i64()),
+            Some(2),
+            "level-3 replicated export must append onto 00000-<uuid>.metadata.json"
+        );
+        assert_eq!(
+            meta_l3.get("snapshots").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2),
+            "level-3 appended table must preserve the prior snapshot"
+        );
+
+        // Pre-check follows the exact same rule: corrupt 00000-<uuid>.metadata.json (no hint, no
+        // v0/v1, no gzip) is refused on level-3 leader before Raft log, while level-2 leader
+        // allows starting a fresh v1.metadata.json table.
+        let corrupt_uuid_dir = export_root.join("corrupt_uuid_only");
+        fs::create_dir_all(corrupt_uuid_dir.join("metadata")).unwrap();
+        fs::write(
+            corrupt_uuid_dir
+                .join("metadata")
+                .join("00000-11111111-1111-4111-8111-111111111111.metadata.json"),
+            b"{corrupt-uuid-meta",
+        )
+        .unwrap();
+        let l3_log_before = group_l3.status().unwrap().log_len;
+        let err_l3 = group_l3
+            .propose_cmd_local(mk_export_cmd(&corrupt_uuid_dir), None)
+            .unwrap_err();
+        assert!(
+            matches!(err_l3, DbError::Corruption(_) | DbError::Json(_)),
+            "level-3 leader must refuse corrupt 00000-<uuid>.metadata.json: {err_l3:?}"
+        );
+        assert_eq!(group_l3.status().unwrap().log_len, l3_log_before);
+        let ok_l2_fresh = group_l2
+            .propose_cmd_local(mk_export_cmd(&corrupt_uuid_dir), None)
+            .unwrap();
+        assert!(
+            ok_l2_fresh.is_ok(),
+            "level-2 leader matches v1.13.2 writer and starts fresh v1.metadata.json: {ok_l2_fresh:?}"
+        );
+
+        drop(db_l2);
+        drop(db_l3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_level_3_iceberg_legacy_commit_header_matches_level_2_shard_on_replay() {
+        let dir = temp_dir("iceberg_commit_rules_hdr_replay_parity");
+        let (db_s0_l2, grp_s0_l2) = open_single_leader_at_level(
+            &dir,
+            "s0_l2",
+            2,
+            DbConfig::new(dir.join("db_s0")),
+        );
+        let (db_s1_l3, grp_s1_l3) = open_single_leader_at_level(
+            &dir,
+            "s1_l3",
+            3,
+            DbConfig::new(dir.join("db_s1")),
+        );
+        let (db_s2_l3_v3, grp_s2_l3_v3) = open_single_leader_at_level(
+            &dir,
+            "s2_l3_v3",
+            3,
+            DbConfig::new(dir.join("db_s2")),
+        );
+        let shared_uuid = "22222222-2222-4222-8222-222222222222";
+        for db in [&db_s0_l2, &db_s1_l3, &db_s2_l3_v3] {
+            let (st, _) = db.iceberg_catalog().create_namespace("acme", BTreeMap::new());
+            assert_eq!(st, 200);
+            let (st2, _) = db.iceberg_catalog().create_table_from_spec_with_uuid(
+                "acme",
+                "t",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                None,
+                Some(shared_uuid),
+            );
+            assert_eq!(st2, 200);
+        }
+        let load_loc = |db: &TrajectDb| {
+            db.iceberg_catalog()
+                .load_table("acme", "t")
+                .1
+                .get("metadata")
+                .and_then(|m| m.get("location"))
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        };
+        let loc_s0 = load_loc(&db_s0_l2);
+        let loc_s1 = load_loc(&db_s1_l3);
+        let loc_s2 = load_loc(&db_s2_l3_v3);
+
+        let mk_commit_entry = |idx: u64, level: u32, loc: &str, body_tmpl: &str, with_v3_hdr: bool| {
+            let body = body_tmpl.replace("{LOC}", loc).replace("{UUID}", shared_uuid);
+            let mut hdrs = BTreeMap::new();
+            if with_v3_hdr {
+                hdrs.insert(ICEBERG_COMMIT_RULES_HEADER.to_string(), "3".to_string());
+            }
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/v1/namespaces/acme/tables/t".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: hdrs,
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            };
+            RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: cmd.to_log_bytes(level),
+            }
+        };
+
+        let s1_body = r#"{"requirements":[{"type":"assert-table-uuid","uuid":"{UUID}"}],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":801,"manifest-list":"{LOC}/metadata/s801.avro","summary":{"operation":"append"}}}]}"#;
+        let s2_body = r#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":802,"manifest-list":"{LOC}/metadata/s802.avro","summary":{"operation":"append"}}},{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":802}]}"#;
+        let rm_body = r#"{"requirements":[],"updates":[{"action":"remove-snapshots","snapshot-ids":[801]}]}"#;
+
+        for (idx, tmpl) in [(10u64, s1_body), (11u64, s2_body), (12u64, rm_body)] {
+            // Shard 0 at level 2 (even with header `3`) and Shard 1 at level 3 WITHOUT header
+            // must produce identical v1.13.2 catalog state.
+            let e0 = mk_commit_entry(idx, 2, &loc_s0, tmpl, true);
+            let e1 = mk_commit_entry(idx, 3, &loc_s1, tmpl, false);
+            // Shard 2 at level 3 WITH header `3` applies level-3 rules.
+            let e2 = mk_commit_entry(idx, 3, &loc_s2, tmpl, true);
+            assert!(grp_s0_l2.apply_single_entry(&e0, false).unwrap().apply_error.is_none());
+            assert!(grp_s1_l3.apply_single_entry(&e1, false).unwrap().apply_error.is_none());
+            assert!(grp_s2_l3_v3.apply_single_entry(&e2, false).unwrap().apply_error.is_none());
+        }
+
+        let m0 = db_s0_l2.iceberg_catalog().load_table("acme", "t").1;
+        let m1 = db_s1_l3.iceberg_catalog().load_table("acme", "t").1;
+        let m2 = db_s2_l3_v3.iceberg_catalog().load_table("acme", "t").1;
+        assert_eq!(m0.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()), Some(802));
+        assert_eq!(
+            m0.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()),
+            m1.get("metadata").and_then(|m| m.get("current-snapshot-id")).and_then(|v| v.as_i64()),
+            "level-3 shard without commit-rules header must match level-2 current-snapshot-id"
+        );
+        assert_eq!(
+            m0.get("metadata").and_then(|m| m.get("snapshot-log")).and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2),
+            "v1.13.2 keeps removed snapshot 801 in snapshot-log"
+        );
+        assert_eq!(
+            m0.get("metadata").and_then(|m| m.get("snapshot-log")).and_then(|v| v.as_array()).map(|a| a.len()),
+            m1.get("metadata").and_then(|m| m.get("snapshot-log")).and_then(|v| v.as_array()).map(|a| a.len()),
+            "level-3 shard without commit-rules header must match level-2 snapshot-log"
+        );
+        assert_eq!(
+            m2.get("metadata").and_then(|m| m.get("snapshot-log")).and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1),
+            "level-3 shard with X-TrajectDB-Iceberg-Commit-Rules: 3 trims removed snapshot 801"
+        );
+
+        drop(db_s0_l2);
+        drop(db_s1_l3);
+        drop(db_s2_l3_v3);
         let _ = fs::remove_dir_all(&dir);
     }
 

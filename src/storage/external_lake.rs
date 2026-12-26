@@ -75,7 +75,7 @@ use crate::storage::iceberg::{
     ICEBERG_POS_DELETE_FILE_PATH_FIELD_ID, ICEBERG_POS_DELETE_POS_FIELD_ID,
 };
 use crate::storage::iceberg_catalog::{
-    decode_avro_ocf, read_file_bounded_nofollow, resolve_snapshot_from_metadata,
+    decode_avro_ocf, read_file_bounded_nofollow, resolve_snapshot_from_metadata_with_mode,
     target_iceberg_schema_id, validate_iceberg_ident, IcebergReadTarget, IcebergResolvedSnapshot,
 };
 use crate::storage::object_store::ObjectStore;
@@ -648,7 +648,18 @@ impl ExternalAccessPolicy {
     ///   bucket names, non-empty `file://` hosts (other than `localhost`), and local paths/symlinks
     ///   escaping `allowed_local_roots`.
     pub fn resolve_location(&self, raw_uri: &str) -> Result<ExternalLocation> {
-        validate_raw_uri_chars(raw_uri, "external location")?;
+        self.resolve_location_with_mode(
+            raw_uri,
+            crate::cluster::apply_level::legacy_lake_reader_active(),
+        )
+    }
+
+    pub(crate) fn resolve_location_with_mode(
+        &self,
+        raw_uri: &str,
+        legacy: bool,
+    ) -> Result<ExternalLocation> {
+        validate_raw_uri_chars_with_mode(raw_uri, "external location", legacy)?;
         let trimmed = raw_uri.trim();
 
         if let Some((raw_scheme, rest)) = trimmed.split_once("://") {
@@ -772,6 +783,14 @@ impl ExternalAccessPolicy {
 }
 
 fn validate_raw_uri_chars(s: &str, label: &str) -> Result<()> {
+    validate_raw_uri_chars_with_mode(
+        s,
+        label,
+        crate::cluster::apply_level::legacy_lake_reader_active(),
+    )
+}
+
+fn validate_raw_uri_chars_with_mode(s: &str, label: &str, legacy: bool) -> Result<()> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err(DbError::InvalidArgument(format!("{label} cannot be empty")));
@@ -789,9 +808,15 @@ fn validate_raw_uri_chars(s: &str, label: &str) -> Result<()> {
     // Paths and object keys are used literally (never percent-decoded before filesystem or
     // object-store access), and `..` segments are rejected separately; keep rejecting `%00`
     // and `%2e` while permitting literal `%2f`/`%5c` sequences emitted by Iceberg/Hive writers
-    // for partition values containing slashes or backslashes.
+    // for partition values containing slashes or backslashes. Below apply level 3, replicated
+    // apply keeps the v1.13.2 rejection of `%2f`/`%5c`.
     let lower = trimmed.to_ascii_lowercase();
-    for bad in ["%00", "%2e"] {
+    let forbidden: &[&str] = if legacy {
+        &["%00", "%2e", "%2f", "%5c"]
+    } else {
+        &["%00", "%2e"]
+    };
+    for bad in forbidden {
         if lower.contains(bad) {
             return Err(DbError::InvalidArgument(format!(
                 "{label} contains forbidden percent-encoded sequence '{bad}'"
@@ -1358,6 +1383,10 @@ impl ExternalPredicate {
 
     /// Collect all column names referenced anywhere in this predicate tree.
     pub fn referenced_columns(&self, out: &mut Vec<String>) {
+        self.referenced_columns_with_mode(out, false);
+    }
+
+    fn referenced_columns_with_mode(&self, out: &mut Vec<String>, legacy: bool) {
         match self {
             Self::Eq(c, _)
             | Self::Ne(c, _)
@@ -1369,16 +1398,21 @@ impl ExternalPredicate {
             | Self::In(c, _)
             | Self::IsNull(c)
             | Self::IsNotNull(c) => {
-                if !out.iter().any(|existing| existing == c) {
+                let already = if legacy {
+                    out.iter().any(|existing| existing.eq_ignore_ascii_case(c))
+                } else {
+                    out.iter().any(|existing| existing == c)
+                };
+                if !already {
                     out.push(c.clone());
                 }
             }
             Self::And(list) | Self::Or(list) => {
                 for p in list {
-                    p.referenced_columns(out);
+                    p.referenced_columns_with_mode(out, legacy);
                 }
             }
-            Self::Not(inner) => inner.referenced_columns(out),
+            Self::Not(inner) => inner.referenced_columns_with_mode(out, legacy),
         }
     }
 }
@@ -1524,16 +1558,16 @@ fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
 
 /// Exact total-order comparison for comparable `JsonValue` scalars (returning `None` for Null,
 /// NaN, or mismatched scalar families).
-fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
+fn cmp_json_values_with_mode(a: &JsonValue, b: &JsonValue, legacy: bool) -> Option<Ordering> {
     match (a, b) {
         (JsonValue::Int(x), JsonValue::Int(y)) => Some(x.cmp(y)),
-        (JsonValue::UInt(x), JsonValue::UInt(y)) => Some(x.cmp(y)),
-        (JsonValue::UInt(x), JsonValue::Int(y)) => Some(if *y < 0 {
+        (JsonValue::UInt(x), JsonValue::UInt(y)) if !legacy => Some(x.cmp(y)),
+        (JsonValue::UInt(x), JsonValue::Int(y)) if !legacy => Some(if *y < 0 {
             Ordering::Greater
         } else {
             x.cmp(&(*y as u64))
         }),
-        (JsonValue::Int(x), JsonValue::UInt(y)) => Some(if *x < 0 {
+        (JsonValue::Int(x), JsonValue::UInt(y)) if !legacy => Some(if *x < 0 {
             Ordering::Less
         } else {
             (*x as u64).cmp(y)
@@ -1547,8 +1581,10 @@ fn cmp_json_values(a: &JsonValue, b: &JsonValue) -> Option<Ordering> {
         }
         (JsonValue::Int(x), JsonValue::Float(y)) => cmp_i64_f64(*x, *y),
         (JsonValue::Float(x), JsonValue::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
-        (JsonValue::UInt(x), JsonValue::Float(y)) => cmp_u64_f64(*x, *y),
-        (JsonValue::Float(x), JsonValue::UInt(y)) => cmp_u64_f64(*y, *x).map(Ordering::reverse),
+        (JsonValue::UInt(x), JsonValue::Float(y)) if !legacy => cmp_u64_f64(*x, *y),
+        (JsonValue::Float(x), JsonValue::UInt(y)) if !legacy => {
+            cmp_u64_f64(*y, *x).map(Ordering::reverse)
+        }
         (JsonValue::String(x), JsonValue::String(y)) => Some(x.cmp(y)),
         (JsonValue::Bool(x), JsonValue::Bool(y)) => Some(x.cmp(y)),
         _ => None,
@@ -1562,6 +1598,7 @@ fn coerce_hive_string_for_literal<'a>(
     val: &'a JsonValue,
     lit: &JsonValue,
     allow_hive_coercion: bool,
+    legacy: bool,
 ) -> Option<std::borrow::Cow<'a, JsonValue>> {
     use std::borrow::Cow;
     if !allow_hive_coercion {
@@ -1576,7 +1613,7 @@ fn coerce_hive_string_for_literal<'a>(
         JsonValue::Int(_) => {
             if let Ok(i) = trimmed.parse::<i64>() {
                 Some(Cow::Owned(JsonValue::Int(i)))
-            } else if let Ok(u) = trimmed.parse::<u64>() {
+            } else if !legacy && let Ok(u) = trimmed.parse::<u64>() {
                 Some(Cow::Owned(JsonValue::UInt(u)))
             } else if let Ok(f) = trimmed.parse::<f64>()
                 && f.is_finite()
@@ -1586,7 +1623,7 @@ fn coerce_hive_string_for_literal<'a>(
                 None
             }
         }
-        JsonValue::UInt(_) => {
+        JsonValue::UInt(_) if !legacy => {
             if let Ok(u) = trimmed.parse::<u64>() {
                 Some(Cow::Owned(if u <= i64::MAX as u64 {
                     JsonValue::Int(u as i64)
@@ -1628,6 +1665,7 @@ fn eval_predicate_on_known_value_3vl(
     pred: &ExternalPredicate,
     val: &JsonValue,
     allow_hive_coercion: bool,
+    legacy: bool,
 ) -> Option<bool> {
     match pred {
         ExternalPredicate::IsNull(_) => Some(matches!(val, JsonValue::Null)),
@@ -1641,8 +1679,8 @@ fn eval_predicate_on_known_value_3vl(
             {
                 return None;
             }
-            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion)?;
-            cmp_json_values(&coerced, lit).map(|o| o == Ordering::Equal)
+            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)?;
+            cmp_json_values_with_mode(&coerced, lit, legacy).map(|o| o == Ordering::Equal)
         }
         ExternalPredicate::Ne(_, lit) => {
             if matches!(val, JsonValue::Null) || matches!(lit, JsonValue::Null) {
@@ -1653,47 +1691,51 @@ fn eval_predicate_on_known_value_3vl(
             {
                 return None;
             }
-            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion)?;
-            cmp_json_values(&coerced, lit).map(|o| o != Ordering::Equal)
+            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)?;
+            cmp_json_values_with_mode(&coerced, lit, legacy).map(|o| o != Ordering::Equal)
         }
         ExternalPredicate::Gt(_, lit) => {
             if matches!(val, JsonValue::Null) || matches!(lit, JsonValue::Null) {
                 return None;
             }
-            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion)?;
-            cmp_json_values(&coerced, lit).map(|o| o == Ordering::Greater)
+            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)?;
+            cmp_json_values_with_mode(&coerced, lit, legacy).map(|o| o == Ordering::Greater)
         }
         ExternalPredicate::Ge(_, lit) => {
             if matches!(val, JsonValue::Null) || matches!(lit, JsonValue::Null) {
                 return None;
             }
-            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion)?;
-            cmp_json_values(&coerced, lit).map(|o| matches!(o, Ordering::Greater | Ordering::Equal))
+            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)?;
+            cmp_json_values_with_mode(&coerced, lit, legacy)
+                .map(|o| matches!(o, Ordering::Greater | Ordering::Equal))
         }
         ExternalPredicate::Lt(_, lit) => {
             if matches!(val, JsonValue::Null) || matches!(lit, JsonValue::Null) {
                 return None;
             }
-            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion)?;
-            cmp_json_values(&coerced, lit).map(|o| o == Ordering::Less)
+            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)?;
+            cmp_json_values_with_mode(&coerced, lit, legacy).map(|o| o == Ordering::Less)
         }
         ExternalPredicate::Le(_, lit) => {
             if matches!(val, JsonValue::Null) || matches!(lit, JsonValue::Null) {
                 return None;
             }
-            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion)?;
-            cmp_json_values(&coerced, lit).map(|o| matches!(o, Ordering::Less | Ordering::Equal))
+            let coerced = coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)?;
+            cmp_json_values_with_mode(&coerced, lit, legacy)
+                .map(|o| matches!(o, Ordering::Less | Ordering::Equal))
         }
         ExternalPredicate::Between(col, low, high) => {
             let ge = eval_predicate_on_known_value_3vl(
                 &ExternalPredicate::Ge(col.clone(), low.clone()),
                 val,
                 allow_hive_coercion,
+                legacy,
             );
             let le = eval_predicate_on_known_value_3vl(
                 &ExternalPredicate::Le(col.clone(), high.clone()),
                 val,
                 allow_hive_coercion,
+                legacy,
             );
             kleene_and(ge, le)
         }
@@ -1710,6 +1752,7 @@ fn eval_predicate_on_known_value_3vl(
                     &ExternalPredicate::Eq(col.clone(), item.clone()),
                     val,
                     allow_hive_coercion,
+                    legacy,
                 );
                 acc = kleene_or(acc, eq);
                 if acc == Some(true) {
@@ -1728,6 +1771,7 @@ fn eval_partition_leaf_truth(
     leaf: &ExternalPredicate,
     val: &JsonValue,
     allow_hive_coercion: bool,
+    legacy: bool,
 ) -> TruthValue {
     match leaf {
         ExternalPredicate::IsNull(_) => {
@@ -1749,11 +1793,13 @@ fn eval_partition_leaf_truth(
                 &ExternalPredicate::Ge(col.clone(), low.clone()),
                 val,
                 allow_hive_coercion,
+                legacy,
             );
             let le = eval_partition_leaf_truth(
                 &ExternalPredicate::Le(col.clone(), high.clone()),
                 val,
                 allow_hive_coercion,
+                legacy,
             );
             ge.and(le)
         }
@@ -1770,6 +1816,7 @@ fn eval_partition_leaf_truth(
                     &ExternalPredicate::Eq(col.clone(), item.clone()),
                     val,
                     allow_hive_coercion,
+                    legacy,
                 );
                 acc = acc.or(eq);
                 if acc == TruthValue::AllTrue {
@@ -1794,10 +1841,12 @@ fn eval_partition_leaf_truth(
             }
             // If coercion or scalar family comparison fails (type mismatch!), return `Unknown`
             // so we NEVER emit a false prune on numeric/bool Hive partitions (RT4-P0-14)!
-            let Some(coerced) = coerce_hive_string_for_literal(val, lit, allow_hive_coercion) else {
+            let Some(coerced) =
+                coerce_hive_string_for_literal(val, lit, allow_hive_coercion, legacy)
+            else {
                 return TruthValue::Unknown;
             };
-            let Some(ord) = cmp_json_values(&coerced, lit) else {
+            let Some(ord) = cmp_json_values_with_mode(&coerced, lit, legacy) else {
                 return TruthValue::Unknown;
             };
             let matched = match leaf {
@@ -1827,12 +1876,18 @@ fn eval_predicate_on_partitions(
     pred: &ExternalPredicate,
     partitions: &BTreeMap<String, JsonValue>,
     allow_hive_coercion: bool,
+    legacy: bool,
 ) -> TruthValue {
     match pred {
         ExternalPredicate::And(children) => {
             let mut acc = TruthValue::AllTrue;
             for c in children {
-                acc = acc.and(eval_predicate_on_partitions(c, partitions, allow_hive_coercion));
+                acc = acc.and(eval_predicate_on_partitions(
+                    c,
+                    partitions,
+                    allow_hive_coercion,
+                    legacy,
+                ));
                 if acc == TruthValue::AllFalse {
                     return TruthValue::AllFalse;
                 }
@@ -1842,7 +1897,12 @@ fn eval_predicate_on_partitions(
         ExternalPredicate::Or(children) => {
             let mut acc = TruthValue::AllFalse;
             for c in children {
-                acc = acc.or(eval_predicate_on_partitions(c, partitions, allow_hive_coercion));
+                acc = acc.or(eval_predicate_on_partitions(
+                    c,
+                    partitions,
+                    allow_hive_coercion,
+                    legacy,
+                ));
                 if acc == TruthValue::AllTrue {
                     return TruthValue::AllTrue;
                 }
@@ -1850,7 +1910,7 @@ fn eval_predicate_on_partitions(
             acc
         }
         ExternalPredicate::Not(inner) => {
-            eval_predicate_on_partitions(inner, partitions, allow_hive_coercion).not()
+            eval_predicate_on_partitions(inner, partitions, allow_hive_coercion, legacy).not()
         }
         leaf => {
             let col = match leaf {
@@ -1873,7 +1933,7 @@ fn eval_predicate_on_partitions(
                     .map(|(_, v)| v)
             });
             match found {
-                Some(v) => eval_partition_leaf_truth(leaf, v, allow_hive_coercion),
+                Some(v) => eval_partition_leaf_truth(leaf, v, allow_hive_coercion, legacy),
                 None => TruthValue::Unknown,
             }
         }
@@ -1980,6 +2040,13 @@ fn percent_decode_hive_component(raw: &str) -> String {
 /// Extract Hive-style `key=value` partition columns from directory segments of a path
 /// (excluding the leaf filename), percent-decoding keys and values after splitting on `/` and `=`.
 pub fn extract_hive_partitions(rel_path: &str) -> BTreeMap<String, JsonValue> {
+    extract_hive_partitions_with_mode(rel_path, false)
+}
+
+fn extract_hive_partitions_with_mode(
+    rel_path: &str,
+    legacy: bool,
+) -> BTreeMap<String, JsonValue> {
     let mut out = BTreeMap::new();
     let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() <= 1 {
@@ -1990,16 +2057,26 @@ pub fn extract_hive_partitions(rel_path: &str) -> BTreeMap<String, JsonValue> {
             continue;
         }
         if let Some((raw_k, raw_v)) = seg.split_once('=') {
-            let k = percent_decode_hive_component(raw_k);
-            if is_valid_hive_partition_key(&k) {
-                if raw_v == "__HIVE_DEFAULT_PARTITION__" {
-                    out.insert(k, JsonValue::Null);
-                } else {
-                    let v = percent_decode_hive_component(raw_v);
-                    if v == "__HIVE_DEFAULT_PARTITION__" {
+            if legacy {
+                if is_valid_hive_partition_key(raw_k) {
+                    if raw_v == "__HIVE_DEFAULT_PARTITION__" {
+                        out.insert(raw_k.to_string(), JsonValue::Null);
+                    } else {
+                        out.insert(raw_k.to_string(), JsonValue::String(raw_v.to_string()));
+                    }
+                }
+            } else {
+                let k = percent_decode_hive_component(raw_k);
+                if is_valid_hive_partition_key(&k) {
+                    if raw_v == "__HIVE_DEFAULT_PARTITION__" {
                         out.insert(k, JsonValue::Null);
                     } else {
-                        out.insert(k, JsonValue::String(v));
+                        let v = percent_decode_hive_component(raw_v);
+                        if v == "__HIVE_DEFAULT_PARTITION__" {
+                            out.insert(k, JsonValue::Null);
+                        } else {
+                            out.insert(k, JsonValue::String(v));
+                        }
                     }
                 }
             }
@@ -2479,6 +2556,7 @@ struct RowGroupColumnLookup<'a> {
     root_leaf_indices: &'a [Option<usize>],
     partitions: &'a BTreeMap<String, JsonValue>,
     allow_hive_coercion: bool,
+    legacy: bool,
 }
 
 impl<'a> RowGroupColumnLookup<'a> {
@@ -2572,10 +2650,15 @@ fn eval_predicate_on_row_group(
                 PhysicalColLookup::Absent => {
                     // Physical column absent -> check Hive/Iceberg partition constant!
                     if let Some(pval) = ctx.find_partition_val(col_name) {
-                        return eval_partition_leaf_truth(leaf, pval, ctx.allow_hive_coercion);
+                        return eval_partition_leaf_truth(
+                            leaf,
+                            pval,
+                            ctx.allow_hive_coercion,
+                            ctx.legacy,
+                        );
                     }
                     // Truly absent evolved column behaves as NULL across the entire file.
-                    return eval_partition_leaf_truth(leaf, &JsonValue::Null, false);
+                    return eval_partition_leaf_truth(leaf, &JsonValue::Null, false, ctx.legacy);
                 }
             };
 
@@ -2630,12 +2713,20 @@ fn eval_predicate_on_row_group(
             );
 
             eval_interval_predicate(
-                leaf, &rg_min, &rg_max, no_nulls, min_exact, max_exact, is_float,
+                leaf,
+                &rg_min,
+                &rg_max,
+                no_nulls,
+                min_exact,
+                max_exact,
+                is_float,
+                ctx.legacy,
             )
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_interval_predicate(
     pred: &ExternalPredicate,
     rg_min: &JsonValue,
@@ -2644,6 +2735,7 @@ fn eval_interval_predicate(
     min_exact: bool,
     max_exact: bool,
     is_float: bool,
+    legacy: bool,
 ) -> TruthValue {
     // RT4-P0-9 & RT4-P1-8:
     // - Only when `no_nulls && !is_float` can an interval violation prove every row is strictly
@@ -2669,7 +2761,7 @@ fn eval_interval_predicate(
                 return TruthValue::AllUnknown;
             }
             let (Some(c_min), Some(c_max)) =
-                (cmp_json_values(lit, rg_min), cmp_json_values(lit, rg_max))
+                (cmp_json_values_with_mode(lit, rg_min, legacy), cmp_json_values_with_mode(lit, rg_max, legacy))
             else {
                 return TruthValue::Unknown;
             };
@@ -2687,7 +2779,7 @@ fn eval_interval_predicate(
                 return TruthValue::AllUnknown;
             }
             let (Some(c_min), Some(c_max)) =
-                (cmp_json_values(lit, rg_min), cmp_json_values(lit, rg_max))
+                (cmp_json_values_with_mode(lit, rg_min, legacy), cmp_json_values_with_mode(lit, rg_max, legacy))
             else {
                 return TruthValue::Unknown;
             };
@@ -2704,7 +2796,7 @@ fn eval_interval_predicate(
                 return TruthValue::AllUnknown;
             }
             let (Some(c_min), Some(c_max)) =
-                (cmp_json_values(rg_min, lit), cmp_json_values(rg_max, lit))
+                (cmp_json_values_with_mode(rg_min, lit, legacy), cmp_json_values_with_mode(rg_max, lit, legacy))
             else {
                 return TruthValue::Unknown;
             };
@@ -2721,7 +2813,7 @@ fn eval_interval_predicate(
                 return TruthValue::AllUnknown;
             }
             let (Some(c_min), Some(c_max)) =
-                (cmp_json_values(rg_min, lit), cmp_json_values(rg_max, lit))
+                (cmp_json_values_with_mode(rg_min, lit, legacy), cmp_json_values_with_mode(rg_max, lit, legacy))
             else {
                 return TruthValue::Unknown;
             };
@@ -2738,7 +2830,7 @@ fn eval_interval_predicate(
                 return TruthValue::AllUnknown;
             }
             let (Some(c_min), Some(c_max)) =
-                (cmp_json_values(rg_min, lit), cmp_json_values(rg_max, lit))
+                (cmp_json_values_with_mode(rg_min, lit, legacy), cmp_json_values_with_mode(rg_max, lit, legacy))
             else {
                 return TruthValue::Unknown;
             };
@@ -2755,7 +2847,7 @@ fn eval_interval_predicate(
                 return TruthValue::AllUnknown;
             }
             let (Some(c_min), Some(c_max)) =
-                (cmp_json_values(rg_min, lit), cmp_json_values(rg_max, lit))
+                (cmp_json_values_with_mode(rg_min, lit, legacy), cmp_json_values_with_mode(rg_max, lit, legacy))
             else {
                 return TruthValue::Unknown;
             };
@@ -2770,9 +2862,9 @@ fn eval_interval_predicate(
         ExternalPredicate::Between(col, low, high) => {
             // Quoted bounds may be ordered differently once converted to
             // the physical column type. Only use this shortcut for like types.
-            if cmp_json_values(low, high) == Some(Ordering::Greater)
-                && cmp_json_values(rg_min, low).is_some()
-                && cmp_json_values(rg_max, high).is_some()
+            if cmp_json_values_with_mode(low, high, legacy) == Some(Ordering::Greater)
+                && cmp_json_values_with_mode(rg_min, low, legacy).is_some()
+                && cmp_json_values_with_mode(rg_max, high, legacy).is_some()
             {
                 return false_tv;
             }
@@ -2784,6 +2876,7 @@ fn eval_interval_predicate(
                 min_exact,
                 max_exact,
                 is_float,
+                legacy,
             );
             let le = eval_interval_predicate(
                 &ExternalPredicate::Le(col.clone(), high.clone()),
@@ -2793,6 +2886,7 @@ fn eval_interval_predicate(
                 min_exact,
                 max_exact,
                 is_float,
+                legacy,
             );
             ge.and(le)
         }
@@ -2804,7 +2898,7 @@ fn eval_interval_predicate(
             for item in list {
                 let eq_pred = ExternalPredicate::Eq(String::new(), item.clone());
                 let t = eval_interval_predicate(
-                    &eq_pred, rg_min, rg_max, no_nulls, min_exact, max_exact, is_float,
+                    &eq_pred, rg_min, rg_max, no_nulls, min_exact, max_exact, is_float, legacy,
                 );
                 acc = acc.or(t);
                 if acc == TruthValue::AllTrue {
@@ -2856,6 +2950,16 @@ pub fn arrow_cell_to_json(
     row_idx: usize,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+) -> Result<JsonValue> {
+    arrow_cell_to_json_with_mode(array, row_idx, cell_bytes_acc, max_cell_bytes, false)
+}
+
+fn arrow_cell_to_json_with_mode(
+    array: &dyn Array,
+    row_idx: usize,
+    cell_bytes_acc: &mut usize,
+    max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<JsonValue> {
     let charge = |acc: &mut usize, delta: usize| -> Result<()> {
         *acc = acc.saturating_add(delta);
@@ -3178,11 +3282,12 @@ pub fn arrow_cell_to_json(
             let sub = a.value(row_idx);
             let mut out = Vec::with_capacity(sub.len());
             for i in 0..sub.len() {
-                out.push(arrow_cell_to_json(
+                out.push(arrow_cell_to_json_with_mode(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -3195,11 +3300,12 @@ pub fn arrow_cell_to_json(
             let sub = a.value(row_idx);
             let mut out = Vec::with_capacity(sub.len());
             for i in 0..sub.len() {
-                out.push(arrow_cell_to_json(
+                out.push(arrow_cell_to_json_with_mode(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -3212,11 +3318,12 @@ pub fn arrow_cell_to_json(
             let sub = a.value(row_idx);
             let mut out = Vec::with_capacity(sub.len());
             for i in 0..sub.len() {
-                out.push(arrow_cell_to_json(
+                out.push(arrow_cell_to_json_with_mode(
                     sub.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?);
             }
             Ok(JsonValue::Array(out))
@@ -3228,17 +3335,18 @@ pub fn arrow_cell_to_json(
                 .ok_or_else(|| DbError::Codec("Arrow StructArray downcast failed".into()))?;
             let mut m = BTreeMap::new();
             for (fi, field) in fields.iter().enumerate() {
-                let val = arrow_cell_to_json(
+                let val = arrow_cell_to_json_with_mode(
                     a.column(fi).as_ref(),
                     row_idx,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 m.insert(field.name().clone(), val);
             }
             Ok(JsonValue::Object(m))
         }
-        DataType::Map(_, _) => {
+        DataType::Map(_, _) if !legacy => {
             let a = array
                 .as_any()
                 .downcast_ref::<MapArray>()
@@ -3260,11 +3368,12 @@ pub fn arrow_cell_to_json(
                     charge(cell_bytes_acc, 1)?;
                     continue;
                 }
-                let key_val = arrow_cell_to_json(
+                let key_val = arrow_cell_to_json_with_mode(
                     keys.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let key_str = match key_val {
                     JsonValue::String(s) => s,
@@ -3275,11 +3384,12 @@ pub fn arrow_cell_to_json(
                     JsonValue::Null => "null".to_string(),
                     other => other.to_canonical_string(),
                 };
-                let val = arrow_cell_to_json(
+                let val = arrow_cell_to_json_with_mode(
                     vals.as_ref(),
                     i,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 m.insert(key_str, val);
             }
@@ -3296,28 +3406,42 @@ pub fn arrow_cell_to_json(
 struct BatchColLookup {
     exact: HashMap<String, usize>,
     lower: HashMap<String, usize>,
+    legacy: bool,
 }
 
 impl BatchColLookup {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, legacy: bool) -> Self {
         Self {
-            exact: HashMap::with_capacity(capacity),
+            exact: if legacy {
+                HashMap::new()
+            } else {
+                HashMap::with_capacity(capacity)
+            },
             lower: HashMap::with_capacity(capacity),
+            legacy,
         }
     }
 
     fn insert(&mut self, name: &str, batch_ci: usize) {
-        self.exact.entry(name.to_string()).or_insert(batch_ci);
-        self.lower
-            .entry(name.to_ascii_lowercase())
-            .or_insert(batch_ci);
+        if self.legacy {
+            self.lower.insert(name.to_ascii_lowercase(), batch_ci);
+        } else {
+            self.exact.entry(name.to_string()).or_insert(batch_ci);
+            self.lower
+                .entry(name.to_ascii_lowercase())
+                .or_insert(batch_ci);
+        }
     }
 
     fn get(&self, name: &str) -> Option<usize> {
-        self.exact
-            .get(name)
-            .copied()
-            .or_else(|| self.lower.get(&name.to_ascii_lowercase()).copied())
+        if self.legacy {
+            self.lower.get(&name.to_ascii_lowercase()).copied()
+        } else {
+            self.exact
+                .get(name)
+                .copied()
+                .or_else(|| self.lower.get(&name.to_ascii_lowercase()).copied())
+        }
     }
 }
 
@@ -3333,6 +3457,7 @@ fn eval_predicate_on_record_batch(
     allow_hive_coercion: bool,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<Vec<bool>> {
     let mask_3vl = eval_predicate_on_record_batch_3vl(
         pred,
@@ -3342,6 +3467,7 @@ fn eval_predicate_on_record_batch(
         allow_hive_coercion,
         cell_bytes_acc,
         max_cell_bytes,
+        legacy,
     )?;
     Ok(mask_3vl.into_iter().map(|opt| opt == Some(true)).collect())
 }
@@ -3355,6 +3481,7 @@ fn eval_predicate_on_record_batch_3vl(
     allow_hive_coercion: bool,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<Vec<Option<bool>>> {
     let n = batch.num_rows();
     match pred {
@@ -3369,6 +3496,7 @@ fn eval_predicate_on_record_batch_3vl(
                     allow_hive_coercion,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let mut all_false = true;
                 for i in 0..n {
@@ -3394,6 +3522,7 @@ fn eval_predicate_on_record_batch_3vl(
                     allow_hive_coercion,
                     cell_bytes_acc,
                     max_cell_bytes,
+                    legacy,
                 )?;
                 let mut all_true = true;
                 for i in 0..n {
@@ -3417,6 +3546,7 @@ fn eval_predicate_on_record_batch_3vl(
                 allow_hive_coercion,
                 cell_bytes_acc,
                 max_cell_bytes,
+                legacy,
             )?;
             for b in &mut mask {
                 *b = kleene_not(*b);
@@ -3454,13 +3584,19 @@ fn eval_predicate_on_record_batch_3vl(
                 };
                 let leaf = typed.as_ref().unwrap_or(leaf);
                 return Ok(vec![
-                    eval_predicate_on_known_value_3vl(leaf, constant, is_part);
+                    eval_predicate_on_known_value_3vl(leaf, constant, is_part, legacy);
                     n
                 ]);
             };
 
             let array = batch.column(col_idx).as_ref();
-            eval_leaf_predicate_on_arrow_array_3vl(leaf, array, cell_bytes_acc, max_cell_bytes)
+            eval_leaf_predicate_on_arrow_array_3vl(
+                leaf,
+                array,
+                cell_bytes_acc,
+                max_cell_bytes,
+                legacy,
+            )
         }
     }
 }
@@ -3723,6 +3859,7 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
     array: &dyn Array,
     cell_bytes_acc: &mut usize,
     max_cell_bytes: usize,
+    legacy: bool,
 ) -> Result<Vec<Option<bool>>> {
     let n = array.len();
     match leaf {
@@ -3753,12 +3890,12 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
 
     // Fast typed 3VL kernels for the hottest Parquet column types!
     if let Some(a) = array.as_any().downcast_ref::<Int64Array>() {
-        return Ok(eval_i64_slice_pred_3vl(leaf, n, |i| {
+        return Ok(eval_i64_slice_pred_3vl(leaf, n, legacy, |i| {
             (!a.is_null(i)).then(|| a.value(i))
         }));
     }
     if let Some(a) = array.as_any().downcast_ref::<Int32Array>() {
-        return Ok(eval_i64_slice_pred_3vl(leaf, n, |i| {
+        return Ok(eval_i64_slice_pred_3vl(leaf, n, legacy, |i| {
             (!a.is_null(i)).then(|| a.value(i) as i64)
         }));
     }
@@ -3773,16 +3910,18 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
         }));
     }
     if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
-        return eval_str_slice_pred_3vl(leaf, n, |i| {
+        return eval_str_slice_pred_3vl(leaf, n, legacy, |i| {
             (!a.is_null(i)).then(|| a.value(i))
         });
     }
     if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
-        return eval_str_slice_pred_3vl(leaf, n, |i| {
+        return eval_str_slice_pred_3vl(leaf, n, legacy, |i| {
             (!a.is_null(i)).then(|| a.value(i))
         });
     }
-    if let Some(a) = array.as_any().downcast_ref::<UInt64Array>() {
+    if !legacy
+        && let Some(a) = array.as_any().downcast_ref::<UInt64Array>()
+    {
         return Ok((0..n)
             .map(|i| {
                 if a.is_null(i) {
@@ -3794,7 +3933,7 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
                     } else {
                         JsonValue::UInt(v)
                     };
-                    eval_predicate_on_known_value_3vl(leaf, &jv, false)
+                    eval_predicate_on_known_value_3vl(leaf, &jv, false, legacy)
                 }
             })
             .collect());
@@ -3805,7 +3944,12 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
                 if a.is_null(i) {
                     None
                 } else {
-                    eval_predicate_on_known_value_3vl(leaf, &JsonValue::Bool(a.value(i)), false)
+                    eval_predicate_on_known_value_3vl(
+                        leaf,
+                        &JsonValue::Bool(a.value(i)),
+                        false,
+                        legacy,
+                    )
                 }
             })
             .collect());
@@ -3818,14 +3962,19 @@ fn eval_leaf_predicate_on_arrow_array_3vl(
         if array.is_null(i) {
             out.push(None);
         } else {
-            let v = arrow_cell_to_json(array, i, cell_bytes_acc, max_cell_bytes)?;
-            out.push(eval_predicate_on_known_value_3vl(leaf, &v, false));
+            let v = arrow_cell_to_json_with_mode(array, i, cell_bytes_acc, max_cell_bytes, legacy)?;
+            out.push(eval_predicate_on_known_value_3vl(leaf, &v, false, legacy));
         }
     }
     Ok(out)
 }
 
-fn eval_i64_slice_pred_3vl<F>(leaf: &ExternalPredicate, n: usize, get: F) -> Vec<Option<bool>>
+fn eval_i64_slice_pred_3vl<F>(
+    leaf: &ExternalPredicate,
+    n: usize,
+    legacy: bool,
+    get: F,
+) -> Vec<Option<bool>>
 where
     F: Fn(usize) -> Option<i64>,
 {
@@ -3892,7 +4041,9 @@ where
         _ => {
             for (i, slot) in out.iter_mut().enumerate() {
                 *slot = get(i)
-                    .and_then(|v| eval_predicate_on_known_value_3vl(leaf, &JsonValue::Int(v), false));
+                    .and_then(|v| {
+                        eval_predicate_on_known_value_3vl(leaf, &JsonValue::Int(v), false, legacy)
+                    });
             }
         }
     }
@@ -3999,7 +4150,12 @@ where
     out
 }
 
-fn eval_str_slice_pred_3vl<'a, F>(leaf: &ExternalPredicate, n: usize, get: F) -> Result<Vec<Option<bool>>>
+fn eval_str_slice_pred_3vl<'a, F>(
+    leaf: &ExternalPredicate,
+    n: usize,
+    legacy: bool,
+    get: F,
+) -> Result<Vec<Option<bool>>>
 where
     F: Fn(usize) -> Option<&'a str>,
 {
@@ -4088,7 +4244,9 @@ where
                             if number.is_none() {
                                 number = Some(parse_numeric_cell(text)?);
                             }
-                            Ok(number.as_ref().and_then(|v| cmp_json_values(v, bound)))
+                            Ok(number
+                                .as_ref()
+                                .and_then(|v| cmp_json_values_with_mode(v, bound, legacy)))
                         }
                         _ => Ok(None),
                     }
@@ -4248,23 +4406,29 @@ impl ExternalParquetScanner {
     /// Discover all `.parquet` files matching `location` (single file, directory tree, or glob
     /// pattern) with Hive partition extraction and fail-closed symlink/root-sandbox validation.
     pub fn discover_files(&self, location: &str) -> Result<Vec<DiscoveredParquetFile>> {
-        let (files, _) = self.discover_files_with_root(location)?;
+        let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
+        let (files, _) = self.discover_files_with_root(location, legacy)?;
         Ok(files)
     }
 
     fn discover_files_with_root(
         &self,
         location: &str,
+        legacy: bool,
     ) -> Result<(Vec<DiscoveredParquetFile>, Option<PathBuf>)> {
-        let resolved = self.policy.resolve_location(location)?;
+        let resolved = self.policy.resolve_location_with_mode(location, legacy)?;
         match resolved {
             ExternalLocation::Local {
                 base_path,
                 glob_pattern,
                 allowed_root,
             } => {
-                let files =
-                    self.discover_local_files(&base_path, glob_pattern.as_deref(), &allowed_root)?;
+                let files = self.discover_local_files(
+                    &base_path,
+                    glob_pattern.as_deref(),
+                    &allowed_root,
+                    legacy,
+                )?;
                 Ok((files, Some(allowed_root)))
             }
             ExternalLocation::ObjectStore {
@@ -4273,7 +4437,7 @@ impl ExternalParquetScanner {
                 prefix,
                 ..
             } => {
-                let files = self.discover_object_store_files(scheme, &bucket, &prefix)?;
+                let files = self.discover_object_store_files(scheme, &bucket, &prefix, legacy)?;
                 Ok((files, None))
             }
         }
@@ -4284,6 +4448,7 @@ impl ExternalParquetScanner {
         base_path: &Path,
         glob_pattern: Option<&str>,
         allowed_root: &Path,
+        legacy: bool,
     ) -> Result<Vec<DiscoveredParquetFile>> {
         let mut out = Vec::new();
         let md = fs::symlink_metadata(base_path).map_err(DbError::Io)?;
@@ -4305,7 +4470,7 @@ impl ExternalParquetScanner {
             out.push(DiscoveredParquetFile {
                 display_uri: crate::storage::iceberg::local_file_uri(base_path),
                 source: DiscoveredParquetSource::Local(base_path.to_path_buf()),
-                partitions: extract_hive_partitions(&rel_for_hive),
+                partitions: extract_hive_partitions_with_mode(&rel_for_hive, legacy),
             });
             return Ok(out);
         }
@@ -4318,6 +4483,7 @@ impl ExternalParquetScanner {
             glob_pattern,
             0,
             &mut visited,
+            legacy,
             &mut out,
         )?;
         out.sort_by(|a, b| a.display_uri.cmp(&b.display_uri));
@@ -4329,6 +4495,7 @@ impl ExternalParquetScanner {
         scheme: ExternalScheme,
         bucket: &str,
         prefix: &str,
+        legacy: bool,
     ) -> Result<Vec<DiscoveredParquetFile>> {
         let mount = self.policy.resolve_object_store(scheme, bucket)?;
         let has_glob = prefix.contains('*') || prefix.contains('?');
@@ -4350,7 +4517,7 @@ impl ExternalParquetScanner {
                     store_key,
                     mount,
                 },
-                partitions: extract_hive_partitions(prefix),
+                partitions: extract_hive_partitions_with_mode(prefix, legacy),
             });
             return Ok(out);
         }
@@ -4441,7 +4608,7 @@ impl ExternalParquetScanner {
                     store_key,
                     mount: mount.clone(),
                 },
-                partitions: extract_hive_partitions(hive_rel),
+                partitions: extract_hive_partitions_with_mode(hive_rel, legacy),
             });
         }
         out.sort_by(|a, b| a.display_uri.cmp(&b.display_uri));
@@ -4455,7 +4622,8 @@ impl ExternalParquetScanner {
         location: &str,
         options: &ExternalScanOptions,
     ) -> Result<ExternalTableResult> {
-        let (discovered, local_allowed_root) = self.discover_files_with_root(location)?;
+        let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
+        let (discovered, local_allowed_root) = self.discover_files_with_root(location, legacy)?;
         let mut stats = ExternalScanStats {
             files_discovered: discovered.len(),
             ..Default::default()
@@ -4475,7 +4643,7 @@ impl ExternalParquetScanner {
                 }
             }
             if let Some(ref pred) = options.predicate
-                && eval_predicate_on_partitions(pred, &file.partitions, true).can_prune()
+                && eval_predicate_on_partitions(pred, &file.partitions, true, legacy).can_prune()
             {
                 stats.files_pruned_by_partition += 1;
                 continue;
@@ -4565,6 +4733,7 @@ impl ExternalParquetScanner {
                         &mut all_rows,
                         &mut stats,
                         &mut cell_bytes_acc,
+                        legacy,
                     )?;
                 }
                 DiscoveredParquetSource::ObjectStore {
@@ -4600,6 +4769,7 @@ impl ExternalParquetScanner {
                             &mut all_rows,
                             &mut stats,
                             &mut cell_bytes_acc,
+                            legacy,
                         )?;
                     } else {
                         let remaining_budget = self
@@ -4632,6 +4802,7 @@ impl ExternalParquetScanner {
                             &mut all_rows,
                             &mut stats,
                             &mut cell_bytes_acc,
+                            legacy,
                         )?;
                     }
                 }
@@ -4669,6 +4840,7 @@ impl ExternalParquetScanner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_local_parquet_dir(
     base_dir: &Path,
     cur_dir: &Path,
@@ -4676,6 +4848,7 @@ fn walk_local_parquet_dir(
     glob_pattern: Option<&str>,
     depth: usize,
     visited: &mut usize,
+    legacy: bool,
     out: &mut Vec<DiscoveredParquetFile>,
 ) -> Result<()> {
     if depth > MAX_LOCAL_DIR_WALK_DEPTH {
@@ -4721,6 +4894,7 @@ fn walk_local_parquet_dir(
                 glob_pattern,
                 depth + 1,
                 visited,
+                legacy,
                 out,
             )?;
         } else if md.is_file() {
@@ -4740,7 +4914,7 @@ fn walk_local_parquet_dir(
             out.push(DiscoveredParquetFile {
                 display_uri: crate::storage::iceberg::local_file_uri(&canon),
                 source: DiscoveredParquetSource::Local(canon),
-                partitions: extract_hive_partitions(&rel),
+                partitions: extract_hive_partitions_with_mode(&rel, legacy),
             });
         }
     }
@@ -4949,11 +5123,15 @@ impl CanonicalScalarKey {
     }
 
     fn from_json(v: &JsonValue) -> Self {
+        Self::from_json_with_mode(v, false)
+    }
+
+    fn from_json_with_mode(v: &JsonValue, legacy: bool) -> Self {
         match v {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(b) => Self::Bool(*b),
             JsonValue::Int(i) => Self::Int(*i),
-            JsonValue::UInt(u) => {
+            JsonValue::UInt(u) if !legacy => {
                 if *u <= i64::MAX as u64 {
                     Self::Int(*u as i64)
                 } else {
@@ -4969,11 +5147,12 @@ impl CanonicalScalarKey {
     /// Extract a canonical scalar key directly from an Arrow array cell, preserving `NaN`,
     /// `+Inf`, and `-Inf` as distinct from `Null` (RT4-P0-11) while enforcing `max_cell_bytes`
     /// (RT4-P1-9).
-    fn from_arrow_cell(
+    fn from_arrow_cell_with_mode(
         array: &dyn Array,
         row_idx: usize,
         cell_bytes_acc: &mut usize,
         max_cell_bytes: usize,
+        legacy: bool,
     ) -> Result<Self> {
         let charge = |acc: &mut usize, delta: usize| -> Result<()> {
             *acc = acc.saturating_add(delta);
@@ -4989,7 +5168,7 @@ impl CanonicalScalarKey {
             return Ok(Self::Null);
         }
         match array.data_type() {
-            DataType::UInt64 => {
+            DataType::UInt64 if !legacy => {
                 let a = array
                     .as_any()
                     .downcast_ref::<UInt64Array>()
@@ -5027,8 +5206,14 @@ impl CanonicalScalarKey {
                 Ok(Self::from_f64(a.value(row_idx)))
             }
             _ => {
-                let v = arrow_cell_to_json(array, row_idx, cell_bytes_acc, max_cell_bytes)?;
-                Ok(Self::from_json(&v))
+                let v = arrow_cell_to_json_with_mode(
+                    array,
+                    row_idx,
+                    cell_bytes_acc,
+                    max_cell_bytes,
+                    legacy,
+                )?;
+                Ok(Self::from_json_with_mode(&v, legacy))
             }
         }
     }
@@ -5089,6 +5274,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
     all_rows: &mut Vec<Vec<JsonValue>>,
     stats: &mut ExternalScanStats,
     cell_bytes_acc: &mut usize,
+    legacy: bool,
 ) -> Result<()> {
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(reader)
         .map_err(|e| map_parquet_err(e, "Parquet footer open failed"))?;
@@ -5157,6 +5343,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                 root_leaf_indices: &root_leaf_indices,
                 partitions,
                 allow_hive_coercion,
+                legacy,
             };
             let tv = eval_predicate_on_row_group(pred, &lookup);
             if tv.can_prune() {
@@ -5176,28 +5363,42 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
     if output_columns.is_empty() {
         if let Some(ref proj) = options.projection {
             for wanted in proj {
-                let resolved = logical_names
-                    .iter()
-                    .filter_map(|o| o.as_deref())
-                    .find(|n| *n == wanted.as_str())
-                    .or_else(|| {
-                        logical_names
-                            .iter()
-                            .filter_map(|o| o.as_deref())
-                            .find(|n| n.eq_ignore_ascii_case(wanted))
-                    })
-                    .map(str::to_string)
-                    .or_else(|| {
-                        partitions
-                            .keys()
-                            .find(|k| k.as_str() == wanted.as_str())
-                            .or_else(|| {
-                                partitions
-                                    .keys()
-                                    .find(|k| k.eq_ignore_ascii_case(wanted))
-                            })
-                            .cloned()
-                    });
+                let resolved = if legacy {
+                    logical_names
+                        .iter()
+                        .filter_map(|o| o.as_deref())
+                        .find(|n| n.eq_ignore_ascii_case(wanted))
+                        .map(str::to_string)
+                        .or_else(|| {
+                            partitions
+                                .keys()
+                                .find(|k| k.eq_ignore_ascii_case(wanted))
+                                .cloned()
+                        })
+                } else {
+                    logical_names
+                        .iter()
+                        .filter_map(|o| o.as_deref())
+                        .find(|n| *n == wanted.as_str())
+                        .or_else(|| {
+                            logical_names
+                                .iter()
+                                .filter_map(|o| o.as_deref())
+                                .find(|n| n.eq_ignore_ascii_case(wanted))
+                        })
+                        .map(str::to_string)
+                        .or_else(|| {
+                            partitions
+                                .keys()
+                                .find(|k| k.as_str() == wanted.as_str())
+                                .or_else(|| {
+                                    partitions
+                                        .keys()
+                                        .find(|k| k.eq_ignore_ascii_case(wanted))
+                                })
+                                .cloned()
+                        })
+                };
                 match resolved {
                     Some(name) => output_columns.push(name),
                     None if field_id_to_name.is_some() => {
@@ -5267,7 +5468,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         && let Some(ref pred) = options.predicate
     {
         let mut pred_cols = Vec::new();
-        pred.referenced_columns(&mut pred_cols);
+        pred.referenced_columns_with_mode(&mut pred_cols, legacy);
         for pc in &pred_cols {
             add_needed(pc);
         }
@@ -5351,7 +5552,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
         .with_row_groups(surviving_rgs.clone());
 
     // Map logical column name -> batch column index (exact case first, ASCII case fallback).
-    let mut batch_col_lookup = BatchColLookup::new(needed_root_indices.len());
+    let mut batch_col_lookup = BatchColLookup::new(needed_root_indices.len(), legacy);
     for (batch_ci, &root_idx) in needed_root_indices.iter().enumerate() {
         if let Some(ref lname) = logical_names[root_idx] {
             batch_col_lookup.insert(lname, batch_ci);
@@ -5407,12 +5608,13 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                             .map(|(_, v)| v)
                     })
                     .unwrap_or(&JsonValue::Null);
-                fallback_keys.push(CanonicalScalarKey::from_json(pv));
+                fallback_keys.push(CanonicalScalarKey::from_json_with_mode(pv, legacy));
             }
         }
-        if let Some(group) = eq_groups
-            .iter_mut()
-            .find(|g| g.col_indices == col_indices && g.fallbacks == fallback_keys)
+        if !legacy
+            && let Some(group) = eq_groups
+                .iter_mut()
+                .find(|g| g.col_indices == col_indices && g.fallbacks == fallback_keys)
         {
             group.del_sets.push(&ed.deleted_keys);
         } else {
@@ -5506,11 +5708,12 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
             for r in 0..num_rows {
                 let mut cell = |i: usize| -> Result<JsonValue> {
                     match &out_plans[i] {
-                        OutColPlan::BatchCol(bci) => arrow_cell_to_json(
+                        OutColPlan::BatchCol(bci) => arrow_cell_to_json_with_mode(
                             batch.column(*bci).as_ref(),
                             r,
                             &mut policy_cell_bytes,
                             policy.max_cell_bytes,
+                            legacy,
                         ),
                         OutColPlan::Constant(v) => Ok(v.clone()),
                     }
@@ -5536,6 +5739,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                     allow_hive_coercion,
                     cell_bytes_acc,
                     policy.max_cell_bytes,
+                    legacy,
                 )?),
                 Some(ref visible) => {
                     // Evaluate the predicate only on runs of rows that passed the row policy,
@@ -5559,6 +5763,7 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
                             allow_hive_coercion,
                             cell_bytes_acc,
                             policy.max_cell_bytes,
+                            legacy,
                         )?;
                         mask[run_start..r].copy_from_slice(&run_mask);
                     }
@@ -5609,18 +5814,26 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
             if !eq_groups.is_empty() {
                 // Lookup keys live only in `eq_key_scratch` for this row; the batch's Arrow memory
                 // was already charged to `cell_bytes_acc` above, so bound each temporary lookup
-                // key per row instead of accumulating across all rows and delete files.
+                // key per row instead of accumulating across all rows and delete files. Below
+                // apply level 3, replicated apply keeps the v1.13.2 cumulative charge into
+                // `cell_bytes_acc` per delete plan.
                 let mut eq_deleted = false;
                 for group in &eq_groups {
                     eq_key_scratch.clear();
                     let mut eq_row_bytes = 0usize;
+                    let charge_acc: &mut usize = if legacy {
+                        cell_bytes_acc
+                    } else {
+                        &mut eq_row_bytes
+                    };
                     for (ci, bci_opt) in group.col_indices.iter().enumerate() {
                         let key = match bci_opt {
-                            Some(bci) => CanonicalScalarKey::from_arrow_cell(
+                            Some(bci) => CanonicalScalarKey::from_arrow_cell_with_mode(
                                 batch.column(*bci).as_ref(),
                                 r,
-                                &mut eq_row_bytes,
+                                charge_acc,
                                 policy.max_cell_bytes,
+                                legacy,
                             )?,
                             None => group.fallbacks[ci].clone(),
                         };
@@ -5652,11 +5865,12 @@ fn scan_parquet_chunk_reader<R: ChunkReader + 'static>(
             let mut row = Vec::with_capacity(out_plans.len());
             for plan in &out_plans {
                 let cell = match plan {
-                    OutColPlan::BatchCol(bci) => arrow_cell_to_json(
+                    OutColPlan::BatchCol(bci) => arrow_cell_to_json_with_mode(
                         batch.column(*bci).as_ref(),
                         r,
                         cell_bytes_acc,
                         policy.max_cell_bytes,
+                        legacy,
                     )?,
                     OutColPlan::Constant(v) => {
                         *cell_bytes_acc = cell_bytes_acc.saturating_add(1);
@@ -5734,9 +5948,14 @@ impl ExternalIcebergScanner {
         location: &str,
         time_travel: &ExternalTimeTravel,
     ) -> Result<Option<IcebergResolvedSnapshot>> {
+        let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
         let bytes_counter = Arc::new(AtomicU64::new(0));
-        let (_, metadata) = self.load_table_metadata(location, &bytes_counter)?;
-        resolve_snapshot_from_metadata(&metadata, &time_travel.to_iceberg_read_target())
+        let (_, metadata) = self.load_table_metadata(location, &bytes_counter, legacy)?;
+        resolve_snapshot_from_metadata_with_mode(
+            &metadata,
+            &time_travel.to_iceberg_read_target(),
+            legacy,
+        )
     }
 
     /// Scan an external Iceberg v2 table at its latest (`main`) snapshot.
@@ -5755,8 +5974,9 @@ impl ExternalIcebergScanner {
         time_travel: &ExternalTimeTravel,
         options: &ExternalScanOptions,
     ) -> Result<ExternalTableResult> {
+        let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
         let bytes_counter = Arc::new(AtomicU64::new(0));
-        let (domain, metadata) = self.load_table_metadata(location, &bytes_counter)?;
+        let (domain, metadata) = self.load_table_metadata(location, &bytes_counter, legacy)?;
 
         let fmt_ver = metadata
             .get("format-version")
@@ -5770,11 +5990,14 @@ impl ExternalIcebergScanner {
 
         // Reuse v1.10.0 snapshot/branch/tag/timestamp resolution!
         let read_target = time_travel.to_iceberg_read_target();
-        let resolved_snap = resolve_snapshot_from_metadata(&metadata, &read_target)?;
-        let schema_fields = extract_iceberg_schema_fields(
-            &metadata,
-            target_iceberg_schema_id(&read_target, resolved_snap.as_ref()),
-        );
+        let resolved_snap =
+            resolve_snapshot_from_metadata_with_mode(&metadata, &read_target, legacy)?;
+        let target_schema_id = if legacy {
+            resolved_snap.as_ref().map(|s| s.schema_id)
+        } else {
+            target_iceberg_schema_id(&read_target, resolved_snap.as_ref())
+        };
+        let schema_fields = extract_iceberg_schema_fields(&metadata, target_schema_id, legacy);
         let schema_columns: Vec<String> = schema_fields.iter().map(|(_, n)| n.clone()).collect();
         let field_id_to_name: HashMap<i32, String> = schema_fields.into_iter().collect();
         let (default_spec_id, partition_specs) =
@@ -5915,7 +6138,7 @@ impl ExternalIcebergScanner {
                     .unwrap_or(*manifest_spec_id);
 
                 // RT4-P0-11: Full canonical partition tuple for equality delete scoping.
-                let partition_tuple = extract_canonical_partition_tuple(df);
+                let partition_tuple = extract_canonical_partition_tuple(df, legacy);
 
                 // RT4-P0-14: ONLY extract partition fields whose Iceberg partition-spec transform
                 // is `"identity"`! Never prune raw column predicates against bucket/truncate/year/
@@ -5936,7 +6159,7 @@ impl ExternalIcebergScanner {
 
                 stats.files_discovered += 1;
                 if let Some(ref pred) = options.predicate
-                    && eval_predicate_on_partitions(pred, &part_vals, false).can_prune()
+                    && eval_predicate_on_partitions(pred, &part_vals, false, legacy).can_prune()
                 {
                     stats.files_pruned_by_partition += 1;
                     continue;
@@ -6024,55 +6247,60 @@ impl ExternalIcebergScanner {
                 let del_spec_id = explicit_entry_spec_id.unwrap_or(*manifest_spec_id);
                 let del_spec_from_fallback =
                     explicit_entry_spec_id.is_none() && !*manifest_spec_explicit;
-                let del_partition_tuple = extract_canonical_partition_tuple(del_file);
+                let del_partition_tuple = extract_canonical_partition_tuple(del_file, legacy);
                 let is_unpartitioned = partition_specs
                     .get(&del_spec_id)
                     .map(|s| s.is_unpartitioned)
                     .unwrap_or_else(|| del_partition_tuple.is_empty());
 
-                // Skip delete files that cannot apply to any surviving data file before I/O or decoding.
-                if content == ICEBERG_CONTENT_EQUALITY_DELETES {
-                    let applies_any = active_data_files.iter().any(|df| {
-                        df.data_sequence_number < delete_seq
-                            && (is_unpartitioned
-                                || (df.partition_spec_id == del_spec_id
-                                    && df.partition_tuple == del_partition_tuple))
-                    });
-                    if !applies_any {
-                        continue;
-                    }
-                } else {
-                    let del_partition_unscoped = is_unpartitioned
-                        || del_partition_tuple.is_empty()
-                        || del_partition_tuple
-                            .iter()
-                            .all(|(_, v)| matches!(v, CanonicalScalarKey::Null));
-                    let any_active_diff_spec = active_data_files
-                        .iter()
-                        .any(|df| df.partition_spec_id != del_spec_id);
-                    let can_partition_prune_pos_delete =
-                        !del_partition_unscoped && !del_spec_from_fallback && !any_active_diff_spec;
-
-                    let applies_any = active_data_files.iter().any(|df| {
-                        df.data_sequence_number <= delete_seq
-                            && (!can_partition_prune_pos_delete
-                                || (df.partition_spec_id == del_spec_id
-                                    && df.partition_tuple == del_partition_tuple))
-                    });
-                    if !applies_any {
-                        continue;
-                    }
-                    if let Some(target_candidates) =
-                        extract_single_pos_delete_target_paths(del_file)
-                    {
-                        let matches_active = target_candidates.into_iter().any(|cand| {
-                            let norm = norm_path_cache
-                                .entry(cand)
-                                .or_insert_with_key(|k| domain.canonical_delete_match_key(k));
-                            active_norm_set.contains(norm.as_str())
+                // Skip delete files that cannot apply to any surviving data file before I/O or
+                // decoding (apply level 3+ / direct reads; below level 3 keep v1.13.2 eager load
+                // and cap/error behavior).
+                if !legacy {
+                    if content == ICEBERG_CONTENT_EQUALITY_DELETES {
+                        let applies_any = active_data_files.iter().any(|df| {
+                            df.data_sequence_number < delete_seq
+                                && (is_unpartitioned
+                                    || (df.partition_spec_id == del_spec_id
+                                        && df.partition_tuple == del_partition_tuple))
                         });
-                        if !matches_active {
+                        if !applies_any {
                             continue;
+                        }
+                    } else {
+                        let del_partition_unscoped = is_unpartitioned
+                            || del_partition_tuple.is_empty()
+                            || del_partition_tuple
+                                .iter()
+                                .all(|(_, v)| matches!(v, CanonicalScalarKey::Null));
+                        let any_active_diff_spec = active_data_files
+                            .iter()
+                            .any(|df| df.partition_spec_id != del_spec_id);
+                        let can_partition_prune_pos_delete = !del_partition_unscoped
+                            && !del_spec_from_fallback
+                            && !any_active_diff_spec;
+
+                        let applies_any = active_data_files.iter().any(|df| {
+                            df.data_sequence_number <= delete_seq
+                                && (!can_partition_prune_pos_delete
+                                    || (df.partition_spec_id == del_spec_id
+                                        && df.partition_tuple == del_partition_tuple))
+                        });
+                        if !applies_any {
+                            continue;
+                        }
+                        if let Some(target_candidates) =
+                            extract_single_pos_delete_target_paths(del_file)
+                        {
+                            let matches_active = target_candidates.into_iter().any(|cand| {
+                                let norm = norm_path_cache
+                                    .entry(cand)
+                                    .or_insert_with_key(|k| domain.canonical_delete_match_key(k));
+                                active_norm_set.contains(norm.as_str())
+                            });
+                            if !matches_active {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -6156,7 +6384,7 @@ impl ExternalIcebergScanner {
                                 .or_insert(computed)
                                 .as_str()
                         };
-                        if !active_norm_set.contains(norm) {
+                        if !legacy && !active_norm_set.contains(norm) {
                             continue;
                         }
                         if let Some(set) = by_file.get_mut(norm) {
@@ -6218,10 +6446,16 @@ impl ExternalIcebergScanner {
                     // is absent from `del_cols` (never silently substitute Null!).
                     let mut key_col_indices: Vec<usize> = Vec::with_capacity(key_columns.len());
                     for kc in &key_columns {
-                        let idx = del_cols
-                            .iter()
-                            .position(|c| c == kc)
-                            .or_else(|| del_cols.iter().position(|c| c.eq_ignore_ascii_case(kc)))
+                        let idx = if legacy {
+                            del_cols.iter().position(|c| c.eq_ignore_ascii_case(kc))
+                        } else {
+                            del_cols
+                                .iter()
+                                .position(|c| c == kc)
+                                .or_else(|| {
+                                    del_cols.iter().position(|c| c.eq_ignore_ascii_case(kc))
+                                })
+                        }
                             .ok_or_else(|| {
                                 DbError::Corruption(format!(
                                     "Iceberg equality delete file '{del_path}' missing required equality_ids column '{kc}'"
@@ -6261,16 +6495,22 @@ impl ExternalIcebergScanner {
         let mut output_columns: Vec<String> = if let Some(ref proj) = options.projection {
             proj.iter()
                 .map(|wanted| {
-                    schema_columns
-                        .iter()
-                        .find(|sc| *sc == wanted)
-                        .or_else(|| {
-                            schema_columns
-                                .iter()
-                                .find(|sc| sc.eq_ignore_ascii_case(wanted))
-                        })
-                        .cloned()
-                        .unwrap_or_else(|| wanted.clone())
+                    if legacy {
+                        schema_columns
+                            .iter()
+                            .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                    } else {
+                        schema_columns
+                            .iter()
+                            .find(|sc| *sc == wanted)
+                            .or_else(|| {
+                                schema_columns
+                                    .iter()
+                                    .find(|sc| sc.eq_ignore_ascii_case(wanted))
+                            })
+                    }
+                    .cloned()
+                    .unwrap_or_else(|| wanted.clone())
                 })
                 .collect()
         } else {
@@ -6338,8 +6578,9 @@ impl ExternalIcebergScanner {
         &self,
         location: &str,
         bytes_counter: &Arc<AtomicU64>,
+        legacy: bool,
     ) -> Result<(IcebergDomain, JsonValue)> {
-        let resolved = self.policy.resolve_location(location)?;
+        let resolved = self.policy.resolve_location_with_mode(location, legacy)?;
         match resolved {
             ExternalLocation::Local {
                 base_path,
@@ -6352,7 +6593,7 @@ impl ExternalIcebergScanner {
                     ));
                 }
                 let (table_root, meta_path) =
-                    resolve_local_iceberg_meta_path(&base_path, &allowed_root)?;
+                    resolve_local_iceberg_meta_path(&base_path, &allowed_root, legacy)?;
                 let raw = read_file_under_root_bounded(
                     &allowed_root,
                     &meta_path,
@@ -6393,6 +6634,7 @@ impl ExternalIcebergScanner {
                     IcebergDomain::Local {
                         table_root,
                         allowed_root,
+                        legacy,
                     },
                     meta,
                 ))
@@ -6415,6 +6657,7 @@ impl ExternalIcebergScanner {
                     &prefix,
                     &self.policy,
                     bytes_counter,
+                    legacy,
                 )?;
                 let meta_store_key = mount.resolve_key(&bucket, &meta_logical_key);
                 let remaining_cap = self
@@ -6460,6 +6703,7 @@ impl ExternalIcebergScanner {
                         bucket,
                         table_prefix: table_logical_prefix,
                         mount,
+                        legacy,
                     },
                     meta,
                 ))
@@ -6472,15 +6716,22 @@ enum IcebergDomain {
     Local {
         table_root: PathBuf,
         allowed_root: PathBuf,
+        legacy: bool,
     },
     Remote {
         bucket: String,
         table_prefix: String,
         mount: ObjectStoreMount,
+        legacy: bool,
     },
 }
 
 impl IcebergDomain {
+    fn legacy(&self) -> bool {
+        match self {
+            Self::Local { legacy, .. } | Self::Remote { legacy, .. } => *legacy,
+        }
+    }
     /// Normalize an Iceberg artifact path for Position Delete matching (`file_path == data_file`),
     /// stripping scheme/authority and resolving symlinks above `table_root` (e.g. macOS `/var`).
     fn canonical_delete_match_key(&self, uri: &str) -> String {
@@ -6565,13 +6816,14 @@ impl IcebergDomain {
         let Self::Local {
             table_root,
             allowed_root,
+            legacy,
         } = self
         else {
             return Err(DbError::InvalidArgument(
                 "remote Iceberg table cannot reference local file".into(),
             ));
         };
-        validate_raw_uri_chars(uri, "Iceberg artifact URI")?;
+        validate_raw_uri_chars_with_mode(uri, "Iceberg artifact URI", *legacy)?;
         let trimmed = uri.trim();
         let raw_local = if let Some((scheme, rest)) = trimmed.split_once("://") {
             if !scheme.eq_ignore_ascii_case("file") {
@@ -6613,14 +6865,14 @@ impl IcebergDomain {
             bucket,
             table_prefix,
             mount,
-            ..
+            legacy,
         } = self
         else {
             return Err(DbError::InvalidArgument(
                 "local Iceberg table cannot reference remote object-store key".into(),
             ));
         };
-        validate_raw_uri_chars(uri, "Iceberg remote artifact URI")?;
+        validate_raw_uri_chars_with_mode(uri, "Iceberg remote artifact URI", *legacy)?;
         let trimmed = uri.trim();
         let logical_rel = if let Some((raw_scheme, rest)) = trimmed.split_once("://") {
             let low = raw_scheme.to_ascii_lowercase();
@@ -6743,6 +6995,7 @@ impl IcebergDomain {
                     all_rows,
                     stats,
                     cell_bytes_acc,
+                    self.legacy(),
                 )
             }
             Self::Remote { mount, .. } => {
@@ -6781,6 +7034,7 @@ impl IcebergDomain {
                             all_rows,
                             stats,
                             cell_bytes_acc,
+                            self.legacy(),
                         );
                     }
                 } else if manifest_file_size >= 12
@@ -6810,6 +7064,7 @@ impl IcebergDomain {
                         all_rows,
                         stats,
                         cell_bytes_acc,
+                        self.legacy(),
                     );
                 }
                 // Fallback when `head_size` is unsupported and manifest size is absent: `get_bounded`.
@@ -6837,6 +7092,7 @@ impl IcebergDomain {
                     all_rows,
                     stats,
                     cell_bytes_acc,
+                    self.legacy(),
                 )
             }
         }
@@ -6855,11 +7111,13 @@ fn read_iceberg_eq_delete_parquet(
     bytes_counter: &Arc<AtomicU64>,
     cell_bytes_acc: &mut usize,
 ) -> Result<(Vec<String>, Vec<Vec<CanonicalScalarKey>>)> {
+    let legacy = domain.legacy();
     fn extract_from_reader<R: ChunkReader + 'static>(
         reader: R,
         field_id_to_name: &HashMap<i32, String>,
         policy: &ExternalAccessPolicy,
         cell_bytes_acc: &mut usize,
+        legacy: bool,
     ) -> Result<(Vec<String>, Vec<Vec<CanonicalScalarKey>>)> {
         let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
             .map_err(|e| map_parquet_err(e, "Iceberg equality delete Parquet open failed"))?;
@@ -6942,11 +7200,12 @@ fn read_iceberg_eq_delete_parquet(
                 }
                 let mut row_keys = Vec::with_capacity(num_cols);
                 for c in 0..num_cols {
-                    row_keys.push(CanonicalScalarKey::from_arrow_cell(
+                    row_keys.push(CanonicalScalarKey::from_arrow_cell_with_mode(
                         batch.column(c).as_ref(),
                         r,
                         cell_bytes_acc,
                         policy.max_cell_bytes,
+                        legacy,
                     )?);
                 }
                 rows_out.push(row_keys);
@@ -6972,7 +7231,7 @@ fn read_iceberg_eq_delete_parquet(
                 Arc::clone(bytes_counter),
                 policy.max_scan_bytes,
             );
-            extract_from_reader(reader, field_id_to_name, policy, cell_bytes_acc)
+            extract_from_reader(reader, field_id_to_name, policy, cell_bytes_acc, legacy)
         }
         IcebergDomain::Remote { mount, .. } => {
             let key = domain.resolve_remote_artifact_store_key(del_uri)?;
@@ -6995,7 +7254,7 @@ fn read_iceberg_eq_delete_parquet(
                         Arc::clone(bytes_counter),
                         policy.max_scan_bytes,
                     );
-                    return extract_from_reader(reader, field_id_to_name, policy, cell_bytes_acc);
+                    return extract_from_reader(reader, field_id_to_name, policy, cell_bytes_acc, legacy);
                 }
             }
             let remaining = policy
@@ -7004,7 +7263,7 @@ fn read_iceberg_eq_delete_parquet(
                 .min(policy.max_single_file_bytes);
             let raw = mount.store.get_bounded(&key, remaining)?;
             charge_scan_bytes(bytes_counter, raw.len() as u64, policy.max_scan_bytes)?;
-            extract_from_reader(Bytes::from(raw), field_id_to_name, policy, cell_bytes_acc)
+            extract_from_reader(Bytes::from(raw), field_id_to_name, policy, cell_bytes_acc, legacy)
         }
     }
 }
@@ -7041,9 +7300,18 @@ fn read_iceberg_delete_parquet(
     Ok((cols, rows))
 }
 
+fn parse_metadata_version_num_legacy(fname: &str) -> Option<i64> {
+    fname
+        .strip_prefix('v')?
+        .strip_suffix(".metadata.json")?
+        .parse::<i64>()
+        .ok()
+}
+
 fn resolve_local_iceberg_meta_path(
     target: &Path,
     allowed_root: &Path,
+    legacy: bool,
 ) -> Result<(PathBuf, PathBuf)> {
     let md = fs::symlink_metadata(target).map_err(DbError::Io)?;
     if md.file_type().is_symlink() {
@@ -7082,21 +7350,47 @@ fn resolve_local_iceberg_meta_path(
         return Ok((target.to_path_buf(), safe));
     }
 
-    let mut candidates: HashMap<String, PathBuf> = HashMap::new();
-    for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
-        let entry = entry.map_err(DbError::Io)?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
-            continue;
+    if legacy {
+        let mut best_num: Option<(i64, PathBuf)> = None;
+        let mut best_lex: Option<(String, PathBuf)> = None;
+        for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+            let entry = entry.map_err(DbError::Io)?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.ends_with(".metadata.json") {
+                continue;
+            }
+            let (cand, _) = validate_local_target_under_root(&entry.path(), allowed_root)?;
+            if let Some(num) = parse_metadata_version_num_legacy(&fname) {
+                if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best_num = Some((num, cand));
+                }
+            } else if best_lex.as_ref().is_none_or(|(b, _)| fname > *b) {
+                best_lex = Some((fname, cand));
+            }
         }
-        let (cand, _) = validate_local_target_under_root(&entry.path(), allowed_root)?;
-        candidates.insert(fname, cand);
-    }
-    if let Some(best_name) =
-        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
-        && let Some(p) = candidates.remove(&best_name)
-    {
-        return Ok((target.to_path_buf(), p));
+        if let Some(p) = best_num
+            .map(|(_, p)| p)
+            .or_else(|| best_lex.map(|(_, p)| p))
+        {
+            return Ok((target.to_path_buf(), p));
+        }
+    } else {
+        let mut candidates: HashMap<String, PathBuf> = HashMap::new();
+        for entry in fs::read_dir(&meta_dir).map_err(DbError::Io)? {
+            let entry = entry.map_err(DbError::Io)?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') || !fname.ends_with(".metadata.json") {
+                continue;
+            }
+            let (cand, _) = validate_local_target_under_root(&entry.path(), allowed_root)?;
+            candidates.insert(fname, cand);
+        }
+        if let Some(best_name) =
+            crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+            && let Some(p) = candidates.remove(&best_name)
+        {
+            return Ok((target.to_path_buf(), p));
+        }
     }
     Err(DbError::NotFound(format!(
         "no Iceberg v2 metadata.json found under '{}'",
@@ -7110,6 +7404,7 @@ fn resolve_remote_iceberg_meta_key(
     logical_prefix: &str,
     policy: &ExternalAccessPolicy,
     bytes_counter: &Arc<AtomicU64>,
+    legacy: bool,
 ) -> Result<(String, String)> {
     let trimmed = collapse_slashes(logical_prefix);
     if trimmed.ends_with(".metadata.json") {
@@ -7169,36 +7464,76 @@ fn resolve_remote_iceberg_meta_key(
         )));
     }
     let bucket_strip = format!("{bucket}/");
-    let mut candidates: HashMap<String, String> = HashMap::new();
+    if legacy {
+        let mut best_num: Option<(i64, String)> = None;
+        let mut best_lex: Option<String> = None;
 
-    for sk in keys {
-        if !sk.ends_with(".metadata.json") {
-            continue;
-        }
-        let logical = match mount.key_mode {
-            MountKeyMode::StripBucket => sk.trim_start_matches('/').to_string(),
-            MountKeyMode::IncludeBucket => {
-                let Some(stripped) = sk.trim_start_matches('/').strip_prefix(&bucket_strip) else {
-                    continue;
-                };
-                stripped.to_string()
+        for sk in keys {
+            if !sk.ends_with(".metadata.json") {
+                continue;
             }
-        };
-        // Must be a DIRECT child of `<table_prefix>/metadata/` (no prefix hijack, no subdirs!).
-        let Some(fname) = logical.strip_prefix(&meta_dir_prefix) else {
-            continue;
-        };
-        if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
-            continue;
+            let logical = match mount.key_mode {
+                MountKeyMode::StripBucket => sk.trim_start_matches('/').to_string(),
+                MountKeyMode::IncludeBucket => {
+                    let Some(stripped) = sk.trim_start_matches('/').strip_prefix(&bucket_strip)
+                    else {
+                        continue;
+                    };
+                    stripped.to_string()
+                }
+            };
+            // Must be a DIRECT child of `<table_prefix>/metadata/` (no prefix hijack, no subdirs!).
+            let Some(fname) = logical.strip_prefix(&meta_dir_prefix) else {
+                continue;
+            };
+            if fname.is_empty() || fname.contains('/') {
+                continue;
+            }
+            if let Some(num) = parse_metadata_version_num_legacy(fname) {
+                if best_num.as_ref().is_none_or(|(b, _)| num > *b) {
+                    best_num = Some((num, logical));
+                }
+            } else if best_lex.as_ref().is_none_or(|b| logical > *b) {
+                best_lex = Some(logical);
+            }
         }
-        candidates.insert(fname.to_string(), logical);
-    }
 
-    if let Some(best_name) =
-        crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
-        && let Some(meta_logical) = candidates.remove(&best_name)
-    {
-        return Ok((trimmed, meta_logical));
+        if let Some(meta_logical) = best_num.map(|(_, k)| k).or(best_lex) {
+            return Ok((trimmed, meta_logical));
+        }
+    } else {
+        let mut candidates: HashMap<String, String> = HashMap::new();
+
+        for sk in keys {
+            if !sk.ends_with(".metadata.json") {
+                continue;
+            }
+            let logical = match mount.key_mode {
+                MountKeyMode::StripBucket => sk.trim_start_matches('/').to_string(),
+                MountKeyMode::IncludeBucket => {
+                    let Some(stripped) = sk.trim_start_matches('/').strip_prefix(&bucket_strip)
+                    else {
+                        continue;
+                    };
+                    stripped.to_string()
+                }
+            };
+            // Must be a DIRECT child of `<table_prefix>/metadata/` (no prefix hijack, no subdirs!).
+            let Some(fname) = logical.strip_prefix(&meta_dir_prefix) else {
+                continue;
+            };
+            if fname.is_empty() || fname.starts_with('.') || fname.contains('/') {
+                continue;
+            }
+            candidates.insert(fname.to_string(), logical);
+        }
+
+        if let Some(best_name) =
+            crate::storage::iceberg::pick_latest_metadata_filename(candidates.keys().cloned())
+            && let Some(meta_logical) = candidates.remove(&best_name)
+        {
+            return Ok((trimmed, meta_logical));
+        }
     }
     Err(DbError::NotFound(format!(
         "no Iceberg metadata.json found under '{bucket}/{trimmed}'"
@@ -7212,12 +7547,15 @@ struct IcebergPartitionSpec {
     is_unpartitioned: bool,
 }
 
-fn extract_canonical_partition_tuple(df: &JsonValue) -> Vec<(String, CanonicalScalarKey)> {
+fn extract_canonical_partition_tuple(
+    df: &JsonValue,
+    legacy: bool,
+) -> Vec<(String, CanonicalScalarKey)> {
     let Some(obj) = df.get("partition").and_then(|v| v.as_object()) else {
         return Vec::new();
     };
     obj.iter()
-        .map(|(k, v)| (k.clone(), CanonicalScalarKey::from_json(v)))
+        .map(|(k, v)| (k.clone(), CanonicalScalarKey::from_json_with_mode(v, legacy)))
         .collect()
 }
 
@@ -7340,6 +7678,7 @@ fn extract_iceberg_partition_specs(
 fn extract_iceberg_schema_fields(
     metadata: &JsonValue,
     explicit_schema_id: Option<i32>,
+    legacy: bool,
 ) -> Vec<(i32, String)> {
     let target_id = explicit_schema_id
         .map(|id| id as i64)
@@ -7354,6 +7693,8 @@ fn extract_iceberg_schema_fields(
             .iter()
             .find(|s| s.get("schema-id").and_then(|v| v.as_i64()) == Some(target_id))
             .or_else(|| schemas.first())
+    } else if legacy {
+        None
     } else {
         metadata.get("schema")
     };
@@ -8276,12 +8617,13 @@ impl FederatedLakeExecutor {
             }
         }
 
+        let legacy = crate::cluster::apply_level::legacy_lake_reader_active();
         // RT4-P0-13: ALWAYS validate catalog ACL, policy tenant_id/is_admin, AND
         // `policy.resolve_location` BEFORE the `hot_rows.is_empty()` fast return!
         match &spec.source {
             FederatedExternalSource::Parquet { location }
             | FederatedExternalSource::Iceberg { location, .. } => {
-                let _ = self.policy.resolve_location(location)?;
+                let _ = self.policy.resolve_location_with_mode(location, legacy)?;
             }
             FederatedExternalSource::CatalogTable {
                 caller_tenant,
@@ -8305,7 +8647,9 @@ impl FederatedLakeExecutor {
                         entry.name
                     )));
                 }
-                let _ = self.policy.resolve_location(&entry.location)?;
+                let _ = self
+                    .policy
+                    .resolve_location_with_mode(&entry.location, legacy)?;
             }
         }
 
@@ -8338,7 +8682,14 @@ impl FederatedLakeExecutor {
         if let Some(ref req_proj) = spec.external_projection {
             keep_ext_output_cols = Some(req_proj.clone());
             let mut merged = req_proj.clone();
-            if !merged.iter().any(|c| c == &spec.external_join_column) {
+            let has_join_col = if legacy {
+                merged
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&spec.external_join_column))
+            } else {
+                merged.iter().any(|c| c == &spec.external_join_column)
+            };
+            if !has_join_col {
                 merged.push(spec.external_join_column.clone());
             }
             scan_proj = Some(merged);
@@ -8351,6 +8702,7 @@ impl FederatedLakeExecutor {
             &spec.external_join_column,
             spec.external_predicate.as_ref(),
             spec.enable_semi_join_pushdown,
+            legacy,
         );
 
         let scan_opts = ExternalScanOptions {
@@ -8383,31 +8735,45 @@ impl FederatedLakeExecutor {
         };
 
         // Determine which external columns appear in the final joined schema.
-        let ext_key_idx = ext_res
-            .columns
-            .iter()
-            .position(|c| c == &spec.external_join_column)
-            .or_else(|| {
-                ext_res
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&spec.external_join_column))
-            });
+        let ext_key_idx = if legacy {
+            ext_res
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(&spec.external_join_column))
+        } else {
+            ext_res
+                .columns
+                .iter()
+                .position(|c| c == &spec.external_join_column)
+                .or_else(|| {
+                    ext_res
+                        .columns
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(&spec.external_join_column))
+                })
+        };
 
         let ext_out_indices: Vec<usize> = match &keep_ext_output_cols {
             Some(wanted) => wanted
                 .iter()
                 .filter_map(|w| {
-                    ext_res
-                        .columns
-                        .iter()
-                        .position(|c| c == w)
-                        .or_else(|| {
-                            ext_res
-                                .columns
-                                .iter()
-                                .position(|c| c.eq_ignore_ascii_case(w))
-                        })
+                    if legacy {
+                        ext_res
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(w))
+                    } else {
+                        ext_res
+                            .columns
+                            .iter()
+                            .position(|c| c == w)
+                            .or_else(|| {
+                                ext_res
+                                    .columns
+                                    .iter()
+                                    .position(|c| c.eq_ignore_ascii_case(w))
+                            })
+                    }
                 })
                 .collect(),
             None => (0..ext_res.columns.len()).collect(),
@@ -8439,25 +8805,27 @@ impl FederatedLakeExecutor {
                     && !matches!(kv, JsonValue::Null)
                 {
                     ext_hash
-                        .entry(CanonicalScalarKey::from_json(kv))
+                        .entry(CanonicalScalarKey::from_json_with_mode(kv, legacy))
                         .or_default()
                         .push(ri);
-                    if let Some(nk) = ExactNumericJoinKey::from_json(kv) {
-                        ext_numeric_hash.entry(nk).or_default().push(ri);
-                    }
-                    match kv {
-                        JsonValue::Bool(b) => {
-                            ext_bool_hash.entry(*b).or_default().push(ri);
+                    if !legacy {
+                        if let Some(nk) = ExactNumericJoinKey::from_json(kv) {
+                            ext_numeric_hash.entry(nk).or_default().push(ri);
                         }
-                        JsonValue::String(s) => {
-                            let trimmed = s.trim();
-                            if trimmed.eq_ignore_ascii_case("true") {
-                                ext_bool_hash.entry(true).or_default().push(ri);
-                            } else if trimmed.eq_ignore_ascii_case("false") {
-                                ext_bool_hash.entry(false).or_default().push(ri);
+                        match kv {
+                            JsonValue::Bool(b) => {
+                                ext_bool_hash.entry(*b).or_default().push(ri);
                             }
+                            JsonValue::String(s) => {
+                                let trimmed = s.trim();
+                                if trimmed.eq_ignore_ascii_case("true") {
+                                    ext_bool_hash.entry(true).or_default().push(ri);
+                                } else if trimmed.eq_ignore_ascii_case("false") {
+                                    ext_bool_hash.entry(false).or_default().push(ri);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -8470,17 +8838,25 @@ impl FederatedLakeExecutor {
 
         for hrow in hot_rows {
             let hkey = &hrow[hot_key_idx];
-            let matches_opt = match hkey {
-                JsonValue::Null => None,
-                JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
-                    if let Some(nk) = ExactNumericJoinKey::from_json(hkey) {
-                        ext_numeric_hash.get(&nk)
-                    } else {
-                        ext_hash.get(&CanonicalScalarKey::from_json(hkey))
-                    }
+            let matches_opt = if legacy {
+                if matches!(hkey, JsonValue::Null) {
+                    None
+                } else {
+                    ext_hash.get(&CanonicalScalarKey::from_json_with_mode(hkey, true))
                 }
-                JsonValue::Bool(b) => ext_bool_hash.get(b),
-                _ => ext_hash.get(&CanonicalScalarKey::from_json(hkey)),
+            } else {
+                match hkey {
+                    JsonValue::Null => None,
+                    JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_) => {
+                        if let Some(nk) = ExactNumericJoinKey::from_json(hkey) {
+                            ext_numeric_hash.get(&nk)
+                        } else {
+                            ext_hash.get(&CanonicalScalarKey::from_json(hkey))
+                        }
+                    }
+                    JsonValue::Bool(b) => ext_bool_hash.get(b),
+                    _ => ext_hash.get(&CanonicalScalarKey::from_json(hkey)),
+                }
             };
 
             if let Some(matched_indices) = matches_opt {
@@ -8544,6 +8920,7 @@ fn build_semi_join_predicate(
     ext_join_col: &str,
     user_pred: Option<&ExternalPredicate>,
     enable_semi_join: bool,
+    legacy: bool,
 ) -> Option<ExternalPredicate> {
     if !enable_semi_join {
         return user_pred.cloned();
@@ -8564,7 +8941,7 @@ fn build_semi_join_predicate(
                     }
                 }
             }
-            JsonValue::UInt(u) if *u <= i64::MAX as u64 => {
+            JsonValue::UInt(u) if !legacy && *u <= i64::MAX as u64 => {
                 let as_int = JsonValue::Int(*u as i64);
                 let ck = CanonicalScalarKey::from_json(&as_int);
                 if seen.insert(ck) {
@@ -8597,7 +8974,7 @@ mod tests {
         let values = Int64Array::from(vec![60, 450, 1200, 5000]);
         let evaluate = |leaf: ExternalPredicate| {
             let mut bytes = 0;
-            eval_leaf_predicate_on_arrow_array_3vl(&leaf, &values, &mut bytes, 1024)
+            eval_leaf_predicate_on_arrow_array_3vl(&leaf, &values, &mut bytes, 1024, false)
         };
         for bound in [JsonValue::Int(500), JsonValue::String("500".into())] {
             let mask = evaluate(ExternalPredicate::ge("n", bound)).expect("numeric predicate");
@@ -8612,7 +8989,7 @@ mod tests {
         ] {
             let pred = ExternalPredicate::ge("s", bound);
             let mut bytes = 0;
-            let mask = eval_leaf_predicate_on_arrow_array_3vl(&pred, &text, &mut bytes, 1024)
+            let mask = eval_leaf_predicate_on_arrow_array_3vl(&pred, &text, &mut bytes, 1024, false)
                 .expect("string predicate");
             assert_eq!(mask, expected);
         }
@@ -8629,7 +9006,7 @@ mod tests {
         let values = builder.finish();
         let evaluate = |leaf: ExternalPredicate| {
             let mut bytes = 0;
-            eval_leaf_predicate_on_arrow_array_3vl(&leaf, &values, &mut bytes, 1024)
+            eval_leaf_predicate_on_arrow_array_3vl(&leaf, &values, &mut bytes, 1024, false)
                 .expect("decimal predicate")
         };
         let exact = ExternalPredicate::eq("n", JsonValue::String("9007199254740992.01".into()));

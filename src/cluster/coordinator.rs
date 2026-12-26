@@ -12875,6 +12875,34 @@ fn broadcast_write_all_shards(
     // to succeed across all shards). When `Idempotency-Key` is supplied, derive deterministically
     // so retries after partial shard failure assign the same UUID to remaining shards.
     let mut broadcast_hdrs: Vec<(String, String)> = fwd_hdrs.to_vec();
+    broadcast_hdrs.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_COMMIT_RULES_HEADER)
+    });
+    if crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path)
+        && crate::cluster::multi_raft::iceberg_commit_needs_level3_parity(&req.body)
+        && let Some(ref router) = state.multi_raft_router
+    {
+        if shards.len() <= 1 {
+            broadcast_hdrs.push((
+                crate::cluster::multi_raft::ICEBERG_COMMIT_RULES_HEADER.to_string(),
+                crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT.to_string(),
+            ));
+        } else {
+            let shard_ids: Vec<u32> = shards.iter().map(|(sid, _)| *sid).collect();
+            match router.resolve_iceberg_commit_rules_v3(&shard_ids) {
+                Ok(true) => {
+                    broadcast_hdrs.push((
+                        crate::cluster::multi_raft::ICEBERG_COMMIT_RULES_HEADER.to_string(),
+                        crate::cluster::apply_level::LEVEL_ICEBERG_STAGED_COMMIT.to_string(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    return HttpResponse::error_json(503, &reason).with_header("Retry-After", "2");
+                }
+            }
+        }
+    }
     if crate::cluster::multi_raft::is_iceberg_create_table_http_write(&req.method, &req.path) {
         let table_uuid = fwd_hdrs
             .iter()
@@ -54304,6 +54332,242 @@ mod tests {
                 "{sql} must not trigger spans CLEAR COLUMN migration gate"
             );
         }
+    }
+
+    #[test]
+    fn test_iceberg_commit_mixed_apply_level_coordinator_parity_and_header_stripping() {
+        use crate::cluster::multi_raft::ICEBERG_COMMIT_RULES_HEADER;
+
+        let status_json = |shard: u32, node: u64, role: &str, level: u32| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"{role}","current_term":1,"protocol_version":3,"binary_version":"1.13.2","apply_level":{level},"supported_ops":["apply_local_http_write"],"committed":true,"index":1,"term":1,"leader_id":{node},"applied_index":1,"http_status":200,"http_body_b64":"e30=","ok":true}}"#
+            )
+        };
+
+        let send_http = |addr: &str, path: &str, extra_hdr: Option<(&str, &str)>, body: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let extra = match extra_hdr {
+                Some((k, v)) => format!("{k}: {v}
+"),
+                None => String::new(),
+            };
+            let raw = format!(
+                "POST {path} HTTP/1.1
+Host: {addr}
+Connection: close
+{extra}Content-Type: application/json
+Content-Length: {}
+
+{body}",
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let last_propose = |seen: &Arc<Mutex<Vec<String>>>| -> String {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|r| r.contains("/propose"))
+                .cloned()
+                .expect("expected propose RPC")
+        };
+
+        let staged_body = r#"{"requirements":[{"type":"assert-table-uuid","uuid":"11111111-1111-4111-8111-111111111111"}],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":200,"manifest-list":"file:///tmp/m200.avro","summary":{"operation":"append"}}}]}"#;
+        let remove_body = r#"{"requirements":[],"updates":[{"action":"remove-snapshots","snapshot-ids":[100]}]}"#;
+        let normal_body = r#"{"requirements":[],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":201,"manifest-list":"file:///tmp/m201.avro","summary":{"operation":"append"}}},{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":201}]}"#;
+
+        // 1. Mixed apply levels (shard 0 at level 2, shard 1 at level 3): coordinator MUST omit
+        //    `x-trajectdb-iceberg-commit-rules` even if the client attempts to send it.
+        let (s0_addr, s0_seen) = spawn_recording_json_http(status_json(0, 1, "LEADER", 2));
+        let (s1_addr, s1_seen) = spawn_recording_json_http(status_json(1, 2, "LEADER", 3));
+        let mut replicas_mixed = HashMap::new();
+        replicas_mixed.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{s0_addr}"), s0_addr.clone())],
+        );
+        replicas_mixed.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{s1_addr}"), s1_addr.clone())],
+        );
+        let router_mixed =
+            Arc::new(ShardLeaderRouter::with_replicas(replicas_mixed, None, "localhost"));
+        let ring_mixed =
+            parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord_mixed = spawn_coordinator_with_config(
+            ring_mixed,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_mixed.clone()),
+        )
+        .unwrap();
+
+        let _ = send_http(
+            &coord_mixed.addr,
+            "/v1/namespaces/acme/tables/t",
+            Some(("X-TrajectDB-Iceberg-Commit-Rules", "3")),
+            staged_body,
+        );
+        for (label, seen) in [("shard0", &s0_seen), ("shard1", &s1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                !p.contains(ICEBERG_COMMIT_RULES_HEADER),
+                "{label} must NOT receive {ICEBERG_COMMIT_RULES_HEADER} on mixed levels: {p}"
+            );
+        }
+        assert!(!router_mixed.tracker().shard_apply_level_3_activated(0));
+        assert!(router_mixed.tracker().shard_apply_level_3_activated(1));
+
+        // 2. All shards at level 3 (including follower-only answer for shard 1): coordinator MUST
+        //    attach `x-trajectdb-iceberg-commit-rules: 3` on staged & remove commits, omit on
+        //    normal add+set-ref commits, and remember level 3 so follow-up commits skip /status.
+        let (a0_addr, a0_seen) = spawn_recording_json_http(status_json(0, 1, "LEADER", 3));
+        let (a1_leader_addr, a1_leader_seen) =
+            spawn_recording_json_http(status_json(1, 2, "LEADER", 3));
+        let (a1_follower_addr, _a1_follower_seen) =
+            spawn_recording_json_http(status_json(1, 3, "FOLLOWER", 3));
+        let mut replicas_l3 = HashMap::new();
+        replicas_l3.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{a0_addr}"), a0_addr.clone())],
+        );
+        replicas_l3.insert(
+            1u32,
+            vec![
+                ShardReplicaEndpoint::new(2, 1, format!("http://{a1_leader_addr}"), a1_leader_addr.clone()),
+                ShardReplicaEndpoint::new(3, 1, format!("http://{a1_follower_addr}"), a1_follower_addr.clone()),
+            ],
+        );
+        let router_l3 = Arc::new(ShardLeaderRouter::with_replicas(replicas_l3, None, "localhost"));
+        let ring_l3 =
+            parse_shard_spec(&format!("0=http://{a0_addr},1=http://{a1_leader_addr}")).unwrap();
+        let coord_l3 = spawn_coordinator_with_config(
+            ring_l3,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_l3.clone()),
+        )
+        .unwrap();
+
+        let _ = send_http(&coord_l3.addr, "/v1/namespaces/acme/tables/t", None, staged_body);
+        for (label, seen) in [("shard0_l3", &a0_seen), ("shard1_l3", &a1_leader_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                p.contains(ICEBERG_COMMIT_RULES_HEADER),
+                "{label} must receive {ICEBERG_COMMIT_RULES_HEADER} when all shards are level 3: {p}"
+            );
+        }
+        assert!(router_l3.tracker().shard_apply_level_3_activated(0));
+        assert!(router_l3.tracker().shard_apply_level_3_activated(1));
+
+        // Second sensitive commit must NOT re-probe /status because both shards are remembered!
+        a0_seen.lock().unwrap().clear();
+        a1_leader_seen.lock().unwrap().clear();
+        let _ = send_http(&coord_l3.addr, "/v1/namespaces/acme/tables/t", None, remove_body);
+        for (label, seen) in [("shard0_cached", &a0_seen), ("shard1_cached", &a1_leader_seen)] {
+            let reqs = seen.lock().unwrap();
+            assert!(
+                !reqs.iter().any(|r| r.contains("/status")),
+                "{label} must not be probed via /status once level 3 is cached: {reqs:?}"
+            );
+            let p = reqs.iter().rev().find(|r| r.contains("/propose")).unwrap();
+            assert!(
+                p.contains(ICEBERG_COMMIT_RULES_HEADER),
+                "{label} must still receive {ICEBERG_COMMIT_RULES_HEADER} from cache: {p}"
+            );
+        }
+
+        // Ordinary add-snapshot + set-snapshot-ref never needs the header.
+        a0_seen.lock().unwrap().clear();
+        a1_leader_seen.lock().unwrap().clear();
+        let _ = send_http(&coord_l3.addr, "/v1/namespaces/acme/tables/t", None, normal_body);
+        for (label, seen) in [("shard0_norm", &a0_seen), ("shard1_norm", &a1_leader_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                !p.contains(ICEBERG_COMMIT_RULES_HEADER),
+                "{label} must NOT receive commit-rules header on normal add+set-ref: {p}"
+            );
+        }
+
+        // 3. Single shard group: ALWAYS attaches header without issuing any /status probe.
+        let (one_addr, one_seen) = spawn_recording_json_http(status_json(0, 1, "LEADER", 2));
+        let mut replicas_one = HashMap::new();
+        replicas_one.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{one_addr}"), one_addr.clone())],
+        );
+        let router_one = Arc::new(ShardLeaderRouter::with_replicas(replicas_one, None, "localhost"));
+        // Seed leader cache so propose itself does not need to call /status.
+        router_one.tracker().update_leader(0, 1, &one_addr, 1);
+        router_one.tracker().update_replica_supported_ops(
+            0,
+            &one_addr,
+            vec!["apply_local_http_write".into()],
+        );
+        let ring_one = parse_shard_spec(&format!("0=http://{one_addr}")).unwrap();
+        let coord_one = spawn_coordinator_with_config(
+            ring_one,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_one),
+        )
+        .unwrap();
+        let _ = send_http(&coord_one.addr, "/v1/namespaces/acme/tables/t", None, staged_body);
+        {
+            let reqs = one_seen.lock().unwrap();
+            assert!(
+                !reqs.iter().any(|r| r.contains("/status")),
+                "single-shard group must not probe /status for commit rules: {reqs:?}"
+            );
+            let p = reqs.iter().rev().find(|r| r.contains("/propose")).unwrap();
+            assert!(
+                p.contains(ICEBERG_COMMIT_RULES_HEADER),
+                "single-shard group must always attach {ICEBERG_COMMIT_RULES_HEADER}: {p}"
+            );
+        }
+
+        // 4. Silent/unreachable shard (shard 1 dead port and not cached, shard 0 at level 3):
+        //    coordinator MUST retry until timeout, return HTTP 503 with Retry-After, and send
+        //    NOTHING to shard 0.
+        let (u0_addr, u0_seen) = spawn_recording_json_http(status_json(0, 1, "LEADER", 3));
+        let dead_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_l.local_addr().unwrap().to_string();
+        drop(dead_l);
+        let mut replicas_unreach = HashMap::new();
+        replicas_unreach.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{u0_addr}"), u0_addr.clone())],
+        );
+        replicas_unreach.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{dead_addr}"), dead_addr.clone())],
+        );
+        let router_unreach = Arc::new(
+            ShardLeaderRouter::with_replicas(replicas_unreach, None, "localhost")
+                .with_iceberg_commit_rules_probe_timeout(Duration::from_millis(150)),
+        );
+        let ring_unreach =
+            parse_shard_spec(&format!("0=http://{u0_addr},1=http://{dead_addr}")).unwrap();
+        let coord_unreach = spawn_coordinator_with_config(
+            ring_unreach,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router_unreach),
+        )
+        .unwrap();
+        let resp_503 =
+            send_http(&coord_unreach.addr, "/v1/namespaces/acme/tables/t", None, remove_body);
+        assert!(
+            resp_503.contains("503 Service Unavailable"),
+            "silent shard must return 503, got: {resp_503}"
+        );
+        assert!(
+            resp_503.to_ascii_lowercase().contains("retry-after:"),
+            "503 response must carry Retry-After header, got: {resp_503}"
+        );
+        assert!(
+            !u0_seen.lock().unwrap().iter().any(|r| r.contains("/propose")),
+            "silent shard 503 must abort BEFORE proposing to shard 0: {:?}",
+            u0_seen.lock().unwrap()
+        );
     }
 
     #[test]
