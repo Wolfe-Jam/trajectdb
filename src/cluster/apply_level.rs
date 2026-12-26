@@ -791,8 +791,9 @@ pub const LEVEL_DICTIONARY_LOOKUP_ERRORS: u32 = 2;
 /// statement's error and later writes keep applying (`TRA-15`). It is the lowest level, so every
 /// entry this release applies, an unstamped one included, records such a failure: recording no
 /// longer waits for a higher apply level. A node-local fault (I/O, storage, corruption, a lock,
-/// any error class other than `deterministic_client`, or a locked key ring or read-only replica
-/// named in the reply) still halts apply at every level.
+/// or any error class other than `deterministic_client`) still halts apply at every level, while
+/// a locked key ring or read-only replica named in the reply halts only when this server itself
+/// is read-only or lacks a required key.
 ///
 /// A replica whose outcome differs from the leader's, for example one that stopped part way
 /// through a migration and fails its statement with "already exists" when it applies the entry

@@ -19953,7 +19953,7 @@ fn validate_local_export_path(
         let guard = db
             .inner
             .read()
-            .map_err(|e| format!("engine lock poisoned: {e}"))?;
+            .map_err(|e| crate::error::DbError::LockPoisoned(e.to_string()).to_string())?;
         guard
             .config
             .copy_allowed_dir
@@ -28673,7 +28673,7 @@ fn validate_dlpack_ring_path(
         let guard = db
             .inner
             .read()
-            .map_err(|e| format!("engine lock poisoned: {e}"))?;
+            .map_err(|e| crate::error::DbError::LockPoisoned(e.to_string()).to_string())?;
         (
             guard.config.copy_allowed_dir.clone(),
             guard.config.data_dir.clone(),
@@ -35507,6 +35507,49 @@ mod edge_sync_tests {
         let ok_path = validate_dlpack_ring_path(&db, in_exports.to_str().unwrap(), &principal, "default")
             .expect("absolute ring path under <data_dir>/exports must be accepted by default");
         assert!(ok_path.ends_with("ring.tdbshm"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_validation_returns_lock_poisoned_prefix_when_engine_lock_is_poisoned() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_path_poison_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(TrajectDb::open(DbConfig::new(&dir)).unwrap());
+        let db_poison = std::sync::Arc::clone(&db);
+        let _ = std::thread::spawn(move || {
+            let _g = db_poison.inner.write().unwrap();
+            panic!("poison engine lock");
+        })
+        .join();
+
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+        let export_err = validate_local_export_path(&db, "s1", "exports")
+            .expect_err("poisoned engine lock must fail export path validation");
+        assert!(
+            export_err.starts_with("Lock poisoned: "),
+            "unexpected export path error: {export_err}"
+        );
+        let ring_err = validate_dlpack_ring_path(&db, "ring.shm", &principal, "default")
+            .expect_err("poisoned engine lock must fail dlpack ring path validation");
+        assert!(
+            ring_err.starts_with("Lock poisoned: "),
+            "unexpected dlpack ring path error: {ring_err}"
+        );
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

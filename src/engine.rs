@@ -54974,6 +54974,29 @@ impl TrajectDb {
         Ok(active)
     }
 
+    /// Return `true` when this database instance is blocked from persisting writes by its own
+    /// local state: read-only mode, a locked or unavailable master key ring, a store-local key
+    /// ring handle missing a required master key, or an unreadable lock on any of those states.
+    pub(crate) fn blocked_by_own_state(&self) -> bool {
+        if self.read_only
+            || self.forced_read_only.load(Ordering::Acquire)
+            || self.dictionaries.is_read_only()
+        {
+            return true;
+        }
+        let Ok(active_keyring) = self.require_unlocked_tde_keyring() else {
+            return true;
+        };
+        let ct_kr = self.custom_tables.key_ring_clone();
+        if ct_kr.as_ref().is_some_and(KeyRing::is_master_locked)
+            || (active_keyring.is_some() && !ct_kr.as_ref().is_some_and(KeyRing::has_master_key))
+        {
+            return true;
+        }
+        self.branches.is_missing_required_key_ring()
+            || self.streaming_alerts.is_missing_required_key_ring()
+    }
+
     fn ensure_proof_attestation_key(&self) -> Result<ZeroizingKey> {
         // Fail closed BEFORE returning any RAM-cached key if the TDE KeyRing is locked!
         let _ = self.require_unlocked_tde_keyring()?;

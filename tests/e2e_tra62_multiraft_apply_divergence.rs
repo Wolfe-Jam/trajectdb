@@ -2181,3 +2181,928 @@ fn test_scoped_trace_purge_matches_leader_on_snapshot_restored_replica() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn spawn_three_node_shard_from_dirs(
+    dir: &std::path::Path,
+    key_rings: Option<&[KeyRing]>,
+    with_admin_role: bool,
+) -> (
+    Vec<Arc<MultiRaftClusterNode>>,
+    Vec<Arc<TrajectDb>>,
+    ShardLeaderRouter,
+) {
+    use std::collections::HashSet;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::security::RoleDef;
+
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
+        if let Some(krs) = key_rings {
+            db_cfg.key_ring = Some(krs[idx].clone());
+        }
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        if with_admin_role {
+            let _ = db.create_role(RoleDef {
+                role_name: "admin_super".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: Some("key_admin_super".into()),
+                created_ns: now_unix_nanos(),
+            });
+        }
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let _ = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let tracker = Arc::new(ShardLeaderTracker::new());
+    let endpoints: Vec<ShardReplicaEndpoint> = nodes
+        .iter()
+        .map(|n| ShardReplicaEndpoint {
+            node_id: n.node_id(),
+            shard_id: 0,
+            http_addr: String::new(),
+            raft_addr: n.addr().to_string(),
+        })
+        .collect();
+    tracker.register_shard(0, endpoints);
+    let transport = Arc::new(MultiRaftTransport::new(None, "localhost"));
+    let router = ShardLeaderRouter::new(tracker, transport);
+    let _ = router.discover_leader(0);
+
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let statuses: Vec<ShardGroupStatus> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).expect("status"))
+            .collect();
+        let leader_commit = statuses
+            .iter()
+            .find(|s| s.role == RaftRole::Leader)
+            .map(|s| s.commit_index);
+        if let Some(lc) = leader_commit
+            && lc > 0
+            && statuses
+                .iter()
+                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "timed out waiting for shard 0 replicas to settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = router.discover_leader(0);
+    (nodes, dbs, router)
+}
+
+fn propose_span_and_verify_all_three(
+    nodes: &[Arc<MultiRaftClusterNode>],
+    dbs: &[Arc<TrajectDb>],
+    router: &ShardLeaderRouter,
+    trace_hex: &str,
+    span_hex: &str,
+    name: &str,
+) {
+    let receipt = router
+        .propose_span_batch_quorum(
+            0,
+            vec![trajectdb::model::span::Span {
+                trace_id: trajectdb::model::ids::TraceId::from_hex(trace_hex).unwrap(),
+                span_id: trajectdb::model::ids::SpanId::from_hex(span_hex).unwrap(),
+                user_id: "default".into(),
+                name: name.into(),
+                ..trajectdb::model::span::Span::default()
+            }],
+            Duration::from_secs(5),
+        )
+        .expect("propose span batch");
+    wait_all_replicas_applied(nodes, receipt.index, Duration::from_secs(5));
+    let sql = format!("SELECT count() FROM spans WHERE name = '{name}'");
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            !db.is_multi_raft_apply_halted(),
+            "replica {i} must not be halted after span '{name}'"
+        );
+        assert_eq!(
+            query_count_where(db, &sql),
+            1,
+            "replica {i} must hold span '{name}'"
+        );
+    }
+}
+
+#[test]
+fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
+    let dir = make_temp_dir("refused_bad_input_phrases");
+    let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
+
+    let admin_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+    let phrases = [
+        ("read-only replica", "read-only%20replica"),
+        ("key ring is locked", "key%20ring%20is%20locked"),
+        ("keyring is locked", "keyring%20is%20locked"),
+    ];
+
+    let max_commit_index = |nodes: &[Arc<MultiRaftClusterNode>]| {
+        nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap()
+    };
+
+    for (phrase, encoded) in phrases {
+        // 1. POST /api/v1/branches/merge
+        let before_merge = max_commit_index(&nodes);
+        let merge_body = format!(r#"{{"source":"{phrase}","target":"main","tenant_id":"default"}}"#);
+        let merge_receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/branches/merge".into(),
+                String::new(),
+                merge_body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("branches/merge with {phrase:?} must return 400, got {e:?}"));
+        assert_eq!(
+            merge_receipt.http_status,
+            Some(400),
+            "branches/merge with {phrase:?} must return HTTP 400"
+        );
+        assert!(
+            merge_receipt.index > before_merge && max_commit_index(&nodes) > before_merge,
+            "branches/merge with {phrase:?} must advance commit_index past {before_merge}"
+        );
+
+        // 2. DELETE /v1/namespaces/<encoded> (admin key)
+        let before_ns = max_commit_index(&nodes);
+        let ns_receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "DELETE".into(),
+                format!("/v1/namespaces/{encoded}"),
+                String::new(),
+                &[],
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                panic!("DELETE /v1/namespaces/{encoded} must return 400, got {e:?}")
+            });
+        assert_eq!(
+            ns_receipt.http_status,
+            Some(400),
+            "DELETE /v1/namespaces/{encoded} must return HTTP 400"
+        );
+        assert!(
+            ns_receipt.index > before_ns && max_commit_index(&nodes) > before_ns,
+            "DELETE /v1/namespaces/{encoded} must advance commit_index past {before_ns}"
+        );
+
+        // 3. ALTER TABLE scores DELETE WHERE name = '<phrase>'
+        let before_alter = max_commit_index(&nodes);
+        let alter_sql = format!("ALTER TABLE scores DELETE WHERE name = '{phrase}'");
+        let alter_body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(alter_sql).to_canonical_string()
+        );
+        let alter_receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                alter_body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                panic!("ALTER TABLE scores DELETE with {phrase:?} must return 400, got {e:?}")
+            });
+        assert_eq!(
+            alter_receipt.http_status,
+            Some(400),
+            "ALTER TABLE scores DELETE with {phrase:?} must return HTTP 400"
+        );
+        assert!(
+            alter_receipt.index > before_alter && max_commit_index(&nodes) > before_alter,
+            "ALTER TABLE scores DELETE with {phrase:?} must advance commit_index past {before_alter}"
+        );
+    }
+
+    let leader_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, leader_commit, Duration::from_secs(5));
+    for (i, n) in nodes.iter().enumerate() {
+        assert!(
+            !dbs[i].is_multi_raft_apply_halted()
+                && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+            "replica {i} must not halt on refused bad-input phrases"
+        );
+    }
+
+    // Next span reaches all 3 replicas.
+    propose_span_and_verify_all_three(
+        &nodes,
+        &dbs,
+        &router,
+        "00000000000000000000000000000901",
+        "0000000000000901",
+        "span_before_restart",
+    );
+
+    // Restart all 3 servers from the same data and raft directories.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+
+    let (nodes2, dbs2, router2) = spawn_three_node_shard_from_dirs(&dir, None, false);
+    for (i, n) in nodes2.iter().enumerate() {
+        assert!(
+            !dbs2[i].is_multi_raft_apply_halted()
+                && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+            "replica {i} must not halt after restart"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs2[i],
+                "SELECT count() FROM spans WHERE name = 'span_before_restart'",
+            ),
+            1,
+            "replica {i} must retain pre-restart span"
+        );
+    }
+
+    propose_span_and_verify_all_three(
+        &nodes2,
+        &dbs2,
+        &router2,
+        "00000000000000000000000000000902",
+        "0000000000000902",
+        "span_after_restart",
+    );
+
+    for n in &nodes2 {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() {
+    let dir = make_temp_dir("missing_name_phrases_repair");
+    let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
+
+    let admin_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+    let statements = [
+        "USE 'read-only replica'",
+        "USE 'key ring is locked'",
+        "CHECK TABLE 'read-only replica'",
+        "CHECK TABLE 'keyring is locked'",
+        "PROVE TRACE 'read-only replica'",
+        "PROVE TRACE 'key ring is locked'",
+        "SYSTEM RELOAD DICTIONARY 'read-only replica'",
+        "SYSTEM RELOAD DICTIONARY 'key ring is locked'",
+        "REFRESH MATERIALIZED VIEW 'read-only replica'",
+        "REFRESH MATERIALIZED VIEW 'keyring is locked'",
+    ];
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+
+    for (stmt_i, sql) in statements.iter().enumerate() {
+        let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String((*sql).to_string()).to_canonical_string()
+        );
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                panic!("missing-name statement `{sql}` must return recorded HTTP 400, got {e:?}")
+            });
+        assert_eq!(
+            receipt.http_status,
+            Some(400),
+            "missing-name statement `{sql}` must return HTTP 400"
+        );
+        assert!(
+            receipt.index > before_commit
+                && nodes[leader_idx].shard_status(0).unwrap().commit_index > before_commit,
+            "missing-name statement `{sql}` must advance commit_index past {before_commit}"
+        );
+
+        // After the first missing-name entry, verify both followers report a stop while the
+        // leader keeps going.
+        if stmt_i == 0 {
+            let halt_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let both_stopped = followers.iter().all(|&fi| {
+                    dbs[fi].is_multi_raft_apply_halted()
+                        && nodes[fi]
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if both_stopped {
+                    break;
+                }
+                assert!(
+                    Instant::now() < halt_deadline,
+                    "both followers must report a stop on missing-name entry: {:?}",
+                    followers
+                        .iter()
+                        .map(|&fi| (
+                            fi,
+                            dbs[fi].is_multi_raft_apply_halted(),
+                            nodes[fi].shard_group(0).and_then(|g| g.apply_halted_index()),
+                            nodes[fi].shard_status(0),
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !dbs[leader_idx].is_multi_raft_apply_halted()
+                    && nodes[leader_idx]
+                        .shard_group(0)
+                        .and_then(|g| g.apply_halted_index())
+                        .is_none(),
+                "leader must stay unhalted while followers halt on missing-name entry"
+            );
+        }
+    }
+
+    // Leader must stay unhalted and continue accepting writes.
+    assert!(
+        !dbs[leader_idx].is_multi_raft_apply_halted()
+            && nodes[leader_idx]
+                .shard_group(0)
+                .and_then(|g| g.apply_halted_index())
+                .is_none(),
+        "leader must keep going after missing-name statements"
+    );
+
+    // Wait for automatic snapshot repair of any halted followers, then verify the next span
+    // reaches all 3 servers.
+    let leader_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+    let repair_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let all_ready = nodes.iter().enumerate().all(|(i, n)| {
+            !dbs[i].is_multi_raft_apply_halted()
+                && n.shard_status(0)
+                    .is_ok_and(|st| st.last_applied >= leader_commit)
+        });
+        if all_ready {
+            break;
+        }
+        assert!(
+            Instant::now() < repair_deadline,
+            "replicas did not finish repair after missing-name entries: {:?}",
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i, dbs[i].is_multi_raft_apply_halted(), n.shard_status(0)))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    propose_span_and_verify_all_three(
+        &nodes,
+        &dbs,
+        &router,
+        "00000000000000000000000000000903",
+        "0000000000000903",
+        "span_after_missing_name_repair",
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_blocked_replica_states_halt_apply_while_peers_continue() {
+    let dir = make_temp_dir("blocked_replica_states");
+    let master_key = derive_key_from_secret("blocked-replica-states-tde-secret");
+    let key_rings: Vec<KeyRing> = (0..3).map(|_| KeyRing::new(1, master_key)).collect();
+    let (mut nodes, mut dbs, router) =
+        spawn_three_node_shard_from_dirs(&dir, Some(&key_rings), true);
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = followers[0];
+    let f2_idx = followers[1];
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Create a TDE custom table and insert 1 encrypted seed row on all 3 servers.
+    let (ddl_idx, ddl_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE t_blk (id Int64) ENGINE = MergeTree ORDER BY id".to_string(),
+                None,
+            ),
+            None,
+        )
+        .expect("propose ddl")
+        .expect("leader ddl");
+    leader_group
+        .wait_for_commit(ddl_idx, ddl_term, 1, Duration::from_secs(5))
+        .expect("commit ddl");
+    let (seed_idx, seed_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::insert_custom_rows(0, "t_blk".to_string(), make_rows_json(1), None),
+            None,
+        )
+        .expect("propose seed")
+        .expect("leader seed");
+    leader_group
+        .wait_for_commit(seed_idx, seed_term, 1, Duration::from_secs(5))
+        .expect("commit seed");
+    wait_all_replicas_applied(&nodes, seed_idx, Duration::from_secs(5));
+
+    // 1. Locked master KeyRing on f2: f2 halts while leader + f1 apply typed insert_custom_rows.
+    key_rings[f2_idx].lock_and_zeroize().expect("lock f2");
+    let (ins1_idx, ins1_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::insert_custom_rows(0, "t_blk".to_string(), make_rows_json(5), None),
+            None,
+        )
+        .expect("propose ins1")
+        .expect("leader ins1");
+    leader_group
+        .wait_for_commit(ins1_idx, ins1_term, 5, Duration::from_secs(5))
+        .expect("commit ins1");
+    let wait_halt = |db: &TrajectDb, node: &MultiRaftClusterNode, target_idx: u64, label: &str| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !db.is_multi_raft_apply_halted() {
+            assert!(Instant::now() < dl, "{label}: follower did not halt");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            node.shard_status(0).unwrap().last_applied < target_idx,
+            "{label}: halted follower must not advance past target_idx={target_idx}"
+        );
+    };
+    wait_halt(&dbs[f2_idx], &nodes[f2_idx], ins1_idx, "locked keyring");
+    assert_eq!(query_count(&dbs[leader_idx], "t_blk"), 6);
+    let dl = Instant::now() + Duration::from_secs(5);
+    while nodes[f1_idx].shard_status(0).unwrap().last_applied < ins1_idx {
+        assert!(Instant::now() < dl, "f1 did not apply ins1");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(query_count(&dbs[f1_idx], "t_blk"), 6);
+
+    key_rings[f2_idx]
+        .restore_master_key(1, master_key)
+        .expect("unlock f2");
+    wait_all_replicas_applied(&nodes, ins1_idx, Duration::from_secs(5));
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted());
+    assert_eq!(query_count(&dbs[f2_idx], "t_blk"), 6);
+
+    // 2. custom_tables().set_key_ring(None) on f2 while DB master KeyRing stays unlocked.
+    dbs[f2_idx].custom_tables().set_key_ring(None);
+    let (ins2_idx, ins2_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::insert_custom_rows(0, "t_blk".to_string(), make_rows_json(5), None),
+            None,
+        )
+        .expect("propose ins2")
+        .expect("leader ins2");
+    leader_group
+        .wait_for_commit(ins2_idx, ins2_term, 5, Duration::from_secs(5))
+        .expect("commit ins2");
+    wait_halt(
+        &dbs[f2_idx],
+        &nodes[f2_idx],
+        ins2_idx,
+        "custom_tables set_key_ring(None)",
+    );
+    assert_eq!(query_count(&dbs[leader_idx], "t_blk"), 11);
+    let dl = Instant::now() + Duration::from_secs(5);
+    while nodes[f1_idx].shard_status(0).unwrap().last_applied < ins2_idx {
+        assert!(Instant::now() < dl, "f1 did not apply ins2");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(query_count(&dbs[f1_idx], "t_blk"), 11);
+
+    dbs[f2_idx]
+        .custom_tables()
+        .set_key_ring(Some(key_rings[f2_idx].clone()));
+    wait_all_replicas_applied(&nodes, ins2_idx, Duration::from_secs(5));
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted());
+    assert_eq!(query_count(&dbs[f2_idx], "t_blk"), 11);
+
+    // 3. Branch write when f2's branch store lost its key ring while DB master KeyRing stays unlocked.
+    let branch_kr = KeyRing::new(1, master_key);
+    dbs[f2_idx]
+        .branches
+        .set_key_ring(Some(branch_kr.clone()))
+        .expect("install separate branch keyring on f2");
+    branch_kr.lock_and_zeroize().expect("lock f2 branch keyring");
+
+    let admin_headers = BTreeMap::from([
+        ("x-api-key".into(), "key_admin_super".into()),
+        ("content-type".into(), "application/json".into()),
+    ]);
+    let br_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/branches".into(),
+            String::new(),
+            br#"{"name":"feat-branch-locked","tenant_id":"default"}"#,
+            admin_headers,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose create branch");
+    assert_eq!(br_receipt.http_status, Some(201), "leader must create branch");
+    let br_idx = br_receipt.index;
+    wait_halt(&dbs[f2_idx], &nodes[f2_idx], br_idx, "branch store lost ring");
+    let dl = Instant::now() + Duration::from_secs(5);
+    while nodes[f1_idx].shard_status(0).unwrap().last_applied < br_idx {
+        assert!(Instant::now() < dl, "f1 did not apply branch write");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(dbs[leader_idx].branches.get_branch("feat-branch-locked", "default").is_ok());
+    assert!(dbs[f1_idx].branches.get_branch("feat-branch-locked", "default").is_ok());
+    assert!(dbs[f2_idx].branches.get_branch("feat-branch-locked", "default").is_err());
+
+    branch_kr
+        .restore_master_key(1, master_key)
+        .expect("unlock f2 branch keyring");
+    wait_all_replicas_applied(&nodes, br_idx, Duration::from_secs(5));
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted());
+    assert!(dbs[f2_idx].branches.get_branch("feat-branch-locked", "default").is_ok());
+
+    // 4. Follower reopened read_only: f2 halts while leader + f1 apply typed insert_custom_rows.
+    let f2_node_id = nodes[f2_idx].node_id();
+    let f2_addr = nodes[f2_idx].addr().to_string();
+    let f2_peers = peer_map_for(&nodes, f2_node_id);
+    nodes[f2_idx].stop();
+    let dummy_db = Arc::clone(&dbs[leader_idx]);
+    let old_f2_db = std::mem::replace(&mut dbs[f2_idx], dummy_db);
+    drop(old_f2_db);
+    let mut ro_cfg = DbConfig::new(dir.join(format!("db_n{f2_node_id}_s0")))
+        .with_read_only(true);
+    ro_cfg.key_ring = Some(key_rings[f2_idx].clone());
+    let f2_ro_db = Arc::new(TrajectDb::open(ro_cfg).expect("reopen f2 read_only"));
+    dbs[f2_idx] = Arc::clone(&f2_ro_db);
+
+    let mut f2_cfg = MultiRaftNodeConfig::new(
+        f2_node_id,
+        &f2_addr,
+        dir.join(format!("node_{f2_node_id}")),
+    );
+    f2_cfg.heartbeat_ms = 35;
+    f2_cfg.election_timeout_ms = 260;
+    let f2_ro_node = MultiRaftClusterNode::spawn(f2_cfg).expect("respawn f2 on same addr");
+    f2_ro_node
+        .add_shard(0, f2_peers, f2_ro_db, None)
+        .expect("re-add shard 0 on read_only f2");
+    nodes[f2_idx] = f2_ro_node;
+
+    let (ins3_idx, ins3_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::insert_custom_rows(0, "t_blk".to_string(), make_rows_json(5), None),
+            None,
+        )
+        .expect("propose ins3")
+        .expect("leader ins3");
+    leader_group
+        .wait_for_commit(ins3_idx, ins3_term, 5, Duration::from_secs(5))
+        .expect("commit ins3");
+    wait_halt(&dbs[f2_idx], &nodes[f2_idx], ins3_idx, "read_only follower");
+    assert_eq!(query_count(&dbs[leader_idx], "t_blk"), 16);
+    let dl = Instant::now() + Duration::from_secs(5);
+    while nodes[f1_idx].shard_status(0).unwrap().last_applied < ins3_idx {
+        assert!(Instant::now() < dl, "f1 did not apply ins3");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(query_count(&dbs[f1_idx], "t_blk"), 16);
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn test_multiraft_untagged_400_embedded_fault_phrases_do_not_halt_and_survive_restart() {
+    let dir = make_temp_dir("untagged_400_embedded_phrases");
+    let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
+
+    let admin_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_super".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+
+    // Create namespace `acme` so `POST /v1/namespaces/acme/tables` reaches table-name validation.
+    let ns_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/v1/namespaces".into(),
+            String::new(),
+            br#"{"namespace":["acme"]}"#,
+            admin_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("create acme namespace");
+    assert_eq!(ns_receipt.http_status, Some(200), "expected HTTP 200 creating namespace acme");
+    wait_all_replicas_applied(&nodes, ns_receipt.index, Duration::from_secs(5));
+
+    let phrases = [
+        "storage error: x",
+        "unavailable: x",
+        "i/o error: x",
+        "data corruption: x",
+        "lock poisoned: x",
+        "timeout exceeded: x",
+        "resource exhausted: x",
+        "not found: x",
+    ];
+
+    let max_commit_index = |nodes: &[Arc<MultiRaftClusterNode>]| {
+        nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap()
+    };
+
+    for phrase in phrases {
+        // 1. POST /v1/namespaces/acme/tables
+        let before_tbl = max_commit_index(&nodes);
+        let tbl_body = format!(
+            r#"{{"name":{}}}"#,
+            JsonValue::String(phrase.into()).to_canonical_string()
+        );
+        let tbl_receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/v1/namespaces/acme/tables".into(),
+                String::new(),
+                tbl_body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("tables create with {phrase:?} must return 400, got {e:?}"));
+        assert_eq!(tbl_receipt.http_status, Some(400), "tables create with {phrase:?}");
+        assert!(
+            tbl_receipt.index > before_tbl && max_commit_index(&nodes) > before_tbl,
+            "tables create with {phrase:?} must advance commit_index past {before_tbl}"
+        );
+
+        // 2. POST /api/v1/branches/merge
+        let before_merge = max_commit_index(&nodes);
+        let merge_body = format!(
+            r#"{{"source":{},"target":"main","tenant_id":"default"}}"#,
+            JsonValue::String(phrase.into()).to_canonical_string()
+        );
+        let merge_receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/branches/merge".into(),
+                String::new(),
+                merge_body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("branches/merge with {phrase:?} must return 400, got {e:?}"));
+        assert_eq!(merge_receipt.http_status, Some(400), "branches/merge with {phrase:?}");
+        assert!(
+            merge_receipt.index > before_merge && max_commit_index(&nodes) > before_merge,
+            "branches/merge with {phrase:?} must advance commit_index past {before_merge}"
+        );
+    }
+
+    let leader_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, leader_commit, Duration::from_secs(5));
+    for (i, n) in nodes.iter().enumerate() {
+        assert!(
+            !dbs[i].is_multi_raft_apply_halted()
+                && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+            "replica {i} must not halt on refused embedded fault phrases"
+        );
+    }
+
+    propose_span_and_verify_all_three(
+        &nodes,
+        &dbs,
+        &router,
+        "00000000000000000000000000000911",
+        "0000000000000911",
+        "span_untagged_400_before_restart",
+    );
+
+    // Restart all 3 servers and verify none halt and another span reaches all three.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+
+    let (nodes2, dbs2, router2) = spawn_three_node_shard_from_dirs(&dir, None, false);
+    for (i, n) in nodes2.iter().enumerate() {
+        assert!(
+            !dbs2[i].is_multi_raft_apply_halted()
+                && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+            "replica {i} must not halt after restart"
+        );
+        assert_eq!(
+            query_count_where(
+                &dbs2[i],
+                "SELECT count() FROM spans WHERE name = 'span_untagged_400_before_restart'",
+            ),
+            1,
+            "replica {i} must retain pre-restart span"
+        );
+    }
+
+    propose_span_and_verify_all_three(
+        &nodes2,
+        &dbs2,
+        &router2,
+        "00000000000000000000000000000912",
+        "0000000000000912",
+        "span_untagged_400_after_restart",
+    );
+
+    for n in &nodes2 {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_iceberg_schedule_export_io_fault_halts_only_broken_follower_and_repairs() {
+    let dir = make_temp_dir("iceberg_schedule_export_io_fault");
+    let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = followers[0];
+    let f2_idx = followers[1];
+    let f2_node_id = nodes[f2_idx].node_id();
+
+    // Place a regular file at `<data_dir>/exports` on follower f2 so local export directory
+    // validation returns an untagged HTTP 400 starting with `I/O error: `.
+    let f2_exports_path = dir.join(format!("db_n{f2_node_id}_s0")).join("exports");
+    let _ = std::fs::remove_dir_all(&f2_exports_path);
+    std::fs::write(&f2_exports_path, b"not-a-directory").expect("write blocking exports file");
+
+    let admin_headers = BTreeMap::from([
+        ("x-api-key".into(), "key_admin_super".into()),
+        ("content-type".into(), "application/json".into()),
+    ]);
+    let sched_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/iceberg/schedules".into(),
+            String::new(),
+            br#"{"schedule_id":"s1","target":"s1"}"#,
+            admin_headers,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose iceberg schedule");
+    assert!(
+        matches!(sched_receipt.http_status, Some(200 | 201)),
+        "expected leader to accept iceberg schedule, got HTTP {:?}",
+        sched_receipt.http_status
+    );
+    let sched_idx = sched_receipt.index;
+
+    // Wait for healthy follower f1 to apply, and verify leader + f1 list schedule `s1`.
+    let f1_dl = Instant::now() + Duration::from_secs(5);
+    while nodes[f1_idx].shard_status(0).unwrap().last_applied < sched_idx {
+        assert!(Instant::now() < f1_dl, "healthy follower f1 did not apply schedule");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!dbs[leader_idx].is_multi_raft_apply_halted());
+    assert!(!dbs[f1_idx].is_multi_raft_apply_halted());
+    assert!(
+        dbs[leader_idx]
+            .list_iceberg_refresh_schedules()
+            .iter()
+            .any(|s| s.schedule_id == "s1"),
+        "leader must list schedule s1"
+    );
+    assert!(
+        dbs[f1_idx]
+            .list_iceberg_refresh_schedules()
+            .iter()
+            .any(|s| s.schedule_id == "s1"),
+        "healthy follower f1 must list schedule s1"
+    );
+
+    // For the first second, only f2 stays halted below sched_idx with an empty schedule list.
+    let halt_dl = Instant::now() + Duration::from_secs(2);
+    while !dbs[f2_idx].is_multi_raft_apply_halted() {
+        assert!(Instant::now() < halt_dl, "f2 did not halt on export I/O error");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let observe_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < observe_until {
+        assert!(
+            nodes[f2_idx].shard_status(0).unwrap().last_applied < sched_idx,
+            "f2 must stay below sched_idx={sched_idx} during the first second"
+        );
+        assert!(
+            dbs[f2_idx].list_iceberg_refresh_schedules().is_empty(),
+            "f2 schedule list must stay empty while halted"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // After the leader's 3-second grace period, automatic snapshot repair brings f2 up to date.
+    let repair_dl = Instant::now() + Duration::from_secs(15);
+    while nodes[f2_idx].shard_status(0).unwrap().last_applied < sched_idx
+        || dbs[f2_idx].is_multi_raft_apply_halted()
+    {
+        assert!(
+            Instant::now() < repair_dl,
+            "leader did not repair halted follower f2 (status={:?}, halted={})",
+            nodes[f2_idx].shard_status(0),
+            dbs[f2_idx].is_multi_raft_apply_halted()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    propose_span_and_verify_all_three(
+        &nodes,
+        &dbs,
+        &router,
+        "00000000000000000000000000000913",
+        "0000000000000913",
+        "span_after_export_io_repair",
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
