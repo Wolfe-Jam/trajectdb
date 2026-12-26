@@ -275,6 +275,18 @@ impl TrajectDb {
         let name = crate::crypto::aead::validate_named_key_name(name)?;
         let (ring, _) = self.ensure_named_key_ring()?;
         let Some(mut record) = self.reserve_and_remove(&guard, &ring, &name)? else {
+            if let Some(current_step) = crate::cluster::multi_raft::peek_raft_apply_step() {
+                let map = self
+                    .shredded_keys
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if map
+                    .get(&name)
+                    .is_some_and(|rec| !rec.pending && rec.raft_apply == Some(current_step))
+                {
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         };
 
@@ -352,6 +364,7 @@ impl TrajectDb {
         record.audit_chain_tip = decode_hex_32(&audit.entry_hash)
             .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
         record.pending = false;
+        record.raft_apply = crate::cluster::multi_raft::peek_raft_apply_step();
         self.save_retirement(&guard, &ring, record)?;
         rollback.active = false;
         self.custom_tables.mark_retired_named_key(&name);
@@ -402,6 +415,7 @@ impl TrajectDb {
             memtables_zeroized: false,
             query_cache_invalidated: false,
             audit_chain_tip: [0; 32],
+            raft_apply: None,
         };
         self.save_retirement(guard, ring, record.clone())?;
         // Commit the smaller vault before changing the live ring. If this
@@ -1016,5 +1030,90 @@ mod tests {
             assert!(db.query("SELECT secret FROM ct_mid_shred").is_err());
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shredded_key_record_raft_apply_json_roundtrip_and_compat() {
+        let base = ShreddedKeyRecord {
+            pending: false,
+            key_name: "k".into(),
+            key_version: 2,
+            cipher_suite: "AES256_GCM".into(),
+            destroyed_key_fingerprint_blake3: [0x11; 32],
+            shredded_at_ns: 123_456_789,
+            affected_tables: vec!["t".into()],
+            affected_shard_ids: vec![0],
+            memtables_zeroized: true,
+            query_cache_invalidated: true,
+            audit_chain_tip: [0x22; 32],
+            raft_apply: None,
+        };
+
+        // When unset, `to_json` omits `raft_apply` and `from_json` reads `None`.
+        let v_none = base.to_json();
+        assert!(v_none.get("raft_apply").is_none());
+        let parsed_none = ShreddedKeyRecord::from_json(&v_none).unwrap();
+        assert_eq!(parsed_none.raft_apply, None);
+
+        // When set, `to_json` writes `[shard_id, log_index, step]` and round-trips cleanly.
+        let mut with_step = base.clone();
+        with_step.raft_apply = Some((3, 42, 65_537));
+        let v_some = with_step.to_json();
+        assert_eq!(
+            v_some.get("raft_apply"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::Int(3),
+                JsonValue::Int(42),
+                JsonValue::Int(65_537),
+            ]))
+        );
+        let parsed_some = ShreddedKeyRecord::from_json(&v_some).unwrap();
+        assert_eq!(parsed_some.raft_apply, Some((3, 42, 65_537)));
+
+        // Malformed or unexpected `raft_apply` values parse as `None` without failing open.
+        let odd_values = [
+            JsonValue::Null,
+            JsonValue::Bool(true),
+            JsonValue::Int(1),
+            JsonValue::String("0,1,2".into()),
+            JsonValue::Object(BTreeMap::new()),
+            JsonValue::Array(vec![]),
+            JsonValue::Array(vec![JsonValue::Int(0), JsonValue::Int(1)]),
+            JsonValue::Array(vec![
+                JsonValue::Int(0),
+                JsonValue::Int(1),
+                JsonValue::Int(2),
+                JsonValue::Int(3),
+            ]),
+            JsonValue::Array(vec![JsonValue::Int(-1), JsonValue::Int(1), JsonValue::Int(1)]),
+            JsonValue::Array(vec![JsonValue::Int(0), JsonValue::Int(-1), JsonValue::Int(1)]),
+            JsonValue::Array(vec![JsonValue::Int(0), JsonValue::Int(1), JsonValue::Int(-1)]),
+            JsonValue::Array(vec![
+                JsonValue::Int(i64::from(u32::MAX) + 1),
+                JsonValue::Int(1),
+                JsonValue::Int(1),
+            ]),
+            JsonValue::Array(vec![
+                JsonValue::Int(0),
+                JsonValue::Int(1),
+                JsonValue::Int(i64::from(u32::MAX) + 1),
+            ]),
+            JsonValue::Array(vec![
+                JsonValue::String("0".into()),
+                JsonValue::Int(1),
+                JsonValue::Int(1),
+            ]),
+            JsonValue::Array(vec![
+                JsonValue::Float(0.0),
+                JsonValue::Int(1),
+                JsonValue::Int(1),
+            ]),
+        ];
+        for odd in odd_values {
+            let mut obj = v_none.as_object().unwrap().clone();
+            obj.insert("raft_apply".into(), odd);
+            let parsed = ShreddedKeyRecord::from_json(&JsonValue::Object(obj)).unwrap();
+            assert_eq!(parsed.raft_apply, None);
+        }
     }
 }

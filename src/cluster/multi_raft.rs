@@ -57360,9 +57360,11 @@ mod tests {
         JsonValue::Object(obj).to_canonical_string()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replay_migration_after_stop(
         tag: &str,
         level: u32,
+        key_ring: Option<&crate::crypto::aead::KeyRing>,
         setup: impl FnOnce(&TrajectDb),
         path: &str,
         body: &str,
@@ -57370,8 +57372,13 @@ mod tests {
         stop_after: usize,
     ) -> (Arc<TrajectDb>, Arc<ShardRaftGroup>, PathBuf) {
         let dir = temp_dir(&format!("{tag}_l{level}_stop{stop_after}"));
+        let open_db_cfg = || {
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.key_ring = key_ring.cloned();
+            db_cfg
+        };
         {
-            let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+            let db = TrajectDb::open(open_db_cfg()).unwrap();
             setup(&db);
             let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
             let _scope = ScopedRaftApplyEntry::enter(0, 1);
@@ -57382,7 +57389,7 @@ mod tests {
                     });
             }
         }
-        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let db = Arc::new(TrajectDb::open(open_db_cfg()).unwrap());
         let mut peers = HashMap::new();
         peers.insert(1u64, "127.0.0.1:19967".to_string());
         let mut cfg = ShardRaftConfig::new(
@@ -57462,6 +57469,7 @@ mod tests {
                 let (db, group, dir) = replay_migration_after_stop(
                     "mig_replay_create",
                     level,
+                    None,
                     |_| {},
                     "/api/v1/admin/migrations/record",
                     &body,
@@ -57486,6 +57494,7 @@ mod tests {
                 let (db, group, dir) = replay_migration_after_stop(
                     "mig_replay_trunc",
                     level,
+                    None,
                     |db| {
                         db.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
                         db.query("INSERT INTO t VALUES (99, 99)").unwrap();
@@ -57513,6 +57522,7 @@ mod tests {
                 let (db, group, dir) = replay_migration_after_stop(
                     "mig_replay_rb",
                     level,
+                    None,
                     |db| {
                         let rec = crate::storage::migrations::MigrationRecord {
                             version: "v_replay_rb".to_string(),
@@ -57575,6 +57585,7 @@ mod tests {
                 let (db, group, dir) = replay_migration_after_stop(
                     ver,
                     level,
+                    None,
                     |_| {},
                     "/api/v1/admin/migrations/record",
                     &body,
@@ -57625,6 +57636,7 @@ mod tests {
                 let (db, group, dir) = replay_migration_after_stop(
                     ver,
                     level,
+                    None,
                     |_| {},
                     "/api/v1/admin/migrations/record",
                     &body,
@@ -57662,6 +57674,7 @@ mod tests {
             let (db, group, dir) = replay_migration_after_stop(
                 "v_staged_vis",
                 level,
+                None,
                 |db| {
                     db.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
                     db.query("INSERT INTO t VALUES (1, 3)").unwrap();
@@ -57707,6 +57720,7 @@ mod tests {
             let (db, group, dir) = replay_migration_after_stop(
                 "v_tmp_and_inc",
                 level,
+                None,
                 |db| {
                     db.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)").unwrap();
                     db.query("INSERT INTO t VALUES (1, 10)").unwrap();
@@ -57750,6 +57764,7 @@ mod tests {
             let (db, group, dir) = replay_migration_after_stop(
                 "v_alter_mid",
                 level,
+                None,
                 |db| {
                     db.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
                 },
@@ -57778,6 +57793,7 @@ mod tests {
             let (db, group, dir) = replay_migration_after_stop(
                 "v_alter_done",
                 level,
+                None,
                 |db| {
                     db.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
                 },
@@ -57800,6 +57816,627 @@ mod tests {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn migration_replay_shred_key_and_rollback_across_levels() {
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let key_ring = KeyRing::new(1, derive_key_from_secret("shred-mig-replay-master"));
+        let expected_rows = vec![vec![JsonValue::Int(8), JsonValue::String("bob".into())]];
+        let setup_customers_and_key = |db: &TrajectDb| {
+            db.query("CREATE ENCRYPTION KEY k").unwrap();
+            db.query("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+                .unwrap();
+            db.query("INSERT INTO customers VALUES (7, 'alice'), (8, 'bob')")
+                .unwrap();
+        };
+
+        for level in [1u32, 2, 3] {
+            // Case 1: migration record with SHRED, DROP, and EXPLAIN ANALYZE SHRED,
+            // stopped after statement 1 and after statement 2.
+            for (variant, shred_sql) in [
+                ("shred", "SHRED ENCRYPTION KEY k"),
+                ("drop", "DROP ENCRYPTION KEY k"),
+                ("explain", "EXPLAIN ANALYZE SHRED ENCRYPTION KEY k"),
+            ] {
+                let stmts = [shred_sql, "DELETE FROM customers WHERE id = 7"];
+                let body = migration_json_body("9", "statements", &stmts);
+                for stop_after in [1usize, 2] {
+                    let (db, group, dir) = replay_migration_after_stop(
+                        &format!("mig_shred_{variant}"),
+                        level,
+                        Some(&key_ring),
+                        setup_customers_and_key,
+                        "/api/v1/admin/migrations/record",
+                        &body,
+                        &stmts,
+                        stop_after,
+                    );
+                    assert!(
+                        db.is_named_key_retired("k"),
+                        "{variant} level={level} stop={stop_after}: key must be retired"
+                    );
+                    assert_eq!(
+                        db.query("SELECT id, name FROM customers ORDER BY id")
+                            .unwrap()
+                            .rows,
+                        expected_rows,
+                        "{variant} level={level} stop={stop_after}: row 7 must be deleted"
+                    );
+                    assert!(
+                        db.migrations().get_applied("9").unwrap().is_some(),
+                        "{variant} level={level} stop={stop_after}: migration 9 must be recorded"
+                    );
+
+                    // A later migration attempting to shred the already-retired key must still
+                    // fail with HTTP 404 and leave later statements unexecuted.
+                    if variant == "shred" && stop_after == 1 {
+                        let later_body = migration_json_body(
+                            "10",
+                            "statements",
+                            &[
+                                "SHRED ENCRYPTION KEY k",
+                                "DELETE FROM customers WHERE id = 8",
+                            ],
+                        );
+                        let later_cmd = det_migration_admin_write(
+                            "/api/v1/admin/migrations/record",
+                            later_body.as_bytes(),
+                        );
+                        let later_entry = RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: later_cmd.to_log_bytes_issued(
+                                level,
+                                None,
+                                LogEnvelopeFlags::default(),
+                            ),
+                        };
+                        let later_out = group.apply_single_entry(&later_entry, false).unwrap();
+                        let (status, resp_body) = later_out
+                            .http_response
+                            .expect("later migration must return an HTTP response");
+                        assert_eq!(
+                            status,
+                            404,
+                            "level={level}: later migration shredding retired key must fail with 404, body={}",
+                            String::from_utf8_lossy(&resp_body)
+                        );
+                        assert!(
+                            db.migrations().get_applied("10").unwrap().is_none(),
+                            "level={level}: later failed migration must not be recorded"
+                        );
+                        assert_eq!(
+                            db.query("SELECT id, name FROM customers ORDER BY id")
+                                .unwrap()
+                                .rows,
+                            expected_rows,
+                            "level={level}: later failed migration must not delete row 8"
+                        );
+                    }
+
+                    drop(group);
+                    drop(db);
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+
+            // PREPARE / EXECUTE SHRED followed by DELETE, stopped after statements 2 and 3.
+            let prep_stmts = [
+                "PREPARE p AS SHRED ENCRYPTION KEY k",
+                "EXECUTE p",
+                "DELETE FROM customers WHERE id = 7",
+            ];
+            let prep_body = migration_json_body("9", "statements", &prep_stmts);
+            for stop_after in [2usize, 3] {
+                let (db, group, dir) = replay_migration_after_stop(
+                    "mig_shred_prepare",
+                    level,
+                    Some(&key_ring),
+                    setup_customers_and_key,
+                    "/api/v1/admin/migrations/record",
+                    &prep_body,
+                    &prep_stmts,
+                    stop_after,
+                );
+                assert!(
+                    db.is_named_key_retired("k"),
+                    "prepare level={level} stop={stop_after}: key must be retired"
+                );
+                assert_eq!(
+                    db.query("SELECT id, name FROM customers ORDER BY id")
+                        .unwrap()
+                        .rows,
+                    expected_rows,
+                    "prepare level={level} stop={stop_after}: row 7 must be deleted"
+                );
+                assert!(
+                    db.migrations().get_applied("9").unwrap().is_some(),
+                    "prepare level={level} stop={stop_after}: migration 9 must be recorded"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Case 2: rollback with SHRED + DELETE as inverse_sqls, stopped after 1 and 2.
+            let rb_stmts = [
+                "SHRED ENCRYPTION KEY k",
+                "DELETE FROM customers WHERE id = 7",
+            ];
+            let rb_body = migration_json_body("9", "inverse_sqls", &rb_stmts);
+            for stop_after in [1usize, 2] {
+                let (db, group, dir) = replay_migration_after_stop(
+                    "mig_shred_rb",
+                    level,
+                    Some(&key_ring),
+                    |db| {
+                        setup_customers_and_key(db);
+                        let rec = crate::storage::migrations::MigrationRecord {
+                            version: "9".to_string(),
+                            name: "seed".to_string(),
+                            checksum: "seed".to_string(),
+                            applied_at_ns: 1,
+                            execution_ms: 0,
+                            statements_count: 2,
+                            status: "applied".to_string(),
+                        };
+                        db.migrations().record_applied(rec).unwrap();
+                    },
+                    "/api/v1/admin/migrations/rollback",
+                    &rb_body,
+                    &rb_stmts,
+                    stop_after,
+                );
+                assert!(
+                    db.is_named_key_retired("k"),
+                    "rollback level={level} stop={stop_after}: key must be retired"
+                );
+                assert_eq!(
+                    db.query("SELECT id, name FROM customers ORDER BY id")
+                        .unwrap()
+                        .rows,
+                    expected_rows,
+                    "rollback level={level} stop={stop_after}: row 7 must be deleted"
+                );
+                assert!(
+                    db.migrations().get_applied("9").unwrap().is_none(),
+                    "rollback level={level} stop={stop_after}: migration 9 record must be removed"
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_http_shred_replay_keeps_erasure_receipt_across_levels() {
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let key_ring = KeyRing::new(1, derive_key_from_secret("shred-direct-http-master"));
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19968".to_string());
+
+        let cases: &[(&str, &str, &[u8])] = &[
+            (
+                "query_drop",
+                "/api/v1/query",
+                br#"{"query":"DROP ENCRYPTION KEY k"}"#,
+            ),
+            (
+                "query_explain",
+                "/api/v1/query",
+                br#"{"query":"EXPLAIN ANALYZE SHRED ENCRYPTION KEY k"}"#,
+            ),
+            ("ch_drop", "/", b"DROP ENCRYPTION KEY k"),
+            (
+                "ch_explain",
+                "/",
+                b"EXPLAIN ANALYZE SHRED ENCRYPTION KEY k",
+            ),
+        ];
+
+        for level in [1u32, 2, 3] {
+            for &(case_tag, path, body) in cases {
+                let dir = temp_dir(&format!("http_shred_replay_{case_tag}_l{level}"));
+                let db_dir = dir.join("db");
+                let raft_dir = dir.join("raft");
+                let open_db = || {
+                    let mut cfg = DbConfig::new(&db_dir);
+                    cfg.key_ring = Some(key_ring.clone());
+                    Arc::new(TrajectDb::open(cfg).unwrap())
+                };
+                let open_group = |db: Arc<TrajectDb>| {
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers.clone(),
+                        &raft_dir,
+                        db,
+                    );
+                    cfg.snapshot_threshold = 0;
+                    let group = ShardRaftGroup::open(cfg).unwrap();
+                    group.runtime.lock().unwrap().active_apply_level = level;
+                    group
+                };
+
+                let seed_cmd = det_migration_admin_write(
+                    "/api/v1/query",
+                    br#"{"query":"CREATE TABLE IF NOT EXISTS seed_t (id INT PRIMARY KEY)"}"#,
+                );
+                let shred_cmd = det_migration_admin_write(path, body);
+
+                let ae1 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: seed_cmd.to_log_bytes_issued(
+                            level,
+                            None,
+                            LogEnvelopeFlags::default(),
+                        ),
+                    }],
+                    leader_commit: 1,
+                };
+                let ae2 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: shred_cmd.to_log_bytes_issued(
+                            level,
+                            None,
+                            LogEnvelopeFlags::default(),
+                        ),
+                    }],
+                    leader_commit: 2,
+                };
+
+                let (watermark_path, saved_watermark, tip_before, shredded_at_before) = {
+                    let db = open_db();
+                    db.query("CREATE ENCRYPTION KEY k").unwrap();
+                    let group = open_group(db.clone());
+
+                    let (resp1, _) = group.handle_append_entries_deferred(&ae1).unwrap();
+                    assert!(resp1.success, "{case_tag} level={level}: ae1 failed");
+                    group.apply_committed().unwrap();
+                    assert_eq!(group.last_applied_index(), 1);
+
+                    let watermark = group.persist_dir.join("applied_index.state");
+                    let saved = fs::read(&watermark)
+                        .expect("applied_index.state must exist after entry 1");
+
+                    let (resp2, _) = group.handle_append_entries_deferred(&ae2).unwrap();
+                    assert!(resp2.success, "{case_tag} level={level}: ae2 failed");
+                    group.apply_committed().unwrap();
+                    assert_eq!(group.last_applied_index(), 2);
+                    {
+                        let rt = group.runtime.lock().unwrap();
+                        assert!(
+                            !rt.apply_halted,
+                            "{case_tag} level={level}: initial apply must not halt: {:?}",
+                            rt.last_apply_error
+                        );
+                        assert!(
+                            rt.applied_errors.is_empty(),
+                            "{case_tag} level={level}: initial apply errors: {:?}",
+                            rt.applied_errors
+                        );
+                    }
+                    assert!(db.is_named_key_retired("k"));
+                    let proof = db.prove_erasure("k").unwrap();
+                    (watermark, saved, proof.audit_chain_tip, proof.shredded_at_ns)
+                };
+
+                // Simulate crash after key destruction and before applied_index.state update.
+                fs::write(&watermark_path, &saved_watermark).unwrap();
+
+                {
+                    let db = open_db();
+                    let group = open_group(db.clone());
+                    assert_eq!(
+                        group.last_applied_index(),
+                        1,
+                        "{case_tag} level={level}: precondition must replay from index 2"
+                    );
+                    let (resp2, _) = group.handle_append_entries_deferred(&ae2).unwrap();
+                    assert!(resp2.success, "{case_tag} level={level}: replay ae2 failed");
+                    group.apply_committed().unwrap();
+                    assert_eq!(
+                        group.last_applied_index(),
+                        2,
+                        "{case_tag} level={level}: replay must advance to index 2"
+                    );
+                    {
+                        let rt = group.runtime.lock().unwrap();
+                        assert!(
+                            !rt.apply_halted,
+                            "{case_tag} level={level}: replay must not halt: {:?}",
+                            rt.last_apply_error
+                        );
+                        assert!(
+                            rt.applied_errors.is_empty(),
+                            "{case_tag} level={level}: unexpected replay errors: {:?}",
+                            rt.applied_errors
+                        );
+                    }
+                    assert!(!db.is_multi_raft_apply_halted());
+                    let proof_after = db.prove_erasure("k").unwrap();
+                    assert_eq!(
+                        proof_after.audit_chain_tip, tip_before,
+                        "{case_tag} level={level}: PROVE ERASURE audit_chain_tip must remain unchanged"
+                    );
+                    assert_eq!(
+                        proof_after.shredded_at_ns, shredded_at_before,
+                        "{case_tag} level={level}: PROVE ERASURE shredded_at_ns must remain unchanged"
+                    );
+                }
+
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn backup_restore_with_erasure_ledger_replays_shred_migration_across_levels() {
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let key_ring = KeyRing::new(1, derive_key_from_secret("shred-backup-restore-master"));
+        let expected_rows = vec![vec![JsonValue::Int(8), JsonValue::String("bob".into())]];
+        let stmts = [
+            "SHRED ENCRYPTION KEY k",
+            "DELETE FROM customers WHERE id = 7",
+        ];
+        let mig_body = migration_json_body("9", "statements", &stmts);
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:19969".to_string());
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("shred_backup_restore_l{level}"));
+            let live_db_dir = dir.join("live_db");
+            let live_raft_dir = dir.join("live_raft");
+            let backup_dir = dir.join("backup");
+            let restored_db_dir = dir.join("restored_db");
+            let restored_raft_dir = dir.join("restored_raft");
+
+            let db_cfg = |p: &PathBuf| {
+                let mut cfg = DbConfig::new(p);
+                cfg.key_ring = Some(key_ring.clone());
+                cfg
+            };
+            let cmd = det_migration_admin_write(
+                "/api/v1/admin/migrations/record",
+                mig_body.as_bytes(),
+            );
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes_issued(level, None, LogEnvelopeFlags::default()),
+                }],
+                leader_commit: 1,
+            };
+
+            // 1. Seed key + table, take a backup, then apply Case 1 on the live node.
+            {
+                let live_db = Arc::new(TrajectDb::open(db_cfg(&live_db_dir)).unwrap());
+                live_db.query("CREATE ENCRYPTION KEY k").unwrap();
+                live_db
+                    .query("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+                    .unwrap();
+                live_db
+                    .query("INSERT INTO customers VALUES (7, 'alice'), (8, 'bob')")
+                    .unwrap();
+                live_db.backup_to(&backup_dir).unwrap();
+
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers.clone(),
+                    &live_raft_dir,
+                    live_db.clone(),
+                );
+                rcfg.snapshot_threshold = 0;
+                let live_group = ShardRaftGroup::open(rcfg).unwrap();
+                live_group.runtime.lock().unwrap().active_apply_level = level;
+
+                let (resp, _) = live_group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success, "level={level}: live append_entries failed");
+                live_group.apply_committed().unwrap();
+                assert_eq!(live_group.last_applied_index(), 1);
+                assert!(live_db.is_named_key_retired("k"));
+                assert_eq!(
+                    live_db
+                        .query("SELECT id, name FROM customers ORDER BY id")
+                        .unwrap()
+                        .rows,
+                    expected_rows
+                );
+                assert!(live_db.migrations().get_applied("9").unwrap().is_some());
+            }
+
+            // 2. Restore from backup using the live directory as the erasure ledger.
+            let report = TrajectDb::restore_from_backup_with_erasure_ledger(
+                &backup_dir,
+                &live_db_dir,
+                db_cfg(&restored_db_dir),
+            )
+            .unwrap();
+            assert_eq!(
+                report.erasures_reapplied, 1,
+                "level={level}: restore must re-apply key k retirement"
+            );
+
+            // 3. Reopen restored DB and replay Case 1: SHRED matches copied raft_apply and
+            // DELETE + migration recording complete cleanly.
+            {
+                let restored_db = Arc::new(TrajectDb::open(db_cfg(&restored_db_dir)).unwrap());
+                assert!(restored_db.is_named_key_retired("k"));
+                assert_eq!(
+                    restored_db
+                        .query("SELECT id, name FROM customers ORDER BY id")
+                        .unwrap()
+                        .rows
+                        .len(),
+                    2,
+                    "level={level}: precondition restored backup still holds row 7"
+                );
+                assert!(restored_db.migrations().get_applied("9").unwrap().is_none());
+
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers.clone(),
+                    &restored_raft_dir,
+                    restored_db.clone(),
+                );
+                rcfg.snapshot_threshold = 0;
+                let restored_group = ShardRaftGroup::open(rcfg).unwrap();
+                restored_group.runtime.lock().unwrap().active_apply_level = level;
+
+                let (resp, _) = restored_group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success, "level={level}: restored append_entries failed");
+                restored_group.apply_committed().unwrap();
+                assert_eq!(restored_group.last_applied_index(), 1);
+                {
+                    let rt = restored_group.runtime.lock().unwrap();
+                    assert!(
+                        !rt.apply_halted,
+                        "level={level}: restored replay must not halt: {:?}",
+                        rt.last_apply_error
+                    );
+                    assert!(
+                        rt.applied_errors.is_empty(),
+                        "level={level}: restored replay errors: {:?}",
+                        rt.applied_errors
+                    );
+                }
+                assert_eq!(
+                    restored_db
+                        .query("SELECT id, name FROM customers ORDER BY id")
+                        .unwrap()
+                        .rows,
+                    expected_rows,
+                    "level={level}: restored replay must delete row 7"
+                );
+                assert!(
+                    restored_db.migrations().get_applied("9").unwrap().is_some(),
+                    "level={level}: restored replay must record migration 9"
+                );
+                assert!(restored_db.prove_erasure("k").is_ok());
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn legacy_shredded_keys_file_without_raft_apply_opens_and_rejects_replay() {
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        const SHREDDED_KEYS_AAD: &[u8] = b"trajectdb:shredded_keys:v1";
+        let key_ring = KeyRing::new(1, derive_key_from_secret("shred-legacy-file-master"));
+        let dir = temp_dir("shred_legacy_file_compat");
+        let db_dir = dir.join("db");
+        let raft_dir = dir.join("raft");
+        let open_db = || {
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.key_ring = Some(key_ring.clone());
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+
+        // Shred outside Raft apply: the sealed file has no `raft_apply` field (v1 shape).
+        {
+            let db = open_db();
+            db.query("CREATE ENCRYPTION KEY k").unwrap();
+            db.query("SHRED ENCRYPTION KEY k").unwrap();
+        }
+        let enc_path = db_dir.join("kms").join("shredded_keys.tae2");
+        let sealed = fs::read(&enc_path).unwrap();
+        let plain = key_ring.decrypt(SHREDDED_KEYS_AAD, &sealed).unwrap();
+        let parsed = crate::codec::json::parse(std::str::from_utf8(&plain).unwrap()).unwrap();
+        let records = parsed.get("records").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(
+            records[0].get("raft_apply").is_none(),
+            "non-raft shred must keep the v1 JSON shape without raft_apply"
+        );
+
+        let verify_open_and_reject_migration = |raft_sub: &str| {
+            let db = open_db();
+            assert!(db.is_named_key_retired("k"));
+            assert!(db.prove_erasure("k").is_ok());
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19970".to_string());
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers,
+                raft_dir.join(raft_sub),
+                db.clone(),
+            );
+            rcfg.snapshot_threshold = 0;
+            let group = ShardRaftGroup::open(rcfg).unwrap();
+            let mig_body = migration_json_body("11", "statements", &["SHRED ENCRYPTION KEY k"]);
+            let cmd = det_migration_admin_write(
+                "/api/v1/admin/migrations/record",
+                mig_body.as_bytes(),
+            );
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes_issued(2, None, LogEnvelopeFlags::default()),
+            };
+            let out = group.apply_single_entry(&entry, false).unwrap();
+            let (status, _) = out.http_response.expect("migration returns HTTP status");
+            assert_eq!(status, 404);
+            assert!(db.migrations().get_applied("11").unwrap().is_none());
+        };
+
+        // 1. Legacy file with no `raft_apply` field opens cleanly and rejects migration SHRED.
+        verify_open_and_reject_migration("r1");
+
+        // 2. File with a malformed `raft_apply` value also opens cleanly (treated as `None`).
+        let mut root_obj = parsed.as_object().unwrap().clone();
+        let mut rec_obj = records[0].as_object().unwrap().clone();
+        rec_obj.insert(
+            "raft_apply".into(),
+            JsonValue::Array(vec![
+                JsonValue::String("bad".into()),
+                JsonValue::Int(1),
+                JsonValue::Int(65_537),
+            ]),
+        );
+        root_obj.insert(
+            "records".into(),
+            JsonValue::Array(vec![JsonValue::Object(rec_obj)]),
+        );
+        let rewritten_plain = JsonValue::Object(root_obj).to_canonical_string();
+        let rewritten_sealed = key_ring
+            .encrypt(SHREDDED_KEYS_AAD, rewritten_plain.as_bytes())
+            .unwrap();
+        fs::write(&enc_path, rewritten_sealed).unwrap();
+
+        verify_open_and_reject_migration("r2");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
