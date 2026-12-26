@@ -6426,6 +6426,9 @@ impl AppliedEntryError {
         let DbError::PermissionDenied(msg) = err else {
             return false;
         };
+        if is_row_policy_refusal(msg) {
+            return true;
+        }
         let low = msg.to_ascii_lowercase();
         if low.contains("unknown role")
             || low.contains("unknown caller_role")
@@ -7595,6 +7598,36 @@ fn untagged_400_fault_anywhere(low: &str) -> Option<Untagged400FaultKind> {
     }
 }
 
+/// Return `true` when `text` starts with a row-level security policy refusal prefix for a
+/// rejected inserted or updated row.
+fn is_row_policy_refusal(text: &str) -> bool {
+    text.starts_with("new row violates row-level security policy for table '")
+        || text.starts_with("updated row violates row-level security policy for table '")
+}
+
+/// Extract the server's lowercased error text from a known HTTP error body shape (JSON string
+/// `error`, JSON object `error.message`, or a plain `Code: <number>. DB::Exception: ...` body),
+/// stripping a leading ClickHouse exception prefix once at the very start. Returns `None` for any
+/// other body shape.
+fn extract_server_http_error_text_low(body_str: &str, body_low: &str) -> Option<String> {
+    if let Ok(JsonValue::Object(obj)) = crate::codec::json::parse(body_str) {
+        let extracted = match obj.get("error") {
+            Some(JsonValue::String(s)) => Some(s.as_str()),
+            Some(JsonValue::Object(err_obj)) => {
+                err_obj.get("message").and_then(JsonValue::as_str)
+            }
+            _ => None,
+        };
+        return extracted.map(|msg| {
+            let msg_low = msg.to_ascii_lowercase();
+            strip_leading_clickhouse_exception_prefix(&msg_low)
+                .unwrap_or(&msg_low)
+                .to_string()
+        });
+    }
+    strip_leading_clickhouse_exception_prefix(body_low).map(str::to_string)
+}
+
 /// Inspect an untagged HTTP 400 body for a server-side fault prefix.
 ///
 /// When the body uses a known server error shape (JSON string `error`, JSON object
@@ -7606,23 +7639,8 @@ fn classify_untagged_400_body_fault(
     body_str: &str,
     body_low: &str,
 ) -> Option<Untagged400FaultKind> {
-    if let Ok(JsonValue::Object(obj)) = crate::codec::json::parse(body_str) {
-        let extracted = match obj.get("error") {
-            Some(JsonValue::String(s)) => Some(s.as_str()),
-            Some(JsonValue::Object(err_obj)) => {
-                err_obj.get("message").and_then(JsonValue::as_str)
-            }
-            _ => None,
-        };
-        if let Some(msg) = extracted {
-            let msg_low = msg.to_ascii_lowercase();
-            let core = strip_leading_clickhouse_exception_prefix(&msg_low).unwrap_or(&msg_low);
-            return untagged_400_fault_at_start(core);
-        }
-        return untagged_400_fault_anywhere(body_low);
-    }
-    if let Some(core) = strip_leading_clickhouse_exception_prefix(body_low) {
-        return untagged_400_fault_at_start(core);
+    if let Some(core) = extract_server_http_error_text_low(body_str, body_low) {
+        return untagged_400_fault_at_start(&core);
     }
     untagged_400_fault_anywhere(body_low)
 }
@@ -7831,34 +7849,42 @@ fn classify_local_http_write_response(
             // committed writes. The one exception is the exact level-3 `CreateCustomTable`
             // existing-table collision refusal (`is_exact_http_existing_table_create_denial`),
             // which follows from the replicated table catalog and role grants.
-            let is_deterministic_403 = resp.status == 403
-                && !low.contains("unknown role")
-                && !low.contains("unknown caller_role")
-                && (err_class.as_deref() == Some("deterministic_client")
-                    || !principal_can_write
-                    || (!principal_is_superuser && low.contains("superuser privilege required"))
-                    || (!principal_is_admin
-                        && (low.contains("admin/superuser privilege required")
-                            || low.contains("admin role required")
-                            || low.contains("requires admin")
-                            || low.contains("only an admin")
-                            || low.contains("tenant-scoped roles must query")))
-                    || (!principal_is_superuser
-                        && crate::cluster::apply_level::apply_semantics_at_least(
-                            crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
-                        )
-                        && (low.contains("without row-level security policies")
-                            || low.contains("requires admin role or tenant-scoped rls ownership")
-                            || low.contains("lacks span ownership scope")
-                            || low.contains("not filtered by row-level security")))
-                    || low.contains("read-only request: mutating http endpoints are not permitted")
-                    || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
-                    || low.contains("cannot shadow materialized view")
-                    || (crate::cluster::apply_level::apply_semantics_at_least(
-                        crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
-                    ) && is_exact_http_existing_table_create_denial(path, bs))
-                    || low.contains("cross-tenant ")
-                    || low.contains("belongs to another tenant"));
+            let norm_path = path.trim_end_matches('/');
+            let is_row_policy_403 = resp.status == 403
+                && (norm_path.is_empty() || norm_path == "/api/v1/query")
+                && extract_server_http_error_text_low(bs, low).is_some_and(|text| {
+                    let inner = text.strip_prefix("permission denied: ").unwrap_or(&text);
+                    is_row_policy_refusal(inner)
+                });
+            let is_deterministic_403 = is_row_policy_403
+                || (resp.status == 403
+                    && !low.contains("unknown role")
+                    && !low.contains("unknown caller_role")
+                    && (err_class.as_deref() == Some("deterministic_client")
+                        || !principal_can_write
+                        || (!principal_is_superuser && low.contains("superuser privilege required"))
+                        || (!principal_is_admin
+                            && (low.contains("admin/superuser privilege required")
+                                || low.contains("admin role required")
+                                || low.contains("requires admin")
+                                || low.contains("only an admin")
+                                || low.contains("tenant-scoped roles must query")))
+                        || (!principal_is_superuser
+                            && crate::cluster::apply_level::apply_semantics_at_least(
+                                crate::cluster::apply_level::LEVEL_RLS_ADMIN_ROUTE_SCOPING,
+                            )
+                            && (low.contains("without row-level security policies")
+                                || low.contains("requires admin role or tenant-scoped rls ownership")
+                                || low.contains("lacks span ownership scope")
+                                || low.contains("not filtered by row-level security")))
+                        || low.contains("read-only request: mutating http endpoints are not permitted")
+                        || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
+                        || low.contains("cannot shadow materialized view")
+                        || (crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_CUSTOM_TABLE_COLLISION_GUARD,
+                        ) && is_exact_http_existing_table_create_denial(path, bs))
+                        || low.contains("cross-tenant ")
+                        || low.contains("belongs to another tenant")));
             let is_deterministic_404 = resp.status == 404
                 && (err_class.as_deref() == Some("deterministic_client")
                     || low.contains("route not found")
@@ -90088,6 +90114,256 @@ mod routed_replication_tests {
             drop(db);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn row_policy_refusal_recorded_for_followers_at_all_apply_levels() {
+        let flags = (true, false, false);
+        let tables = ["orders", "unknown role"];
+
+        for level in [1u32, 2, 3] {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+
+            for table in tables {
+                for msg in [
+                    format!("new row violates row-level security policy for table '{table}'"),
+                    format!("updated row violates row-level security policy for table '{table}'"),
+                ] {
+                    // Direct DbError::PermissionDenied records as AppliedEntryError::PermissionDenied.
+                    let err = DbError::PermissionDenied(msg.clone());
+                    let recorded = AppliedEntryError::from_apply_error(&err, false);
+                    assert!(
+                        matches!(recorded, Some(AppliedEntryError::PermissionDenied(ref m)) if m == &msg),
+                        "level {level}, table {table:?}: expected recorded PermissionDenied, got {recorded:?}"
+                    );
+
+                    // HTTP 403 from POST /api/v1/query (both normal and uppercase prefix, with and without error class header).
+                    for prefix in ["Permission denied: ", "PERMISSION DENIED: ", ""] {
+                        let full = format!("{prefix}{msg}");
+                        let resp_tagged = HttpResponse::error_json(403, &full)
+                            .with_header("X-TrajectDB-Error-Class", "permission_denied");
+                        assert!(
+                            classify_local_http_write_response(
+                                "POST",
+                                "/api/v1/query",
+                                &resp_tagged,
+                                flags,
+                                false,
+                            )
+                            .is_ok(),
+                            "level {level}, table {table:?}, prefix {prefix:?}: /api/v1/query 403 must record"
+                        );
+
+                        let resp_untagged = HttpResponse::error_json(403, &full);
+                        assert!(
+                            classify_local_http_write_response(
+                                "POST",
+                                "/api/v1/query",
+                                &resp_untagged,
+                                flags,
+                                false,
+                            )
+                            .is_ok(),
+                            "level {level}, table {table:?}, prefix {prefix:?}: untagged /api/v1/query 403 must record"
+                        );
+                    }
+
+                    // HTTP 403 from POST / (ClickHouse HTTP text exception).
+                    let ch_resp = HttpResponse::bytes(
+                        403,
+                        "text/plain; charset=utf-8",
+                        format!("Code: 497. DB::Exception: Permission denied: {msg}\n").into_bytes(),
+                    )
+                    .with_header("X-TrajectDB-Error-Class", "permission_denied");
+                    assert!(
+                        classify_local_http_write_response("POST", "/", &ch_resp, flags, false)
+                            .is_ok(),
+                        "level {level}, table {table:?}: POST / 403 must record"
+                    );
+
+                    // Non-SQL endpoints must not record arbitrary 403 replies via this rule.
+                    let non_sql_resp =
+                        HttpResponse::error_json(403, &format!("Permission denied: {msg}"));
+                    assert!(
+                        classify_local_http_write_response(
+                            "POST",
+                            "/api/v1/spans",
+                            &non_sql_resp,
+                            flags,
+                            false,
+                        )
+                        .is_err(),
+                        "level {level}, table {table:?}: non-SQL endpoint 403 must remain Err"
+                    );
+                }
+            }
+
+            // Table names echoing the row-policy text inside other refusals must stay errors.
+            for table_name in [
+                "new row violates row-level security policy for table",
+                "new row violates row-level security policy for table 'x'",
+            ] {
+                let invalid_arg_text = format!(
+                    "Invalid argument: permission denied for role 'acme' on table '{table_name}'"
+                );
+                let resp_query_invalid = HttpResponse::error_json(403, &invalid_arg_text);
+                assert!(
+                    classify_local_http_write_response(
+                        "POST",
+                        "/api/v1/query",
+                        &resp_query_invalid,
+                        flags,
+                        false,
+                    )
+                    .is_err(),
+                    "level {level}: Invalid argument 403 on /api/v1/query must remain Err"
+                );
+                let resp_ch_invalid = HttpResponse::bytes(
+                    403,
+                    "text/plain; charset=utf-8",
+                    format!("Code: 497. DB::Exception: {invalid_arg_text}\n").into_bytes(),
+                );
+                assert!(
+                    classify_local_http_write_response("POST", "/", &resp_ch_invalid, flags, false)
+                        .is_err(),
+                    "level {level}: Invalid argument 403 on / must remain Err"
+                );
+
+                let lacks_write_msg = format!(
+                    "role 'acme' lacks WRITE privilege on table '{table_name}'"
+                );
+                let lacks_write_err = DbError::PermissionDenied(lacks_write_msg.clone());
+                assert!(
+                    AppliedEntryError::from_apply_error(&lacks_write_err, false).is_none(),
+                    "level {level}: lacks WRITE privilege PermissionDenied must not record on follower"
+                );
+                let resp_lacks_write =
+                    HttpResponse::error_json(403, &format!("Permission denied: {lacks_write_msg}"));
+                assert!(
+                    classify_local_http_write_response(
+                        "POST",
+                        "/api/v1/query",
+                        &resp_lacks_write,
+                        flags,
+                        false,
+                    )
+                    .is_err(),
+                    "level {level}: lacks WRITE privilege 403 on /api/v1/query must remain Err"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn follower_missing_role_stops_at_write_applied_by_leader() {
+        let dir = temp_dir("follower_missing_role_stops");
+        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+        let follower_db =
+            Arc::new(TrajectDb::open(DbConfig::new(dir.join("follower_db"))).unwrap());
+
+        leader_db
+            .query("CREATE ROLE acme WRITE API_KEY 'k1'")
+            .unwrap();
+        leader_db.query("GRANT ALL ON * TO acme").unwrap();
+        let create_orders =
+            "CREATE TABLE orders (id Int64, project_id String, note String) ENGINE = MergeTree ORDER BY id";
+        leader_db.query_as_role(create_orders, Some("acme")).unwrap();
+        follower_db.query(create_orders).unwrap();
+
+        let leader_group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("leader_raft"),
+            Arc::clone(&leader_db),
+        ))
+        .unwrap();
+        let follower_group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("follower_raft"),
+            Arc::clone(&follower_db),
+        ))
+        .unwrap();
+
+        // 1. ExecuteDdl write as role `acme` succeeds on leader, stops on follower without `acme`.
+        let ddl_entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(
+                0,
+                "INSERT INTO orders VALUES (1, 'a', 'x')".into(),
+                Some("acme".into()),
+            )
+            .to_bytes(),
+        };
+        let leader_ddl = leader_group
+            .apply_single_entry(&ddl_entry, true)
+            .expect("leader with role acme must apply ExecuteDdl");
+        assert!(leader_ddl.apply_error.is_none(), "unexpected leader_ddl.apply_error: {:?}", leader_ddl.apply_error);
+
+        let follower_ddl_err = match follower_group.apply_single_entry(&ddl_entry, false) {
+            Err(e) => e,
+            Ok(_) => panic!("follower missing role acme must stop on ExecuteDdl"),
+        };
+        assert!(
+            matches!(follower_ddl_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied on follower ExecuteDdl, got {follower_ddl_err:?}"
+        );
+
+        // 2. LocalHttpWrite POST /api/v1/query as role `acme` succeeds on leader, stops on follower without `acme`.
+        let acme_rp = ReplicatedPrincipal {
+            actor: "acme".into(),
+            resolved_role: Some("acme".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let http_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(
+                    br#"{"query":"INSERT INTO orders VALUES (2, 'a', 'y')"}"#,
+                ),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(acme_rp),
+            }
+            .to_bytes(),
+        };
+        let leader_http = leader_group
+            .apply_single_entry(&http_entry, true)
+            .expect("leader with role acme must apply HTTP query write");
+        assert_eq!(
+            leader_http.http_response.as_ref().map(|r| r.0),
+            Some(200)
+        );
+
+        let follower_http_err = match follower_group.apply_single_entry(&http_entry, false) {
+            Err(e) => e,
+            Ok(_) => panic!("follower missing role acme must stop on HTTP query write"),
+        };
+        assert!(
+            matches!(follower_http_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied on follower HTTP query write, got {follower_http_err:?}"
+        );
+
+        drop(leader_group);
+        drop(follower_group);
+        drop(leader_db);
+        drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
 }
