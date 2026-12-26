@@ -3106,3 +3106,309 @@ fn test_multiraft_iceberg_schedule_export_io_fault_halts_only_broken_follower_an
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_multiraft_row_policy_refusals_record_across_replicas_and_survive_restart() {
+    let dir = make_temp_dir("row_policy_refusals");
+    let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
+
+    let acme_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "k1".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    };
+    let acme_ch_headers = || {
+        BTreeMap::from([
+            ("x-api-key".into(), "k1".into()),
+            ("content-type".into(), "text/plain".into()),
+        ])
+    };
+    let max_commit_index = |nodes: &[Arc<MultiRaftClusterNode>]| {
+        nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap()
+    };
+    let assert_all_replicas_healthy = |nodes: &[Arc<MultiRaftClusterNode>], dbs: &[Arc<TrajectDb>], label: &str| {
+        let target = max_commit_index(nodes);
+        wait_all_replicas_applied(nodes, target, Duration::from_secs(6));
+        let expected_err_count = nodes[0].shard_status(0).unwrap().apply_error_count;
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.shard_status(0).unwrap();
+            assert_eq!(
+                st.apply_error_count, expected_err_count,
+                "{label}: replica {i} apply_error_count must match peers (status={st:?})"
+            );
+            assert!(
+                st.last_apply_error.is_none(),
+                "{label}: replica {i} last_apply_error must stay None (status={st:?})"
+            );
+            assert!(
+                !dbs[i].is_multi_raft_apply_halted()
+                    && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none(),
+                "{label}: replica {i} must not stop apply"
+            );
+            assert_eq!(
+                st.snapshot_index, 0,
+                "{label}: replica {i} must not install a snapshot (status={st:?})"
+            );
+            assert!(
+                st.apply_results_mismatch_peers.is_empty(),
+                "{label}: replica {i} must not report apply result mismatch (status={st:?})"
+            );
+        }
+    };
+
+    // Setup: admin creates role acme; acme creates MergeTree `orders` and relational `rel`;
+    // admin attaches row-level policies on `orders`, `rel`, and `scores`.
+    router
+        .propose_ddl_quorum(
+            0,
+            "CREATE ROLE acme WRITE API_KEY 'k1'".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("CREATE ROLE acme");
+    router
+        .propose_ddl_quorum(
+            0,
+            "GRANT ALL ON * TO acme".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("GRANT ALL ON * TO acme");
+
+    for sql in [
+        "CREATE TABLE orders (id Int64, project_id String, note String) ENGINE = MergeTree ORDER BY id",
+        "INSERT INTO orders VALUES (1, 'a', 'x')",
+        "CREATE TABLE rel (id Int64, project_id String, note String)",
+        "INSERT INTO rel VALUES (1, 'a', 'x')",
+    ] {
+        router
+            .propose_ddl_quorum(0, sql.into(), Some("acme".into()), Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("setup SQL `{sql}` failed: {e:?}"));
+    }
+
+    for sql in [
+        "CREATE POLICY p_orders ON orders FOR acme USING (project_id = 'a')",
+        "CREATE POLICY p_rel ON rel FOR acme USING (project_id = 'a')",
+        "CREATE POLICY p_scores ON scores FOR acme USING (name = 'a')",
+    ] {
+        router
+            .propose_ddl_quorum(0, sql.into(), None, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("policy SQL `{sql}` failed: {e:?}"));
+    }
+    assert_all_replicas_healthy(&nodes, &dbs, "after_setup");
+
+    let refused_sqls = [
+        ("case1_update_orders", "UPDATE orders SET project_id = 'b' WHERE id = 1"),
+        (
+            "case2_insert_orders_concat",
+            "INSERT INTO orders (id, note) VALUES (2, concat('a', 'b'))",
+        ),
+        (
+            "case3_alter_rel_update",
+            "ALTER TABLE rel UPDATE project_id = 'b' WHERE id = 1",
+        ),
+        (
+            "case1_explain_analyze_update_orders",
+            "EXPLAIN ANALYZE UPDATE orders SET project_id = 'b' WHERE id = 1",
+        ),
+        (
+            "scores_explain_analyze_insert",
+            "EXPLAIN ANALYZE INSERT INTO scores (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'b', 0.5)",
+        ),
+    ];
+
+    for (label, sql) in refused_sqls {
+        // 1. ExecuteDdl path
+        let before_ddl = max_commit_index(&nodes);
+        let ddl_err = router
+            .propose_ddl_quorum(0, sql.into(), Some("acme".into()), Duration::from_secs(5))
+            .expect_err(&format!("{label} ExecuteDdl must be refused"));
+        assert!(
+            matches!(ddl_err, DbError::PermissionDenied(_)),
+            "{label} ExecuteDdl expected PermissionDenied, got {ddl_err:?}"
+        );
+        assert!(
+            max_commit_index(&nodes) > before_ddl,
+            "{label} ExecuteDdl must commit refusal entry past {before_ddl}"
+        );
+        assert_all_replicas_healthy(&nodes, &dbs, &format!("{label}_ddl"));
+
+        // 2. POST /api/v1/query path
+        let before_http = max_commit_index(&nodes);
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.into()).to_canonical_string()
+        );
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                body.as_bytes(),
+                acme_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("{label} POST /api/v1/query failed unexpectedly: {e:?}"));
+        assert_eq!(
+            receipt.http_status,
+            Some(403),
+            "{label} POST /api/v1/query must return HTTP 403"
+        );
+        assert!(
+            receipt.index > before_http && max_commit_index(&nodes) > before_http,
+            "{label} POST /api/v1/query must commit refusal entry past {before_http}"
+        );
+        assert_all_replicas_healthy(&nodes, &dbs, &format!("{label}_http"));
+    }
+
+    // Also verify ClickHouse HTTP POST / refuses and records identically across all three servers.
+    let before_ch = max_commit_index(&nodes);
+    let ch_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/".into(),
+            String::new(),
+            b"UPDATE orders SET project_id = 'b' WHERE id = 1",
+            acme_ch_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("case1 POST / must return 403");
+    assert_eq!(ch_receipt.http_status, Some(403));
+    assert!(ch_receipt.index > before_ch && max_commit_index(&nodes) > before_ch);
+    assert_all_replicas_healthy(&nodes, &dbs, "case1_ch_http");
+
+    // Verify row 1 keeps `a` in both `orders` and `rel`, and no refused rows were written.
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM orders WHERE id = 1 AND project_id = 'a'"),
+            1,
+            "replica {i}: orders row 1 must keep project_id = a"
+        );
+        assert_eq!(query_count(db, "orders"), 1, "replica {i}: orders row count");
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM rel WHERE id = 1 AND project_id = 'a'"),
+            1,
+            "replica {i}: rel row 1 must keep project_id = a"
+        );
+        assert_eq!(query_count(db, "rel"), 1, "replica {i}: rel row count");
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM scores WHERE name = 'b'"),
+            0,
+            "replica {i}: refused score row must not exist"
+        );
+    }
+
+    // Subsequent allowed inserts reach all three replicas before restart.
+    router
+        .propose_ddl_quorum(
+            0,
+            "INSERT INTO orders VALUES (3, 'a', 'ok_before_restart')".into(),
+            Some("acme".into()),
+            Duration::from_secs(5),
+        )
+        .expect("allowed orders insert before restart");
+    router
+        .propose_ddl_quorum(
+            0,
+            "INSERT INTO scores (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f10', 'a', 0.5)".into(),
+            Some("acme".into()),
+            Duration::from_secs(5),
+        )
+        .expect("allowed scores insert before restart");
+    assert_all_replicas_healthy(&nodes, &dbs, "before_restart_inserts");
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM orders WHERE id = 3 AND note = 'ok_before_restart'"),
+            1,
+            "replica {i}: pre-restart orders insert must reach all replicas"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM scores WHERE name = 'a'"),
+            1,
+            "replica {i}: pre-restart scores insert must reach all replicas"
+        );
+    }
+
+    // Stop and restart all three servers from the same data directories.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(router);
+    drop(nodes);
+    drop(dbs);
+
+    let (nodes2, dbs2, router2) = spawn_three_node_shard_from_dirs(&dir, None, true);
+    assert_all_replicas_healthy(&nodes2, &dbs2, "after_restart");
+    for (i, db) in dbs2.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM orders WHERE id = 1 AND project_id = 'a'"),
+            1,
+            "restarted replica {i}: orders row 1 must keep project_id = a"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM orders WHERE id = 3 AND note = 'ok_before_restart'"),
+            1,
+            "restarted replica {i}: pre-restart orders insert must survive restart"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM rel WHERE id = 1 AND project_id = 'a'"),
+            1,
+            "restarted replica {i}: rel row 1 must keep project_id = a"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM scores WHERE name = 'a'"),
+            1,
+            "restarted replica {i}: pre-restart scores insert must survive restart"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM scores WHERE name = 'b'"),
+            0,
+            "restarted replica {i}: refused score row must remain absent"
+        );
+    }
+
+    // Subsequent allowed inserts reach all three replicas after restart.
+    router2
+        .propose_ddl_quorum(
+            0,
+            "INSERT INTO orders VALUES (4, 'a', 'ok_after_restart')".into(),
+            Some("acme".into()),
+            Duration::from_secs(5),
+        )
+        .expect("allowed orders insert after restart");
+    router2
+        .propose_ddl_quorum(
+            0,
+            "INSERT INTO scores (trace_id, name, value) VALUES ('0102030405060708090a0b0c0d0e0f11', 'a', 0.75)".into(),
+            Some("acme".into()),
+            Duration::from_secs(5),
+        )
+        .expect("allowed scores insert after restart");
+    assert_all_replicas_healthy(&nodes2, &dbs2, "after_restart_inserts");
+    for (i, db) in dbs2.iter().enumerate() {
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM orders WHERE id = 4 AND note = 'ok_after_restart'"),
+            1,
+            "restarted replica {i}: post-restart orders insert must reach all replicas"
+        );
+        assert_eq!(
+            query_count_where(db, "SELECT count() FROM scores WHERE name = 'a'"),
+            2,
+            "restarted replica {i}: post-restart scores insert must reach all replicas"
+        );
+    }
+
+    for n in &nodes2 {
+        n.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
